@@ -3227,6 +3227,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "vpaint-ai-sidecar"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "image",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "vpaint-app"
 version = "0.1.0"
 dependencies = [

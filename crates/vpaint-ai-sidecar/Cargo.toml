@@ -1,0 +1,22 @@
+[package]
+name = "vpaint-ai-sidecar"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "External one-shot CPU sidecar for Object Eraser and Remove Background. Not a dependency of vpaint-app. Does not download weights."
+publish = false
+
+[features]
+default = []
+# Links the official ONNX Runtime CPU shared library. Off unless ORT_ROOT is set.
+# Does not download binaries and does not open a Vulkan device.
+ort = []
+
+[dependencies]
+image = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[build-dependencies]
+cc = "1.2"

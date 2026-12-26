@@ -1,0 +1,48 @@
+{
+  "verified": "2026-12-26",
+  "method": "Downloaded from the URL below and hashed locally with sha256sum. Checksums were not copied from a third-party page.",
+  "device": "cpu",
+  "gpu": false,
+  "runtime": {
+    "id": "onnxruntime-cpu",
+    "version": "1.32.0",
+    "url": "https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-linux-x64-1.32.0.tgz",
+    "bytes": 13425244,
+    "sha256": "bb169b7e374731730d2ae406fb39de7be4b315f413a9132efe896261c31bb503",
+    "license": "MIT",
+    "license_in_archive": "onnxruntime-linux-x64-1.32.0/LICENSE",
+    "device": "cpu",
+    "gpu": false,
+    "note": "Official CPU build. ldd shows libc/libstdc++ only. No Vulkan, ROCm or CUDA execution provider in this archive. This tarball is a library, not the vpaint --effect process."
+  },
+  "models": [
+    {
+      "id": "migan",
+      "effect": "inpaint",
+      "url": "https://huggingface.co/andraniksargsyan/migan/resolve/main/migan_pipeline_v2.onnx",
+      "bytes": 28079181,
+      "sha256": "6f1f3530a1a2324b19752018ce756088b07973cda8d7d890034ace5c8a48c40b",
+      "license": "MIT",
+      "copyright": "Copyright (c) 2024 Picsart AI Research (PAIR)",
+      "source_repo": "https://github.com/Picsart-AI-Research/MI-GAN",
+      "weights_license_url": "https://github.com/Picsart-AI-Research/MI-GAN/blob/main/LICENSE-WEIGHTS",
+      "inputs": "image uint8 NCHW, mask uint8 NCHW (255=known, 0=hole)",
+      "output": "result uint8 NCHW",
+      "note": "Official pre-converted pipeline linked from the MI-GAN README. The sidecar converts an editor erase-mask into that convention."
+    },
+    {
+      "id": "u2net",
+      "effect": "matte",
+      "url": "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2net.onnx",
+      "bytes": 175997641,
+      "sha256": "8d10d2f3bb75ae3b6d527c77944fc5e7dcd94b29809d47a739a7a728a912b491",
+      "md5": "60024c5c889badc19c04ad937298a77b",
+      "license": "Apache-2.0",
+      "source_repo": "https://github.com/xuebinqin/U-2-Net",
+      "redistributor": "https://github.com/danielgatis/rembg",
+      "inputs": "input.1 float32 1x3x320x320",
+      "output": "1959 float32 1x1x320x320 (first of 7)",
+      "note": "MD5 matches rembg/sessions/u2net.py. SHA-256 was computed from the downloaded file. Preprocess matches rembg BaseSession.normalize as read 2026-12-26."
+    }
+  ]
+}

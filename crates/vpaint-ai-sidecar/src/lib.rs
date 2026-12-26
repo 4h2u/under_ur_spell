@@ -1,0 +1,553 @@
+//! One-shot external sidecar for Object Eraser and Remove Background.
+//!
+//! This crate is not a dependency of `vpaint-app`. The editor starts the built
+//! executable with an argument vector and never links ONNX Runtime. Inference
+//! does not open a socket and does not spawn a shell.
+
+mod cli;
+mod image_ops;
+mod ort_backend;
+
+pub use cli::{help_text, Args, CliError, EffectName, parse_args};
+pub use image::RgbaImage;
+pub use image_ops::{
+    MAX_EDGE, MAX_PIXELS, MaskChannel, MaskPolarity, coverage_from_mask, read_png, write_png,
+};
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use image_ops::{FixtureKind, ModelKind, nchw_u8, read_model_kind};
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum SidecarError {
+    #[error("{0}")]
+    Usage(String),
+    #[error("{0}")]
+    Model(String),
+    #[error("{0}")]
+    Runtime(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Job {
+    pub effect: EffectName,
+    pub input: PathBuf,
+    pub output: PathBuf,
+    pub model: PathBuf,
+    pub mask: Option<PathBuf>,
+    pub polarity: MaskPolarity,
+    pub channel: MaskChannel,
+    pub threads: i32,
+    pub metrics: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Report {
+    pub width: u32,
+    pub height: u32,
+    pub neural: bool,
+    pub device: &'static str,
+    pub gpu_used: bool,
+    pub provider: String,
+    pub ort_version: String,
+    pub load_ms: u128,
+    pub infer_ms: u128,
+    pub rss_hwm_kib: u64,
+}
+
+pub fn execute(job: &Job) -> Result<Report, SidecarError> {
+    reject_remote(&job.input)?;
+    reject_remote(&job.output)?;
+    reject_remote(&job.model)?;
+    if let Some(mask) = &job.mask {
+        reject_remote(mask)?;
+    }
+    if job.input == job.output {
+        return Err(SidecarError::Usage(
+            "output path must differ from the input".into(),
+        ));
+    }
+    let input = read_png(&job.input)?;
+    let (width, height) = input.dimensions();
+    image_ops::check_dimensions(width, height)?;
+    let mask = match &job.mask {
+        Some(path) => {
+            let image = read_png(path)?;
+            if image.dimensions() != (width, height) {
+                return Err(SidecarError::Usage(format!(
+                    "mask is {}x{}, input is {width}x{height}",
+                    image.width(),
+                    image.height()
+                )));
+            }
+            Some(image)
+        }
+        None => None,
+    };
+    if job.effect == EffectName::Inpaint && mask.is_none() && !fixture_supplies_mask(&job.model) {
+        return Err(SidecarError::Usage(
+            "inpaint requires --mask (non-zero = region to erase). Refusing to invent a hole."
+                .into(),
+        ));
+    }
+    let started = Instant::now();
+    let kind = read_model_kind(&job.model)?;
+    let (pixels, neural, provider, ort_version, load_ms, infer_ms) = match kind {
+        ModelKind::Fixture(fixture) => {
+            let out = image_ops::run_fixture(fixture, job.effect, &input, mask.as_ref(), job)?;
+            (out, false, "fixture".to_owned(), "none".to_owned(), 0, 0)
+        }
+        ModelKind::Onnx => {
+            let load_at = Instant::now();
+            let session = ort_backend::Session::open(&job.model, job.threads)?;
+            let load_ms = load_at.elapsed().as_millis();
+            let infer_at = Instant::now();
+            let out = run_onnx(&session, job, &input, mask.as_ref())?;
+            let infer_ms = infer_at.elapsed().as_millis();
+            (
+                out,
+                true,
+                session.provider(),
+                session.version(),
+                load_ms,
+                infer_ms,
+            )
+        }
+    };
+    if pixels.dimensions() != (width, height) {
+        return Err(SidecarError::Runtime(
+            "effect changed the image size; refusing to write it".into(),
+        ));
+    }
+    let _ = started;
+    write_png_atomic(&job.output, &pixels)?;
+    let report = Report {
+        width,
+        height,
+        neural,
+        device: "cpu",
+        gpu_used: false,
+        provider,
+        ort_version,
+        load_ms,
+        infer_ms,
+        rss_hwm_kib: read_vm_hwm_kib(),
+    };
+    if let Some(path) = &job.metrics {
+        fs::write(path, report_json(&report, job)).map_err(|err| {
+            SidecarError::Runtime(format!("could not write metrics: {err}"))
+        })?;
+    }
+    Ok(report)
+}
+
+fn fixture_supplies_mask(model: &Path) -> bool {
+    matches!(
+        read_model_kind(model),
+        Ok(ModelKind::Fixture(FixtureKind::Sleep { .. }))
+    )
+}
+
+fn run_onnx(
+    session: &ort_backend::Session,
+    job: &Job,
+    input: &RgbaImage,
+    mask: Option<&RgbaImage>,
+) -> Result<RgbaImage, SidecarError> {
+    let described = session.describe()?;
+    match job.effect {
+        EffectName::Inpaint => {
+            let mask = mask.ok_or_else(|| {
+                SidecarError::Usage(
+                    "inpaint requires --mask. Refusing to invent a hole.".into(),
+                )
+            })?;
+            run_migan(session, &described, input, mask, job)
+        }
+        EffectName::Matte => run_u2net(session, &described, input),
+    }
+}
+
+fn run_migan(
+    session: &ort_backend::Session,
+    described: &str,
+    input: &RgbaImage,
+    mask: &RgbaImage,
+    job: &Job,
+) -> Result<RgbaImage, SidecarError> {
+    let info = ort_backend::parse_describe(described)?;
+    let image_in = info.iter().find(|item| item.role == "input" && item.name == "image");
+    let mask_in = info.iter().find(|item| item.role == "input" && item.name == "mask");
+    if image_in.map(|item| item.dtype) != Some(2) || mask_in.map(|item| item.dtype) != Some(2) {
+        return Err(SidecarError::Model(
+            "inpaint model is not the MI-GAN pipeline (expected uint8 inputs image and mask)".into(),
+        ));
+    }
+    if !info.iter().any(|item| item.role == "output" && item.name == "result") {
+        return Err(SidecarError::Model(
+            "inpaint model has no output named result".into(),
+        ));
+    }
+    let (width, height) = input.dimensions();
+    let coverage = coverage_from_mask(mask, job.polarity, job.channel);
+    let known = image_ops::known_mask(&coverage, width, height);
+    if known.iter().all(|value| *value == 255) {
+        return Ok(input.clone());
+    }
+    let image = nchw_u8(input);
+    let shape_image = [1, 3, i64::from(height), i64::from(width)];
+    let shape_mask = [1, 1, i64::from(height), i64::from(width)];
+    let outputs = session.run(
+        &[
+            ort_backend::Input {
+                name: "image",
+                dtype: 2,
+                shape: &shape_image,
+                bytes: &image,
+            },
+            ort_backend::Input {
+                name: "mask",
+                dtype: 2,
+                shape: &shape_mask,
+                bytes: &known,
+            },
+        ],
+        &["result"],
+    )?;
+    let result = outputs.first().ok_or_else(|| {
+        SidecarError::Runtime("MI-GAN returned no result tensor".into())
+    })?;
+    image_ops::rgba_from_nchw_u8(result, width, height, input)
+}
+
+fn run_u2net(
+    session: &ort_backend::Session,
+    described: &str,
+    input: &RgbaImage,
+) -> Result<RgbaImage, SidecarError> {
+    let info = ort_backend::parse_describe(described)?;
+    let image_in = info.iter().find(|item| item.role == "input" && item.name == "input.1");
+    if image_in.map(|item| item.dtype) != Some(1) {
+        return Err(SidecarError::Model(
+            "matte model is not U²-Net (expected float input input.1)".into(),
+        ));
+    }
+    let output_name = info
+        .iter()
+        .find(|item| item.role == "output")
+        .map(|item| item.name.clone())
+        .ok_or_else(|| SidecarError::Model("matte model has no output".into()))?;
+    let tensor = image_ops::u2net_input(input);
+    let shape = [1, 3, 320, 320];
+    let outputs = session.run(
+        &[ort_backend::Input {
+            name: "input.1",
+            dtype: 1,
+            shape: &shape,
+            bytes: bytemuck_f32(&tensor),
+        }],
+        &[&output_name],
+    )?;
+    let result = outputs.first().ok_or_else(|| {
+        SidecarError::Runtime("U²-Net returned no output tensor".into())
+    })?;
+    if result.dtype != 1 || result.bytes.len() < 320 * 320 * 4 {
+        return Err(SidecarError::Runtime(
+            "U²-Net output is not a 320x320 float map".into(),
+        ));
+    }
+    let mut pred = vec![0f32; result.bytes.len() / 4];
+    for (slot, chunk) in pred.iter_mut().zip(result.bytes.chunks_exact(4)) {
+        *slot = f32::from_le_bytes(chunk.try_into().expect("4 bytes"));
+    }
+    image_ops::matte_from_u2net(&pred, input)
+}
+
+fn bytemuck_f32(values: &[f32]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(values.as_ptr() as *const u8, std::mem::size_of_val(values)) }
+}
+
+fn reject_remote(path: &Path) -> Result<(), SidecarError> {
+    let text = path.to_string_lossy();
+    let lower = text.trim().to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("file://")
+    {
+        return Err(SidecarError::Usage(
+            "paths must be local files, not URLs. Nothing is downloaded.".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn write_png_atomic(path: &Path, image: &RgbaImage) -> Result<(), SidecarError> {
+    let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty());
+    let tmp = match path.file_name().and_then(|name| name.to_str()) {
+        Some(name) => path.with_file_name(format!(".{name}.partial")),
+        None => {
+            return Err(SidecarError::Usage(
+                "output path has no file name".into(),
+            ))
+        }
+    };
+    if let Some(parent) = parent {
+        if !parent.is_dir() {
+            return Err(SidecarError::Usage(format!(
+                "output directory does not exist: {}",
+                parent.display()
+            )));
+        }
+    }
+    write_png(&tmp, image)?;
+    fs::rename(&tmp, path).map_err(|err| {
+        let _ = fs::remove_file(&tmp);
+        SidecarError::Runtime(format!("could not publish output: {err}"))
+    })
+}
+
+fn read_vm_hwm_kib() -> u64 {
+    let Ok(text) = fs::read_to_string("/proc/self/status") else {
+        return 0;
+    };
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
+            let kb = rest.split_whitespace().next().unwrap_or("0");
+            return kb.parse().unwrap_or(0);
+        }
+    }
+    0
+}
+
+fn report_json(report: &Report, job: &Job) -> String {
+    serde_json::json!({
+        "effect": job.effect.as_str(),
+        "device": report.device,
+        "gpu_used": report.gpu_used,
+        "provider": report.provider,
+        "ort_version": report.ort_version,
+        "neural": report.neural,
+        "load_ms": report.load_ms,
+        "infer_ms": report.infer_ms,
+        "rss_hwm_kib": report.rss_hwm_kib,
+        "width": report.width,
+        "height": report.height,
+        "note": "CPU execution provider only. This process does not open a Vulkan device."
+    })
+    .to_string()
+}
+
+pub fn validate_sources(text: &str) -> Result<(), String> {
+    let value: serde_json::Value = serde_json::from_str(text).map_err(|err| err.to_string())?;
+    let runtime = value
+        .get("runtime")
+        .ok_or("sources.json has no runtime")?;
+    check_blob(runtime, "runtime")?;
+    if runtime.get("gpu").and_then(|item| item.as_bool()) != Some(false) {
+        return Err("runtime.gpu must be false for this CPU pack".into());
+    }
+    let models = value
+        .get("models")
+        .and_then(|item| item.as_array())
+        .ok_or("sources.json has no models")?;
+    if models.len() < 2 {
+        return Err("sources.json needs MI-GAN and U²-Net".into());
+    }
+    for model in models {
+        check_blob(model, "model")?;
+        let id = model.get("id").and_then(|item| item.as_str()).unwrap_or("");
+        if !matches!(id, "migan" | "u2net") {
+            return Err(format!("unexpected model id {id}"));
+        }
+    }
+    Ok(())
+}
+
+fn check_blob(value: &serde_json::Value, label: &str) -> Result<(), String> {
+    let url = value
+        .get("url")
+        .and_then(|item| item.as_str())
+        .ok_or_else(|| format!("{label} url missing"))?;
+    if !url.starts_with("https://") {
+        return Err(format!("{label} url is not https"));
+    }
+    let sha = value
+        .get("sha256")
+        .and_then(|item| item.as_str())
+        .ok_or_else(|| format!("{label} sha256 missing"))?;
+    if sha.len() != 64 || !sha.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        return Err(format!("{label} sha256 is not 64 hex chars"));
+    }
+    let bytes = value
+        .get("bytes")
+        .and_then(|item| item.as_u64())
+        .ok_or_else(|| format!("{label} bytes missing"))?;
+    if bytes == 0 {
+        return Err(format!("{label} bytes is zero"));
+    }
+    Ok(())
+}
+
+pub fn ort_feature_linked() -> bool {
+    cfg!(feature = "ort")
+}
+
+pub fn inspect_model(path: &std::path::Path) -> Result<String, SidecarError> {
+    reject_remote(path)?;
+    let session = ort_backend::Session::open(path, 1)?;
+    let described = session.describe()?;
+    Ok(format!(
+        "device=cpu\ngpu_used=false\nprovider={}\nort={}\n{described}",
+        session.provider(),
+        session.version()
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::Rgba;
+
+    fn temp() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "vpaint-sidecar-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn solid(w: u32, h: u32, pixel: [u8; 4]) -> RgbaImage {
+        RgbaImage::from_pixel(w, h, Rgba(pixel))
+    }
+
+    #[test]
+    fn fixture_inpaint_fills_only_the_hole_and_keeps_alpha() {
+        let dir = temp();
+        let input = solid(3, 5, [10, 20, 30, 40]);
+        let mut mask = solid(3, 5, [0, 0, 0, 255]);
+        mask.put_pixel(1, 2, Rgba([255, 255, 255, 255]));
+        let input_path = dir.join("in.png");
+        let mask_path = dir.join("mask.png");
+        let output_path = dir.join("out.png");
+        let model = dir.join("model.txt");
+        write_png(&input_path, &input).unwrap();
+        write_png(&mask_path, &mask).unwrap();
+        fs::write(&model, "vpaint-ai-fixture\nkind=inpaint-solid\ncolor=1,2,3\n").unwrap();
+        let report = execute(&Job {
+            effect: EffectName::Inpaint,
+            input: input_path,
+            output: output_path.clone(),
+            model,
+            mask: Some(mask_path),
+            polarity: MaskPolarity::Erase,
+            channel: MaskChannel::Luma,
+            threads: 1,
+            metrics: None,
+        })
+        .unwrap();
+        assert!(!report.neural);
+        assert!(!report.gpu_used);
+        assert_eq!((report.width, report.height), (3, 5));
+        let out = read_png(&output_path).unwrap();
+        assert_eq!(out.get_pixel(0, 0).0, [10, 20, 30, 40]);
+        assert_eq!(out.get_pixel(1, 2).0, [1, 2, 3, 40]);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn inpaint_without_mask_is_refused() {
+        let dir = temp();
+        let input_path = dir.join("in.png");
+        write_png(&input_path, &solid(2, 2, [1, 2, 3, 4])).unwrap();
+        let err = execute(&Job {
+            effect: EffectName::Inpaint,
+            input: input_path,
+            output: dir.join("out.png"),
+            model: dir.join("missing.onnx"),
+            mask: None,
+            polarity: MaskPolarity::Erase,
+            channel: MaskChannel::Luma,
+            threads: 1,
+            metrics: None,
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("mask"), "{err}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn urls_and_size_mismatch_are_rejected() {
+        let err = reject_remote(Path::new("https://example.invalid/m.onnx")).unwrap_err();
+        assert!(err.to_string().contains("local"));
+        let dir = temp();
+        let input_path = dir.join("in.png");
+        let mask_path = dir.join("mask.png");
+        write_png(&input_path, &solid(2, 2, [9, 9, 9, 9])).unwrap();
+        write_png(&mask_path, &solid(1, 1, [255, 255, 255, 255])).unwrap();
+        fs::write(dir.join("model.txt"), "vpaint-ai-fixture\nkind=inpaint-solid\n").unwrap();
+        let err = execute(&Job {
+            effect: EffectName::Inpaint,
+            input: input_path,
+            output: dir.join("out.png"),
+            model: dir.join("model.txt"),
+            mask: Some(mask_path),
+            polarity: MaskPolarity::Erase,
+            channel: MaskChannel::Luma,
+            threads: 1,
+            metrics: None,
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("1x1"), "{err}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn fixture_matte_sets_alpha_and_keeps_rgb() {
+        let dir = temp();
+        let mut input = solid(2, 1, [8, 9, 10, 255]);
+        input.put_pixel(1, 0, Rgba([200, 10, 10, 255]));
+        let input_path = dir.join("in.png");
+        write_png(&input_path, &input).unwrap();
+        fs::write(dir.join("model.txt"), "vpaint-ai-fixture\nkind=matte-luma\n").unwrap();
+        execute(&Job {
+            effect: EffectName::Matte,
+            input: input_path,
+            output: dir.join("out.png"),
+            model: dir.join("model.txt"),
+            mask: None,
+            polarity: MaskPolarity::Erase,
+            channel: MaskChannel::Luma,
+            threads: 1,
+            metrics: None,
+        })
+        .unwrap();
+        let out = read_png(&dir.join("out.png")).unwrap();
+        assert_eq!(out.get_pixel(0, 0).0, [8, 9, 10, 10]);
+        assert_eq!(out.get_pixel(1, 0).0, [200, 10, 10, 200]);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sources_manifest_locks_verified_hashes() {
+        let text = include_str!("../../../packaging/ai/sources.json");
+        validate_sources(text).unwrap();
+        assert!(text.contains("6f1f3530a1a2324b19752018ce756088b07973cda8d7d890034ace5c8a48c40b"));
+        assert!(text.contains("8d10d2f3bb75ae3b6d527c77944fc5e7dcd94b29809d47a739a7a728a912b491"));
+        assert!(text.contains("bb169b7e374731730d2ae406fb39de7be4b315f413a9132efe896261c31bb503"));
+        assert!(!text.contains("vpaint-ai-sidecar"));
+    }
+
+    #[test]
+    fn editor_cargo_does_not_depend_on_this_crate() {
+        let app = include_str!("../../vpaint-app/Cargo.toml");
+        let ai = include_str!("../../vpaint-ai/Cargo.toml");
+        assert!(!app.contains("vpaint-ai-sidecar"));
+        assert!(!app.contains("onnxruntime"));
+        assert!(!ai.contains("onnxruntime"));
+    }
+}
