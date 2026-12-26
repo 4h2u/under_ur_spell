@@ -2487,6 +2487,8 @@ pub(crate) struct EditorApp {
     pub(crate) show_ai_eraser_dialog: bool,
     pub(crate) show_ai_matte_dialog: bool,
     pub(crate) show_ai_models_dialog: bool,
+    pub(crate) ai_install_note: String,
+    ai_install_scanned: bool,
     pub(crate) ai_store_root: std::path::PathBuf,
     pub(crate) ai_license_accepted: bool,
     pub(crate) ai_tool_state: crate::ai_effects_ui::AiToolState,
@@ -3074,6 +3076,8 @@ impl EditorApp {
             show_ai_eraser_dialog: false,
             show_ai_matte_dialog: false,
             show_ai_models_dialog: false,
+            ai_install_note: String::new(),
+            ai_install_scanned: false,
             ai_store_root: vpaint_core::ai_models::default_ai_dir(),
             ai_license_accepted: false,
             ai_tool_state: crate::ai_effects_ui::AiToolState::default(),
@@ -5718,6 +5722,10 @@ impl EditorApp {
 
 impl eframe::App for EditorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.ai_install_scanned {
+            self.refresh_ai_installs();
+            self.ai_install_scanned = true;
+        }
         self.poll_update_check();
         self.poll_update_install();
         self.poll_ai_colorize();

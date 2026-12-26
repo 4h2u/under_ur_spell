@@ -60,7 +60,7 @@ pub struct PackManifest {
     pub license: PackLicense,
     pub size: u64,
     pub sha256: Option<[u8; 32]>,
-    pub https_url: Option<&'static str>,
+    pub https_url: Option<String>,
     pub runtime_id: Option<&'static str>,
     pub min_ram_mb: u32,
     pub min_vram_mb: u32,
@@ -77,6 +77,7 @@ pub struct InstalledPack {
     pub task: Option<AiTask>,
     pub path: PathBuf,
     pub sha256: [u8; 32],
+    pub source: String,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -181,60 +182,79 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             test_only: true,
         },
         PackManifest {
-            id: "cpu-sidecar",
+            id: "onnxruntime-cpu",
             kind: PackKind::Runtime,
             task: None,
-            version: "0.0.0-unbundled",
+            version: "1.32.0",
             platform: "linux",
             arch: "x86_64",
             license: PackLicense::Mit,
-            size: 0,
-            sha256: None,
-            https_url: None,
+            size: 13_425_244,
+            sha256: Some(verified_sha256(
+                "bb169b7e374731730d2ae406fb39de7be4b315f413a9132efe896261c31bb503",
+            )),
+            https_url: Some(
+                "https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-linux-x64-1.32.0.tgz"
+                    .to_owned(),
+            ),
             runtime_id: None,
             min_ram_mb: 512,
             min_vram_mb: 0,
-            entry: "sidecar",
-            note: "CPU sidecar process. Not linked into the editor. No GPU runtime is bundled. Import a local executable.",
+            entry: "onnxruntime-linux-x64-1.32.0.tgz",
+            note: "Official ONNX Runtime 1.32 CPU package. No Vulkan or ROCm EP. Not linked into the editor. The effect wrapper is a separate process.",
             test_only: false,
         },
         PackManifest {
             id: "migan",
             kind: PackKind::Model,
             task: Some(AiTask::Inpaint),
-            version: "0.0.0-import",
+            version: "pipeline-v2",
             platform: "any",
             arch: "any",
             license: PackLicense::Mit,
-            size: 0,
-            sha256: None,
-            https_url: None,
-            runtime_id: Some("cpu-sidecar"),
+            size: 28_079_181,
+            sha256: Some(verified_sha256(
+                "6f1f3530a1a2324b19752018ce756088b07973cda8d7d890034ace5c8a48c40b",
+            )),
+            https_url: Some(
+                "https://huggingface.co/andraniksargsyan/migan/resolve/main/migan_pipeline_v2.onnx"
+                    .to_owned(),
+            ),
+            runtime_id: Some("onnxruntime-cpu"),
             min_ram_mb: 2048,
             min_vram_mb: 0,
-            entry: "model.bin",
-            note: "MI-GAN (MIT) for Object Eraser. Weights are not in git or the release. No verified HTTPS URL in this build; import a local file.",
+            entry: "migan_pipeline_v2.onnx",
+            note: "MI-GAN pipeline v2 (MIT) for Object Eraser. uint8 NCHW image and mask. Not stored in git.",
             test_only: false,
         },
         PackManifest {
             id: "u2net",
             kind: PackKind::Model,
             task: Some(AiTask::Matte),
-            version: "0.0.0-import",
+            version: "rembg-v0.0.0",
             platform: "any",
             arch: "any",
             license: PackLicense::Apache2,
-            size: 0,
-            sha256: None,
-            https_url: None,
-            runtime_id: Some("cpu-sidecar"),
+            size: 175_997_641,
+            sha256: Some(verified_sha256(
+                "8d10d2f3bb75ae3b6d527c77944fc5e7dcd94b29809d47a739a7a728a912b491",
+            )),
+            https_url: Some(
+                "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2net.onnx"
+                    .to_owned(),
+            ),
+            runtime_id: Some("onnxruntime-cpu"),
             min_ram_mb: 2048,
             min_vram_mb: 0,
-            entry: "model.bin",
-            note: "U²-Net (Apache-2.0) for Remove Background. Weights are not bundled. Import a local file. Commercial matting packs are not offered.",
+            entry: "u2net.onnx",
+            note: "U²-Net (Apache-2.0) for Remove Background. Input 1x3x320x320 float. Not stored in git.",
             test_only: false,
         },
     ]
+}
+
+fn verified_sha256(hex: &str) -> [u8; 32] {
+    parse_hex32(hex).expect("verified pack hash")
 }
 
 pub fn default_ai_dir() -> PathBuf {
@@ -314,6 +334,10 @@ pub fn install_bytes(
         task: manifest.task,
         path: final_dir.join(manifest.entry),
         sha256: digest,
+        source: manifest
+            .https_url
+            .clone()
+            .unwrap_or_else(|| "local-import".to_owned()),
     };
     save_record(root, &installed)?;
     Ok(installed)
@@ -348,7 +372,94 @@ where
         return Err(ModelError::Cancelled);
     }
     let bytes = fetch(url, cancel).map_err(ModelError::Io)?;
-    install_bytes(root, manifest, &bytes, license_accepted, cancel)
+    let mut sourced = manifest.clone();
+    sourced.https_url = Some(url.to_owned());
+    install_bytes(root, &sourced, &bytes, license_accepted, cancel)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallState {
+    Verified,
+    Missing,
+    Corrupt,
+    Outdated,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackReport {
+    pub id: String,
+    pub version: String,
+    pub path: PathBuf,
+    pub source: String,
+    pub state: InstallState,
+}
+
+/// Re-read the install record and check the file is present and hashed.
+pub fn scan_installed(root: &Path) -> Result<Vec<PackReport>, ModelError> {
+    let registry = builtin_registry();
+    let mut reports = Vec::new();
+    for pack in list_installed(root)? {
+        let state = match fs::read(&pack.path) {
+            Ok(bytes) => {
+                if sha256(&bytes) != pack.sha256 {
+                    InstallState::Corrupt
+                } else if registry.iter().any(|item| {
+                    item.id == pack.id && item.version != pack.version && !item.test_only
+                }) {
+                    InstallState::Outdated
+                } else {
+                    InstallState::Verified
+                }
+            }
+            Err(_) => InstallState::Missing,
+        };
+        reports.push(PackReport {
+            id: pack.id,
+            version: pack.version,
+            path: pack.path,
+            source: pack.source,
+            state,
+        });
+    }
+    Ok(reports)
+}
+
+/// `id<TAB>https://...<TAB>size<TAB>sha256hex` lines. Blank and `#` lines ignored.
+/// Does not invent URLs; unknown ids are skipped.
+pub fn apply_registry_lines(packs: &mut [PackManifest], text: &str) {
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split('\t');
+        let Some(id) = parts.next() else { continue };
+        let Some(url) = parts.next() else { continue };
+        if !url.starts_with("https://") {
+            continue;
+        }
+        let size = parts.next().and_then(|value| value.parse().ok()).unwrap_or(0);
+        let sha = parts.next().and_then(|value| parse_hex32(value));
+        if let Some(pack) = packs.iter_mut().find(|pack| pack.id == id) {
+            pack.https_url = Some(url.to_owned());
+            if size != 0 {
+                pack.size = size;
+            }
+            if sha.is_some() {
+                pack.sha256 = sha;
+            }
+        }
+    }
+}
+
+pub fn next_https_redirect(location: &str, hops_left: u32) -> Result<String, ModelError> {
+    if hops_left == 0 {
+        return Err(ModelError::Io("too many redirects".into()));
+    }
+    if !location.starts_with("https://") {
+        return Err(ModelError::NotHttps);
+    }
+    Ok(location.to_owned())
 }
 
 pub fn uninstall(root: &Path, id: &str) -> Result<(), ModelError> {
@@ -398,6 +509,7 @@ pub fn list_installed(root: &Path) -> Result<Vec<InstalledPack>, ModelError> {
         };
         let path = PathBuf::from(parts.next().unwrap_or(""));
         let sha = parts.next().unwrap_or("");
+        let source = parts.next().unwrap_or("").to_owned();
         packs.push(InstalledPack {
             id,
             version,
@@ -405,6 +517,7 @@ pub fn list_installed(root: &Path) -> Result<Vec<InstalledPack>, ModelError> {
             task,
             path,
             sha256: parse_hex32(sha).unwrap_or([0; 32]),
+            source,
         });
     }
     Ok(packs)
@@ -459,13 +572,14 @@ fn write_records(root: &Path, packs: &[InstalledPack]) -> Result<(), ModelError>
         };
         let task = pack.task.map(AiTask::as_str).unwrap_or("-");
         text.push_str(&format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\n",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             pack.id,
             pack.version,
             kind,
             task,
             pack.path.display(),
-            hex32(&pack.sha256)
+            hex32(&pack.sha256),
+            pack.source.replace(['\t', '\n'], " ")
         ));
     }
     fs::write(&temp, text).map_err(|err| ModelError::Io(err.to_string()))?;
@@ -586,7 +700,37 @@ mod tests {
         assert!(packs.iter().any(|pack| pack.kind == PackKind::Runtime));
         assert!(packs.iter().any(|pack| pack.task == Some(AiTask::Inpaint)));
         assert!(packs.iter().any(|pack| pack.task == Some(AiTask::Matte)));
-        assert!(packs.iter().all(|pack| pack.https_url.is_none()));
+        assert!(packs.iter().filter(|pack| pack.test_only).all(|pack| pack.https_url.is_none()));
+        let migan = packs.iter().find(|pack| pack.id == "migan").unwrap();
+        assert_eq!(migan.size, 28_079_181);
+        assert!(migan.https_url.as_deref().unwrap().starts_with("https://"));
+        let runtime = packs.iter().find(|pack| pack.id == "onnxruntime-cpu").unwrap();
+        assert_eq!(runtime.min_vram_mb, 0);
+        assert!(runtime.note.contains("CPU"));
+        let mut overlaid = packs.clone();
+        apply_registry_lines(
+            &mut overlaid,
+            "test-runtime\thttps://example.invalid/runtime.tar\t0\t\n# comment\nbad\thttp://nope\n",
+        );
+        assert_eq!(
+            overlaid.iter().find(|pack| pack.id == "test-runtime").unwrap().https_url.as_deref(),
+            Some("https://example.invalid/runtime.tar")
+        );
+        assert!(next_https_redirect("http://example.invalid/x", 2).is_err());
+        assert!(next_https_redirect("https://example.invalid/x", 1).is_ok());
+        let root = std::env::temp_dir().join(format!("vpaint-scan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let runtime = packs.iter().find(|pack| pack.id == "test-runtime").unwrap();
+        let cancel = AtomicBool::new(false);
+        install_bytes(&root, runtime, test_runtime_bytes(), true, &cancel).unwrap();
+        std::fs::write(
+            root.join("runtimes").join("test-runtime").join("0.1.0").join("runtime.bin"),
+            b"corrupt",
+        )
+        .unwrap();
+        let reports = scan_installed(&root).unwrap();
+        assert_eq!(reports[0].state, InstallState::Corrupt);
+        let _ = fs::remove_dir_all(root);
         assert!(packs.iter().all(|pack| pack.id != "rmbg" && pack.id != "flux"));
         assert!(packs.iter().all(|pack| pack.min_vram_mb == 0));
     }

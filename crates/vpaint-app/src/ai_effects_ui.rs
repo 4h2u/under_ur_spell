@@ -115,7 +115,14 @@ impl EditorApp {
         let before = self.doc.snapshot();
         let source = self.doc.active_layer().surface.clone();
         let selection = self.doc.selection().cloned();
-        match run_sidecar(&program, effect, model, &source, Duration::from_secs(120)) {
+        match run_sidecar(
+            &program,
+            effect,
+            model,
+            &source,
+            selection.as_ref(),
+            Duration::from_secs(120),
+        ) {
             Ok(output) => {
                 let Some(masked) =
                     crate::effects::compose_masked_effect(&source, &output, selection.as_ref())
@@ -300,8 +307,10 @@ impl EditorApp {
         egui::Window::new("AI Models")
             .open(&mut open)
             .show(ctx, |ui| {
+                ui.label(&self.ai_install_note);
+                ui.label(format!("Store: {}", root.display()));
                 ui.label(
-                    "Installs a runtime pack and a model pack into the user data directory. Nothing is downloaded automatically. The editor does not link a neural runtime.",
+                    "Runtime and model install together. HTTPS only, via rustls. No URL is invented. The editor does not link a neural runtime.",
                 );
                 ui.label("Local import path");
                 ui.text_edit_singleline(&mut self.ai_tool_state.import_path);
@@ -309,18 +318,34 @@ impl EditorApp {
                     &mut self.ai_license_accepted,
                     "I accept the MIT / Apache-2.0 license of the selected pack.",
                 );
-                let installed = vpaint_core::ai_models::list_installed(&root).unwrap_or_default();
-                for pack in vpaint_core::ai_models::builtin_registry() {
-                    let present = installed.iter().any(|item| item.id == pack.id);
+                let installed = vpaint_core::ai_models::scan_installed(&root).unwrap_or_default();
+                let mut packs = vpaint_core::ai_models::builtin_registry();
+                if let Ok(path) = std::env::var("VPAINT_AI_REGISTRY") {
+                    if let Ok(text) = std::fs::read_to_string(path) {
+                        vpaint_core::ai_models::apply_registry_lines(&mut packs, &text);
+                    }
+                }
+                for pack in packs {
+                    let present = installed.iter().find(|item| item.id == pack.id);
                     ui.separator();
+                    let fetched = pack
+                        .https_url
+                        .as_deref()
+                        .unwrap_or("no verified HTTPS source");
                     ui.label(format!(
-                        "{} {} ({}) — {}",
+                        "{} {} ({}) from {fetched} — {}",
                         pack.id,
                         pack.version,
                         pack.license.label(),
                         pack.note
                     ));
-                    if present {
+                    if let Some(item) = present {
+                        ui.label(format!(
+                            "Installed {:?} at {} from {}",
+                            item.state,
+                            item.path.display(),
+                            if item.source.is_empty() { "unknown source" } else { &item.source }
+                        ));
                         if ui.button(format!("Verify {}", pack.id)).clicked() {
                             message = match vpaint_core::ai_models::verify(&root, pack.id) {
                                 Ok(_) => format!("{} checksum matches.", pack.id),
@@ -358,7 +383,44 @@ impl EditorApp {
                             Err(err) => err.to_string(),
                         };
                     } else if !pack.test_only {
-                        ui.label("No verified HTTPS URL. Import a local file; this build does not download.");
+                        if let Some(url) = &pack.https_url {
+                            ui.label(format!("Source: {url}"));
+                            if ui.button(format!("Install {} from HTTPS", pack.id)).clicked() {
+                                let temp = root.join(format!(".download-{}", pack.id));
+                                let cancel = std::sync::atomic::AtomicBool::new(false);
+                                message = match crate::ai_download::download_https(
+                                    url,
+                                    &temp,
+                                    &cancel,
+                                    std::time::Duration::from_secs(120),
+                                    vpaint_core::ai_models::MAX_PACK_BYTES,
+                                ) {
+                                    Ok(_) => match std::fs::read(&temp) {
+                                        Ok(bytes) => {
+                                            match vpaint_core::ai_models::install_bytes(
+                                                &root,
+                                                &pack,
+                                                &bytes,
+                                                self.ai_license_accepted,
+                                                &cancel,
+                                            ) {
+                                                Ok(item) => format!(
+                                                    "Installed {} at {}",
+                                                    pack.id,
+                                                    item.path.display()
+                                                ),
+                                                Err(err) => err.to_string(),
+                                            }
+                                        }
+                                        Err(err) => err.to_string(),
+                                    },
+                                    Err(err) => err,
+                                };
+                                let _ = std::fs::remove_file(temp);
+                            }
+                        } else {
+                            ui.label("No verified HTTPS URL. Import a local file or set VPAINT_AI_REGISTRY. Nothing is downloaded.");
+                        }
                         if ui.button(format!("Import local {}", pack.id)).clicked() {
                             message = match vpaint_core::ai_models::import_file(
                                 &root,
@@ -382,6 +444,27 @@ impl EditorApp {
         }
     }
 
+    pub(crate) fn refresh_ai_installs(&mut self) {
+        let registry_note = std::env::var("VPAINT_AI_REGISTRY")
+            .map(|path| format!("Registry file: {path}"))
+            .unwrap_or_else(|_| {
+                "Registry: built-in HTTPS sources for ONNX Runtime CPU 1.32, MI-GAN and U²-Net. VPAINT_AI_REGISTRY can add more. GPU is not used.".into()
+            });
+        let reports = vpaint_core::ai_models::scan_installed(&self.ai_store_root).unwrap_or_default();
+        let bad = reports
+            .iter()
+            .filter(|item| item.state != vpaint_core::ai_models::InstallState::Verified)
+            .count();
+        self.ai_install_note = if bad == 0 {
+            format!("{registry_note} Installed packs: {}.", reports.len())
+        } else {
+            format!("{registry_note} {bad} pack(s) missing, corrupt, or outdated. AI will not run from those paths.")
+        };
+        if bad > 0 && self.ai_tool_state.program.trim().is_empty() {
+            self.error = Some(self.ai_install_note.clone());
+        }
+    }
+
     fn fill_installed_sidecar(&mut self, task: vpaint_core::ai_models::AiTask) {
         if !self.ai_tool_state.program.trim().is_empty() {
             return;
@@ -391,7 +474,25 @@ impl EditorApp {
         else {
             return;
         };
-        self.ai_tool_state.program = runtime.display().to_string();
+        let reports = vpaint_core::ai_models::scan_installed(&self.ai_store_root).unwrap_or_default();
+        if reports.iter().any(|item| {
+            (item.path == runtime || item.path == model)
+                && item.state != vpaint_core::ai_models::InstallState::Verified
+        }) {
+            self.error = Some(
+                "Installed AI runtime or model is missing or corrupt. Nothing was applied."
+                    .into(),
+            );
+            return;
+        }
+        let runtime_text = runtime.display().to_string();
+        if !runtime_text.ends_with(".tgz") && !runtime_text.ends_with(".onnx") {
+            self.ai_tool_state.program = runtime_text;
+        } else {
+            self.ai_install_note = format!(
+                "Runtime library is at {runtime_text}. It is not the effect wrapper. Set the sidecar executable; GPU is not used."
+            );
+        }
         match task {
             vpaint_core::ai_models::AiTask::Inpaint => {
                 self.ai_tool_state.eraser_model = model.display().to_string();
@@ -460,6 +561,7 @@ fn run_sidecar(
     effect: &str,
     model: &str,
     source: &Surface,
+    selection: Option<&vpaint_core::Selection>,
     timeout: Duration,
 ) -> Result<Surface, String> {
     validate_sidecar(program, model)?;
@@ -467,9 +569,21 @@ fn run_sidecar(
     std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
     let input = dir.join(format!("{effect}-in.png"));
     let output = dir.join(format!("{effect}-out.png"));
+    let mask_file = dir.join(format!("{effect}-mask.png"));
     let _ = std::fs::remove_file(&output);
     write_png(&input, source)?;
-    let args = sidecar_args(effect, &input, &output, Path::new(model.trim()));
+    let mask_path = if effect == "inpaint" {
+        write_mask(
+            &mask_file,
+            source.width(),
+            source.height(),
+            selection,
+        )?;
+        Some(mask_file.as_path())
+    } else {
+        None
+    };
+    let args = sidecar_args(effect, &input, &output, Path::new(model.trim()), mask_path);
     let mut child = Command::new(program)
         .args(&args)
         .stdin(Stdio::null())
@@ -501,14 +615,41 @@ fn run_sidecar(
     Ok(loaded.active_layer().surface.clone())
 }
 
+fn write_mask(
+    path: &Path,
+    width: u32,
+    height: u32,
+    selection: Option<&vpaint_core::Selection>,
+) -> Result<(), String> {
+    let mut mask = Surface::transparent(width, height);
+    for y in 0..height {
+        for x in 0..width {
+            let coverage = selection
+                .map(|selection| selection.coverage(vpaint_core::Point::new(x as i32, y as i32)))
+                .unwrap_or(0);
+            mask.set(
+                vpaint_core::Point::new(x as i32, y as i32),
+                vpaint_core::Rgba8::new(coverage, coverage, coverage, 255),
+            );
+        }
+    }
+    write_png(path, &mask)
+}
+
 fn write_png(path: &Path, source: &Surface) -> Result<(), String> {
     let mut doc = vpaint_core::Document::new(source.width(), source.height());
     doc.active_layer_mut().surface = source.clone();
     vpaint_io::save_image(&doc, path).map_err(|err| err.to_string())
 }
 
-pub(crate) fn sidecar_args(effect: &str, input: &Path, output: &Path, model: &Path) -> Vec<String> {
-    vec![
+pub(crate) fn sidecar_args(
+    effect: &str,
+    input: &Path,
+    output: &Path,
+    model: &Path,
+    mask: Option<&Path>,
+) -> Vec<String> {
+    let mut args = vec![
         "--effect".into(),
         effect.into(),
         "--input".into(),
@@ -517,7 +658,19 @@ pub(crate) fn sidecar_args(effect: &str, input: &Path, output: &Path, model: &Pa
         output.display().to_string(),
         "--model".into(),
         model.display().to_string(),
-    ]
+    ];
+    if effect == "inpaint" {
+        let Some(mask) = mask else {
+            return Vec::new();
+        };
+        args.push("--mask".into());
+        args.push(mask.display().to_string());
+        args.push("--mask-polarity".into());
+        args.push("erase".into());
+        args.push("--mask-channel".into());
+        args.push("luma".into());
+    }
+    args
 }
 
 #[cfg(test)]
@@ -569,6 +722,24 @@ mod tests {
         app.ai_tool_state.program = "/keep/manual".into();
         app.fill_installed_sidecar(vpaint_core::ai_models::AiTask::Inpaint);
         assert_eq!(app.ai_tool_state.program, "/keep/manual");
+        let mask = std::path::Path::new("/tmp/mask.png");
+        let args = sidecar_args(
+            "inpaint",
+            std::path::Path::new("in.png"),
+            std::path::Path::new("out.png"),
+            std::path::Path::new("model.bin"),
+            Some(mask),
+        );
+        assert!(args.windows(2).any(|pair| pair[0] == "--mask" && pair[1] == "/tmp/mask.png"));
+        assert!(args.windows(2).any(|pair| pair[0] == "--mask-polarity" && pair[1] == "erase"));
+        let matte = sidecar_args(
+            "matte",
+            std::path::Path::new("in.png"),
+            std::path::Path::new("out.png"),
+            std::path::Path::new("model.bin"),
+            Some(mask),
+        );
+        assert!(!matte.iter().any(|arg| arg == "--mask"));
         let _ = std::fs::remove_dir_all(root);
     }
 
