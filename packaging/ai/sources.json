@@ -4,16 +4,15 @@
   "device": "cpu",
   "gpu": false,
   "runtime": {
-    "id": "onnxruntime-cpu",
-    "version": "1.32.0",
-    "url": "https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-linux-x64-1.32.0.tgz",
-    "bytes": 13425244,
-    "sha256": "bb169b7e374731730d2ae406fb39de7be4b315f413a9132efe896261c31bb503",
-    "license": "MIT",
-    "license_in_archive": "onnxruntime-linux-x64-1.32.0/LICENSE",
+    "id": "cpu-sidecar",
+    "version": "0.1.0",
+    "url": "https://github.com/4h2u/vulkan-paint/releases/download/v0.1.0/vpaint-ai-sidecar-linux-x86_64",
+    "bytes": 36463192,
+    "sha256": "a159c623eddec6f0ad2784d74aedcc3bda0860d4ebbc343efdb7b7d4f45d9b47",
+    "license": "GPL-2.0-or-later",
     "device": "cpu",
     "gpu": false,
-    "note": "Official CPU build. ldd shows libc/libstdc++ only. No Vulkan, ROCm or CUDA execution provider in this archive. This tarball is a library, not the vpaint --effect process."
+    "note": "External sidecar wrapper. Embeds ONNX Runtime 1.32 CPU (MIT) and dlopens it after extract. This is the executable the installer binds, not the upstream ORT tarball. No Vulkan/ROCm EP."
   },
   "models": [
     {
@@ -44,5 +43,16 @@
       "output": "1959 float32 1x1x320x320 (first of 7)",
       "note": "MD5 matches rembg/sessions/u2net.py. SHA-256 was computed from the downloaded file. Preprocess matches rembg BaseSession.normalize as read 2026-12-26."
     }
-  ]
+  ],
+  "onnxruntime_upstream": {
+    "id": "onnxruntime-cpu",
+    "version": "1.32.0",
+    "url": "https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-linux-x64-1.32.0.tgz",
+    "bytes": 13425244,
+    "sha256": "bb169b7e374731730d2ae406fb39de7be4b315f413a9132efe896261c31bb503",
+    "license": "MIT",
+    "device": "cpu",
+    "gpu": false,
+    "note": "Official CPU build. ldd shows libc/libstdc++ only. No Vulkan, ROCm or CUDA execution provider in this archive. This tarball is a library, not the vpaint --effect process."
+  }
 }

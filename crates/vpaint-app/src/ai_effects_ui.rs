@@ -304,19 +304,20 @@ impl EditorApp {
         let mut open = true;
         let root = self.ai_store_root.clone();
         let mut message = String::new();
+        let mut changed = false;
         egui::Window::new("AI Models")
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.label(&self.ai_install_note);
                 ui.label(format!("Store: {}", root.display()));
                 ui.label(
-                    "Runtime and model install together. HTTPS only, via rustls. No URL is invented. The editor does not link a neural runtime.",
+                    "Runtime and model are installed as a pair; the runtime pack is required before its model. HTTPS only, via rustls. The editor does not link a neural runtime.",
                 );
                 ui.label("Local import path");
                 ui.text_edit_singleline(&mut self.ai_tool_state.import_path);
                 ui.checkbox(
                     &mut self.ai_license_accepted,
-                    "I accept the MIT / Apache-2.0 license of the selected pack.",
+                    "I accept the license of the selected pack (MIT, Apache-2.0, or GPL-2.0-or-later).",
                 );
                 let installed = vpaint_core::ai_models::scan_installed(&root).unwrap_or_default();
                 let mut packs = vpaint_core::ai_models::builtin_registry();
@@ -325,6 +326,7 @@ impl EditorApp {
                         vpaint_core::ai_models::apply_registry_lines(&mut packs, &text);
                     }
                 }
+                let packs_for_pairs = packs.clone();
                 for pack in packs {
                     let present = installed.iter().find(|item| item.id == pack.id);
                     ui.separator();
@@ -354,7 +356,10 @@ impl EditorApp {
                         }
                         if ui.button(format!("Uninstall {}", pack.id)).clicked() {
                             message = match vpaint_core::ai_models::uninstall(&root, pack.id) {
-                                Ok(()) => format!("{} removed.", pack.id),
+                                Ok(()) => {
+                                    changed = true;
+                                    format!("{} removed.", pack.id)
+                                }
                                 Err(err) => err.to_string(),
                             };
                         }
@@ -379,44 +384,71 @@ impl EditorApp {
                             self.ai_license_accepted,
                             &std::sync::atomic::AtomicBool::new(false),
                         ) {
-                            Ok(item) => format!("Installed {} at {}", pack.id, item.path.display()),
+                            Ok(item) => {
+                                changed = true;
+                                format!("Installed {} at {}", pack.id, item.path.display())
+                            }
                             Err(err) => err.to_string(),
                         };
                     } else if !pack.test_only {
                         if let Some(url) = &pack.https_url {
                             ui.label(format!("Source: {url}"));
-                            if ui.button(format!("Install {} from HTTPS", pack.id)).clicked() {
-                                let temp = root.join(format!(".download-{}", pack.id));
-                                let cancel = std::sync::atomic::AtomicBool::new(false);
-                                message = match crate::ai_download::download_https(
-                                    url,
-                                    &temp,
-                                    &cancel,
-                                    std::time::Duration::from_secs(120),
-                                    vpaint_core::ai_models::MAX_PACK_BYTES,
-                                ) {
-                                    Ok(_) => match std::fs::read(&temp) {
-                                        Ok(bytes) => {
-                                            match vpaint_core::ai_models::install_bytes(
+                            let runtime_missing = pack
+                                .runtime_id
+                                .is_some_and(|runtime_id| !installed.iter().any(|item| item.id == runtime_id));
+                            let mut combined = false;
+                            if runtime_missing {
+                                if let Some(runtime_id) = pack.runtime_id {
+                                    if let Some(runtime_pack) = packs_for_pairs
+                                        .iter()
+                                        .find(|item| item.id == runtime_id && item.https_url.is_some())
+                                    {
+                                        if ui
+                                            .button(format!("Install {} + {} from HTTPS", runtime_id, pack.id))
+                                            .clicked()
+                                        {
+                                            combined = true;
+                                            message = match install_remote_pack(
                                                 &root,
-                                                &pack,
-                                                &bytes,
+                                                runtime_pack,
                                                 self.ai_license_accepted,
-                                                &cancel,
                                             ) {
-                                                Ok(item) => format!(
-                                                    "Installed {} at {}",
-                                                    pack.id,
-                                                    item.path.display()
-                                                ),
-                                                Err(err) => err.to_string(),
-                                            }
+                                                Ok(_) => match install_remote_pack(
+                                                    &root,
+                                                    &pack,
+                                                    self.ai_license_accepted,
+                                                ) {
+                                                    Ok(item) => {
+                                                        changed = true;
+                                                        format!(
+                                                            "Installed {} + {} at {}",
+                                                            runtime_id,
+                                                            pack.id,
+                                                            item.path.display()
+                                                        )
+                                                    }
+                                                    Err(err) => err,
+                                                },
+                                                Err(err) => err,
+                                            };
                                         }
-                                        Err(err) => err.to_string(),
-                                    },
+                                    }
+                                }
+                            }
+                            if !combined && !runtime_missing
+                                && ui.button(format!("Install {} from HTTPS", pack.id)).clicked()
+                            {
+                                message = match install_remote_pack(
+                                    &root,
+                                    &pack,
+                                    self.ai_license_accepted,
+                                ) {
+                                    Ok(item) => {
+                                        changed = true;
+                                        format!("Installed {} at {}", pack.id, item.path.display())
+                                    }
                                     Err(err) => err,
                                 };
-                                let _ = std::fs::remove_file(temp);
                             }
                         } else {
                             ui.label("No verified HTTPS URL. Import a local file or set VPAINT_AI_REGISTRY. Nothing is downloaded.");
@@ -429,7 +461,10 @@ impl EditorApp {
                                 self.ai_license_accepted,
                                 &std::sync::atomic::AtomicBool::new(false),
                             ) {
-                                Ok(item) => format!("Imported {} to {}", pack.id, item.path.display()),
+                                Ok(item) => {
+                                    changed = true;
+                                    format!("Imported {} to {}", pack.id, item.path.display())
+                                }
                                 Err(err) => err.to_string(),
                             };
                         }
@@ -439,6 +474,9 @@ impl EditorApp {
                     ui.label(&message);
                 }
             });
+        if changed {
+            self.refresh_ai_installs();
+        }
         if !open {
             self.show_ai_models_dialog = false;
         }
@@ -448,9 +486,10 @@ impl EditorApp {
         let registry_note = std::env::var("VPAINT_AI_REGISTRY")
             .map(|path| format!("Registry file: {path}"))
             .unwrap_or_else(|_| {
-                "Registry: built-in HTTPS sources for ONNX Runtime CPU 1.32, MI-GAN and U²-Net. VPAINT_AI_REGISTRY can add more. GPU is not used.".into()
+                "Registry: built-in HTTPS sources for the CPU sidecar runtime, MI-GAN and U²-Net. VPAINT_AI_REGISTRY can add more. GPU is not used.".into()
             });
-        let reports = vpaint_core::ai_models::scan_installed(&self.ai_store_root).unwrap_or_default();
+        let reports =
+            vpaint_core::ai_models::scan_installed(&self.ai_store_root).unwrap_or_default();
         let bad = reports
             .iter()
             .filter(|item| item.state != vpaint_core::ai_models::InstallState::Verified)
@@ -458,7 +497,9 @@ impl EditorApp {
         self.ai_install_note = if bad == 0 {
             format!("{registry_note} Installed packs: {}.", reports.len())
         } else {
-            format!("{registry_note} {bad} pack(s) missing, corrupt, or outdated. AI will not run from those paths.")
+            format!(
+                "{registry_note} {bad} pack(s) missing, corrupt, or outdated. AI will not run from those paths."
+            )
         };
         if bad > 0 && self.ai_tool_state.program.trim().is_empty() {
             self.error = Some(self.ai_install_note.clone());
@@ -474,14 +515,14 @@ impl EditorApp {
         else {
             return;
         };
-        let reports = vpaint_core::ai_models::scan_installed(&self.ai_store_root).unwrap_or_default();
+        let reports =
+            vpaint_core::ai_models::scan_installed(&self.ai_store_root).unwrap_or_default();
         if reports.iter().any(|item| {
             (item.path == runtime || item.path == model)
                 && item.state != vpaint_core::ai_models::InstallState::Verified
         }) {
             self.error = Some(
-                "Installed AI runtime or model is missing or corrupt. Nothing was applied."
-                    .into(),
+                "Installed AI runtime or model is missing or corrupt. Nothing was applied.".into(),
             );
             return;
         }
@@ -502,6 +543,33 @@ impl EditorApp {
             }
         }
     }
+}
+
+fn install_remote_pack(
+    root: &Path,
+    pack: &vpaint_core::ai_models::PackManifest,
+    license_accepted: bool,
+) -> Result<vpaint_core::ai_models::InstalledPack, String> {
+    let url = pack
+        .https_url
+        .as_deref()
+        .ok_or_else(|| format!("{} has no verified HTTPS source.", pack.id))?;
+    let temp = root.join(format!(".download-{}", pack.id));
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let result = (|| {
+        crate::ai_download::download_https(
+            url,
+            &temp,
+            &cancel,
+            std::time::Duration::from_secs(120),
+            vpaint_core::ai_models::MAX_PACK_BYTES,
+        )?;
+        let bytes = std::fs::read(&temp).map_err(|err| err.to_string())?;
+        vpaint_core::ai_models::install_bytes(root, pack, &bytes, license_accepted, &cancel)
+            .map_err(|err| err.to_string())
+    })();
+    let _ = std::fs::remove_file(&temp);
+    result
 }
 
 fn sanitize(kind: AiRestoreKind, strength: f32) -> f32 {
@@ -573,12 +641,7 @@ fn run_sidecar(
     let _ = std::fs::remove_file(&output);
     write_png(&input, source)?;
     let mask_path = if effect == "inpaint" {
-        write_mask(
-            &mask_file,
-            source.width(),
-            source.height(),
-            selection,
-        )?;
+        write_mask(&mask_file, source.width(), source.height(), selection)?;
         Some(mask_file.as_path())
     } else {
         None
@@ -695,8 +758,14 @@ mod tests {
         let root = std::env::temp_dir().join(format!("vpaint-wire-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let registry = vpaint_core::ai_models::builtin_registry();
-        let runtime = registry.iter().find(|pack| pack.id == "test-runtime").unwrap();
-        let model = registry.iter().find(|pack| pack.id == "test-migan").unwrap();
+        let runtime = registry
+            .iter()
+            .find(|pack| pack.id == "test-runtime")
+            .unwrap();
+        let model = registry
+            .iter()
+            .find(|pack| pack.id == "test-migan")
+            .unwrap();
         let cancel = std::sync::atomic::AtomicBool::new(false);
         vpaint_core::ai_models::install_bytes(
             &root,
@@ -730,8 +799,14 @@ mod tests {
             std::path::Path::new("model.bin"),
             Some(mask),
         );
-        assert!(args.windows(2).any(|pair| pair[0] == "--mask" && pair[1] == "/tmp/mask.png"));
-        assert!(args.windows(2).any(|pair| pair[0] == "--mask-polarity" && pair[1] == "erase"));
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--mask" && pair[1] == "/tmp/mask.png")
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--mask-polarity" && pair[1] == "erase")
+        );
         let matte = sidecar_args(
             "matte",
             std::path::Path::new("in.png"),
@@ -766,15 +841,19 @@ mod tests {
         surface.set(vpaint_core::Point::new(1, 0), Rgba8::new(255, 0, 0, 255));
         surface.set(vpaint_core::Point::new(5, 0), Rgba8::new(0, 255, 0, 255));
         app.doc.active_layer_mut().surface = surface.clone();
-        app.doc.set_selection(Some(vpaint_core::Selection::rectangle(
-            6,
-            2,
-            vpaint_core::Rect::new(0, 0, 2, 2),
-        )));
+        app.doc
+            .set_selection(Some(vpaint_core::Selection::rectangle(
+                6,
+                2,
+                vpaint_core::Rect::new(0, 0, 2, 2),
+            )));
         app.ai_tool_state.strength = 1.0;
         app.apply_ai_restore(AiRestoreKind::Denoise);
         let out = &app.doc.active_layer().surface;
-        assert_eq!(out.get(vpaint_core::Point::new(5, 0)).unwrap(), surface.get(vpaint_core::Point::new(5, 0)).unwrap());
+        assert_eq!(
+            out.get(vpaint_core::Point::new(5, 0)).unwrap(),
+            surface.get(vpaint_core::Point::new(5, 0)).unwrap()
+        );
         assert_ne!(
             out.get(vpaint_core::Point::new(1, 0)).unwrap(),
             surface.get(vpaint_core::Point::new(1, 0)).unwrap()

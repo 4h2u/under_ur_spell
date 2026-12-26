@@ -8,7 +8,7 @@ mod cli;
 mod image_ops;
 mod ort_backend;
 
-pub use cli::{help_text, Args, CliError, EffectName, parse_args};
+pub use cli::{Args, CliError, EffectName, help_text, parse_args};
 pub use image::RgbaImage;
 pub use image_ops::{
     MAX_EDGE, MAX_PIXELS, MaskChannel, MaskPolarity, coverage_from_mask, read_png, write_png,
@@ -136,9 +136,8 @@ pub fn execute(job: &Job) -> Result<Report, SidecarError> {
         rss_hwm_kib: read_vm_hwm_kib(),
     };
     if let Some(path) = &job.metrics {
-        fs::write(path, report_json(&report, job)).map_err(|err| {
-            SidecarError::Runtime(format!("could not write metrics: {err}"))
-        })?;
+        fs::write(path, report_json(&report, job))
+            .map_err(|err| SidecarError::Runtime(format!("could not write metrics: {err}")))?;
     }
     Ok(report)
 }
@@ -160,9 +159,7 @@ fn run_onnx(
     match job.effect {
         EffectName::Inpaint => {
             let mask = mask.ok_or_else(|| {
-                SidecarError::Usage(
-                    "inpaint requires --mask. Refusing to invent a hole.".into(),
-                )
+                SidecarError::Usage("inpaint requires --mask. Refusing to invent a hole.".into())
             })?;
             run_migan(session, &described, input, mask, job)
         }
@@ -178,14 +175,22 @@ fn run_migan(
     job: &Job,
 ) -> Result<RgbaImage, SidecarError> {
     let info = ort_backend::parse_describe(described)?;
-    let image_in = info.iter().find(|item| item.role == "input" && item.name == "image");
-    let mask_in = info.iter().find(|item| item.role == "input" && item.name == "mask");
+    let image_in = info
+        .iter()
+        .find(|item| item.role == "input" && item.name == "image");
+    let mask_in = info
+        .iter()
+        .find(|item| item.role == "input" && item.name == "mask");
     if image_in.map(|item| item.dtype) != Some(2) || mask_in.map(|item| item.dtype) != Some(2) {
         return Err(SidecarError::Model(
-            "inpaint model is not the MI-GAN pipeline (expected uint8 inputs image and mask)".into(),
+            "inpaint model is not the MI-GAN pipeline (expected uint8 inputs image and mask)"
+                .into(),
         ));
     }
-    if !info.iter().any(|item| item.role == "output" && item.name == "result") {
+    if !info
+        .iter()
+        .any(|item| item.role == "output" && item.name == "result")
+    {
         return Err(SidecarError::Model(
             "inpaint model has no output named result".into(),
         ));
@@ -216,9 +221,9 @@ fn run_migan(
         ],
         &["result"],
     )?;
-    let result = outputs.first().ok_or_else(|| {
-        SidecarError::Runtime("MI-GAN returned no result tensor".into())
-    })?;
+    let result = outputs
+        .first()
+        .ok_or_else(|| SidecarError::Runtime("MI-GAN returned no result tensor".into()))?;
     image_ops::rgba_from_nchw_u8(result, width, height, input)
 }
 
@@ -228,7 +233,9 @@ fn run_u2net(
     input: &RgbaImage,
 ) -> Result<RgbaImage, SidecarError> {
     let info = ort_backend::parse_describe(described)?;
-    let image_in = info.iter().find(|item| item.role == "input" && item.name == "input.1");
+    let image_in = info
+        .iter()
+        .find(|item| item.role == "input" && item.name == "input.1");
     if image_in.map(|item| item.dtype) != Some(1) {
         return Err(SidecarError::Model(
             "matte model is not U²-Net (expected float input input.1)".into(),
@@ -250,9 +257,9 @@ fn run_u2net(
         }],
         &[&output_name],
     )?;
-    let result = outputs.first().ok_or_else(|| {
-        SidecarError::Runtime("U²-Net returned no output tensor".into())
-    })?;
+    let result = outputs
+        .first()
+        .ok_or_else(|| SidecarError::Runtime("U²-Net returned no output tensor".into()))?;
     if result.dtype != 1 || result.bytes.len() < 320 * 320 * 4 {
         return Err(SidecarError::Runtime(
             "U²-Net output is not a 320x320 float map".into(),
@@ -266,7 +273,9 @@ fn run_u2net(
 }
 
 fn bytemuck_f32(values: &[f32]) -> &[u8] {
-    unsafe { std::slice::from_raw_parts(values.as_ptr() as *const u8, std::mem::size_of_val(values)) }
+    unsafe {
+        std::slice::from_raw_parts(values.as_ptr() as *const u8, std::mem::size_of_val(values))
+    }
 }
 
 fn reject_remote(path: &Path) -> Result<(), SidecarError> {
@@ -282,14 +291,12 @@ fn reject_remote(path: &Path) -> Result<(), SidecarError> {
 }
 
 fn write_png_atomic(path: &Path, image: &RgbaImage) -> Result<(), SidecarError> {
-    let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty());
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
     let tmp = match path.file_name().and_then(|name| name.to_str()) {
         Some(name) => path.with_file_name(format!(".{name}.partial")),
-        None => {
-            return Err(SidecarError::Usage(
-                "output path has no file name".into(),
-            ))
-        }
+        None => return Err(SidecarError::Usage("output path has no file name".into())),
     };
     if let Some(parent) = parent {
         if !parent.is_dir() {
@@ -339,9 +346,7 @@ fn report_json(report: &Report, job: &Job) -> String {
 
 pub fn validate_sources(text: &str) -> Result<(), String> {
     let value: serde_json::Value = serde_json::from_str(text).map_err(|err| err.to_string())?;
-    let runtime = value
-        .get("runtime")
-        .ok_or("sources.json has no runtime")?;
+    let runtime = value.get("runtime").ok_or("sources.json has no runtime")?;
     check_blob(runtime, "runtime")?;
     if runtime.get("gpu").and_then(|item| item.as_bool()) != Some(false) {
         return Err("runtime.gpu must be false for this CPU pack".into());
@@ -437,7 +442,11 @@ mod tests {
         let model = dir.join("model.txt");
         write_png(&input_path, &input).unwrap();
         write_png(&mask_path, &mask).unwrap();
-        fs::write(&model, "vpaint-ai-fixture\nkind=inpaint-solid\ncolor=1,2,3\n").unwrap();
+        fs::write(
+            &model,
+            "vpaint-ai-fixture\nkind=inpaint-solid\ncolor=1,2,3\n",
+        )
+        .unwrap();
         let report = execute(&Job {
             effect: EffectName::Inpaint,
             input: input_path,
@@ -489,7 +498,11 @@ mod tests {
         let mask_path = dir.join("mask.png");
         write_png(&input_path, &solid(2, 2, [9, 9, 9, 9])).unwrap();
         write_png(&mask_path, &solid(1, 1, [255, 255, 255, 255])).unwrap();
-        fs::write(dir.join("model.txt"), "vpaint-ai-fixture\nkind=inpaint-solid\n").unwrap();
+        fs::write(
+            dir.join("model.txt"),
+            "vpaint-ai-fixture\nkind=inpaint-solid\n",
+        )
+        .unwrap();
         let err = execute(&Job {
             effect: EffectName::Inpaint,
             input: input_path,
@@ -513,7 +526,11 @@ mod tests {
         input.put_pixel(1, 0, Rgba([200, 10, 10, 255]));
         let input_path = dir.join("in.png");
         write_png(&input_path, &input).unwrap();
-        fs::write(dir.join("model.txt"), "vpaint-ai-fixture\nkind=matte-luma\n").unwrap();
+        fs::write(
+            dir.join("model.txt"),
+            "vpaint-ai-fixture\nkind=matte-luma\n",
+        )
+        .unwrap();
         execute(&Job {
             effect: EffectName::Matte,
             input: input_path,

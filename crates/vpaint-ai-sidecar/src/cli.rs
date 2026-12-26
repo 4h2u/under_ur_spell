@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
-use crate::image_ops::{MaskChannel, MaskPolarity};
 use crate::Job;
+use crate::image_ops::{MaskChannel, MaskPolarity};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EffectName {
@@ -86,7 +86,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, CliErr
                     other => {
                         return Err(CliError(format!(
                             "unknown mask polarity {other}; expected erase or known"
-                        )))
+                        )));
                     }
                 }
             }
@@ -98,7 +98,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, CliErr
                     other => {
                         return Err(CliError(format!(
                             "unknown mask channel {other}; expected luma, alpha or auto"
-                        )))
+                        )));
                     }
                 }
             }
@@ -122,7 +122,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, CliErr
             other => {
                 return Err(CliError(format!(
                     "unknown argument {other}. This program does not run a shell."
-                )))
+                )));
             }
         }
     }

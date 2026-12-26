@@ -100,7 +100,11 @@ impl Session {
             .map_err(|_| SidecarError::Model("model description is not utf-8".into()))
     }
 
-    pub fn run(&self, inputs: &[Input<'_>], outputs: &[&str]) -> Result<Vec<OwnedTensor>, SidecarError> {
+    pub fn run(
+        &self,
+        inputs: &[Input<'_>],
+        outputs: &[&str],
+    ) -> Result<Vec<OwnedTensor>, SidecarError> {
         if inputs.len() > 8 || outputs.is_empty() || outputs.len() > 8 {
             return Err(SidecarError::Runtime("too many tensors for one run".into()));
         }
@@ -122,7 +126,9 @@ impl Session {
         }
         let out_names: Vec<CString> = outputs
             .iter()
-            .map(|name| CString::new(*name).map_err(|_| SidecarError::Runtime("bad output name".into())))
+            .map(|name| {
+                CString::new(*name).map_err(|_| SidecarError::Runtime("bad output name".into()))
+            })
             .collect::<Result<_, _>>()?;
         let out_ptrs: Vec<*const c_char> = out_names.iter().map(|name| name.as_ptr()).collect();
         let mut outs: [VpTensorOut; 8] = core::array::from_fn(|_| VpTensorOut::default());
@@ -144,7 +150,11 @@ impl Session {
         }
         let mut owned = Vec::new();
         for slot in outs.into_iter().take(outputs.len()) {
-            let name_end = slot.name.iter().position(|byte| *byte == 0).unwrap_or(slot.name.len());
+            let name_end = slot
+                .name
+                .iter()
+                .position(|byte| *byte == 0)
+                .unwrap_or(slot.name.len());
             let name = String::from_utf8_lossy(&slot.name[..name_end]).into_owned();
             let bytes = if slot.data.is_null() {
                 Vec::new()

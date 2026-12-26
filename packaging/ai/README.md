@@ -20,7 +20,7 @@ The script checks the SHA-256 values in `sources.json`, builds `vpaint-ai-sideca
 | Object Eraser | `dist/vpaint-ai-model-migan/model.bin` | `migan` | `model.bin` | `$AI/models/migan/<version>/model.bin` |
 | Remove Background | `dist/vpaint-ai-model-u2net/model.bin` | `u2net` | `model.bin` | `$AI/models/u2net/<version>/model.bin` |
 
-`$AI` is `$XDG_DATA_HOME/vpaint/ai` or `~/.local/share/vpaint/ai`. Set the sidecar program to the installed `sidecar` path and the model path to the installed `model.bin`. Hashes and sizes are in `dist/vpaint-ai-release-index.json` after the build. There is no GitHub release URL until those files are published.
+`$AI` is `$XDG_DATA_HOME/vpaint/ai` or `~/.local/share/vpaint/ai`. The runtime binary is published as `https://github.com/4h2u/vulkan-paint/releases/download/v0.1.0/vpaint-ai-sidecar-linux-x86_64`; model packs use their verified upstream URLs. Hashes and sizes are in `dist/vpaint-ai-release-index.json` after the build.
 
 On first run the executable extracts `libonnxruntime.so.1.32.0` beside itself, or into `$XDG_CACHE_HOME/vpaint/ort` if that directory is not writable.
 

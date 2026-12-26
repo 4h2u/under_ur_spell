@@ -85,7 +85,9 @@ pub fn read_model_kind(path: &Path) -> Result<ModelKind, SidecarError> {
     let file = fs::File::open(path).map_err(|err| {
         SidecarError::Model(format!("could not open model {}: {err}", path.display()))
     })?;
-    let meta = file.metadata().map_err(|err| SidecarError::Model(err.to_string()))?;
+    let meta = file
+        .metadata()
+        .map_err(|err| SidecarError::Model(err.to_string()))?;
     if !meta.is_file() {
         return Err(SidecarError::Model("model is not a regular file".into()));
     }
@@ -198,7 +200,11 @@ pub fn run_fixture(
     }
 }
 
-pub fn coverage_from_mask(mask: &RgbaImage, polarity: crate::MaskPolarity, channel: crate::MaskChannel) -> Vec<u8> {
+pub fn coverage_from_mask(
+    mask: &RgbaImage,
+    polarity: crate::MaskPolarity,
+    channel: crate::MaskChannel,
+) -> Vec<u8> {
     let raw = mask.as_raw();
     let mut rgb_nonzero = false;
     let mut alpha_varies = false;
@@ -301,10 +307,7 @@ pub fn u2net_input(image: &RgbaImage) -> Vec<f32> {
     tensor
 }
 
-pub fn matte_from_u2net(
-    pred: &[f32],
-    original: &RgbaImage,
-) -> Result<RgbaImage, SidecarError> {
+pub fn matte_from_u2net(pred: &[f32], original: &RgbaImage) -> Result<RgbaImage, SidecarError> {
     let n = (U2NET_EDGE * U2NET_EDGE) as usize;
     if pred.len() < n {
         return Err(SidecarError::Runtime(

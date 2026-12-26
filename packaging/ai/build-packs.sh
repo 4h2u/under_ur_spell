@@ -160,7 +160,7 @@ index = {
   "gpu_used": False,
   "provider": "CPUExecutionProvider",
   "ort_version": "1.32.0",
-  "note": "Local-import packs. No GitHub release URL exists until the installer publishes these files. Do not invent one. Weights are not in git.",
+  "note": "Runtime is published as a GitHub release asset; model URLs are the verified upstream files. Weights are not in git.",
   "installer": {
     "ai_dir": "${XDG_DATA_HOME:-$HOME/.local/share}/vpaint/ai",
     "runtime_id": "cpu-sidecar",
@@ -179,7 +179,7 @@ index = {
       "import_file": sidecar,
       "bytes": int(sidecar_size),
       "sha256": sidecar_sha,
-      "https_url": None,
+      "https_url": "https://github.com/4h2u/vulkan-paint/releases/download/v0.1.0/vpaint-ai-sidecar-linux-x86_64",
       "entry": "sidecar",
       "license": "GPL-2.0-or-later",
       "bundled_runtime_license": "MIT",
@@ -229,7 +229,7 @@ cat > "$dist/vpaint-ai-release-index.json" << EOF
   "gpu_used": false,
   "provider": "CPUExecutionProvider",
   "ort_version": "1.32.0",
-  "note": "Local-import packs. No GitHub release URL exists until the installer publishes these files. Do not invent one. Weights are not in git.",
+  "note": "Runtime is published as a GitHub release asset; model URLs are the verified upstream files. Weights are not in git.",
   "installer": {
     "ai_dir": "\${XDG_DATA_HOME:-\$HOME/.local/share}/vpaint/ai",
     "runtime_id": "cpu-sidecar",

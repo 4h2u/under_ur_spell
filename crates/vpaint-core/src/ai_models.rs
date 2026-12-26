@@ -1,10 +1,10 @@
 //! Runtime and model-pack registry for the external AI sidecar.
 //!
 //! Nothing here links ONNX Runtime, Burn, or a second Vulkan device. A pack is
-//! files on disk plus a checksum. This build does not open a socket: HTTPS
-//! install goes through an injected reader so tests can fail, cancel, and
-//! resume without a network. Real MI-GAN and U²-Net weights are not embedded.
-//! Their manifests are local-import only until a verified URL exists.
+//! files on disk plus a checksum. The app downloads verified HTTPS pack URLs
+//! and passes the bytes here; this crate also keeps an injected-reader install
+//! path so tests can fail and cancel without a network. Real MI-GAN and
+//! U²-Net weights are never embedded.
 
 use std::fs;
 use std::io::Write;
@@ -38,6 +38,7 @@ impl AiTask {
 pub enum PackLicense {
     Mit,
     Apache2,
+    Gpl2OrLater,
 }
 
 impl PackLicense {
@@ -45,6 +46,7 @@ impl PackLicense {
         match self {
             Self::Mit => "MIT",
             Self::Apache2 => "Apache-2.0",
+            Self::Gpl2OrLater => "GPL-2.0-or-later",
         }
     }
 }
@@ -97,14 +99,20 @@ impl std::fmt::Display for ModelError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::LicenseRequired => write!(f, "Accept the pack license before installing."),
-            Self::TooLarge { size } => write!(f, "Pack is {size} bytes, above the {MAX_PACK_BYTES} byte limit."),
+            Self::TooLarge { size } => write!(
+                f,
+                "Pack is {size} bytes, above the {MAX_PACK_BYTES} byte limit."
+            ),
             Self::ChecksumMismatch => write!(f, "SHA-256 does not match the manifest."),
             Self::SizeMismatch { got, expected } => {
                 write!(f, "Pack is {got} bytes, manifest says {expected}.")
             }
             Self::RuntimeMissing => write!(f, "Install the runtime pack before the model pack."),
             Self::Cancelled => write!(f, "Install cancelled. No files were committed."),
-            Self::NotHttps => write!(f, "Only https:// URLs are accepted. Nothing was downloaded."),
+            Self::NotHttps => write!(
+                f,
+                "Only https:// URLs are accepted. Nothing was downloaded."
+            ),
             Self::Io(err) => write!(f, "{err}"),
             Self::NotInstalled => write!(f, "Pack is not installed."),
         }
@@ -182,26 +190,26 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             test_only: true,
         },
         PackManifest {
-            id: "onnxruntime-cpu",
+            id: "cpu-sidecar",
             kind: PackKind::Runtime,
             task: None,
-            version: "1.32.0",
+            version: "0.1.0",
             platform: "linux",
             arch: "x86_64",
-            license: PackLicense::Mit,
-            size: 13_425_244,
+            license: PackLicense::Gpl2OrLater,
+            size: 36_463_192,
             sha256: Some(verified_sha256(
-                "bb169b7e374731730d2ae406fb39de7be4b315f413a9132efe896261c31bb503",
+                "a159c623eddec6f0ad2784d74aedcc3bda0860d4ebbc343efdb7b7d4f45d9b47",
             )),
             https_url: Some(
-                "https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-linux-x64-1.32.0.tgz"
+                "https://github.com/4h2u/vulkan-paint/releases/download/v0.1.0/vpaint-ai-sidecar-linux-x86_64"
                     .to_owned(),
             ),
             runtime_id: None,
-            min_ram_mb: 512,
+            min_ram_mb: 2048,
             min_vram_mb: 0,
-            entry: "onnxruntime-linux-x64-1.32.0.tgz",
-            note: "Official ONNX Runtime 1.32 CPU package. No Vulkan or ROCm EP. Not linked into the editor. The effect wrapper is a separate process.",
+            entry: "sidecar",
+            note: "External CPU sidecar executable with embedded ONNX Runtime 1.32. Handles inpaint/matte; no GPU path. Not linked into the editor.",
             test_only: false,
         },
         PackManifest {
@@ -220,10 +228,10 @@ pub fn builtin_registry() -> Vec<PackManifest> {
                 "https://huggingface.co/andraniksargsyan/migan/resolve/main/migan_pipeline_v2.onnx"
                     .to_owned(),
             ),
-            runtime_id: Some("onnxruntime-cpu"),
+            runtime_id: Some("cpu-sidecar"),
             min_ram_mb: 2048,
             min_vram_mb: 0,
-            entry: "migan_pipeline_v2.onnx",
+            entry: "model.bin",
             note: "MI-GAN pipeline v2 (MIT) for Object Eraser. uint8 NCHW image and mask. Not stored in git.",
             test_only: false,
         },
@@ -243,10 +251,10 @@ pub fn builtin_registry() -> Vec<PackManifest> {
                 "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2net.onnx"
                     .to_owned(),
             ),
-            runtime_id: Some("onnxruntime-cpu"),
+            runtime_id: Some("cpu-sidecar"),
             min_ram_mb: 2048,
             min_vram_mb: 0,
-            entry: "u2net.onnx",
+            entry: "model.bin",
             note: "U²-Net (Apache-2.0) for Remove Background. Input 1x3x320x320 float. Not stored in git.",
             test_only: false,
         },
@@ -314,7 +322,8 @@ pub fn install_bytes(
         let mut file = fs::File::create(&entry).map_err(|err| ModelError::Io(err.to_string()))?;
         file.write_all(bytes)
             .map_err(|err| ModelError::Io(err.to_string()))?;
-        file.sync_all().map_err(|err| ModelError::Io(err.to_string()))?;
+        file.sync_all()
+            .map_err(|err| ModelError::Io(err.to_string()))?;
     }
     if cancel.load(Ordering::Relaxed) {
         let _ = fs::remove_dir_all(&temp);
@@ -438,7 +447,10 @@ pub fn apply_registry_lines(packs: &mut [PackManifest], text: &str) {
         if !url.starts_with("https://") {
             continue;
         }
-        let size = parts.next().and_then(|value| value.parse().ok()).unwrap_or(0);
+        let size = parts
+            .next()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
         let sha = parts.next().and_then(|value| parse_hex32(value));
         if let Some(pack) = packs.iter_mut().find(|pack| pack.id == id) {
             pack.https_url = Some(url.to_owned());
@@ -700,11 +712,16 @@ mod tests {
         assert!(packs.iter().any(|pack| pack.kind == PackKind::Runtime));
         assert!(packs.iter().any(|pack| pack.task == Some(AiTask::Inpaint)));
         assert!(packs.iter().any(|pack| pack.task == Some(AiTask::Matte)));
-        assert!(packs.iter().filter(|pack| pack.test_only).all(|pack| pack.https_url.is_none()));
+        assert!(
+            packs
+                .iter()
+                .filter(|pack| pack.test_only)
+                .all(|pack| pack.https_url.is_none())
+        );
         let migan = packs.iter().find(|pack| pack.id == "migan").unwrap();
         assert_eq!(migan.size, 28_079_181);
         assert!(migan.https_url.as_deref().unwrap().starts_with("https://"));
-        let runtime = packs.iter().find(|pack| pack.id == "onnxruntime-cpu").unwrap();
+        let runtime = packs.iter().find(|pack| pack.id == "cpu-sidecar").unwrap();
         assert_eq!(runtime.min_vram_mb, 0);
         assert!(runtime.note.contains("CPU"));
         let mut overlaid = packs.clone();
@@ -713,7 +730,12 @@ mod tests {
             "test-runtime\thttps://example.invalid/runtime.tar\t0\t\n# comment\nbad\thttp://nope\n",
         );
         assert_eq!(
-            overlaid.iter().find(|pack| pack.id == "test-runtime").unwrap().https_url.as_deref(),
+            overlaid
+                .iter()
+                .find(|pack| pack.id == "test-runtime")
+                .unwrap()
+                .https_url
+                .as_deref(),
             Some("https://example.invalid/runtime.tar")
         );
         assert!(next_https_redirect("http://example.invalid/x", 2).is_err());
@@ -724,14 +746,21 @@ mod tests {
         let cancel = AtomicBool::new(false);
         install_bytes(&root, runtime, test_runtime_bytes(), true, &cancel).unwrap();
         std::fs::write(
-            root.join("runtimes").join("test-runtime").join("0.1.0").join("runtime.bin"),
+            root.join("runtimes")
+                .join("test-runtime")
+                .join("0.1.0")
+                .join("runtime.bin"),
             b"corrupt",
         )
         .unwrap();
         let reports = scan_installed(&root).unwrap();
         assert_eq!(reports[0].state, InstallState::Corrupt);
         let _ = fs::remove_dir_all(root);
-        assert!(packs.iter().all(|pack| pack.id != "rmbg" && pack.id != "flux"));
+        assert!(
+            packs
+                .iter()
+                .all(|pack| pack.id != "rmbg" && pack.id != "flux")
+        );
         assert!(packs.iter().all(|pack| pack.min_vram_mb == 0));
     }
 
@@ -740,11 +769,23 @@ mod tests {
         let root = std::env::temp_dir().join(format!("vpaint-models-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let registry = builtin_registry();
-        let runtime = registry.iter().find(|pack| pack.id == "test-runtime").unwrap();
-        let model = registry.iter().find(|pack| pack.id == "test-migan").unwrap();
+        let runtime = registry
+            .iter()
+            .find(|pack| pack.id == "test-runtime")
+            .unwrap();
+        let model = registry
+            .iter()
+            .find(|pack| pack.id == "test-migan")
+            .unwrap();
         let cancel = AtomicBool::new(false);
         assert_eq!(
-            install_bytes(&root, model, test_model_bytes(AiTask::Inpaint), true, &cancel),
+            install_bytes(
+                &root,
+                model,
+                test_model_bytes(AiTask::Inpaint),
+                true,
+                &cancel
+            ),
             Err(ModelError::RuntimeMissing)
         );
         install_bytes(&root, runtime, test_runtime_bytes(), true, &cancel).unwrap();
@@ -793,9 +834,14 @@ mod tests {
         assert!(list_installed(&root).unwrap().is_empty());
         cancel.store(false, Ordering::Relaxed);
         assert_eq!(
-            install_https(&root, &runtime, "http://example.invalid/pack", true, &cancel, |_, _| {
-                Ok(test_runtime_bytes().to_vec())
-            }),
+            install_https(
+                &root,
+                &runtime,
+                "http://example.invalid/pack",
+                true,
+                &cancel,
+                |_, _| { Ok(test_runtime_bytes().to_vec()) }
+            ),
             Err(ModelError::NotHttps)
         );
         let installed = install_https(

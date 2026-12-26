@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use vpaint_core::ai_models::{next_https_redirect, ModelError, MAX_PACK_BYTES};
+use vpaint_core::ai_models::{MAX_PACK_BYTES, ModelError, next_https_redirect};
 
 pub(crate) fn download_https(
     url: &str,
@@ -94,6 +94,8 @@ mod tests {
 
     #[test]
     fn tls_agent_builds() {
-        let _agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build();
+        let _agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(5))
+            .build();
     }
 }

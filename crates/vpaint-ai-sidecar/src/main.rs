@@ -3,7 +3,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use vpaint_ai_sidecar::{help_text, parse_args, execute, ort_feature_linked, SidecarError};
+use vpaint_ai_sidecar::{SidecarError, execute, help_text, ort_feature_linked, parse_args};
 
 static FINISHED: AtomicBool = AtomicBool::new(false);
 
@@ -45,7 +45,10 @@ fn main() -> ExitCode {
         };
     }
     let Some(job) = parsed.job else {
-        eprintln!("vpaint-ai-sidecar: missing effect arguments\n{}", help_text());
+        eprintln!(
+            "vpaint-ai-sidecar: missing effect arguments\n{}",
+            help_text()
+        );
         return ExitCode::from(2);
     };
     arm_timeout(parsed.timeout);
