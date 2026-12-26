@@ -4606,6 +4606,54 @@ impl super::app::EditorApp {
         self.visualizer = self.visualizer.sanitized();
     }
 
+    /// Background AI model download/install status and completion notice.
+    pub(crate) fn ai_install_notice_banner(&mut self, ctx: &egui::Context) {
+        let running = self.ai_install_job.as_ref().map(|job| job.label.clone());
+        if running.is_none() && self.ai_install_notice.is_none() {
+            return;
+        }
+        let message = match &running {
+            Some(label) => format!(
+                "AI Models: downloading {label} in the background. You can close this window; you will be notified when it is finished."
+            ),
+            None => self.ai_install_notice.clone().unwrap_or_default(),
+        };
+        let mut dismiss = false;
+        let mut cancel = false;
+        let y = if self.update_notice.is_some() {
+            124.0
+        } else {
+            76.0
+        };
+        egui::Area::new(egui::Id::new("vpaint_ai_install_notice"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, y))
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_max_width(760.0);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(message).strong());
+                        if running.is_some() {
+                            if crate::theme::small_button(ui, "Cancel").clicked() {
+                                cancel = true;
+                            }
+                        } else if crate::theme::small_button(ui, "Dismiss").clicked() {
+                            dismiss = true;
+                        }
+                    });
+                });
+            });
+        if cancel {
+            if let Some(job) = &self.ai_install_job {
+                job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.status = "Cancelling AI Models download…".to_owned();
+        }
+        if dismiss {
+            self.ai_install_notice = None;
+        }
+    }
+
     /// Dismissible, non-modal startup banner for an available git update.
     pub(crate) fn update_notice_banner(&mut self, ctx: &egui::Context) {
         let Some(message) = self.update_notice.clone() else {

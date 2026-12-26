@@ -2488,6 +2488,8 @@ pub(crate) struct EditorApp {
     pub(crate) show_ai_matte_dialog: bool,
     pub(crate) show_ai_models_dialog: bool,
     pub(crate) ai_install_note: String,
+    pub(crate) ai_install_job: Option<crate::ai_effects_ui::AiInstallJob>,
+    pub(crate) ai_install_notice: Option<String>,
     ai_install_scanned: bool,
     pub(crate) ai_store_root: std::path::PathBuf,
     pub(crate) ai_license_accepted: bool,
@@ -3077,6 +3079,8 @@ impl EditorApp {
             show_ai_matte_dialog: false,
             show_ai_models_dialog: false,
             ai_install_note: String::new(),
+            ai_install_job: None,
+            ai_install_notice: None,
             ai_install_scanned: false,
             ai_store_root: vpaint_core::ai_models::default_ai_dir(),
             ai_license_accepted: false,
@@ -5728,6 +5732,7 @@ impl eframe::App for EditorApp {
         }
         self.poll_update_check();
         self.poll_update_install();
+        self.poll_ai_install(ctx);
         self.poll_ai_colorize();
         self.tick_animation();
         self.apply_theme(ctx);
@@ -5774,6 +5779,7 @@ impl eframe::App for EditorApp {
         self.floating_panels(ctx);
         self.show_windows(ctx);
         self.update_notice_banner(ctx);
+        self.ai_install_notice_banner(ctx);
         self.window_resize_handles(ctx);
         crate::theme::solid_slider_handles(ctx, self.theme, self.accent_color());
         self.finish_live_effect_preview();
@@ -5782,6 +5788,9 @@ impl eframe::App for EditorApp {
     }
 
     fn on_exit(&mut self) {
+        if let Some(job) = &self.ai_install_job {
+            job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         self.shutdown_ai_colorize();
         self.audio.stop();
         crate::settings::save_in(&self.current_settings(), self.portable_root());

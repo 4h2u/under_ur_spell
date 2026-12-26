@@ -2,8 +2,9 @@
 //!
 //! Denoise and Sharpen are shader filters on the existing wgpu device, with a
 //! CPU reference. They are not neural models. Erase and background removal
-//! call a user-supplied sidecar. Nothing is downloaded. `vpaint-ai` is not
-//! linked; the argv contract matches that crate.
+//! call an external sidecar runtime installed by the AI Models dialog. Pack
+//! downloads are explicit HTTPS installs with checksums; `vpaint-ai` is not
+//! linked into the editor.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -12,6 +13,12 @@ use std::time::{Duration, Instant};
 use vpaint_core::{AiRestoreKind, AiUpscaleScope, Layer, Surface};
 
 use crate::app::EditorApp;
+
+pub(crate) struct AiInstallJob {
+    pub(crate) label: String,
+    pub(crate) rx: std::sync::mpsc::Receiver<Result<String, String>>,
+    pub(crate) cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct AiToolState {
@@ -310,6 +317,13 @@ impl EditorApp {
             .show(ctx, |ui| {
                 ui.label(&self.ai_install_note);
                 ui.label(format!("Store: {}", root.display()));
+                let install_busy = self.ai_install_job.is_some();
+                if let Some(job) = &self.ai_install_job {
+                    ui.label(format!(
+                        "Background install running: {} — you can close this dialog; you will be notified when it finishes.",
+                        job.label
+                    ));
+                }
                 ui.label(
                     "Runtime and model are installed as a pair; the runtime pack is required before its model. HTTPS only, via rustls. The editor does not link a neural runtime.",
                 );
@@ -404,51 +418,39 @@ impl EditorApp {
                                         .find(|item| item.id == runtime_id && item.https_url.is_some())
                                     {
                                         if ui
-                                            .button(format!("Install {} + {} from HTTPS", runtime_id, pack.id))
+                                            .add_enabled(
+                                                !install_busy,
+                                                crate::theme::CornerButton::new(format!(
+                                                    "Install {} + {} from HTTPS",
+                                                    runtime_id, pack.id
+                                                )),
+                                            )
                                             .clicked()
                                         {
                                             combined = true;
-                                            message = match install_remote_pack(
-                                                &root,
-                                                runtime_pack,
-                                                self.ai_license_accepted,
-                                            ) {
-                                                Ok(_) => match install_remote_pack(
-                                                    &root,
-                                                    &pack,
-                                                    self.ai_license_accepted,
-                                                ) {
-                                                    Ok(item) => {
-                                                        changed = true;
-                                                        format!(
-                                                            "Installed {} + {} at {}",
-                                                            runtime_id,
-                                                            pack.id,
-                                                            item.path.display()
-                                                        )
-                                                    }
-                                                    Err(err) => err,
-                                                },
-                                                Err(err) => err,
-                                            };
+                                            self.start_ai_install(
+                                                format!("{runtime_id} + {}", pack.id),
+                                                vec![runtime_pack.clone(), pack.clone()],
+                                            );
+                                            message = "Download started in the background. You can close this dialog; you will be notified when it is finished.".to_owned();
                                         }
                                     }
                                 }
                             }
-                            if !combined && !runtime_missing
-                                && ui.button(format!("Install {} from HTTPS", pack.id)).clicked()
+                            if !combined
+                                && !runtime_missing
+                                && ui
+                                    .add_enabled(
+                                        !install_busy,
+                                        crate::theme::CornerButton::new(format!(
+                                            "Install {} from HTTPS",
+                                            pack.id
+                                        )),
+                                    )
+                                    .clicked()
                             {
-                                message = match install_remote_pack(
-                                    &root,
-                                    &pack,
-                                    self.ai_license_accepted,
-                                ) {
-                                    Ok(item) => {
-                                        changed = true;
-                                        format!("Installed {} at {}", pack.id, item.path.display())
-                                    }
-                                    Err(err) => err,
-                                };
+                                self.start_ai_install(pack.id.to_owned(), vec![pack.clone()]);
+                                message = "Download started in the background. You can close this dialog; you will be notified when it is finished.".to_owned();
                             }
                         } else {
                             ui.label("No verified HTTPS URL. Import a local file or set VPAINT_AI_REGISTRY. Nothing is downloaded.");
@@ -480,6 +482,78 @@ impl EditorApp {
         if !open {
             self.show_ai_models_dialog = false;
         }
+    }
+
+    pub(crate) fn start_ai_install(
+        &mut self,
+        label: String,
+        packs: Vec<vpaint_core::ai_models::PackManifest>,
+    ) {
+        if self.ai_install_job.is_some() {
+            self.status = "An AI Models install is already running in the background.".to_owned();
+            return;
+        }
+        let root = self.ai_store_root.clone();
+        let license_accepted = self.ai_license_accepted;
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut last = String::new();
+            let mut result = Ok(());
+            for pack in packs {
+                if worker_cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    result = Err("Install cancelled. No files were committed.".to_owned());
+                    break;
+                }
+                match install_remote_pack(&root, &pack, license_accepted, &worker_cancel) {
+                    Ok(item) => last = format!("{} at {}", pack.id, item.path.display()),
+                    Err(err) => {
+                        result = Err(err);
+                        break;
+                    }
+                }
+            }
+            let _ = tx.send(result.map(|()| last));
+        });
+        self.ai_install_job = Some(AiInstallJob { label, rx, cancel });
+        self.ai_install_notice = None;
+        self.status = "AI Models download started in the background.".to_owned();
+    }
+
+    pub(crate) fn poll_ai_install(&mut self, ctx: &egui::Context) {
+        let Some(job) = self.ai_install_job.as_ref() else {
+            return;
+        };
+        ctx.request_repaint_after(std::time::Duration::from_millis(150));
+        match job.rx.try_recv() {
+            Ok(result) => {
+                let label = job.label.clone();
+                self.ai_install_job = None;
+                match result {
+                    Ok(last) => {
+                        self.refresh_ai_installs();
+                        self.ai_install_notice =
+                            Some(format!("AI Models installed: {label} ({last})."));
+                        self.error = None;
+                        self.status = "AI Models installed in the background.".to_owned();
+                    }
+                    Err(err) => {
+                        self.ai_install_notice = Some(format!("AI Models install failed: {err}"));
+                        self.error = Some(err);
+                    }
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                let label = job.label.clone();
+                self.ai_install_job = None;
+                self.ai_install_notice = Some(format!(
+                    "AI Models install worker ended unexpectedly: {label}"
+                ));
+            }
+        }
+        ctx.request_repaint();
     }
 
     pub(crate) fn refresh_ai_installs(&mut self) {
@@ -549,23 +623,23 @@ fn install_remote_pack(
     root: &Path,
     pack: &vpaint_core::ai_models::PackManifest,
     license_accepted: bool,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<vpaint_core::ai_models::InstalledPack, String> {
     let url = pack
         .https_url
         .as_deref()
         .ok_or_else(|| format!("{} has no verified HTTPS source.", pack.id))?;
     let temp = root.join(format!(".download-{}", pack.id));
-    let cancel = std::sync::atomic::AtomicBool::new(false);
     let result = (|| {
         crate::ai_download::download_https(
             url,
             &temp,
-            &cancel,
+            cancel,
             std::time::Duration::from_secs(120),
             vpaint_core::ai_models::MAX_PACK_BYTES,
         )?;
         let bytes = std::fs::read(&temp).map_err(|err| err.to_string())?;
-        vpaint_core::ai_models::install_bytes(root, pack, &bytes, license_accepted, &cancel)
+        vpaint_core::ai_models::install_bytes(root, pack, &bytes, license_accepted, cancel)
             .map_err(|err| err.to_string())
     })();
     let _ = std::fs::remove_file(&temp);
