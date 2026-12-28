@@ -2115,6 +2115,21 @@ fn run_update_check(
     )))
 }
 
+fn notify_update_complete(notice: &str) {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("notify-send")
+            .arg("--app-name")
+            .arg("Vulkan Paint")
+            .arg("Vulkan Paint update")
+            .arg(notice)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+    let _ = notice;
+}
+
 struct UpdateContext {
     script: PathBuf,
     source: PathBuf,
@@ -3408,7 +3423,7 @@ impl EditorApp {
         });
     }
 
-    fn poll_update_install(&mut self) {
+    fn poll_update_install(&mut self, ctx: &egui::Context) {
         let received = self
             .update_install_rx
             .as_ref()
@@ -3421,8 +3436,15 @@ impl EditorApp {
             self.update_install_rx = None;
             match result {
                 Some(Ok(notice)) => {
-                    self.update_notice = Some(notice);
+                    let completed = notice.starts_with("Update installed");
+                    self.update_notice = Some(notice.clone());
                     self.update_can_install = false;
+                    if completed {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                            egui::UserAttentionType::Informational,
+                        ));
+                        notify_update_complete(&notice);
+                    }
                 }
                 Some(Err(error)) => {
                     self.update_notice = Some(format!("Update failed: {error}"));
@@ -5768,7 +5790,7 @@ impl eframe::App for EditorApp {
             self.ai_install_scanned = true;
         }
         self.poll_update_check();
-        self.poll_update_install();
+        self.poll_update_install(ctx);
         self.poll_ai_install(ctx);
         self.poll_ai_scan(ctx);
         self.poll_ai_colorize();
