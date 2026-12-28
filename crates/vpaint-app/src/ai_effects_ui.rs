@@ -232,7 +232,7 @@ impl EditorApp {
             ctx,
             "Object Eraser",
             "inpaint",
-            "Object Eraser uses the CPU sidecar runtime + MI-GAN model installed from AI Models. Nothing is entered manually.",
+            "Object Eraser uses the AI Models sidecar runtime + MI-GAN model (currently CPU). Nothing is entered manually.",
             true,
         );
     }
@@ -243,7 +243,7 @@ impl EditorApp {
             ctx,
             "Remove Background",
             "matte",
-            "Remove Background uses the CPU sidecar runtime + U²-Net model installed from AI Models. Nothing is entered manually.",
+            "Remove Background uses the AI Models sidecar runtime + U²-Net model. Auto picks GPU/Vulkan when available; CPU is the fallback. Nothing is entered manually.",
             false,
         );
     }
