@@ -331,38 +331,39 @@ impl crate::app::EditorApp {
                     ui.label(
                         "AI Colorize pack is not installed. Install it in Model Installer (one-click).",
                     );
-                    if crate::theme::button(ui, "Open Model Installer…").clicked() {
-                        open_models = true;
-                    }
                 }
                 let choices = self.colorize_model_choices();
-                if choices.len() > 1 || (!choices.is_empty() && has_installed_pack) {
-                    let selected = choices
-                        .iter()
-                        .find(|(_, _, model)| model == self.ai_tool_state.colorize_model.trim())
-                        .map(|(label, _, _)| label.clone())
-                        .unwrap_or_else(|| "Select installed model".to_owned());
-                    ui.horizontal(|ui| {
-                        ui.label("Model:");
-                        egui::ComboBox::from_id_salt("vpaint_ai_colorize_model_choice")
-                            .selected_text(selected)
-                            .show_ui(ui, |ui| {
-                                for (label, runtime, model) in &choices {
-                                    if crate::theme::selectable_value(
-                                        ui,
-                                        &mut self.ai_tool_state.colorize_model,
-                                        model.clone(),
-                                        label,
-                                    )
-                                    .changed()
-                                    {
-                                        self.ai_tool_state.program = runtime.clone();
-                                        self.ai_colorize_status =
-                                            format!("Using {label} for AI Colorize.");
-                                    }
+                let selected = choices
+                    .iter()
+                    .find(|(_, _, model)| model == self.ai_tool_state.colorize_model.trim())
+                    .map(|(label, _, _)| label.clone())
+                    .unwrap_or_else(|| "No model installed".to_owned());
+                ui.horizontal(|ui| {
+                    ui.label("Model:");
+                    egui::ComboBox::from_id_salt("vpaint_ai_colorize_model_choice")
+                        .selected_text(selected)
+                        .show_ui(ui, |ui| {
+                            for (label, runtime, model) in &choices {
+                                if crate::theme::selectable_value(
+                                    ui,
+                                    &mut self.ai_tool_state.colorize_model,
+                                    model.clone(),
+                                    label,
+                                )
+                                .changed()
+                                {
+                                    self.ai_tool_state.program = runtime.clone();
+                                    self.ai_colorize_status =
+                                        format!("Using {label} for AI Colorize.");
                                 }
-                            });
-                    });
+                            }
+                        });
+                    if crate::theme::button(ui, "Model Installer…").clicked() {
+                        open_models = true;
+                    }
+                });
+                if choices.len() <= 1 {
+                    ui.label("Only one colorizer is installed. Use Model Installer… to add Zhang 2016 or DeOldify.");
                 }
                 ui.separator();
                 ui.label("Color settings");
@@ -482,6 +483,7 @@ impl crate::app::EditorApp {
             },
         );
         if open_models {
+            self.show_ai_colorize_dialog = false;
             self.open_ai_models_dialog_for(Some(vpaint_core::ai_models::AiTask::Colorize));
         }
         if reset {
