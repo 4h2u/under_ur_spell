@@ -64,11 +64,14 @@ pub fn validate_program(program: &str) -> Result<(), SidecarError> {
             "set a local sidecar program; nothing is downloaded".to_owned(),
         ));
     }
-    if program.contains('\0')
-        || program.chars().any(|c| {
-            c.is_whitespace() || matches!(c, ';' | '|' | '&' | '$' | '`' | '>' | '<' | '\n')
-        })
-    {
+    let has_shell_meta = program.contains('\0')
+        || program
+            .chars()
+            .any(|c| matches!(c, ';' | '|' | '&' | '$' | '`' | '>' | '<' | '\n' | '\r'));
+    let has_path_sep = program.contains('/') || program.contains('\\');
+    let has_invalid_space =
+        program.chars().any(char::is_whitespace) && (!has_path_sep || program.contains('\t'));
+    if has_shell_meta || has_invalid_space {
         return Err(SidecarError::Rejected(
             "program must be an executable name or path, not a shell command".to_owned(),
         ));
@@ -77,7 +80,9 @@ pub fn validate_program(program: &str) -> Result<(), SidecarError> {
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or(program);
-    if DOWNLOADERS.iter().any(|denied| *denied == file_name) {
+    let lower_name = file_name.to_ascii_lowercase();
+    let stem = lower_name.strip_suffix(".exe").unwrap_or(&lower_name);
+    if DOWNLOADERS.iter().any(|denied| *denied == stem) {
         return Err(SidecarError::Rejected(format!(
             "{file_name} is not a sidecar; weights are never downloaded"
         )));
@@ -199,16 +204,20 @@ pub fn run_sidecar_cancel(
     }
     let output_path = output_path_from_args(&request.args)?;
 
-    let mut child = Command::new(request.program.trim())
-        .args(&request.args)
+    let mut cmd = Command::new(request.program.trim());
+    cmd.args(&request.args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| SidecarError::Start {
-            program: request.program.clone(),
-            detail: error.to_string(),
-        })?;
+        .stderr(Stdio::piped());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd.spawn().map_err(|error| SidecarError::Start {
+        program: request.program.clone(),
+        detail: error.to_string(),
+    })?;
     let stderr = child.stderr.take();
     let stderr_log = thread::spawn(move || drain(stderr));
     let started = Instant::now();

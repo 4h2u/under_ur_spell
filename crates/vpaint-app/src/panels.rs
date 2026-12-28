@@ -4497,7 +4497,7 @@ impl super::app::EditorApp {
                         self.settings_dirty = true;
                     }
                     if crate::theme::button(ui, "Stop")
-                        .on_hover_text("Hide the strip and stop parec.")
+                        .on_hover_text("Hide the strip and stop audio capture.")
                         .clicked()
                     {
                         self.visualizer.enabled = false;
@@ -6616,6 +6616,11 @@ impl super::app::EditorApp {
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
                 ui.set_min_width(380.0);
+                #[cfg(target_os = "windows")]
+                ui.label(
+                    "Capture a scan via Windows Image Acquisition (WIA) and open it as a new tab.",
+                );
+                #[cfg(not(target_os = "windows"))]
                 ui.label("Capture a scan via SANE (scanimage) and open it as a new tab.");
                 ui.horizontal(|ui| {
                     ui.label("Resolution:");
@@ -6632,6 +6637,9 @@ impl super::app::EditorApp {
                             }
                         });
                 });
+                #[cfg(target_os = "windows")]
+                ui.label("Note: uses the built-in Windows WIA scanner dialog.");
+                #[cfg(not(target_os = "windows"))]
                 ui.label("Note: requires \"sane-utils\" (scanimage) and a configured scanner.");
                 if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     cancel = true;

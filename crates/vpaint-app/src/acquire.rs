@@ -127,11 +127,11 @@ pub(crate) fn sanitize_scan_dpi(dpi: u32) -> u32 {
         .unwrap_or(DEFAULT_SCAN_DPI)
 }
 
-/// `true` when `scanimage` (sane-utils) is on PATH.
+/// `true` when scanning is available (`scanimage` on Linux, built-in WIA on Windows).
 pub(crate) fn scanimage_available() -> bool {
     #[cfg(target_os = "windows")]
     {
-        false
+        true
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -181,29 +181,85 @@ pub(crate) fn load_scanned_png(path: &Path) -> Result<Document, String> {
     Ok(document)
 }
 
-/// Runs `scanimage` and loads the produced PNG as a document.
+/// Runs the platform scanner (`scanimage` on Linux, WIA dialog on Windows) and
+/// loads the produced PNG as a document.
 ///
-/// The temp PNG is always removed; a missing `scanimage` returns a
-/// note about sane-utils instead of panicking. No shell strings.
+/// The temp PNG is always removed; missing tools or cancelled dialogs return a
+/// clear `Err` message instead of panicking.
 pub(crate) fn capture_scan(dpi: u32) -> Result<Document, String> {
-    if !scanimage_available() {
-        return Err(
-            "scanimage not found. Install \"sane-utils\" (scanimage) and check the scanner connection."
-                .to_owned(),
-        );
+    #[cfg(target_os = "windows")]
+    {
+        capture_scan_windows(dpi)
     }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if !scanimage_available() {
+            return Err(
+                "scanimage not found. Install \"sane-utils\" (scanimage) and check the scanner connection."
+                    .to_owned(),
+            );
+        }
+        let temp = TempOutput::new("scan")?;
+        let png = temp.path.clone();
+        let args = scanimage_arguments(&png, dpi);
+        match std::process::Command::new("scanimage").args(&args).status() {
+            Ok(status) if status.success() => load_scanned_png(&png),
+            Ok(status) => Err(format!("scanimage: Exit {status}")),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                Err("scanimage not found. Install \"sane-utils\".".to_owned())
+            }
+            Err(err) => Err(format!("scanimage could not be started: {err}")),
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn capture_scan_windows(dpi: u32) -> Result<Document, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
     let temp = TempOutput::new("scan")?;
     let png = temp.path.clone();
-    let args = scanimage_arguments(&png, dpi);
-    let outcome = match std::process::Command::new("scanimage").args(&args).status() {
-        Ok(status) if status.success() => load_scanned_png(&png),
-        Ok(status) => Err(format!("scanimage: Exit {status}")),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            Err("scanimage not found. Install \"sane-utils\".".to_owned())
+    let dpi = sanitize_scan_dpi(dpi);
+    // Uses Windows Image Acquisition (WIA) built into Windows. The output path
+    // and DPI are passed via environment variables, never interpolated.
+    let script = r#"
+$ErrorActionPreference = 'Stop'
+$pngFormat = '{B96B3CAF-0728-11D3-9D7B-0000F81EF32E}'
+$dlg = New-Object -ComObject WIA.CommonDialog
+$img = $dlg.ShowAcquireImage(1, 1, 65536, $pngFormat, $false, $true, $false)
+if ($null -eq $img) {
+    Write-Error 'Scan cancelled or no WIA scanner connected.'
+    exit 2
+}
+if ($img.FormatID -ne $pngFormat) {
+    $ip = New-Object -ComObject WIA.ImageProcess
+    $ip.Filters.Add($ip.FilterInfos.Item('Convert').FilterID)
+    $ip.Filters.Item(1).Properties.Item('FormatID').Value = $pngFormat
+    $img = $ip.Apply($img)
+}
+$out = $env:VPAINT_SCAN_OUT
+if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Force }
+$img.SaveFile($out)
+"#;
+    let output = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script])
+        .env("VPAINT_SCAN_OUT", &png)
+        .env("VPAINT_SCAN_DPI", dpi.to_string())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|err| format!("Windows WIA scanner could not be started: {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        if stderr.is_empty() {
+            return Err(
+                "Windows scan cancelled or no WIA scanner found. Check the scanner connection."
+                    .to_owned(),
+            );
         }
-        Err(err) => Err(format!("scanimage could not be started: {err}")),
-    };
-    outcome
+        return Err(format!("Windows WIA scan failed: {stderr}"));
+    }
+    load_scanned_png(&png)
 }
 
 /// Straight-alpha RGBA8 -> surface (None for a wrong length or 0 size).
@@ -225,46 +281,89 @@ pub(crate) fn rgba_to_surface(width: u32, height: u32, bytes: &[u8]) -> Option<S
 ///
 /// The temp PNG is removed after loading (including on error).
 pub(crate) fn capture_screenshot() -> Result<Document, String> {
+    #[cfg(target_os = "windows")]
+    {
+        capture_screenshot_windows()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let temp = TempOutput::new("screenshot")?;
+        let png = temp.path.clone();
+        let available = find_screenshot_command(&png);
+        let mut errors: Vec<String> = Vec::new();
+        for (program, args) in screenshot_commands(&png) {
+            match std::process::Command::new(&program).args(&args).status() {
+                Ok(status) if status.success() => {
+                    if let Err(error) = validate_png_file(&png) {
+                        errors.push(format!("{program}: {error}"));
+                        continue;
+                    }
+                    let loaded = vpaint_io::load_image(&png);
+                    return match loaded {
+                        Ok(mut doc) => {
+                            doc.name = "Screenshot".to_owned();
+                            Ok(doc)
+                        }
+                        Err(err) => Err(format!("Screenshot PNG could not be loaded: {err:#}")),
+                    };
+                }
+                Ok(status) => errors.push(format!("{program}: Exit {status}")),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    errors.push(format!("{program}: not installed"));
+                }
+                Err(err) => errors.push(format!("{program}: {err}")),
+            }
+        }
+        let hint = if available.is_some() {
+            "The detected tool produced no image."
+        } else {
+            "Install for example “spectacle”, “grim”, or “scrot”."
+        };
+        Err(format!(
+            "Screenshot failed ({}). {hint}",
+            if errors.is_empty() {
+                "unknown error".to_owned()
+            } else {
+                errors.join("; ")
+            }
+        ))
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn capture_screenshot_windows() -> Result<Document, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
     let temp = TempOutput::new("screenshot")?;
     let png = temp.path.clone();
-    let available = find_screenshot_command(&png);
-    let mut errors: Vec<String> = Vec::new();
-    for (program, args) in screenshot_commands(&png) {
-        match std::process::Command::new(&program).args(&args).status() {
-            Ok(status) if status.success() => {
-                if let Err(error) = validate_png_file(&png) {
-                    errors.push(format!("{program}: {error}"));
-                    continue;
-                }
-                let loaded = vpaint_io::load_image(&png);
-                return match loaded {
-                    Ok(mut doc) => {
-                        doc.name = "Screenshot".to_owned();
-                        Ok(doc)
-                    }
-                    Err(err) => Err(format!("Screenshot PNG could not be loaded: {err:#}")),
-                };
-            }
-            Ok(status) => errors.push(format!("{program}: Exit {status}")),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                errors.push(format!("{program}: not installed"));
-            }
-            Err(err) => errors.push(format!("{program}: {err}")),
-        }
+    let script = r#"
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen
+$bmp = New-Object System.Drawing.Bitmap($bounds.Width, $bounds.Height)
+$g = [System.Drawing.Graphics]::FromImage($bmp)
+$g.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+$bmp.Save($env:VPAINT_SCREENSHOT_OUT, [System.Drawing.Imaging.ImageFormat]::Png)
+$g.Dispose()
+$bmp.Dispose()
+"#;
+    let output = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script])
+        .env("VPAINT_SCREENSHOT_OUT", &png)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|err| format!("Windows screenshot could not be started: {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(format!("Windows screenshot failed: {stderr}"));
     }
-    let hint = if available.is_some() {
-        "The detected tool produced no image."
-    } else {
-        "Install for example “spectacle”, “grim”, or “scrot”."
-    };
-    Err(format!(
-        "Screenshot failed ({}). {hint}",
-        if errors.is_empty() {
-            "unknown error".to_owned()
-        } else {
-            errors.join("; ")
-        }
-    ))
+    validate_png_file(&png)?;
+    let mut doc = vpaint_io::load_image(&png)
+        .map_err(|err| format!("Screenshot PNG could not be loaded: {err:#}"))?;
+    doc.name = "Screenshot".to_owned();
+    Ok(doc)
 }
 
 /// Takes an image from the system clipboard as a document.

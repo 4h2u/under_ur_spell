@@ -218,6 +218,7 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             note: "Test AI Colorize fixture. Not DDColor weights.",
             test_only: true,
         },
+        #[cfg(not(target_os = "windows"))]
         PackManifest {
             id: "cpu-sidecar",
             kind: PackKind::Runtime,
@@ -242,6 +243,30 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             note: "External CPU sidecar executable with embedded ONNX Runtime 1.32. Handles inpaint/matte; no GPU path. Not linked into the editor.",
             test_only: false,
         },
+        #[cfg(target_os = "windows")]
+        PackManifest {
+            id: "cpu-sidecar",
+            kind: PackKind::Runtime,
+            task: None,
+            version: "0.1.0",
+            platform: "windows",
+            arch: "x86_64",
+            license: PackLicense::Gpl2OrLater,
+            size: 0,
+            sha256: None,
+            https_url: Some(
+                "https://github.com/4h2u/vulkan-paint/releases/latest/download/vpaint-ai-sidecar-windows-x86_64.exe"
+                    .to_owned(),
+            ),
+            runtime_id: None,
+            min_ram_mb: 2048,
+            min_vram_mb: 0,
+            entry: "sidecar.exe",
+            is_archive: false,
+            note: "External Windows CPU sidecar executable with embedded ONNX Runtime 1.32. Handles inpaint/matte/colorize. Not linked into the editor.",
+            test_only: false,
+        },
+        #[cfg(not(target_os = "windows"))]
         PackManifest {
             id: "colorize-sidecar",
             kind: PackKind::Runtime,
@@ -266,6 +291,30 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             note: "External CPU sidecar executable with embedded ONNX Runtime 1.32. Handles inpaint/matte/colorize; no GPU path. Not linked into the editor.",
             test_only: false,
         },
+        #[cfg(target_os = "windows")]
+        PackManifest {
+            id: "colorize-sidecar",
+            kind: PackKind::Runtime,
+            task: None,
+            version: "0.2.0",
+            platform: "windows",
+            arch: "x86_64",
+            license: PackLicense::Gpl2OrLater,
+            size: 0,
+            sha256: None,
+            https_url: Some(
+                "https://github.com/4h2u/vulkan-paint/releases/latest/download/vpaint-ai-sidecar-windows-x86_64.exe"
+                    .to_owned(),
+            ),
+            runtime_id: None,
+            min_ram_mb: 2048,
+            min_vram_mb: 0,
+            entry: "sidecar.exe",
+            is_archive: false,
+            note: "External Windows CPU sidecar executable with embedded ONNX Runtime 1.32. Handles inpaint/matte/colorize. Not linked into the editor.",
+            test_only: false,
+        },
+        #[cfg(not(target_os = "windows"))]
         PackManifest {
             id: "gpu-sidecar",
             kind: PackKind::Runtime,
@@ -288,6 +337,26 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             entry: "sidecar",
             is_archive: false,
             note: "External GPU+CPU sidecar executable (ncnn-vulkan U²-Net/MI-GAN/DDColor + ONNX Runtime 1.32 CPU). Not linked into the editor.",
+            test_only: false,
+        },
+        #[cfg(target_os = "windows")]
+        PackManifest {
+            id: "gpu-sidecar",
+            kind: PackKind::Runtime,
+            task: None,
+            version: "0.5.0",
+            platform: "windows",
+            arch: "x86_64",
+            license: PackLicense::Gpl2OrLater,
+            size: 0,
+            sha256: None,
+            https_url: None,
+            runtime_id: None,
+            min_ram_mb: 2048,
+            min_vram_mb: 512,
+            entry: "sidecar.exe",
+            is_archive: false,
+            note: "Windows GPU sidecar (ncnn-vulkan) — not yet published; use the CPU ONNX Runtime packs above.",
             test_only: false,
         },
         PackManifest {
@@ -514,6 +583,25 @@ pub fn default_ai_dir() -> PathBuf {
     }
 }
 
+/// Returns a bundled `vpaint-ai-sidecar` executable located next to the
+/// running `vpaint` binary, if present (e.g. inside the Windows portable zip).
+pub fn bundled_sidecar_path() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let name = if cfg!(target_os = "windows") {
+        "vpaint-ai-sidecar.exe"
+    } else {
+        "vpaint-ai-sidecar"
+    };
+    let candidate = dir.join(name);
+    candidate.is_file().then_some(candidate)
+}
+
+/// Returns `true` if a bundled sidecar executable can satisfy `runtime_id`.
+pub fn bundled_sidecar_satisfies(runtime_id: &str) -> bool {
+    matches!(runtime_id, "cpu-sidecar" | "colorize-sidecar") && bundled_sidecar_path().is_some()
+}
+
 pub fn install_bytes(
     root: &Path,
     manifest: &PackManifest,
@@ -529,7 +617,9 @@ pub fn install_bytes(
     }
     if manifest.kind == PackKind::Model {
         let runtime = manifest.runtime_id.ok_or(ModelError::RuntimeMissing)?;
-        if !list_installed(root)?.iter().any(|pack| pack.id == runtime) {
+        if !list_installed(root)?.iter().any(|pack| pack.id == runtime)
+            && !bundled_sidecar_satisfies(runtime)
+        {
             return Err(ModelError::RuntimeMissing);
         }
     }
@@ -818,6 +908,12 @@ pub fn resolve_pair(root: &Path, task: AiTask) -> Result<Option<(PathBuf, PathBu
         if runtime_id == "cpu-sidecar" {
             if let Some(runtime) = installed.iter().find(|pack| pack.id == "gpu-sidecar") {
                 return Ok(Some((runtime.path.clone(), model.path.clone())));
+            }
+        }
+        // Bundled sidecar next to vpaint.exe (e.g. Windows portable zip) handles ONNX CPU models.
+        if bundled_sidecar_satisfies(runtime_id) {
+            if let Some(bundled) = bundled_sidecar_path() {
+                return Ok(Some((bundled, model.path.clone())));
             }
         }
     }

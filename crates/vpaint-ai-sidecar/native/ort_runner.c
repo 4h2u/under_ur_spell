@@ -2,7 +2,12 @@
 
 #include <onnxruntime_c_api.h>
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,11 +39,31 @@ static int check(const OrtApi* api, OrtStatus* status, char* err, size_t n) {
   return 1;
 }
 
+#ifdef _WIN32
+static wchar_t* utf8_to_wide(const char* src) {
+  int len = MultiByteToWideChar(CP_UTF8, 0, src, -1, NULL, 0);
+  wchar_t* wide;
+  if (len <= 0) {
+    return NULL;
+  }
+  wide = (wchar_t*)malloc((size_t)len * sizeof(wchar_t));
+  if (wide == NULL) {
+    return NULL;
+  }
+  if (MultiByteToWideChar(CP_UTF8, 0, src, -1, wide, len) <= 0) {
+    free(wide);
+    return NULL;
+  }
+  return wide;
+}
+
+static HMODULE library_handle = NULL;
+#else
 static void* library_handle = NULL;
+#endif
 static const OrtApiBase* (*ort_get_api_base)(void) = NULL;
 
 int vp_ort_load(const char* library_path, char* err, size_t err_n) {
-  void* handle;
   if (library_path == NULL || library_path[0] == '\0') {
     set_err(err, err_n, "ONNX Runtime library path is empty");
     return 2;
@@ -46,18 +71,51 @@ int vp_ort_load(const char* library_path, char* err, size_t err_n) {
   if (ort_get_api_base != NULL) {
     return 0;
   }
-  handle = dlopen(library_path, RTLD_NOW | RTLD_LOCAL);
-  if (handle == NULL) {
-    set_err(err, err_n, dlerror());
-    return 3;
+#ifdef _WIN32
+  {
+    wchar_t* wide_path = utf8_to_wide(library_path);
+    HMODULE handle;
+    FARPROC proc;
+    if (wide_path == NULL) {
+      set_err(err, err_n, "failed to convert ONNX Runtime path to UTF-16");
+      return 3;
+    }
+    handle = LoadLibraryW(wide_path);
+    free(wide_path);
+    if (handle == NULL) {
+      char buf[128];
+      snprintf(buf, sizeof(buf), "LoadLibraryW failed (Win32 error %lu)",
+               (unsigned long)GetLastError());
+      set_err(err, err_n, buf);
+      return 3;
+    }
+    proc = GetProcAddress(handle, "OrtGetApiBase");
+    if (proc == NULL) {
+      set_err(err, err_n,
+              "OrtGetApiBase is missing; this is not the CPU ONNX Runtime library");
+      FreeLibrary(handle);
+      return 3;
+    }
+    ort_get_api_base = (const OrtApiBase* (*)(void))(void*)proc;
+    library_handle = handle;
   }
-  ort_get_api_base = (const OrtApiBase* (*)(void))dlsym(handle, "OrtGetApiBase");
-  if (ort_get_api_base == NULL) {
-    set_err(err, err_n, "OrtGetApiBase is missing; this is not the CPU ONNX Runtime library");
-    dlclose(handle);
-    return 3;
+#else
+  {
+    void* handle = dlopen(library_path, RTLD_NOW | RTLD_LOCAL);
+    if (handle == NULL) {
+      set_err(err, err_n, dlerror());
+      return 3;
+    }
+    ort_get_api_base = (const OrtApiBase* (*)(void))dlsym(handle, "OrtGetApiBase");
+    if (ort_get_api_base == NULL) {
+      set_err(err, err_n,
+              "OrtGetApiBase is missing; this is not the CPU ONNX Runtime library");
+      dlclose(handle);
+      return 3;
+    }
+    library_handle = handle;
   }
-  library_handle = handle;
+#endif
   return 0;
 }
 
@@ -74,8 +132,8 @@ const char* vp_ort_runtime_version(void) {
 }
 
 const char* vp_ort_provider(void) {
-  /* The official linux-x64 package used here ships the CPU execution provider
-   * only. This file never calls a CUDA, ROCm, WebGPU or Vulkan append API. */
+  /* The official CPU package used here ships the CPU execution provider only.
+   * This file never calls a CUDA, ROCm, WebGPU or Vulkan append API. */
   return "CPUExecutionProvider";
 }
 
@@ -86,6 +144,7 @@ int vp_ort_open(const char* model_path, int threads, VpOrt** out, char* err, siz
   const OrtApi* api;
   OrtSessionOptions* options = NULL;
   VpOrt* session;
+  int create_failed;
   if (out == NULL) {
     set_err(err, err_n, "missing session out pointer");
     return 2;
@@ -131,12 +190,30 @@ int vp_ort_open(const char* model_path, int threads, VpOrt** out, char* err, siz
   if (threads > 64) {
     threads = 64;
   }
-  if (check(api, api->SetIntraOpNumThreads(options, threads), err, err_n) ||
+  create_failed =
+      check(api, api->SetIntraOpNumThreads(options, threads), err, err_n) ||
       check(api, api->SetInterOpNumThreads(options, 1), err, err_n) ||
-      check(api, api->SetSessionGraphOptimizationLevel(options, ORT_ENABLE_EXTENDED), err, err_n) ||
-      check(api, api->SetSessionLogSeverityLevel(options, ORT_LOGGING_LEVEL_ERROR), err, err_n) ||
-      check(api, api->CreateSession(session->env, model_path, options, &session->session), err,
-            err_n)) {
+      check(api, api->SetSessionGraphOptimizationLevel(options, ORT_ENABLE_EXTENDED), err,
+            err_n) ||
+      check(api, api->SetSessionLogSeverityLevel(options, ORT_LOGGING_LEVEL_ERROR), err, err_n);
+  if (!create_failed) {
+#ifdef _WIN32
+    wchar_t* wide_model = utf8_to_wide(model_path);
+    if (wide_model == NULL) {
+      set_err(err, err_n, "failed to convert model path to UTF-16");
+      create_failed = 1;
+    } else {
+      create_failed = check(
+          api, api->CreateSession(session->env, wide_model, options, &session->session), err,
+          err_n);
+      free(wide_model);
+    }
+#else
+    create_failed = check(
+        api, api->CreateSession(session->env, model_path, options, &session->session), err, err_n);
+#endif
+  }
+  if (create_failed) {
     api->ReleaseSessionOptions(options);
     api->ReleaseEnv(session->env);
     free(session);
