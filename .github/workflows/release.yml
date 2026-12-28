@@ -62,3 +62,48 @@ jobs:
           files: |
             dist/vpaint-*-x86_64-linux.tar.gz
             dist/vpaint-*-x86_64-linux.tar.gz.sha256
+
+  release-windows:
+    name: Build and publish Windows portable zip
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Rust toolchain (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Windows release binary and plugins
+        run: cargo build --release --locked -p vpaint-app -p vpaint-plugin-sepia -p vpaint-plugin-ascii-wake
+
+      - name: Package Windows portable zip
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $pkg = "vpaint-$version-x86_64-windows"
+          $stage = Join-Path "dist" $pkg
+          New-Item -ItemType Directory -Force -Path (Join-Path $stage "plugins") | Out-Null
+          Copy-Item "target/release/vpaint.exe" $stage
+          Copy-Item "target/release/vpaint_plugin_sepia.dll" (Join-Path $stage "plugins")
+          Copy-Item "target/release/vpaint_plugin_ascii_wake.dll" (Join-Path $stage "plugins")
+          Copy-Item "README.md", "THIRD-PARTY.md" $stage
+          $zip = Join-Path "dist" "$pkg.zip"
+          Compress-Archive -Path $stage -DestinationPath $zip -Force
+          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
+          "$hash  $pkg.zip" | Set-Content -Encoding ascii "$zip.sha256"
+
+      - name: Publish Windows archive to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Vulkan Paint ${{ github.ref_name }}
+          tag_name: ${{ github.ref_name }}
+          fail_on_unmatched_files: true
+          files: |
+            dist/vpaint-*-x86_64-windows.zip
+            dist/vpaint-*-x86_64-windows.zip.sha256

@@ -6,6 +6,11 @@
 //! File menu. “Open” is an image picker with tiles,
 //! preview and completion (no native `rfd`).
 
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
 mod acquire;
 mod actions;
 mod ai_colorize;
@@ -98,6 +103,7 @@ fn main() -> ExitCode {
     let portable = portable::current(cli.portable);
     crash::install_hook_in(portable.as_ref().map(|paths| paths.crashes.clone()));
 
+    #[cfg(unix)]
     let no_detach = cli.no_detach;
     let initial: Vec<PathBuf> = match cli.action {
         Some(CliAction::Help) => {

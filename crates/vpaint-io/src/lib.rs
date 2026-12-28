@@ -88,3 +88,13 @@ pub use pdf::{MAX_PDF_PAGE_POINTS, PdfOptions, PdfPageSize, save_pdf};
 pub use pdn::{MAX_PDN_LAYERS, load_pdn, save_pdn};
 pub use project::{PROJECT_FILE_VERSION, PROJECT_FILE_VERSION_V1, load_project, save_project};
 pub use psd::load_psd;
+
+// `jflib-plat` (pulled in by `jflib-img-pdn` for Paint.NET `.pdn` support)
+// references `extern "Rust" fn jfgui_main() -> i32` from `plat::win::std_start`
+// on Windows even when only the codec is used. Provide a never-called stub so
+// Windows binaries and tests link cleanly.
+#[cfg(target_os = "windows")]
+#[unsafe(no_mangle)]
+pub extern "Rust" fn jfgui_main() -> i32 {
+    0
+}

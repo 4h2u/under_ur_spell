@@ -12,9 +12,20 @@ static CRASH_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// State directory for crash logs.
 pub(crate) fn state_dir() -> PathBuf {
-    if let Some(state_home) = std::env::var_os("XDG_STATE_HOME") {
-        PathBuf::from(state_home).join("vpaint")
-    } else if let Some(home) = std::env::var_os("HOME") {
+    if let Some(state_home) = std::env::var_os("XDG_STATE_HOME")
+        && !state_home.is_empty()
+    {
+        return PathBuf::from(state_home).join("vpaint");
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA")
+        && !local_app_data.is_empty()
+    {
+        return PathBuf::from(local_app_data).join("vpaint").join("crashes");
+    }
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+        && !home.is_empty()
+    {
         PathBuf::from(home)
             .join(".local")
             .join("state")

@@ -364,6 +364,7 @@ pub(crate) fn parec_args(device: &str) -> Result<Vec<String>, String> {
     ])
 }
 
+#[cfg(not(target_os = "windows"))]
 fn command_output(program: &str, args: &[&str]) -> Result<String, String> {
     let output = Command::new(program)
         .args(args)
@@ -378,9 +379,19 @@ fn command_output(program: &str, args: &[&str]) -> Result<String, String> {
 }
 
 pub(crate) fn probe_monitor() -> Result<String, String> {
-    let sink = command_output("pactl", &["get-default-sink"])?;
-    let sources = command_output("pactl", &["list", "short", "sources"])?;
-    select_monitor(&sink, &sources)
+    #[cfg(target_os = "windows")]
+    {
+        return Err(
+            "Audio visualizer capture requires PulseAudio/PipeWire on Linux (not yet supported on Windows)."
+                .to_owned(),
+        );
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let sink = command_output("pactl", &["get-default-sink"])?;
+        let sources = command_output("pactl", &["list", "short", "sources"])?;
+        select_monitor(&sink, &sources)
+    }
 }
 
 pub(crate) struct AudioSession {

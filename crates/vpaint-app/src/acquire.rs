@@ -129,7 +129,14 @@ pub(crate) fn sanitize_scan_dpi(dpi: u32) -> u32 {
 
 /// `true` when `scanimage` (sane-utils) is on PATH.
 pub(crate) fn scanimage_available() -> bool {
-    command_available("scanimage")
+    #[cfg(target_os = "windows")]
+    {
+        false
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        command_available("scanimage")
+    }
 }
 
 /// Arguments for `scanimage` (separate arguments, no shell).

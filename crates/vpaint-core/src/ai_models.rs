@@ -490,9 +490,20 @@ fn verified_sha256(hex: &str) -> [u8; 32] {
 }
 
 pub fn default_ai_dir() -> PathBuf {
-    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME") {
-        PathBuf::from(data_home).join("vpaint").join("ai")
-    } else if let Some(home) = std::env::var_os("HOME") {
+    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME")
+        && !data_home.is_empty()
+    {
+        return PathBuf::from(data_home).join("vpaint").join("ai");
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA")
+        && !local_app_data.is_empty()
+    {
+        return PathBuf::from(local_app_data).join("vpaint").join("ai");
+    }
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+        && !home.is_empty()
+    {
         PathBuf::from(home)
             .join(".local")
             .join("share")

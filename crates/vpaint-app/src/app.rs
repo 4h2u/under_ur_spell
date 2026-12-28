@@ -1590,6 +1590,7 @@ pub(crate) struct BrowserEntry {
 /// Home directory (fallback: the current directory).
 pub(crate) fn home_dir() -> std::path::PathBuf {
     std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
         .map(std::path::PathBuf::from)
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_default()
