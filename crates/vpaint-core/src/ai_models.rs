@@ -225,15 +225,20 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             platform: "linux",
             arch: "x86_64",
             license: PackLicense::Gpl2OrLater,
-            size: 0,
-            sha256: None,
-            https_url: None,
+            size: 60_030_784,
+            sha256: Some(verified_sha256(
+                "e1679be25ff127dfe358ab0b80482f8cb0ec7d42b787a876af5f206c2721a608",
+            )),
+            https_url: Some(
+                "https://github.com/4h2u/vulkan-paint/releases/download/v0.1.0/vpaint-ai-gpu-runtime-linux-x86_64"
+                    .to_owned(),
+            ),
             runtime_id: None,
             min_ram_mb: 2048,
             min_vram_mb: 512,
             entry: "sidecar",
             is_archive: false,
-            note: "External GPU+CPU sidecar executable (ncnn-vulkan + ONNX Runtime 1.32 CPU). Import local dist/vpaint-ai-gpu-runtime-linux-x86_64/sidecar or set VPAINT_AI_REGISTRY.",
+            note: "External GPU+CPU sidecar executable (ncnn-vulkan + ONNX Runtime 1.32 CPU). Not linked into the editor.",
             test_only: false,
         },
         PackManifest {
@@ -292,15 +297,20 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             platform: "any",
             arch: "any",
             license: PackLicense::Apache2,
-            size: 0,
-            sha256: None,
-            https_url: None,
+            size: 88_043_520,
+            sha256: Some(verified_sha256(
+                "cd6f89ad14bdc5114e27fc11ca87c3fd8a9d2b6cd68eb00e140bb61543a3b3ae",
+            )),
+            https_url: Some(
+                "https://github.com/4h2u/vulkan-paint/releases/download/v0.1.0/vpaint-ai-model-u2net-ncnn.tar"
+                    .to_owned(),
+            ),
             runtime_id: Some("gpu-sidecar"),
             min_ram_mb: 2048,
             min_vram_mb: 512,
             entry: "u2net.ncnn.param",
             is_archive: true,
-            note: "U²-Net ncnn-vulkan tar pack (.param + .bin, Apache-2.0) for GPU Remove Background. Import local dist/vpaint-ai-model-u2net-ncnn.tar or set VPAINT_AI_REGISTRY.",
+            note: "U²-Net ncnn-vulkan tar pack (.param + .bin, Apache-2.0) for GPU Remove Background. Not stored in git.",
             test_only: false,
         },
     ]
