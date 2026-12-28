@@ -62,7 +62,6 @@ mod theme;
 mod thumbnail;
 mod thumbs;
 mod tool_icon;
-mod video_session;
 mod visualizer;
 
 use std::path::PathBuf;
@@ -92,7 +91,6 @@ struct Cli {
     action: Option<CliAction>,
     portable: bool,
     no_detach: bool,
-    video_session: Option<video_session::VideoSessionLink>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -120,7 +118,6 @@ fn main() -> ExitCode {
         }
     };
     let portable = portable::current(cli.portable);
-    let video_session = cli.video_session;
     crash::install_hook_in(portable.as_ref().map(|paths| paths.crashes.clone()));
 
     #[cfg(unix)]
@@ -160,29 +157,23 @@ fn main() -> ExitCode {
         return code;
     }
 
-    // Sessions launched by `vpaint-video` keep their own window so the IPC link
-    // flags are never dropped during secondary single-instance handoff.
-    let instance_rx = if video_session.is_some() {
-        None
-    } else {
-        match instance::acquire(&initial) {
-            instance::InstanceAcquire::Secondary => {
-                // Arguments were handed to the running instance.
-                return ExitCode::SUCCESS;
-            }
-            instance::InstanceAcquire::Primary(listener) => {
-                log::info!(
-                    "Single-instance socket: {}",
-                    listener.socket_path().display()
-                );
-                let (receiver, _socket) = listener.into_parts();
-                Some(receiver)
-            }
-            instance::InstanceAcquire::Unavailable => None,
+    let instance_rx = match instance::acquire(&initial) {
+        instance::InstanceAcquire::Secondary => {
+            // Arguments were handed to the running instance.
+            return ExitCode::SUCCESS;
         }
+        instance::InstanceAcquire::Primary(listener) => {
+            log::info!(
+                "Single-instance socket: {}",
+                listener.socket_path().display()
+            );
+            let (receiver, _socket) = listener.into_parts();
+            Some(receiver)
+        }
+        instance::InstanceAcquire::Unavailable => None,
     };
 
-    if let Err(err) = run(initial, instance_rx, portable, video_session) {
+    if let Err(err) = run(initial, instance_rx, portable) {
         eprintln!("vpaint: {err}");
         eprintln!(
             "Note: Vulkan Paint explicitly requests wgpu's Vulkan backend. \
@@ -312,7 +303,6 @@ fn run(
     initial: Vec<PathBuf>,
     instance_rx: Option<std::sync::mpsc::Receiver<Vec<PathBuf>>>,
     portable: Option<portable::PortablePaths>,
-    video_session: Option<video_session::VideoSessionLink>,
 ) -> eframe::Result {
     #[cfg(target_os = "linux")]
     recover_session_x11_authority();
@@ -347,9 +337,10 @@ fn run(
     }
 
     let creator: eframe::AppCreator<'_> = Box::new(move |cc| {
-        let mut editor = app::EditorApp::new(cc, initial, instance_rx, portable);
-        editor.video_session = video_session;
-        Ok(Box::new(editor) as Box<dyn eframe::App>)
+        Ok(
+            Box::new(app::EditorApp::new(cc, initial, instance_rx, portable))
+                as Box<dyn eframe::App>,
+        )
     });
 
     eframe::run_native(APP_NAME, native_options, creator)
@@ -414,9 +405,6 @@ where
     let mut open: Vec<PathBuf> = Vec::new();
     let mut portable = false;
     let mut no_detach = false;
-    let mut session_socket: Option<PathBuf> = None;
-    let mut session_id: Option<String> = None;
-    let mut clip_id: Option<(u32, u32)> = None;
     let mut index = 0usize;
     while index < args.len() {
         match args[index].as_str() {
@@ -425,7 +413,6 @@ where
                     action: Some(CliAction::Help),
                     portable,
                     no_detach,
-                    video_session: None,
                 });
             }
             "-V" | "--version" => {
@@ -433,43 +420,10 @@ where
                     action: Some(CliAction::Version),
                     portable,
                     no_detach,
-                    video_session: None,
                 });
             }
             "--portable" => portable = true,
             "--no-detach" => no_detach = true,
-            "--session-socket" => {
-                let value = args
-                    .get(index + 1)
-                    .ok_or_else(|| "--session-socket expects: <path>".to_owned())?;
-                if value.is_empty() {
-                    return Err("--session-socket path must not be empty.".to_owned());
-                }
-                session_socket = Some(PathBuf::from(value));
-                index += 1;
-            }
-            "--session-id" => {
-                let value = args
-                    .get(index + 1)
-                    .ok_or_else(|| "--session-id expects: <id>".to_owned())?;
-                if value.is_empty() {
-                    return Err("--session-id must not be empty.".to_owned());
-                }
-                session_id = Some(value.clone());
-                index += 1;
-            }
-            "--clip-id" => {
-                let value = args
-                    .get(index + 1)
-                    .ok_or_else(|| "--clip-id expects: <idx:gen>".to_owned())?;
-                let parsed = video_session::parse_clip_id(value).ok_or_else(|| {
-                    format!(
-                        "--clip-id expects <idx:gen> with non-negative integers, got `{value}`."
-                    )
-                })?;
-                clip_id = Some(parsed);
-                index += 1;
-            }
             "--thumbnail" => {
                 if index + 3 >= args.len() {
                     return Err(
@@ -489,11 +443,7 @@ where
                         thumbnail::MAX_THUMBNAIL_SIZE
                     ));
                 }
-                if index + 4 != args.len()
-                    || session_socket.is_some()
-                    || session_id.is_some()
-                    || clip_id.is_some()
-                {
+                if index + 4 != args.len() {
                     return Err("--thumbnail cannot be combined with other arguments.".to_owned());
                 }
                 return Ok(Cli {
@@ -504,7 +454,6 @@ where
                     }),
                     portable,
                     no_detach,
-                    video_session: None,
                 });
             }
             flag if flag.starts_with('-') && flag != "-" => {
@@ -514,28 +463,10 @@ where
         }
         index += 1;
     }
-    let video_session = match (session_socket, session_id, clip_id) {
-        (None, None, None) => None,
-        (Some(socket_path), Some(session_id), Some((clip_index, clip_generation))) => {
-            Some(video_session::VideoSessionLink::new(
-                socket_path,
-                session_id,
-                clip_index,
-                clip_generation,
-            ))
-        }
-        _ => {
-            return Err(
-                "--session-socket, --session-id, and --clip-id must all be provided together."
-                    .to_owned(),
-            );
-        }
-    };
     Ok(Cli {
         action: (!open.is_empty()).then_some(CliAction::Open(open)),
         portable,
         no_detach,
-        video_session,
     })
 }
 
@@ -552,8 +483,6 @@ fn print_help() {
     println!("  --no-detach           stay attached to the terminal (default: detach from a TTY)");
     println!("  --thumbnail <in> <out.png> <size>");
     println!("                        render preview (max. side length 16..=1024, PNG)");
-    println!("  --session-socket <path> --session-id <id> --clip-id <idx:gen>");
-    println!("                        link saves to a live vpaint-video session (all 3 required)");
     println!();
     println!("In the editor: File menu, drag & drop, B/E/M/F/I, Ctrl+Z/Ctrl+Shift+Z,");
     println!("Ctrl+S, Del; mouse wheel = pan, Ctrl+mouse wheel = zoom.");
@@ -685,76 +614,5 @@ mod tests {
     fn rejects_unknown_option_only() {
         assert!(parse_args(args(&["--wat"])).is_err());
         assert!(parse_args(args(&["a.png", "b.png"])).is_ok());
-    }
-
-    #[test]
-    fn video_session_flags_parse_and_require_all_three() {
-        let cli = parse_args(args(&[
-            "--session-socket",
-            "/tmp/video.sock",
-            "--session-id",
-            "sess-9",
-            "--clip-id",
-            "3:1",
-            "frame.vpaint",
-        ]))
-        .expect("valid session flags");
-        assert_eq!(
-            cli.action,
-            Some(CliAction::Open(vec![PathBuf::from("frame.vpaint")]))
-        );
-        assert_eq!(
-            cli.video_session,
-            Some(video_session::VideoSessionLink::new(
-                PathBuf::from("/tmp/video.sock"),
-                "sess-9".to_owned(),
-                3,
-                1,
-            ))
-        );
-
-        assert!(parse_args(args(&["--session-socket", "/tmp/video.sock"])).is_err());
-        assert!(parse_args(args(&["--session-id", "sess-9"])).is_err());
-        assert!(parse_args(args(&["--clip-id", "3:1"])).is_err());
-        assert!(
-            parse_args(args(&[
-                "--session-socket",
-                "/tmp/video.sock",
-                "--session-id",
-                "sess-9",
-            ]))
-            .is_err()
-        );
-        assert!(
-            parse_args(args(&[
-                "--session-socket",
-                "/tmp/video.sock",
-                "--session-id",
-                "sess-9",
-                "--clip-id",
-                "bad",
-            ]))
-            .is_err()
-        );
-        assert!(parse_args(args(&["--session-socket"])).is_err());
-        assert!(parse_args(args(&["--session-id", ""])).is_err());
-        assert!(parse_args(args(&["--session-socket", ""])).is_err());
-        assert!(
-            parse_args(args(&[
-                "--session-socket",
-                "/tmp/video.sock",
-                "--thumbnail",
-                "in.png",
-                "out.png",
-                "64",
-            ]))
-            .is_err()
-        );
-        assert_eq!(
-            parse_args(args(&["--session-socket", "/tmp/video.sock", "--help"]))
-                .unwrap()
-                .action,
-            Some(CliAction::Help)
-        );
     }
 }

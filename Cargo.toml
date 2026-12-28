@@ -13,15 +13,6 @@ members = [
     "plugins/vpaint-plugin-sepia",
     "plugins/vpaint-plugin-v2-preview",
     "plugins/vpaint-plugin-ascii-wake",
-    "crates/vpaint-video-model",
-    "crates/vpaint-video-cache",
-    "crates/vpaint-video-audio",
-    "crates/vpaint-video-media",
-    "crates/vpaint-video-gpu",
-    "crates/vpaint-video-math",
-    "crates/vpaint-video-engine",
-    "crates/vpaint-video-ui",
-    "crates/vpaint-video",
 ]
 
 [workspace.package]

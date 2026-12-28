@@ -2832,8 +2832,6 @@ pub(crate) struct EditorApp {
     pub(crate) instance_rx: Option<std::sync::mpsc::Receiver<Vec<PathBuf>>>,
     /// Portable mode: paths next to the executable.
     pub(crate) portable: Option<crate::portable::PortablePaths>,
-    /// Optional live IPC link when launched via `vpaint-video` "Edit in vpaint".
-    pub(crate) video_session: Option<crate::video_session::VideoSessionLink>,
 }
 
 impl EditorApp {
@@ -2892,22 +2890,6 @@ impl EditorApp {
         }
         app.start_update_check(&cc.egui_ctx);
         app
-    }
-
-    pub(crate) fn notify_video_session_saved(&mut self, path: &std::path::Path) {
-        let Some(link) = self.video_session.as_mut() else {
-            return;
-        };
-        match link.notify_document_committed(path) {
-            Ok(message) => {
-                self.status.push_str(&format!(" ({message})"));
-            }
-            Err(err) => {
-                log::warn!("vpaint-video sync failed for {}: {err}", path.display());
-                self.status
-                    .push_str(&format!(" (vpaint-video sync failed: {err})"));
-            }
-        }
     }
 
     /// Builds app state from already loaded parts (testable without a GPU).
@@ -3410,7 +3392,6 @@ impl EditorApp {
             active_session: 0,
             instance_rx: None,
             portable: None,
-            video_session: None,
             update_notice: None,
             update_check_rx: None,
             update_install_rx: None,

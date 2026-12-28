@@ -31,9 +31,7 @@ case "$PREFIX" in
         ;;
 esac
 BIN_NAME=vpaint
-VIDEO_BIN_NAME=vpaint-video
 CARGO_PACKAGE=vpaint-app
-VIDEO_PACKAGE=vpaint-video
 PLUGIN_PACKAGE=vpaint-plugin-ascii-wake
 
 settings_dir() {
@@ -241,26 +239,7 @@ if [ "$#" -gt 0 ] && [ "${1:-}" != "--uninstall" ]; then
 fi
 reject_unsafe_prefix
 if [ "${1:-}" = "--uninstall" ]; then
-    env PREFIX="$PREFIX" "$SCRIPT_DIR/uninstall-local.sh"
-    video_bin="$PREFIX/bin/$VIDEO_BIN_NAME"
-    if [ -L "$video_bin" ]; then
-        rm -f -- "$video_bin"
-        echo "[uninstall] removed symlink: $video_bin"
-    elif [ -e "$video_bin" ]; then
-        refuse_symlink_components "$video_bin"
-        resolved=$(realpath -e -- "$video_bin") || { echo "Error: cannot resolve $video_bin" >&2; exit 1; }
-        case "$resolved" in
-            "$PREFIX"|"$PREFIX"/*)
-                rm -f -- "$video_bin"
-                echo "[uninstall] removed: $video_bin"
-                ;;
-            *)
-                echo "Error: refusing to remove a file outside prefix: $video_bin -> $resolved" >&2
-                exit 1
-                ;;
-        esac
-    fi
-    exit 0
+    exec env PREFIX="$PREFIX" "$SCRIPT_DIR/uninstall-local.sh"
 fi
 
 if ! command -v cargo >/dev/null 2>&1; then
@@ -295,8 +274,8 @@ fi
 if [ "$NEEDS_BUILD" -eq 1 ]; then
     [ -f "$REPO_ROOT/Cargo.lock" ] \
         || { echo "Error: Cargo.lock is missing; a --locked release build is not possible." >&2; exit 1; }
-    echo "[install] Building release binaries ($CARGO_PACKAGE, $VIDEO_PACKAGE, --locked)…"
-    ( cd "$REPO_ROOT" && cargo fetch --locked && cargo build --release --locked -p "$CARGO_PACKAGE" -p "$VIDEO_PACKAGE" -p "$PLUGIN_PACKAGE" )
+    echo "[install] Building release binary ($CARGO_PACKAGE, --locked)…"
+    ( cd "$REPO_ROOT" && cargo fetch --locked && cargo build --release --locked -p "$CARGO_PACKAGE" -p "$PLUGIN_PACKAGE" )
 fi
 if [ ! -f "$PLUGIN_SRC" ]; then
     ( cd "$REPO_ROOT" && cargo fetch --locked && cargo build --release --locked -p "$PLUGIN_PACKAGE" )
@@ -333,11 +312,6 @@ ensure_dir "$PREFIX/share/vpaint/plugins"
 echo "[install] Binary -> $PREFIX/lib/$APP_ID/$BIN_NAME"
 install_regular 0755 "$BIN_SRC" "$PREFIX/lib/$APP_ID/$BIN_NAME"
 ln -sfn "../lib/$APP_ID/$BIN_NAME" "$PREFIX/bin/$BIN_NAME"
-VIDEO_BIN_SRC="$REPO_ROOT/target/release/$VIDEO_BIN_NAME"
-if [ -x "$VIDEO_BIN_SRC" ]; then
-    echo "[install] Video binary -> $PREFIX/bin/$VIDEO_BIN_NAME"
-    install_regular 0755 "$VIDEO_BIN_SRC" "$PREFIX/bin/$VIDEO_BIN_NAME"
-fi
 echo "[install] ASCII Wake plugin -> $PREFIX/share/vpaint/plugins/libvpaint_plugin_ascii_wake.so"
 install_regular 0755 "$PLUGIN_SRC" "$PREFIX/share/vpaint/plugins/libvpaint_plugin_ascii_wake.so"
 if [ -f "$REPO_ROOT/update.sh" ] && [ ! -L "$REPO_ROOT/update.sh" ]; then
@@ -403,9 +377,6 @@ write_install_metadata
 echo
 echo "Vulkan Paint installed at: $PREFIX"
 echo "  Start:    $PREFIX/bin/$BIN_NAME [FILE]"
-if [ -x "$VIDEO_BIN_SRC" ]; then
-    echo "  Video:    $PREFIX/bin/$VIDEO_BIN_NAME [--diag] [VIDEO]"
-fi
 case ":$PATH:" in
     *":$PREFIX/bin:"*) ;;
     *)
