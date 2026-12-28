@@ -32,6 +32,13 @@ pub enum FixtureKind {
     InpaintSolid { color: [u8; 3] },
     MatteLuma,
     ColorizeTint,
+    Upscale { factor: u32 },
+    SegmentCircle,
+    LineArtEdges,
+    DepthGradient,
+    DeblurPass,
+    FaceRestorePass,
+    InterpolateBlend,
     Sleep { seconds: u64 },
 }
 
@@ -150,6 +157,7 @@ fn parse_fixture(body: &str) -> Result<FixtureKind, SidecarError> {
     let mut kind = None;
     let mut color = [255u8, 0, 0];
     let mut seconds = 30u64;
+    let mut factor = 2u32;
     for line in body.lines().skip(1) {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -173,12 +181,27 @@ fn parse_fixture(body: &str) -> Result<FixtureKind, SidecarError> {
                 .trim()
                 .parse()
                 .map_err(|_| SidecarError::Model("fixture seconds is not a number".into()))?;
+        } else if let Some(value) = line.strip_prefix("factor=") {
+            factor = value
+                .trim()
+                .parse()
+                .map_err(|_| SidecarError::Model("fixture factor must be 2 or 4".into()))?;
+            if factor != 2 && factor != 4 {
+                return Err(SidecarError::Model("fixture factor must be 2 or 4".into()));
+            }
         }
     }
     match kind.as_deref() {
         Some("inpaint-solid") => Ok(FixtureKind::InpaintSolid { color }),
         Some("matte-luma") => Ok(FixtureKind::MatteLuma),
         Some("colorize-tint") => Ok(FixtureKind::ColorizeTint),
+        Some("upscale-nearest") => Ok(FixtureKind::Upscale { factor }),
+        Some("segment-circle") => Ok(FixtureKind::SegmentCircle),
+        Some("lineart-edges") => Ok(FixtureKind::LineArtEdges),
+        Some("depth-gradient") => Ok(FixtureKind::DepthGradient),
+        Some("deblur-pass") => Ok(FixtureKind::DeblurPass),
+        Some("face-restore-pass") => Ok(FixtureKind::FaceRestorePass),
+        Some("interpolate-blend") => Ok(FixtureKind::InterpolateBlend),
         Some("sleep") => Ok(FixtureKind::Sleep { seconds }),
         Some(other) => Err(SidecarError::Model(format!("unknown fixture kind {other}"))),
         None => Err(SidecarError::Model("fixture has no kind".into())),
@@ -251,6 +274,202 @@ pub fn run_fixture(
                 pixel.0[0] = luma.saturating_add(28).min(255) as u8;
                 pixel.0[1] = luma.saturating_add(8).min(255) as u8;
                 pixel.0[2] = luma.saturating_sub(24) as u8;
+            }
+            Ok(out)
+        }
+        FixtureKind::Upscale { factor } => {
+            if effect != EffectName::Upscale {
+                return Err(SidecarError::Usage(
+                    "upscale-nearest fixture requires --effect upscale".into(),
+                ));
+            }
+            let scale = job.scale.unwrap_or(factor);
+            if scale != 2 && scale != 4 {
+                return Err(SidecarError::Usage("upscale scale must be 2 or 4".into()));
+            }
+            let (w, h) = input.dimensions();
+            let out_w = w
+                .checked_mul(scale)
+                .ok_or_else(|| SidecarError::Usage("upscaled width overflows".into()))?;
+            let out_h = h
+                .checked_mul(scale)
+                .ok_or_else(|| SidecarError::Usage("upscaled height overflows".into()))?;
+            check_dimensions(out_w, out_h)?;
+            Ok(image::imageops::resize(
+                input,
+                out_w,
+                out_h,
+                FilterType::Nearest,
+            ))
+        }
+        FixtureKind::SegmentCircle => {
+            if effect != EffectName::Segment {
+                return Err(SidecarError::Usage(
+                    "segment-circle fixture requires --effect segment".into(),
+                ));
+            }
+            let (w, h) = input.dimensions();
+            let (cx, cy) = match job.points.as_deref() {
+                Some(raw) => {
+                    let pts = crate::effects_onnx::parse_points(raw)?;
+                    (pts[0].0, pts[0].1)
+                }
+                None => (w as f32 * 0.5, h as f32 * 0.5),
+            };
+            let radius = (w.min(h) as f32 / 4.0).max(1.0);
+            let mut out = RgbaImage::new(w, h);
+            for (x, y, px) in out.enumerate_pixels_mut() {
+                let dx = x as f32 + 0.5 - cx;
+                let dy = y as f32 + 0.5 - cy;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let t = ((radius - dist) / 1.5 + 0.5).clamp(0.0, 1.0);
+                let m = (t * 255.0).round() as u8;
+                *px = Rgba([m, m, m, m]);
+            }
+            Ok(out)
+        }
+        FixtureKind::LineArtEdges => {
+            if effect != EffectName::LineArt {
+                return Err(SidecarError::Usage(
+                    "lineart-edges fixture requires --effect lineart".into(),
+                ));
+            }
+            let (w, h) = input.dimensions();
+            let luma_at = |x: i32, y: i32| -> f32 {
+                let cx = x.clamp(0, w as i32 - 1) as u32;
+                let cy = y.clamp(0, h as i32 - 1) as u32;
+                let p = input.get_pixel(cx, cy).0;
+                0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2])
+            };
+            let mut out = RgbaImage::new(w, h);
+            for y in 0..h {
+                for x in 0..w {
+                    let xi = x as i32;
+                    let yi = y as i32;
+                    let tl = luma_at(xi - 1, yi - 1);
+                    let tc = luma_at(xi, yi - 1);
+                    let tr = luma_at(xi + 1, yi - 1);
+                    let ml = luma_at(xi - 1, yi);
+                    let mr = luma_at(xi + 1, yi);
+                    let bl = luma_at(xi - 1, yi + 1);
+                    let bc = luma_at(xi, yi + 1);
+                    let br = luma_at(xi + 1, yi + 1);
+                    let gx = -tl + tr - 2.0 * ml + 2.0 * mr - bl + br;
+                    let gy = -tl - 2.0 * tc - tr + bl + 2.0 * bc + br;
+                    let mag = (gx * gx + gy * gy).sqrt().clamp(0.0, 255.0);
+                    let v = (255.0 - mag).round().clamp(0.0, 255.0) as u8;
+                    let a = input.get_pixel(x, y).0[3];
+                    out.put_pixel(x, y, Rgba([v, v, v, a]));
+                }
+            }
+            Ok(out)
+        }
+        FixtureKind::DepthGradient => {
+            if effect != EffectName::Depth {
+                return Err(SidecarError::Usage(
+                    "depth-gradient fixture requires --effect depth".into(),
+                ));
+            }
+            let (w, h) = input.dimensions();
+            let mut depth = Vec::with_capacity((w * h) as usize);
+            for _y in 0..h {
+                for x in 0..w {
+                    let d = if w > 1 {
+                        x as f32 / (w - 1) as f32
+                    } else {
+                        0.5
+                    };
+                    depth.push(d);
+                }
+            }
+            if job.depth_blur <= 0.01 {
+                let mut out = input.clone();
+                for (px, &d) in out.pixels_mut().zip(depth.iter()) {
+                    let v = (d * 255.0).round().clamp(0.0, 255.0) as u8;
+                    px.0[0] = v;
+                    px.0[1] = v;
+                    px.0[2] = v;
+                }
+                Ok(out)
+            } else {
+                Ok(crate::effects_onnx::apply_depth_bokeh(
+                    input,
+                    &depth,
+                    job.focus,
+                    job.depth_blur,
+                ))
+            }
+        }
+        FixtureKind::DeblurPass => {
+            if effect != EffectName::Deblur {
+                return Err(SidecarError::Usage(
+                    "deblur-pass fixture requires --effect deblur".into(),
+                ));
+            }
+            let (w, h) = input.dimensions();
+            let mut out = input.clone();
+            for y in 0..h {
+                for x in 0..w {
+                    let mut sum = [0.0f32; 3];
+                    let mut count = 0.0f32;
+                    for dy in -1i32..=1 {
+                        for dx in -1i32..=1 {
+                            let sx = (x as i32 + dx).clamp(0, w as i32 - 1) as u32;
+                            let sy = (y as i32 + dy).clamp(0, h as i32 - 1) as u32;
+                            let p = input.get_pixel(sx, sy).0;
+                            sum[0] += f32::from(p[0]);
+                            sum[1] += f32::from(p[1]);
+                            sum[2] += f32::from(p[2]);
+                            count += 1.0;
+                        }
+                    }
+                    let orig = input.get_pixel(x, y).0;
+                    let dst = out.get_pixel_mut(x, y);
+                    for c in 0..3 {
+                        let o = f32::from(orig[c]);
+                        let blur = sum[c] / count;
+                        dst.0[c] = (o + 0.5 * (o - blur)).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+            Ok(out)
+        }
+        FixtureKind::FaceRestorePass => {
+            if effect != EffectName::FaceRestore {
+                return Err(SidecarError::Usage(
+                    "face-restore-pass fixture requires --effect face-restore".into(),
+                ));
+            }
+            Ok(input.clone())
+        }
+        FixtureKind::InterpolateBlend => {
+            if effect != EffectName::Interpolate {
+                return Err(SidecarError::Usage(
+                    "interpolate-blend fixture requires --effect interpolate".into(),
+                ));
+            }
+            let input2_path = job
+                .input2
+                .as_deref()
+                .ok_or_else(|| SidecarError::Usage("interpolate requires --input2".into()))?;
+            let input2 = read_png(input2_path)?;
+            if input2.dimensions() != input.dimensions() {
+                return Err(SidecarError::Usage(format!(
+                    "input2 is {}x{}, input is {}x{}",
+                    input2.width(),
+                    input2.height(),
+                    input.width(),
+                    input.height()
+                )));
+            }
+            let t = job.timestep.clamp(0.0, 1.0);
+            let inv_t = 1.0 - t;
+            let mut out = input.clone();
+            for (dst, src2) in out.pixels_mut().zip(input2.pixels()) {
+                for c in 0..4 {
+                    let mixed = f32::from(dst.0[c]) * inv_t + f32::from(src2.0[c]) * t;
+                    dst.0[c] = mixed.round().clamp(0.0, 255.0) as u8;
+                }
             }
             Ok(out)
         }

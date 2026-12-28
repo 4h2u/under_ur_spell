@@ -4336,6 +4336,15 @@ impl super::app::EditorApp {
                     {
                         self.delete_animation_frame();
                     }
+                    if ui
+                        .add_enabled(
+                            self.animation_frames.len() >= 2,
+                            crate::theme::CornerButton::new("AI Interpolate (RIFE)…").small(),
+                        )
+                        .clicked()
+                    {
+                        self.show_ai_interpolate_dialog = true;
+                    }
                 });
                 ui.horizontal(|ui| {
                     crate::theme::note_slider(ui.ctx());
@@ -5060,6 +5069,27 @@ impl super::app::EditorApp {
         }
         if self.show_ai_matte_dialog {
             self.ai_matte_dialog(ctx);
+        }
+        if self.show_ai_superres_dialog {
+            self.ai_superres_dialog(ctx);
+        }
+        if self.show_ai_sam_dialog {
+            self.ai_sam_dialog(ctx);
+        }
+        if self.show_ai_lineart_dialog {
+            self.ai_lineart_dialog(ctx);
+        }
+        if self.show_ai_depth_dialog {
+            self.ai_depth_dialog(ctx);
+        }
+        if self.show_ai_deblur_dialog {
+            self.ai_deblur_dialog(ctx);
+        }
+        if self.show_ai_face_dialog {
+            self.ai_face_dialog(ctx);
+        }
+        if self.show_ai_interpolate_dialog {
+            self.ai_interpolate_dialog(ctx);
         }
         if self.show_ai_models_dialog {
             self.ai_models_dialog(ctx);

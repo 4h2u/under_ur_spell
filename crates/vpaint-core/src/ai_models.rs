@@ -25,6 +25,13 @@ pub enum AiTask {
     Matte,
     Colorize,
     ReferenceColorize,
+    Upscale,
+    Segment,
+    LineArt,
+    Depth,
+    Deblur,
+    FaceRestore,
+    Interpolate,
 }
 
 impl AiTask {
@@ -34,6 +41,13 @@ impl AiTask {
             Self::Matte => "matte",
             Self::Colorize => "colorize",
             Self::ReferenceColorize => "reference-colorize",
+            Self::Upscale => "upscale",
+            Self::Segment => "segment",
+            Self::LineArt => "lineart",
+            Self::Depth => "depth",
+            Self::Deblur => "deblur",
+            Self::FaceRestore => "face-restore",
+            Self::Interpolate => "interpolate",
         }
     }
 }
@@ -43,6 +57,7 @@ pub enum PackLicense {
     Mit,
     Apache2,
     Bsd2,
+    Bsd3,
     Gpl2OrLater,
 }
 
@@ -52,6 +67,7 @@ impl PackLicense {
             Self::Mit => "MIT",
             Self::Apache2 => "Apache-2.0",
             Self::Bsd2 => "BSD-2-Clause",
+            Self::Bsd3 => "BSD-3-Clause",
             Self::Gpl2OrLater => "GPL-2.0-or-later",
         }
     }
@@ -136,6 +152,13 @@ pub fn test_model_bytes(task: AiTask) -> &'static [u8] {
         AiTask::Matte => b"vpaint-test-u2net-fixture\nnot U2-Net weights\n",
         AiTask::Colorize => b"vpaint-ai-fixture\nkind=colorize-tint\n",
         AiTask::ReferenceColorize => b"vpaint-ai-fixture\nkind=dacon-reference\n",
+        AiTask::Upscale => b"vpaint-ai-fixture\nkind=upscale-nearest\n",
+        AiTask::Segment => b"vpaint-ai-fixture\nkind=segment-circle\n",
+        AiTask::LineArt => b"vpaint-ai-fixture\nkind=lineart-edges\n",
+        AiTask::Depth => b"vpaint-ai-fixture\nkind=depth-gradient\n",
+        AiTask::Deblur => b"vpaint-ai-fixture\nkind=deblur-pass\n",
+        AiTask::FaceRestore => b"vpaint-ai-fixture\nkind=face-restore-pass\n",
+        AiTask::Interpolate => b"vpaint-ai-fixture\nkind=interpolate-blend\n",
     }
 }
 
@@ -605,6 +628,270 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             note: "DDColor FP16 ONNX (Apache-2.0) for AI Colorize. Input 1x3xHxW float. Not stored in git.",
             test_only: false,
         },
+        #[cfg(not(target_os = "windows"))]
+        PackManifest {
+            id: "ai-sidecar",
+            kind: PackKind::Runtime,
+            task: None,
+            version: "0.6.0",
+            platform: "linux",
+            arch: "x86_64",
+            license: PackLicense::Gpl2OrLater,
+            size: 0,
+            sha256: None,
+            https_url: Some(
+                "https://github.com/4h2u/vulkan-paint/releases/latest/download/vpaint-ai-sidecar-linux-x86_64"
+                    .to_owned(),
+            ),
+            runtime_id: None,
+            min_ram_mb: 2048,
+            min_vram_mb: 0,
+            entry: "sidecar",
+            is_archive: false,
+            note: "Unified external AI sidecar executable with embedded ONNX Runtime 1.32. Not linked into the editor.",
+            test_only: false,
+        },
+        #[cfg(target_os = "windows")]
+        PackManifest {
+            id: "ai-sidecar",
+            kind: PackKind::Runtime,
+            task: None,
+            version: "0.6.0",
+            platform: "windows",
+            arch: "x86_64",
+            license: PackLicense::Gpl2OrLater,
+            size: 0,
+            sha256: None,
+            https_url: Some(
+                "https://github.com/4h2u/vulkan-paint/releases/latest/download/vpaint-ai-sidecar-windows-x86_64.exe"
+                    .to_owned(),
+            ),
+            runtime_id: None,
+            min_ram_mb: 2048,
+            min_vram_mb: 0,
+            entry: "sidecar.exe",
+            is_archive: false,
+            note: "Unified external Windows AI sidecar executable with embedded ONNX Runtime 1.32. Not linked into the editor.",
+            test_only: false,
+        },
+        PackManifest {
+            id: "realesrgan-x4v3",
+            kind: PackKind::Model,
+            task: Some(AiTask::Upscale),
+            version: "v3-dn50",
+            platform: "any",
+            arch: "any",
+            license: PackLicense::Bsd3,
+            size: 0,
+            sha256: None,
+            https_url: Some(
+                "https://huggingface.co/techycoder/realesrgan-general-x4v3/resolve/main/realesr-general-x4v3-dn50.onnx"
+                    .to_owned(),
+            ),
+            runtime_id: Some("ai-sidecar"),
+            min_ram_mb: 2048,
+            min_vram_mb: 0,
+            entry: "model.bin",
+            is_archive: false,
+            note: "Real-ESRGAN general x4v3-dn50 ONNX (BSD-3-Clause) for 4x AI super-resolution. Not stored in git.",
+            test_only: false,
+        },
+        PackManifest {
+            id: "realesrgan-x2plus",
+            kind: PackKind::Model,
+            task: Some(AiTask::Upscale),
+            version: "x2plus",
+            platform: "any",
+            arch: "any",
+            license: PackLicense::Bsd3,
+            size: 0,
+            sha256: None,
+            https_url: Some(
+                "https://huggingface.co/fernandotonon/QtMeshEditor-realesrgan-onnx/resolve/main/RealESRGAN_x2plus.onnx"
+                    .to_owned(),
+            ),
+            runtime_id: Some("ai-sidecar"),
+            min_ram_mb: 2048,
+            min_vram_mb: 0,
+            entry: "model.bin",
+            is_archive: false,
+            note: "Real-ESRGAN x2plus ONNX (BSD-3-Clause) for 2x AI super-resolution. Not stored in git.",
+            test_only: false,
+        },
+        PackManifest {
+            id: "mobilesam-encoder",
+            kind: PackKind::Model,
+            task: Some(AiTask::Segment),
+            version: "1.0",
+            platform: "any",
+            arch: "any",
+            license: PackLicense::Apache2,
+            size: 0,
+            sha256: None,
+            https_url: Some(
+                "https://huggingface.co/Acly/MobileSAM/resolve/main/mobile_sam_image_encoder.onnx"
+                    .to_owned(),
+            ),
+            runtime_id: Some("ai-sidecar"),
+            min_ram_mb: 2048,
+            min_vram_mb: 0,
+            entry: "model.bin",
+            is_archive: false,
+            note: "MobileSAM image encoder ONNX (Apache-2.0) for Smart Select. Not stored in git.",
+            test_only: false,
+        },
+        PackManifest {
+            id: "mobilesam-decoder",
+            kind: PackKind::Model,
+            task: Some(AiTask::Segment),
+            version: "1.0",
+            platform: "any",
+            arch: "any",
+            license: PackLicense::Apache2,
+            size: 0,
+            sha256: None,
+            https_url: Some(
+                "https://huggingface.co/Acly/MobileSAM/resolve/main/sam_mask_decoder_single.onnx"
+                    .to_owned(),
+            ),
+            runtime_id: Some("ai-sidecar"),
+            min_ram_mb: 2048,
+            min_vram_mb: 0,
+            entry: "model.bin",
+            is_archive: false,
+            note: "MobileSAM mask decoder ONNX (Apache-2.0) for Smart Select. Not stored in git.",
+            test_only: false,
+        },
+        PackManifest {
+            id: "lama",
+            kind: PackKind::Model,
+            task: Some(AiTask::Inpaint),
+            version: "fp32",
+            platform: "any",
+            arch: "any",
+            license: PackLicense::Apache2,
+            size: 0,
+            sha256: None,
+            https_url: Some(
+                "https://huggingface.co/Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx".to_owned(),
+            ),
+            runtime_id: Some("ai-sidecar"),
+            min_ram_mb: 4096,
+            min_vram_mb: 0,
+            entry: "model.bin",
+            is_archive: false,
+            note: "LaMa FP32 ONNX (Apache-2.0) for large-area Object Eraser inpainting. Not stored in git.",
+            test_only: false,
+        },
+        PackManifest {
+            id: "lineart-anime",
+            kind: PackKind::Model,
+            task: Some(AiTask::LineArt),
+            version: "1.0",
+            platform: "any",
+            arch: "any",
+            license: PackLicense::Apache2,
+            size: 0,
+            sha256: None,
+            https_url: Some(
+                "https://huggingface.co/Buuta/controlnet_aux_onnx/resolve/main/lineart_anime.onnx"
+                    .to_owned(),
+            ),
+            runtime_id: Some("ai-sidecar"),
+            min_ram_mb: 2048,
+            min_vram_mb: 0,
+            entry: "model.bin",
+            is_archive: false,
+            note: "Anime LineArt extractor ONNX (Apache-2.0) for AI Line-Art Extraction. Not stored in git.",
+            test_only: false,
+        },
+        PackManifest {
+            id: "depth-anything-v2",
+            kind: PackKind::Model,
+            task: Some(AiTask::Depth),
+            version: "v2-small",
+            platform: "any",
+            arch: "any",
+            license: PackLicense::Apache2,
+            size: 0,
+            sha256: None,
+            https_url: Some(
+                "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model.onnx"
+                    .to_owned(),
+            ),
+            runtime_id: Some("ai-sidecar"),
+            min_ram_mb: 2048,
+            min_vram_mb: 0,
+            entry: "model.bin",
+            is_archive: false,
+            note: "Depth-Anything V2 Small ONNX (Apache-2.0) for AI Depth & Bokeh. Not stored in git.",
+            test_only: false,
+        },
+        PackManifest {
+            id: "nafnet-deblur",
+            kind: PackKind::Model,
+            task: Some(AiTask::Deblur),
+            version: "gopro-w64",
+            platform: "any",
+            arch: "any",
+            license: PackLicense::Mit,
+            size: 0,
+            sha256: None,
+            https_url: Some(
+                "https://huggingface.co/deepghs/image_restoration/resolve/main/NAFNet-GoPro-width64_v1.onnx"
+                    .to_owned(),
+            ),
+            runtime_id: Some("ai-sidecar"),
+            min_ram_mb: 4096,
+            min_vram_mb: 0,
+            entry: "model.bin",
+            is_archive: false,
+            note: "NAFNet GoPro width64 ONNX (MIT) for Neural Deblur. Not stored in git.",
+            test_only: false,
+        },
+        PackManifest {
+            id: "gfpgan-v1.4",
+            kind: PackKind::Model,
+            task: Some(AiTask::FaceRestore),
+            version: "1.4",
+            platform: "any",
+            arch: "any",
+            license: PackLicense::Apache2,
+            size: 0,
+            sha256: None,
+            https_url: Some(
+                "https://huggingface.co/Neus/GFPGANv1.4/resolve/main/GFPGANv1.4.onnx".to_owned(),
+            ),
+            runtime_id: Some("ai-sidecar"),
+            min_ram_mb: 4096,
+            min_vram_mb: 0,
+            entry: "model.bin",
+            is_archive: false,
+            note: "GFPGAN v1.4 ONNX (Apache-2.0) for AI Face Restore. Not stored in git.",
+            test_only: false,
+        },
+        PackManifest {
+            id: "rife-v4.9",
+            kind: PackKind::Model,
+            task: Some(AiTask::Interpolate),
+            version: "4.9",
+            platform: "any",
+            arch: "any",
+            license: PackLicense::Mit,
+            size: 0,
+            sha256: None,
+            https_url: Some(
+                "https://huggingface.co/yuvraj108c/rife-onnx/resolve/main/rife49_ensemble_True_scale_1_sim.onnx"
+                    .to_owned(),
+            ),
+            runtime_id: Some("ai-sidecar"),
+            min_ram_mb: 2048,
+            min_vram_mb: 0,
+            entry: "model.bin",
+            is_archive: false,
+            note: "RIFE v4.9 ONNX (MIT) for animation frame interpolation. Not stored in git.",
+            test_only: false,
+        },
     ]
 }
 
@@ -653,7 +940,10 @@ pub fn bundled_sidecar_path() -> Option<PathBuf> {
 
 /// Returns `true` if a bundled sidecar executable can satisfy `runtime_id`.
 pub fn bundled_sidecar_satisfies(runtime_id: &str) -> bool {
-    matches!(runtime_id, "cpu-sidecar" | "colorize-sidecar") && bundled_sidecar_path().is_some()
+    matches!(
+        runtime_id,
+        "cpu-sidecar" | "colorize-sidecar" | "ai-sidecar"
+    ) && bundled_sidecar_path().is_some()
 }
 
 pub fn install_bytes(
@@ -924,6 +1214,13 @@ pub fn list_installed(root: &Path) -> Result<Vec<InstalledPack>, ModelError> {
             Some("matte") => Some(AiTask::Matte),
             Some("colorize") => Some(AiTask::Colorize),
             Some("reference-colorize") => Some(AiTask::ReferenceColorize),
+            Some("upscale") => Some(AiTask::Upscale),
+            Some("segment") => Some(AiTask::Segment),
+            Some("lineart") => Some(AiTask::LineArt),
+            Some("depth") => Some(AiTask::Depth),
+            Some("deblur") => Some(AiTask::Deblur),
+            Some("face-restore") => Some(AiTask::FaceRestore),
+            Some("interpolate") => Some(AiTask::Interpolate),
             _ => None,
         };
         let path = PathBuf::from(parts.next().unwrap_or(""));
@@ -942,37 +1239,108 @@ pub fn list_installed(root: &Path) -> Result<Vec<InstalledPack>, ModelError> {
     Ok(packs)
 }
 
-pub fn resolve_pair(root: &Path, task: AiTask) -> Result<Option<(PathBuf, PathBuf)>, ModelError> {
+fn resolve_runtime_for_id(
+    _root: &Path,
+    installed: &[InstalledPack],
+    runtime_id: &str,
+) -> Option<PathBuf> {
+    if let Some(runtime) = installed.iter().find(|pack| pack.id == runtime_id) {
+        return Some(runtime.path.clone());
+    }
+    match runtime_id {
+        "ai-sidecar" => {
+            if let Some(bundled) = bundled_sidecar_path() {
+                return Some(bundled);
+            }
+            for fallback in ["gpu-sidecar", "cpu-sidecar"] {
+                if let Some(runtime) = installed.iter().find(|pack| pack.id == fallback) {
+                    return Some(runtime.path.clone());
+                }
+            }
+        }
+        "cpu-sidecar" => {
+            for fallback in ["ai-sidecar", "gpu-sidecar"] {
+                if let Some(runtime) = installed.iter().find(|pack| pack.id == fallback) {
+                    return Some(runtime.path.clone());
+                }
+            }
+        }
+        "colorize-sidecar" => {
+            if let Some(runtime) = installed.iter().find(|pack| pack.id == "ai-sidecar") {
+                return Some(runtime.path.clone());
+            }
+        }
+        _ => {}
+    }
+    // Bundled sidecar next to vpaint.exe (e.g. Windows portable zip) handles ONNX CPU models.
+    if bundled_sidecar_satisfies(runtime_id) {
+        return bundled_sidecar_path();
+    }
+    None
+}
+
+pub fn resolve_installed_models_for_task(
+    root: &Path,
+    task: AiTask,
+) -> Result<Vec<(String, PathBuf, PathBuf)>, ModelError> {
     let installed = list_installed(root)?;
     let registry = builtin_registry();
     let mut candidates: Vec<&InstalledPack> = installed
         .iter()
         .filter(|pack| pack.kind == PackKind::Model && pack.task == Some(task))
         .collect();
-    // Prefer GPU ncnn model when available for Matte or Inpaint.
-    candidates.sort_by_key(|pack| if pack.id.ends_with("-ncnn") { 0 } else { 1 });
+    // Prefer GPU ncnn model when available, then deterministic alphabetical id order.
+    candidates.sort_by_key(|pack| (!pack.id.ends_with("-ncnn"), pack.id.as_str()));
+    let mut resolved = Vec::new();
     for model in candidates {
         let manifest = registry.iter().find(|pack| pack.id == model.id);
         let Some(runtime_id) = manifest.and_then(|pack| pack.runtime_id) else {
             continue;
         };
-        if let Some(runtime) = installed.iter().find(|pack| pack.id == runtime_id) {
-            return Ok(Some((runtime.path.clone(), model.path.clone())));
-        }
-        // gpu-sidecar embeds both ncnn-vulkan and ONNX Runtime CPU, so it can also run cpu-sidecar models.
-        if runtime_id == "cpu-sidecar" {
-            if let Some(runtime) = installed.iter().find(|pack| pack.id == "gpu-sidecar") {
-                return Ok(Some((runtime.path.clone(), model.path.clone())));
-            }
-        }
-        // Bundled sidecar next to vpaint.exe (e.g. Windows portable zip) handles ONNX CPU models.
-        if bundled_sidecar_satisfies(runtime_id) {
-            if let Some(bundled) = bundled_sidecar_path() {
-                return Ok(Some((bundled, model.path.clone())));
-            }
+        if let Some(runtime_path) = resolve_runtime_for_id(root, &installed, runtime_id) {
+            resolved.push((model.id.clone(), runtime_path, model.path.clone()));
         }
     }
-    Ok(None)
+    Ok(resolved)
+}
+
+pub fn resolve_pair(root: &Path, task: AiTask) -> Result<Option<(PathBuf, PathBuf)>, ModelError> {
+    Ok(resolve_installed_models_for_task(root, task)?
+        .into_iter()
+        .next()
+        .map(|(_, runtime, model)| (runtime, model)))
+}
+
+pub fn resolve_sam_triple(root: &Path) -> Result<Option<(PathBuf, PathBuf, PathBuf)>, ModelError> {
+    let installed = list_installed(root)?;
+    let registry = builtin_registry();
+    let Some(encoder) = installed
+        .iter()
+        .find(|pack| pack.kind == PackKind::Model && pack.id == "mobilesam-encoder")
+    else {
+        return Ok(None);
+    };
+    let Some(decoder) = installed
+        .iter()
+        .find(|pack| pack.kind == PackKind::Model && pack.id == "mobilesam-decoder")
+    else {
+        return Ok(None);
+    };
+    let runtime_id = registry
+        .iter()
+        .find(|pack| pack.id == encoder.id)
+        .and_then(|pack| pack.runtime_id)
+        .or_else(|| {
+            registry
+                .iter()
+                .find(|pack| pack.id == decoder.id)
+                .and_then(|pack| pack.runtime_id)
+        })
+        .unwrap_or("ai-sidecar");
+    let Some(runtime) = resolve_runtime_for_id(root, &installed, runtime_id) else {
+        return Ok(None);
+    };
+    Ok(Some((runtime, encoder.path.clone(), decoder.path.clone())))
 }
 
 fn extract_tar_safely(bytes: &[u8], dest: &Path) -> Result<(), ModelError> {
@@ -1436,6 +1804,229 @@ mod tests {
         )
         .unwrap();
         assert!(installed.path.exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn new_ai_tasks_roundtrip_via_list_installed() {
+        let root = std::env::temp_dir().join(format!("vpaint-new-tasks-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let tasks = [
+            (AiTask::Upscale, "upscale"),
+            (AiTask::Segment, "segment"),
+            (AiTask::LineArt, "lineart"),
+            (AiTask::Depth, "depth"),
+            (AiTask::Deblur, "deblur"),
+            (AiTask::FaceRestore, "face-restore"),
+            (AiTask::Interpolate, "interpolate"),
+        ];
+        assert_eq!(PackLicense::Bsd3.label(), "BSD-3-Clause");
+        let packs: Vec<InstalledPack> = tasks
+            .iter()
+            .map(|(task, label)| {
+                assert_eq!(task.as_str(), *label);
+                let bytes = test_model_bytes(*task);
+                assert!(!bytes.is_empty());
+                InstalledPack {
+                    id: format!("fixture-{label}"),
+                    version: "1.0".to_owned(),
+                    kind: PackKind::Model,
+                    task: Some(*task),
+                    path: root.join(format!("{label}.bin")),
+                    sha256: sha256(bytes),
+                    source: "local-import".to_owned(),
+                }
+            })
+            .collect();
+        write_records(&root, &packs).unwrap();
+        let loaded = list_installed(&root).unwrap();
+        assert_eq!(loaded.len(), tasks.len());
+        for (item, (expected_task, _)) in loaded.iter().zip(tasks.iter()) {
+            assert_eq!(item.task, Some(*expected_task));
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn resolve_sam_triple_requires_both_models_and_runtime() {
+        let root = std::env::temp_dir().join(format!("vpaint-sam-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let registry = builtin_registry();
+        let ai_rt = registry.iter().find(|p| p.id == "ai-sidecar").unwrap();
+        let encoder = registry
+            .iter()
+            .find(|p| p.id == "mobilesam-encoder")
+            .unwrap();
+        let decoder = registry
+            .iter()
+            .find(|p| p.id == "mobilesam-decoder")
+            .unwrap();
+        let cancel = AtomicBool::new(false);
+        install_bytes(&root, ai_rt, b"ai-sidecar-bin", true, &cancel).unwrap();
+        let enc_installed = install_bytes(
+            &root,
+            encoder,
+            test_model_bytes(AiTask::Segment),
+            true,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(resolve_sam_triple(&root).unwrap(), None);
+        let dec_installed = install_bytes(
+            &root,
+            decoder,
+            test_model_bytes(AiTask::Segment),
+            true,
+            &cancel,
+        )
+        .unwrap();
+        let (rt_path, enc_path, dec_path) = resolve_sam_triple(&root).unwrap().unwrap();
+        assert!(rt_path.ends_with(ai_rt.entry));
+        assert_eq!(enc_path, enc_installed.path);
+        assert_eq!(dec_path, dec_installed.path);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn resolve_installed_models_for_task_lists_multiple_and_orders_ncnn_first() {
+        let root = std::env::temp_dir().join(format!("vpaint-multi-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let registry = builtin_registry();
+        let ai_rt = registry.iter().find(|p| p.id == "ai-sidecar").unwrap();
+        let gpu_rt = PackManifest {
+            size: 0,
+            sha256: None,
+            ..registry
+                .iter()
+                .find(|p| p.id == "gpu-sidecar")
+                .unwrap()
+                .clone()
+        };
+        let sr4 = registry.iter().find(|p| p.id == "realesrgan-x4v3").unwrap();
+        let sr2 = registry
+            .iter()
+            .find(|p| p.id == "realesrgan-x2plus")
+            .unwrap();
+        let lama = registry.iter().find(|p| p.id == "lama").unwrap();
+        let migan_tar = make_test_tar(&[
+            ("migan.ncnn.param", b"7767517\n1 1\n"),
+            ("migan.ncnn.bin", b"weights"),
+        ]);
+        let migan_ncnn = PackManifest {
+            size: migan_tar.len() as u64,
+            sha256: Some(sha256(&migan_tar)),
+            ..registry
+                .iter()
+                .find(|p| p.id == "migan-ncnn")
+                .unwrap()
+                .clone()
+        };
+        let cancel = AtomicBool::new(false);
+        install_bytes(&root, ai_rt, b"ai-sidecar-bin", true, &cancel).unwrap();
+        install_bytes(&root, &gpu_rt, b"gpu-sidecar-bin", true, &cancel).unwrap();
+        install_bytes(&root, sr4, test_model_bytes(AiTask::Upscale), true, &cancel).unwrap();
+        install_bytes(&root, sr2, test_model_bytes(AiTask::Upscale), true, &cancel).unwrap();
+        install_bytes(
+            &root,
+            lama,
+            test_model_bytes(AiTask::Inpaint),
+            true,
+            &cancel,
+        )
+        .unwrap();
+        install_bytes(&root, &migan_ncnn, &migan_tar, true, &cancel).unwrap();
+
+        let upscale = resolve_installed_models_for_task(&root, AiTask::Upscale).unwrap();
+        let upscale_ids: Vec<&str> = upscale.iter().map(|(id, _, _)| id.as_str()).collect();
+        assert_eq!(upscale_ids, vec!["realesrgan-x2plus", "realesrgan-x4v3"]);
+
+        let inpaint = resolve_installed_models_for_task(&root, AiTask::Inpaint).unwrap();
+        let inpaint_ids: Vec<&str> = inpaint.iter().map(|(id, _, _)| id.as_str()).collect();
+        assert_eq!(inpaint_ids, vec!["migan-ncnn", "lama"]);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn ai_sidecar_fallback_and_bundled_check() {
+        let root = std::env::temp_dir().join(format!("vpaint-fallback-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let registry = builtin_registry();
+        let ai_rt = registry.iter().find(|p| p.id == "ai-sidecar").unwrap();
+        let migan = registry.iter().find(|p| p.id == "migan").unwrap();
+        let ddcolor = registry.iter().find(|p| p.id == "ddcolor").unwrap();
+        let lama = registry.iter().find(|p| p.id == "lama").unwrap();
+
+        // Direct check: bundled_sidecar_satisfies("ai-sidecar") tracks bundled_sidecar_path().
+        let bundled = bundled_sidecar_path();
+        assert_eq!(bundled_sidecar_satisfies("ai-sidecar"), bundled.is_some());
+        assert!(!bundled_sidecar_satisfies("gpu-sidecar"));
+
+        // ai-sidecar satisfies cpu-sidecar and colorize-sidecar models via resolve_runtime_for_id.
+        let installed = vec![
+            InstalledPack {
+                id: ai_rt.id.to_owned(),
+                version: ai_rt.version.to_owned(),
+                kind: PackKind::Runtime,
+                task: None,
+                path: root.join("ai-sidecar"),
+                sha256: [0; 32],
+                source: "local-import".to_owned(),
+            },
+            InstalledPack {
+                id: migan.id.to_owned(),
+                version: migan.version.to_owned(),
+                kind: PackKind::Model,
+                task: Some(AiTask::Inpaint),
+                path: root.join("migan.bin"),
+                sha256: [0; 32],
+                source: "local-import".to_owned(),
+            },
+            InstalledPack {
+                id: ddcolor.id.to_owned(),
+                version: ddcolor.version.to_owned(),
+                kind: PackKind::Model,
+                task: Some(AiTask::Colorize),
+                path: root.join("ddcolor.bin"),
+                sha256: [0; 32],
+                source: "local-import".to_owned(),
+            },
+        ];
+        write_records(&root, &installed).unwrap();
+        let (rt_inpaint, _) = resolve_pair(&root, AiTask::Inpaint).unwrap().unwrap();
+        assert_eq!(rt_inpaint, root.join("ai-sidecar"));
+        let (rt_colorize, _) = resolve_pair(&root, AiTask::Colorize).unwrap().unwrap();
+        assert_eq!(rt_colorize, root.join("ai-sidecar"));
+
+        // gpu-sidecar and cpu-sidecar fall back for ai-sidecar models when ai-sidecar is absent.
+        let gpu_installed = vec![InstalledPack {
+            id: "gpu-sidecar".to_owned(),
+            version: "0.5.0".to_owned(),
+            kind: PackKind::Runtime,
+            task: None,
+            path: root.join("gpu-sidecar"),
+            sha256: [0; 32],
+            source: "local-import".to_owned(),
+        }];
+        let expected_gpu = bundled.clone().unwrap_or_else(|| root.join("gpu-sidecar"));
+        assert_eq!(
+            resolve_runtime_for_id(&root, &gpu_installed, lama.runtime_id.unwrap()),
+            Some(expected_gpu)
+        );
+        let cpu_installed = vec![InstalledPack {
+            id: "cpu-sidecar".to_owned(),
+            version: "0.1.0".to_owned(),
+            kind: PackKind::Runtime,
+            task: None,
+            path: root.join("cpu-sidecar"),
+            sha256: [0; 32],
+            source: "local-import".to_owned(),
+        }];
+        let expected_cpu = bundled.unwrap_or_else(|| root.join("cpu-sidecar"));
+        assert_eq!(
+            resolve_runtime_for_id(&root, &cpu_installed, lama.runtime_id.unwrap()),
+            Some(expected_cpu)
+        );
         let _ = fs::remove_dir_all(root);
     }
 }

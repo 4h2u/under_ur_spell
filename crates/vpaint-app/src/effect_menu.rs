@@ -164,11 +164,18 @@ pub(crate) enum EffectMenuId {
     AiColorize,
     ObjectEraser,
     RemoveBackground,
+    AiSuperResolution,
+    AiSmartSelect,
+    AiLineArt,
+    AiDepth,
+    AiDeblur,
+    AiFaceRestore,
+    AiInterpolate,
     AiModels,
 }
 
 impl EffectMenuId {
-    pub(crate) const ALL: [Self; 104] = [
+    pub(crate) const ALL: [Self; 111] = [
         Self::Invert,
         Self::Grayscale,
         Self::BrightnessContrast,
@@ -272,6 +279,13 @@ impl EffectMenuId {
         Self::AiColorize,
         Self::ObjectEraser,
         Self::RemoveBackground,
+        Self::AiSuperResolution,
+        Self::AiSmartSelect,
+        Self::AiLineArt,
+        Self::AiDepth,
+        Self::AiDeblur,
+        Self::AiFaceRestore,
+        Self::AiInterpolate,
         Self::AiModels,
     ];
 
@@ -377,6 +391,13 @@ impl EffectMenuId {
             | Self::AiColorize
             | Self::ObjectEraser
             | Self::RemoveBackground
+            | Self::AiSuperResolution
+            | Self::AiSmartSelect
+            | Self::AiLineArt
+            | Self::AiDepth
+            | Self::AiDeblur
+            | Self::AiFaceRestore
+            | Self::AiInterpolate
             | Self::AiModels => EffectCategory::Ai,
         }
     }
@@ -481,6 +502,13 @@ impl EffectMenuId {
             Self::AiColorize => "AI Colorize…",
             Self::ObjectEraser => "Object Eraser…",
             Self::RemoveBackground => "Remove Background…",
+            Self::AiSuperResolution => "AI Super-Resolution (Real-ESRGAN)…",
+            Self::AiSmartSelect => "AI Smart Select (SAM)…",
+            Self::AiLineArt => "AI Line-Art Extraction…",
+            Self::AiDepth => "AI Depth / Bokeh…",
+            Self::AiDeblur => "AI Neural Deblur…",
+            Self::AiFaceRestore => "AI Face Restore…",
+            Self::AiInterpolate => "AI Frame Interpolation (RIFE)…",
             Self::AiModels => "Model Installer…",
             Self::XdogInk => "XDoG Ink…",
             Self::SobelLines => "Sobel Lines…",
@@ -595,6 +623,13 @@ impl EffectMenuId {
             Self::AiColorize => "ai_colorize",
             Self::ObjectEraser => "object_eraser",
             Self::RemoveBackground => "remove_background",
+            Self::AiSuperResolution => "ai_super_resolution",
+            Self::AiSmartSelect => "ai_smart_select",
+            Self::AiLineArt => "ai_line_art",
+            Self::AiDepth => "ai_depth",
+            Self::AiDeblur => "ai_deblur",
+            Self::AiFaceRestore => "ai_face_restore",
+            Self::AiInterpolate => "ai_interpolate",
             Self::AiModels => "ai_models",
         }
     }
@@ -865,6 +900,13 @@ impl EditorApp {
             EffectMenuId::AiColorize => self.open_ai_colorize_dialog(),
             EffectMenuId::ObjectEraser => self.show_ai_eraser_dialog = true,
             EffectMenuId::RemoveBackground => self.show_ai_matte_dialog = true,
+            EffectMenuId::AiSuperResolution => self.open_ai_superres_dialog(),
+            EffectMenuId::AiSmartSelect => self.open_ai_sam_dialog(),
+            EffectMenuId::AiLineArt => self.show_ai_lineart_dialog = true,
+            EffectMenuId::AiDepth => self.show_ai_depth_dialog = true,
+            EffectMenuId::AiDeblur => self.show_ai_deblur_dialog = true,
+            EffectMenuId::AiFaceRestore => self.show_ai_face_dialog = true,
+            EffectMenuId::AiInterpolate => self.show_ai_interpolate_dialog = true,
             EffectMenuId::AiModels => self.open_ai_models_dialog(),
         }
     }
@@ -1045,6 +1087,13 @@ mod tests {
             EffectMenuId::AiColorize,
             EffectMenuId::ObjectEraser,
             EffectMenuId::RemoveBackground,
+            EffectMenuId::AiSuperResolution,
+            EffectMenuId::AiSmartSelect,
+            EffectMenuId::AiLineArt,
+            EffectMenuId::AiDepth,
+            EffectMenuId::AiDeblur,
+            EffectMenuId::AiFaceRestore,
+            EffectMenuId::AiInterpolate,
             EffectMenuId::AiModels,
         ] {
             assert_eq!(id.category(), EffectCategory::Ai);

@@ -5,6 +5,7 @@
 //! does not open a socket and does not spawn a shell.
 
 mod cli;
+mod effects_onnx;
 mod image_ops;
 mod ncnn_backend;
 mod ort_backend;
@@ -34,13 +35,20 @@ pub enum SidecarError {
     Runtime(String),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Job {
     pub effect: EffectName,
     pub input: PathBuf,
+    pub input2: Option<PathBuf>,
     pub output: PathBuf,
     pub model: PathBuf,
+    pub decoder: Option<PathBuf>,
     pub mask: Option<PathBuf>,
+    pub points: Option<String>,
+    pub timestep: f32,
+    pub depth_blur: f32,
+    pub focus: f32,
+    pub scale: Option<u32>,
     pub polarity: MaskPolarity,
     pub channel: MaskChannel,
     pub device: DevicePreference,
@@ -64,8 +72,14 @@ pub struct Report {
 
 pub fn execute(job: &Job) -> Result<Report, SidecarError> {
     reject_remote(&job.input)?;
+    if let Some(input2) = &job.input2 {
+        reject_remote(input2)?;
+    }
     reject_remote(&job.output)?;
     reject_remote(&job.model)?;
+    if let Some(decoder) = &job.decoder {
+        reject_remote(decoder)?;
+    }
     if let Some(mask) = &job.mask {
         reject_remote(mask)?;
     }
@@ -99,6 +113,16 @@ pub fn execute(job: &Job) -> Result<Report, SidecarError> {
     }
     let started = Instant::now();
     let kind = read_model_kind(&job.model)?;
+    if !matches!(kind, ModelKind::Fixture(_)) {
+        if job.effect == EffectName::Interpolate && job.input2.is_none() {
+            return Err(SidecarError::Usage("interpolate requires --input2".into()));
+        }
+        if job.effect == EffectName::Segment && (job.decoder.is_none() || job.points.is_none()) {
+            return Err(SidecarError::Usage(
+                "segment requires --decoder and --points".into(),
+            ));
+        }
+    }
     let (pixels, neural, device, gpu_used, provider, ort_version, load_ms, infer_ms) = match kind {
         ModelKind::Fixture(fixture) => {
             if job.device == DevicePreference::Gpu {
@@ -186,6 +210,12 @@ pub fn execute(job: &Job) -> Result<Report, SidecarError> {
                     run_migan_ncnn(&session, &input, mask_img, &job)?
                 }
                 EffectName::Colorize => run_colorize_ncnn(&session, &param, &input)?,
+                other => {
+                    return Err(SidecarError::Model(format!(
+                        "{} is only supported with ONNX models, not ncnn",
+                        other.as_str()
+                    )));
+                }
             };
             let infer_ms = infer_at.elapsed().as_millis();
             let (dev, gpu_used, prov) = if session.gpu_used {
@@ -205,7 +235,9 @@ pub fn execute(job: &Job) -> Result<Report, SidecarError> {
             )
         }
     };
-    if pixels.dimensions() != (width, height) {
+    if job.effect == EffectName::Upscale {
+        image_ops::check_dimensions(pixels.width(), pixels.height())?;
+    } else if pixels.dimensions() != (width, height) {
         return Err(SidecarError::Runtime(
             "effect changed the image size; refusing to write it".into(),
         ));
@@ -213,8 +245,8 @@ pub fn execute(job: &Job) -> Result<Report, SidecarError> {
     let _ = started;
     write_png_atomic(&job.output, &pixels)?;
     let report = Report {
-        width,
-        height,
+        width: pixels.width(),
+        height: pixels.height(),
         neural,
         device,
         gpu_used,
@@ -250,10 +282,29 @@ fn run_onnx(
             let mask = mask.ok_or_else(|| {
                 SidecarError::Usage("inpaint requires --mask. Refusing to invent a hole.".into())
             })?;
-            run_migan(session, &described, input, mask, job)
+            let info = ort_backend::parse_describe(&described)?;
+            let image_dtype = info
+                .iter()
+                .find(|item| item.role == "input" && item.name == "image")
+                .map(|item| item.dtype);
+            match image_dtype {
+                Some(1) => effects_onnx::run_lama(session, &described, input, mask, job),
+                Some(2) => run_migan(session, &described, input, mask, job),
+                _ => Err(SidecarError::Model(
+                    "inpaint model is not a supported MI-GAN (uint8) or LaMa (float32) pipeline"
+                        .into(),
+                )),
+            }
         }
         EffectName::Matte => run_u2net(session, &described, input),
         EffectName::Colorize => run_ddcolor(session, &described, input),
+        EffectName::Upscale => effects_onnx::run_upscale(session, &described, input, job),
+        EffectName::Segment => effects_onnx::run_segment(session, &described, input, job),
+        EffectName::LineArt => effects_onnx::run_lineart(session, &described, input, job),
+        EffectName::Depth => effects_onnx::run_depth(session, &described, input, job),
+        EffectName::Deblur => effects_onnx::run_deblur(session, &described, input, job),
+        EffectName::FaceRestore => effects_onnx::run_face_restore(session, &described, input, job),
+        EffectName::Interpolate => effects_onnx::run_interpolate(session, &described, input, job),
     }
 }
 
@@ -704,7 +755,7 @@ fn run_colorize_ncnn(
     Ok(out)
 }
 
-fn bytemuck_f32(values: &[f32]) -> &[u8] {
+pub(crate) fn bytemuck_f32(values: &[f32]) -> &[u8] {
     unsafe {
         std::slice::from_raw_parts(values.as_ptr() as *const u8, std::mem::size_of_val(values))
     }
@@ -862,6 +913,36 @@ mod tests {
         RgbaImage::from_pixel(w, h, Rgba(pixel))
     }
 
+    fn test_job(
+        effect: EffectName,
+        input: PathBuf,
+        output: PathBuf,
+        model: PathBuf,
+        mask: Option<PathBuf>,
+        channel: MaskChannel,
+        device: DevicePreference,
+    ) -> Job {
+        Job {
+            effect,
+            input,
+            input2: None,
+            output,
+            model,
+            decoder: None,
+            mask,
+            points: None,
+            timestep: 0.5,
+            depth_blur: 0.0,
+            focus: 0.5,
+            scale: None,
+            polarity: MaskPolarity::Erase,
+            channel,
+            device,
+            threads: 1,
+            metrics: None,
+        }
+    }
+
     #[test]
     fn fixture_inpaint_fills_only_the_hole_and_keeps_alpha() {
         let dir = temp();
@@ -879,18 +960,15 @@ mod tests {
             "vpaint-ai-fixture\nkind=inpaint-solid\ncolor=1,2,3\n",
         )
         .unwrap();
-        let report = execute(&Job {
-            effect: EffectName::Inpaint,
-            input: input_path,
-            output: output_path.clone(),
+        let report = execute(&test_job(
+            EffectName::Inpaint,
+            input_path,
+            output_path.clone(),
             model,
-            mask: Some(mask_path),
-            polarity: MaskPolarity::Erase,
-            channel: MaskChannel::Luma,
-            device: DevicePreference::Auto,
-            threads: 1,
-            metrics: None,
-        })
+            Some(mask_path),
+            MaskChannel::Luma,
+            DevicePreference::Auto,
+        ))
         .unwrap();
         assert!(!report.neural);
         assert!(!report.gpu_used);
@@ -906,18 +984,15 @@ mod tests {
         let dir = temp();
         let input_path = dir.join("in.png");
         write_png(&input_path, &solid(2, 2, [1, 2, 3, 4])).unwrap();
-        let err = execute(&Job {
-            effect: EffectName::Inpaint,
-            input: input_path,
-            output: dir.join("out.png"),
-            model: dir.join("missing.onnx"),
-            mask: None,
-            polarity: MaskPolarity::Erase,
-            channel: MaskChannel::Luma,
-            device: DevicePreference::Auto,
-            threads: 1,
-            metrics: None,
-        })
+        let err = execute(&test_job(
+            EffectName::Inpaint,
+            input_path,
+            dir.join("out.png"),
+            dir.join("missing.onnx"),
+            None,
+            MaskChannel::Luma,
+            DevicePreference::Auto,
+        ))
         .unwrap_err();
         assert!(err.to_string().contains("mask"), "{err}");
         let _ = fs::remove_dir_all(dir);
@@ -937,18 +1012,15 @@ mod tests {
             "vpaint-ai-fixture\nkind=inpaint-solid\n",
         )
         .unwrap();
-        let err = execute(&Job {
-            effect: EffectName::Inpaint,
-            input: input_path,
-            output: dir.join("out.png"),
-            model: dir.join("model.txt"),
-            mask: Some(mask_path),
-            polarity: MaskPolarity::Erase,
-            channel: MaskChannel::Luma,
-            device: DevicePreference::Auto,
-            threads: 1,
-            metrics: None,
-        })
+        let err = execute(&test_job(
+            EffectName::Inpaint,
+            input_path,
+            dir.join("out.png"),
+            dir.join("model.txt"),
+            Some(mask_path),
+            MaskChannel::Luma,
+            DevicePreference::Auto,
+        ))
         .unwrap_err();
         assert!(err.to_string().contains("1x1"), "{err}");
         let _ = fs::remove_dir_all(dir);
@@ -966,18 +1038,15 @@ mod tests {
             "vpaint-ai-fixture\nkind=matte-luma\n",
         )
         .unwrap();
-        execute(&Job {
-            effect: EffectName::Matte,
-            input: input_path,
-            output: dir.join("out.png"),
-            model: dir.join("model.txt"),
-            mask: None,
-            polarity: MaskPolarity::Erase,
-            channel: MaskChannel::Luma,
-            device: DevicePreference::Auto,
-            threads: 1,
-            metrics: None,
-        })
+        execute(&test_job(
+            EffectName::Matte,
+            input_path,
+            dir.join("out.png"),
+            dir.join("model.txt"),
+            None,
+            MaskChannel::Luma,
+            DevicePreference::Auto,
+        ))
         .unwrap();
         let out = read_png(&dir.join("out.png")).unwrap();
         assert_eq!(out.get_pixel(0, 0).0, [8, 9, 10, 10]);
@@ -1004,18 +1073,15 @@ mod tests {
             "vpaint-ai-fixture\nkind=matte-luma\n",
         )
         .unwrap();
-        let err = execute(&Job {
-            effect: EffectName::Matte,
-            input: input_path,
-            output: dir.join("out.png"),
-            model: dir.join("model.txt"),
-            mask: None,
-            polarity: MaskPolarity::Erase,
-            channel: MaskChannel::Luma,
-            device: DevicePreference::Gpu,
-            threads: 1,
-            metrics: None,
-        })
+        let err = execute(&test_job(
+            EffectName::Matte,
+            input_path,
+            dir.join("out.png"),
+            dir.join("model.txt"),
+            None,
+            MaskChannel::Luma,
+            DevicePreference::Gpu,
+        ))
         .unwrap_err();
         assert!(err.to_string().contains("GPU"), "{err}");
         let _ = fs::remove_dir_all(dir);
@@ -1036,18 +1102,15 @@ mod tests {
         img.save(&input_path).unwrap();
         fs::write(&model_path, "vpaint-ai-fixture\nkind=colorize-tint\n").unwrap();
 
-        let report = execute(&Job {
-            effect: EffectName::Colorize,
-            input: input_path,
-            output: output_path.clone(),
-            model: model_path,
-            mask: None,
-            polarity: MaskPolarity::Erase,
-            channel: MaskChannel::Luma,
-            device: DevicePreference::Cpu,
-            threads: 1,
-            metrics: None,
-        })
+        let report = execute(&test_job(
+            EffectName::Colorize,
+            input_path,
+            output_path.clone(),
+            model_path,
+            None,
+            MaskChannel::Luma,
+            DevicePreference::Cpu,
+        ))
         .unwrap();
         assert_eq!(report.width, 8);
         assert_eq!(report.height, 6);

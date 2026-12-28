@@ -52,6 +52,23 @@ jobs:
           cd dist
           sha256sum -c vpaint-*-x86_64-linux.tar.gz.sha256
 
+      - name: Build unified Linux AI sidecar (ONNX Runtime 1.32.0)
+        run: |
+          ort_ver=1.32.0
+          ort_tar=/tmp/onnxruntime-linux-x64-${ort_ver}.tgz
+          ort_extract=/tmp/ort
+          curl -fL --retry 3 -o "$ort_tar" \
+            "https://github.com/microsoft/onnxruntime/releases/download/v${ort_ver}/onnxruntime-linux-x64-${ort_ver}.tgz"
+          echo "bb169b7e374731730d2ae406fb39de7be4b315f413a9132efe896261c31bb503  ${ort_tar}" | sha256sum -c -
+          mkdir -p "$ort_extract" dist
+          tar -xzf "$ort_tar" -C "$ort_extract"
+          ORT_ROOT="${ort_extract}/onnxruntime-linux-x64-${ort_ver}" \
+            cargo build --release --locked -p vpaint-ai-sidecar --features ort
+          cp target/release/vpaint-ai-sidecar dist/vpaint-ai-sidecar-linux-x86_64
+          chmod 755 dist/vpaint-ai-sidecar-linux-x86_64
+          (cd dist && sha256sum vpaint-ai-sidecar-linux-x86_64 > vpaint-ai-sidecar-linux-x86_64.sha256)
+          rm -rf "$ort_tar" "$ort_extract"
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -62,6 +79,8 @@ jobs:
           files: |
             dist/vpaint-*-x86_64-linux.tar.gz
             dist/vpaint-*-x86_64-linux.tar.gz.sha256
+            dist/vpaint-ai-sidecar-linux-x86_64
+            dist/vpaint-ai-sidecar-linux-x86_64.sha256
 
   release-windows:
     name: Build and publish Windows portable zip

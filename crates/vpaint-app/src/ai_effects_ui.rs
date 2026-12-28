@@ -115,6 +115,16 @@ impl EditorApp {
     }
 
     pub(crate) fn apply_ai_sidecar(&mut self, effect: &str, model: &str) {
+        let program = self.ai_tool_state.program.trim().to_owned();
+        self.apply_ai_sidecar_with_runtime(&program, effect, model);
+    }
+
+    pub(crate) fn apply_ai_sidecar_with_runtime(
+        &mut self,
+        program: &str,
+        effect: &str,
+        model: &str,
+    ) {
         if effect == "inpaint" && self.doc.selection().is_none() {
             self.error = Some(
                 "Object Eraser needs a selection. Select the object or area to erase first.".into(),
@@ -126,8 +136,8 @@ impl EditorApp {
             self.error = Some(format!("{effect} needs a bitmap layer."));
             return;
         }
-        let program = self.ai_tool_state.program.trim().to_owned();
-        if let Err(err) = validate_sidecar(&program, model) {
+        let program = program.trim();
+        if let Err(err) = validate_sidecar(program, model) {
             self.error = Some(err.clone());
             self.status = err;
             return;
@@ -137,7 +147,7 @@ impl EditorApp {
         let selection = self.doc.selection().cloned();
         let device = self.ai_tool_state.device.clone();
         match run_sidecar(
-            &program,
+            program,
             effect,
             model,
             &source,
@@ -238,13 +248,34 @@ impl EditorApp {
     }
 
     pub(crate) fn ai_eraser_dialog(&mut self, ctx: &egui::Context) {
-        self.fill_installed_sidecar(vpaint_core::ai_models::AiTask::Inpaint);
+        let installed_models = vpaint_core::ai_models::resolve_installed_models_for_task(
+            &self.ai_store_root,
+            vpaint_core::ai_models::AiTask::Inpaint,
+        )
+        .unwrap_or_default();
+        if !installed_models.is_empty() {
+            let selected = self.ai_tool_state.eraser_model.trim().to_owned();
+            if let Some((_, runtime, model)) = installed_models
+                .iter()
+                .find(|(_, _, model)| model.display().to_string() == selected)
+            {
+                self.ai_tool_state.program = runtime.display().to_string();
+                self.ai_tool_state.eraser_model = model.display().to_string();
+            } else {
+                let (_, runtime, model) = &installed_models[0];
+                self.ai_tool_state.program = runtime.display().to_string();
+                self.ai_tool_state.eraser_model = model.display().to_string();
+            }
+        } else {
+            self.fill_installed_sidecar(vpaint_core::ai_models::AiTask::Inpaint);
+        }
         self.sidecar_dialog(
             ctx,
             "Object Eraser",
             "inpaint",
-            "Object Eraser uses the Model Installer sidecar runtime + MI-GAN model. Auto picks GPU/Vulkan when available; CPU is the fallback. Nothing is entered manually.",
+            "Object Eraser uses the Model Installer sidecar runtime + MI-GAN or LaMa model. Auto picks GPU/Vulkan when available; CPU is the fallback. Nothing is entered manually.",
             true,
+            &installed_models,
         );
     }
 
@@ -256,6 +287,7 @@ impl EditorApp {
             "matte",
             "Remove Background uses the Model Installer sidecar runtime + U²-Net model. Auto picks GPU/Vulkan when available; CPU is the fallback. Nothing is entered manually.",
             false,
+            &[],
         );
     }
 
@@ -266,6 +298,7 @@ impl EditorApp {
         effect: &'static str,
         note: &str,
         eraser: bool,
+        inpaint_models: &[(String, std::path::PathBuf, std::path::PathBuf)],
     ) {
         let id = if eraser {
             "vpaint_ai_eraser_dialog"
@@ -293,6 +326,24 @@ impl EditorApp {
             }
             ui.separator();
             ui.label(note);
+            if eraser && inpaint_models.len() > 1 {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Model:");
+                    for (model_id, runtime_path, model_path) in inpaint_models {
+                        let model_str = model_path.display().to_string();
+                        if crate::theme::selectable_value(
+                            ui,
+                            &mut self.ai_tool_state.eraser_model,
+                            model_str,
+                            model_id,
+                        )
+                        .clicked()
+                        {
+                            self.ai_tool_state.program = runtime_path.display().to_string();
+                        }
+                    }
+                });
+            }
             let program = self.ai_tool_state.program.trim().to_owned();
             let model = if eraser {
                 self.ai_tool_state.eraser_model.clone()
@@ -368,14 +419,27 @@ impl EditorApp {
                 vpaint_core::ai_models::AiTask::Matte
             }));
         } else if apply {
-            let model = if eraser {
-                self.ai_tool_state.eraser_model.clone()
+            let (program, model) = if eraser {
+                if let Some((_, runtime, m)) = inpaint_models
+                    .iter()
+                    .find(|(_, _, m)| m.display().to_string() == self.ai_tool_state.eraser_model)
+                {
+                    (runtime.display().to_string(), m.display().to_string())
+                } else {
+                    (
+                        self.ai_tool_state.program.clone(),
+                        self.ai_tool_state.eraser_model.clone(),
+                    )
+                }
             } else {
-                self.ai_tool_state.matte_model.clone()
+                (
+                    self.ai_tool_state.program.clone(),
+                    self.ai_tool_state.matte_model.clone(),
+                )
             };
             self.show_ai_eraser_dialog = false;
             self.show_ai_matte_dialog = false;
-            self.apply_ai_sidecar(effect, &model);
+            self.apply_ai_sidecar_with_runtime(&program, effect, &model);
         } else if close {
             self.show_ai_eraser_dialog = false;
             self.show_ai_matte_dialog = false;
@@ -597,6 +661,144 @@ impl EditorApp {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn ai_models_pair_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        root: &Path,
+        installed: &[vpaint_core::ai_models::PackReport],
+        packs: &[vpaint_core::ai_models::PackManifest],
+        title: &str,
+        runtime_id: &str,
+        model_a_id: &str,
+        model_b_id: &str,
+        note: &str,
+        message: &mut String,
+        changed: &mut bool,
+    ) {
+        let Some(runtime_pack) = packs.iter().find(|pack| pack.id == runtime_id) else {
+            return;
+        };
+        let Some(model_a_pack) = packs.iter().find(|pack| pack.id == model_a_id) else {
+            return;
+        };
+        let Some(model_b_pack) = packs.iter().find(|pack| pack.id == model_b_id) else {
+            return;
+        };
+        let runtime_item = installed.iter().find(|item| item.id == runtime_id);
+        let model_a_item = installed.iter().find(|item| item.id == model_a_id);
+        let model_b_item = installed.iter().find(|item| item.id == model_b_id);
+        let verified = |item: Option<&vpaint_core::ai_models::PackReport>| {
+            item.is_some_and(|item| item.state == vpaint_core::ai_models::InstallState::Verified)
+        };
+        let bundled_runtime = if vpaint_core::ai_models::bundled_sidecar_satisfies(runtime_id) {
+            vpaint_core::ai_models::bundled_sidecar_path()
+        } else {
+            None
+        };
+        let runtime_ready = verified(runtime_item) || bundled_runtime.is_some();
+        let ready = runtime_ready && verified(model_a_item) && verified(model_b_item);
+        let busy = self.ai_install_job.is_some();
+        ui.group(|ui| {
+            ui.set_min_width(400.0);
+            ui.label(egui::RichText::new(title).strong());
+            ui.label(note);
+            if ready {
+                ui.colored_label(egui::Color32::from_rgb(110, 190, 130), "Installed");
+                if let Some(item) = model_a_item {
+                    ui.label(format!("Encoder: {}", item.path.display()));
+                }
+                if let Some(item) = model_b_item {
+                    ui.label(format!("Decoder: {}", item.path.display()));
+                }
+                if let Some(item) = runtime_item {
+                    ui.label(format!("Runtime: {}", item.path.display()));
+                } else if let Some(path) = bundled_runtime.as_ref() {
+                    ui.label(format!("Runtime: {} (bundled)", path.display()));
+                }
+                ui.horizontal(|ui| {
+                    if crate::theme::button(ui, "Verify").clicked() {
+                        let a = vpaint_core::ai_models::verify(root, model_a_id);
+                        let b = vpaint_core::ai_models::verify(root, model_b_id);
+                        *message = match (a, b) {
+                            (Ok(_), Ok(_)) => {
+                                format!("{model_a_id} + {model_b_id}: checksums match.")
+                            }
+                            (Err(err), _) | (_, Err(err)) => err.to_string(),
+                        };
+                    }
+                    if crate::theme::button(ui, "Remove").clicked() {
+                        let a = vpaint_core::ai_models::uninstall(root, model_a_id);
+                        let b = vpaint_core::ai_models::uninstall(root, model_b_id);
+                        *message = match (a, b) {
+                            (Ok(()), Ok(())) => {
+                                *changed = true;
+                                format!("{model_a_id} + {model_b_id} removed.")
+                            }
+                            (Err(err), _) | (_, Err(err)) => {
+                                *changed = true;
+                                err.to_string()
+                            }
+                        };
+                    }
+                });
+            } else {
+                ui.colored_label(
+                    egui::Color32::from_rgb(200, 140, 40),
+                    if runtime_item.is_none() && model_a_item.is_none() && model_b_item.is_none() {
+                        "Not installed"
+                    } else {
+                        "Incomplete or corrupt — install to repair"
+                    },
+                );
+                let need_runtime = !runtime_ready;
+                let runtime_available = !need_runtime || runtime_pack.https_url.is_some();
+                let mut files = Vec::new();
+                if need_runtime {
+                    files.push(runtime_pack.clone());
+                }
+                if !verified(model_a_item) {
+                    files.push(model_a_pack.clone());
+                }
+                if !verified(model_b_item) {
+                    files.push(model_b_pack.clone());
+                }
+                let can_install = !busy && self.ai_license_accepted && runtime_available;
+                if ui
+                    .add_enabled(
+                        can_install,
+                        crate::theme::CornerButton::new(format!("Install {title}")),
+                    )
+                    .clicked()
+                {
+                    self.start_ai_install(title.to_owned(), files);
+                    *message = "Download started in the background. You can close this dialog; you will be notified when it is finished.".to_owned();
+                }
+                if !runtime_available {
+                    ui.label(runtime_pack.note);
+                } else if !self.ai_license_accepted {
+                    ui.label("Accept the license above, then install.");
+                }
+                if busy {
+                    ui.label("Another download is running in the background.");
+                }
+                if need_runtime {
+                    if let Some(url) = runtime_pack.https_url.as_deref() {
+                        ui.label(format!("Runtime source: {url}"));
+                    }
+                } else if let Some(path) = bundled_runtime.as_ref() {
+                    ui.label(format!("Runtime: {} (bundled)", path.display()));
+                }
+                if let Some(url) = model_a_pack.https_url.as_deref() {
+                    ui.label(format!("Encoder source: {url}"));
+                }
+                if let Some(url) = model_b_pack.https_url.as_deref() {
+                    ui.label(format!("Decoder source: {url}"));
+                }
+            }
+        });
+    }
+
     pub(crate) fn ai_models_dialog(&mut self, ctx: &egui::Context) {
         let root = self.ai_store_root.clone();
         let mut message = String::new();
@@ -640,7 +842,7 @@ impl EditorApp {
                             ui.add(egui::Checkbox::new(
                                 &mut self.ai_license_accepted,
                                 egui::RichText::new(
-                                    "I accept the pack licenses (MIT / Apache-2.0 / BSD-2-Clause / GPL-2.0-or-later).",
+                                    "I accept the pack licenses (MIT / Apache-2.0 / BSD-2-Clause / BSD-3-Clause / GPL-2.0-or-later).",
                                 )
                                 .strong(),
                             ));
@@ -674,6 +876,48 @@ impl EditorApp {
                         Some(vpaint_core::ai_models::AiTask::Colorize),
                         "AI Colorize",
                     );
+                    crate::theme::selectable_value(
+                        ui,
+                        &mut self.ai_models_filter,
+                        Some(vpaint_core::ai_models::AiTask::Upscale),
+                        "Super-Res",
+                    );
+                    crate::theme::selectable_value(
+                        ui,
+                        &mut self.ai_models_filter,
+                        Some(vpaint_core::ai_models::AiTask::Segment),
+                        "Smart Select",
+                    );
+                    crate::theme::selectable_value(
+                        ui,
+                        &mut self.ai_models_filter,
+                        Some(vpaint_core::ai_models::AiTask::LineArt),
+                        "Line Art",
+                    );
+                    crate::theme::selectable_value(
+                        ui,
+                        &mut self.ai_models_filter,
+                        Some(vpaint_core::ai_models::AiTask::Depth),
+                        "Depth",
+                    );
+                    crate::theme::selectable_value(
+                        ui,
+                        &mut self.ai_models_filter,
+                        Some(vpaint_core::ai_models::AiTask::Deblur),
+                        "Deblur",
+                    );
+                    crate::theme::selectable_value(
+                        ui,
+                        &mut self.ai_models_filter,
+                        Some(vpaint_core::ai_models::AiTask::FaceRestore),
+                        "Face Restore",
+                    );
+                    crate::theme::selectable_value(
+                        ui,
+                        &mut self.ai_models_filter,
+                        Some(vpaint_core::ai_models::AiTask::Interpolate),
+                        "Frame Interp",
+                    );
                 });
                 if self.ai_scan_dirty && self.ai_scan_rx.is_none() {
                     self.trigger_ai_scan();
@@ -690,120 +934,265 @@ impl EditorApp {
                 }
                 packs.retain(|pack| !pack.test_only);
                 let filter = self.ai_models_filter;
-                if filter.is_none() || filter == Some(vpaint_core::ai_models::AiTask::Matte) {
-                    self.ai_models_card(
-                        ui,
-                        &root,
-                        &installed,
-                        &packs,
-                        "Remove Background (GPU) — Recommended",
-                        "gpu-sidecar",
-                        "u2net-ncnn",
-                        "U²-Net on Vulkan (ncnn) — fastest; falls back to CPU if needed.",
-                        &mut message,
-                        &mut changed,
-                    );
-                    self.ai_models_card(
-                        ui,
-                        &root,
-                        &installed,
-                        &packs,
-                        "Remove Background (CPU)",
-                        "cpu-sidecar",
-                        "u2net",
-                        "U²-Net on CPU (ONNX Runtime) — works without a Vulkan GPU.",
-                        &mut message,
-                        &mut changed,
-                    );
-                }
-                if filter.is_none() || filter == Some(vpaint_core::ai_models::AiTask::Inpaint) {
-                    self.ai_models_card(
-                        ui,
-                        &root,
-                        &installed,
-                        &packs,
-                        "Object Eraser (GPU) — Recommended",
-                        "gpu-sidecar",
-                        "migan-ncnn",
-                        "MI-GAN 512x512 on Vulkan (ncnn) — fastest; falls back to CPU if needed.",
-                        &mut message,
-                        &mut changed,
-                    );
-                    self.ai_models_card(
-                        ui,
-                        &root,
-                        &installed,
-                        &packs,
-                        "Object Eraser (CPU)",
-                        "cpu-sidecar",
-                        "migan",
-                        "MI-GAN inpainting on CPU (ONNX Runtime) — works without a Vulkan GPU.",
-                        &mut message,
-                        &mut changed,
-                    );
-                }
-                if filter.is_none() || filter == Some(vpaint_core::ai_models::AiTask::Colorize) {
-                    self.ai_models_card(
-                        ui,
-                        &root,
-                        &installed,
-                        &packs,
-                        "AI Colorize (GPU) — Recommended",
-                        "gpu-sidecar",
-                        "ddcolor-ncnn",
-                        "DDColor on Vulkan (ncnn, Apache-2.0) — GPU accelerated; falls back to CPU if needed.",
-                        &mut message,
-                        &mut changed,
-                    );
-                    self.ai_models_card(
-                        ui,
-                        &root,
-                        &installed,
-                        &packs,
-                        "AI Colorize (CPU)",
-                        "colorize-sidecar",
-                        "ddcolor",
-                        "DDColor FP16 ONNX (Apache-2.0) on CPU via ONNX Runtime.",
-                        &mut message,
-                        &mut changed,
-                    );
-                    self.ai_models_card(
-                        ui,
-                        &root,
-                        &installed,
-                        &packs,
-                        "AI Colorize (GPU) — Zhang 2016",
-                        "gpu-sidecar",
-                        "zhang2016-ncnn",
-                        "Zhang 2016 ECCV16 on Vulkan (ncnn, BSD-2-Clause) — fast GPU colorization.",
-                        &mut message,
-                        &mut changed,
-                    );
-                    self.ai_models_card(
-                        ui,
-                        &root,
-                        &installed,
-                        &packs,
-                        "AI Colorize (GPU) — DeOldify",
-                        "gpu-sidecar",
-                        "deoldify-ncnn",
-                        "DeOldify Artistic on Vulkan (ncnn, MIT) — strong colorization.",
-                        &mut message,
-                        &mut changed,
-                    );
-                    self.ai_models_card(
-                        ui,
-                        &root,
-                        &installed,
-                        &packs,
-                        "Reference Colorize (DACoN) — CPU",
-                        "dacon-sidecar",
-                        "dacon-v1.1",
-                        "DACoN ICCV 2025 (MIT) — copies colors from a reference image into closed anime line-art regions. Requires host python3.",
-                        &mut message,
-                        &mut changed,
-                    );
-                }
+                egui::ScrollArea::vertical()
+                    .max_height(460.0)
+                    .show(ui, |ui| {
+                        if filter.is_none() || filter == Some(vpaint_core::ai_models::AiTask::Matte)
+                        {
+                            self.ai_models_card(
+                                ui,
+                                &root,
+                                &installed,
+                                &packs,
+                                "Remove Background (GPU) — Recommended",
+                                "gpu-sidecar",
+                                "u2net-ncnn",
+                                "U²-Net on Vulkan (ncnn) — fastest; falls back to CPU if needed.",
+                                &mut message,
+                                &mut changed,
+                            );
+                            self.ai_models_card(
+                                ui,
+                                &root,
+                                &installed,
+                                &packs,
+                                "Remove Background (CPU)",
+                                "cpu-sidecar",
+                                "u2net",
+                                "U²-Net on CPU (ONNX Runtime) — works without a Vulkan GPU.",
+                                &mut message,
+                                &mut changed,
+                            );
+                        }
+                        if filter.is_none()
+                            || filter == Some(vpaint_core::ai_models::AiTask::Inpaint)
+                        {
+                            self.ai_models_card(
+                                ui,
+                                &root,
+                                &installed,
+                                &packs,
+                                "Object Eraser (GPU) — Recommended",
+                                "gpu-sidecar",
+                                "migan-ncnn",
+                                "MI-GAN 512x512 on Vulkan (ncnn) — fastest; falls back to CPU if needed.",
+                                &mut message,
+                                &mut changed,
+                            );
+                            self.ai_models_card(
+                                ui,
+                                &root,
+                                &installed,
+                                &packs,
+                                "Object Eraser (CPU)",
+                                "cpu-sidecar",
+                                "migan",
+                                "MI-GAN inpainting on CPU (ONNX Runtime) — works without a Vulkan GPU.",
+                                &mut message,
+                                &mut changed,
+                            );
+                            self.ai_models_card(
+                                ui,
+                                &root,
+                                &installed,
+                                &packs,
+                                "Object Eraser — LaMa (Large Areas)",
+                                "ai-sidecar",
+                                "lama",
+                                "LaMa FP32 ONNX (Apache-2.0) — uses Fourier convolutions for large holes and repeating structures.",
+                                &mut message,
+                                &mut changed,
+                            );
+                        }
+                        if filter.is_none()
+                            || filter == Some(vpaint_core::ai_models::AiTask::Colorize)
+                        {
+                            self.ai_models_card(
+                                ui,
+                                &root,
+                                &installed,
+                                &packs,
+                                "AI Colorize (GPU) — Recommended",
+                                "gpu-sidecar",
+                                "ddcolor-ncnn",
+                                "DDColor on Vulkan (ncnn, Apache-2.0) — GPU accelerated; falls back to CPU if needed.",
+                                &mut message,
+                                &mut changed,
+                            );
+                            self.ai_models_card(
+                                ui,
+                                &root,
+                                &installed,
+                                &packs,
+                                "AI Colorize (CPU)",
+                                "colorize-sidecar",
+                                "ddcolor",
+                                "DDColor FP16 ONNX (Apache-2.0) on CPU via ONNX Runtime.",
+                                &mut message,
+                                &mut changed,
+                            );
+                            self.ai_models_card(
+                                ui,
+                                &root,
+                                &installed,
+                                &packs,
+                                "AI Colorize (GPU) — Zhang 2016",
+                                "gpu-sidecar",
+                                "zhang2016-ncnn",
+                                "Zhang 2016 ECCV16 on Vulkan (ncnn, BSD-2-Clause) — fast GPU colorization.",
+                                &mut message,
+                                &mut changed,
+                            );
+                            self.ai_models_card(
+                                ui,
+                                &root,
+                                &installed,
+                                &packs,
+                                "AI Colorize (GPU) — DeOldify",
+                                "gpu-sidecar",
+                                "deoldify-ncnn",
+                                "DeOldify Artistic on Vulkan (ncnn, MIT) — strong colorization.",
+                                &mut message,
+                                &mut changed,
+                            );
+                            self.ai_models_card(
+                                ui,
+                                &root,
+                                &installed,
+                                &packs,
+                                "Reference Colorize (DACoN) — CPU",
+                                "dacon-sidecar",
+                                "dacon-v1.1",
+                                "DACoN ICCV 2025 (MIT) — copies colors from a reference image into closed anime line-art regions. Requires host python3.",
+                                &mut message,
+                                &mut changed,
+                            );
+                        }
+                        if filter.is_none()
+                            || filter == Some(vpaint_core::ai_models::AiTask::Upscale)
+                        {
+                            self.ai_models_card(
+                                ui,
+                                &root,
+                                &installed,
+                                &packs,
+                                "AI Super-Resolution 4× (Real-ESRGAN v3 — Fast)",
+                                "ai-sidecar",
+                                "realesrgan-x4v3",
+                                "Real-ESRGAN general x4v3-dn50 ONNX (BSD-3-Clause) for fast 4× upscaling.",
+                                &mut message,
+                                &mut changed,
+                            );
+                            self.ai_models_card(
+                                ui,
+                                &root,
+                                &installed,
+                                &packs,
+                                "AI Super-Resolution 2× (Real-ESRGAN x2plus)",
+                                "ai-sidecar",
+                                "realesrgan-x2plus",
+                                "Real-ESRGAN x2plus ONNX (BSD-3-Clause) for crisp 2× upscaling.",
+                                &mut message,
+                                &mut changed,
+                            );
+                        }
+                        if filter.is_none()
+                            || filter == Some(vpaint_core::ai_models::AiTask::Segment)
+                        {
+                            self.ai_models_pair_card(
+                                ui,
+                                &root,
+                                &installed,
+                                &packs,
+                                "Smart Select (MobileSAM)",
+                                "ai-sidecar",
+                                "mobilesam-encoder",
+                                "mobilesam-decoder",
+                                "MobileSAM encoder + decoder ONNX (Apache-2.0) — click foreground/background points to create a selection.",
+                                &mut message,
+                                &mut changed,
+                            );
+                        }
+                        if filter.is_none()
+                            || filter == Some(vpaint_core::ai_models::AiTask::LineArt)
+                        {
+                            self.ai_models_card(
+                                ui,
+                                &root,
+                                &installed,
+                                &packs,
+                                "AI Line-Art Extraction (Anime/Manga)",
+                                "ai-sidecar",
+                                "lineart-anime",
+                                "Anime LineArt extractor ONNX (Apache-2.0) — extracts clean ink outlines for coloring workflows.",
+                                &mut message,
+                                &mut changed,
+                            );
+                        }
+                        if filter.is_none() || filter == Some(vpaint_core::ai_models::AiTask::Depth)
+                        {
+                            self.ai_models_card(
+                                ui,
+                                &root,
+                                &installed,
+                                &packs,
+                                "AI Depth & Bokeh (Depth-Anything V2)",
+                                "ai-sidecar",
+                                "depth-anything-v2",
+                                "Depth-Anything V2 Small ONNX (Apache-2.0) — generates depth maps or depth-of-field bokeh blur.",
+                                &mut message,
+                                &mut changed,
+                            );
+                        }
+                        if filter.is_none()
+                            || filter == Some(vpaint_core::ai_models::AiTask::Deblur)
+                        {
+                            self.ai_models_card(
+                                ui,
+                                &root,
+                                &installed,
+                                &packs,
+                                "AI Neural Deblur (NAFNet)",
+                                "ai-sidecar",
+                                "nafnet-deblur",
+                                "NAFNet GoPro width64 ONNX (MIT) — removes motion blur and camera shake.",
+                                &mut message,
+                                &mut changed,
+                            );
+                        }
+                        if filter.is_none()
+                            || filter == Some(vpaint_core::ai_models::AiTask::FaceRestore)
+                        {
+                            self.ai_models_card(
+                                ui,
+                                &root,
+                                &installed,
+                                &packs,
+                                "AI Face Restore (GFPGAN v1.4)",
+                                "ai-sidecar",
+                                "gfpgan-v1.4",
+                                "GFPGAN v1.4 ONNX (Apache-2.0) — restores degraded or low-resolution portraits.",
+                                &mut message,
+                                &mut changed,
+                            );
+                        }
+                        if filter.is_none()
+                            || filter == Some(vpaint_core::ai_models::AiTask::Interpolate)
+                        {
+                            self.ai_models_card(
+                                ui,
+                                &root,
+                                &installed,
+                                &packs,
+                                "AI Frame Interpolation (RIFE v4.9)",
+                                "ai-sidecar",
+                                "rife-v4.9",
+                                "RIFE v4.9 ONNX (MIT) — synthesizes intermediate animation frames between keyframes.",
+                                &mut message,
+                                &mut changed,
+                            );
+                        }
+                    });
                 if !message.is_empty() {
                     ui.separator();
                     ui.label(&message);
@@ -980,6 +1369,27 @@ impl EditorApp {
                 .reference_colorize_model
                 .trim()
                 .is_empty(),
+            vpaint_core::ai_models::AiTask::Upscale => {
+                self.ai_extra_state.superres_model.trim().is_empty()
+            }
+            vpaint_core::ai_models::AiTask::Segment => {
+                self.ai_extra_state.sam_encoder.trim().is_empty()
+            }
+            vpaint_core::ai_models::AiTask::LineArt => {
+                self.ai_extra_state.lineart_model.trim().is_empty()
+            }
+            vpaint_core::ai_models::AiTask::Depth => {
+                self.ai_extra_state.depth_model.trim().is_empty()
+            }
+            vpaint_core::ai_models::AiTask::Deblur => {
+                self.ai_extra_state.deblur_model.trim().is_empty()
+            }
+            vpaint_core::ai_models::AiTask::FaceRestore => {
+                self.ai_extra_state.face_model.trim().is_empty()
+            }
+            vpaint_core::ai_models::AiTask::Interpolate => {
+                self.ai_extra_state.interp_model.trim().is_empty()
+            }
         };
         if !self.ai_tool_state.program.trim().is_empty() && !task_model_empty {
             return;
@@ -1030,6 +1440,27 @@ impl EditorApp {
             }
             vpaint_core::ai_models::AiTask::ReferenceColorize => {
                 self.ai_tool_state.reference_colorize_model = model.display().to_string();
+            }
+            vpaint_core::ai_models::AiTask::Upscale => {
+                self.ai_extra_state.superres_model = model.display().to_string();
+            }
+            vpaint_core::ai_models::AiTask::Segment => {
+                self.ai_extra_state.sam_encoder = model.display().to_string();
+            }
+            vpaint_core::ai_models::AiTask::LineArt => {
+                self.ai_extra_state.lineart_model = model.display().to_string();
+            }
+            vpaint_core::ai_models::AiTask::Depth => {
+                self.ai_extra_state.depth_model = model.display().to_string();
+            }
+            vpaint_core::ai_models::AiTask::Deblur => {
+                self.ai_extra_state.deblur_model = model.display().to_string();
+            }
+            vpaint_core::ai_models::AiTask::FaceRestore => {
+                self.ai_extra_state.face_model = model.display().to_string();
+            }
+            vpaint_core::ai_models::AiTask::Interpolate => {
+                self.ai_extra_state.interp_model = model.display().to_string();
             }
         }
     }
@@ -1212,7 +1643,7 @@ fn write_mask(
     write_png(path, &mask)
 }
 
-fn write_png(path: &Path, source: &Surface) -> Result<(), String> {
+pub(crate) fn write_png(path: &Path, source: &Surface) -> Result<(), String> {
     let mut doc = vpaint_core::Document::new(source.width(), source.height());
     doc.active_layer_mut().surface = source.clone();
     vpaint_io::save_image(&doc, path).map_err(|err| err.to_string())

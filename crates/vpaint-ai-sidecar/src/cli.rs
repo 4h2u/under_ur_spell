@@ -36,6 +36,13 @@ pub enum EffectName {
     Inpaint,
     Matte,
     Colorize,
+    Upscale,
+    Segment,
+    LineArt,
+    Depth,
+    Deblur,
+    FaceRestore,
+    Interpolate,
 }
 
 impl EffectName {
@@ -44,6 +51,13 @@ impl EffectName {
             Self::Inpaint => "inpaint",
             Self::Matte => "matte",
             Self::Colorize => "colorize",
+            Self::Upscale => "upscale",
+            Self::Segment => "segment",
+            Self::LineArt => "lineart",
+            Self::Depth => "depth",
+            Self::Deblur => "deblur",
+            Self::FaceRestore => "face-restore",
+            Self::Interpolate => "interpolate",
         }
     }
 
@@ -52,8 +66,15 @@ impl EffectName {
             "inpaint" => Ok(Self::Inpaint),
             "matte" => Ok(Self::Matte),
             "colorize" => Ok(Self::Colorize),
+            "upscale" => Ok(Self::Upscale),
+            "segment" => Ok(Self::Segment),
+            "lineart" => Ok(Self::LineArt),
+            "depth" => Ok(Self::Depth),
+            "deblur" => Ok(Self::Deblur),
+            "face-restore" => Ok(Self::FaceRestore),
+            "interpolate" => Ok(Self::Interpolate),
             other => Err(CliError(format!(
-                "unknown effect {other}; expected inpaint, matte, or colorize"
+                "unknown effect {other}; expected inpaint, matte, colorize, upscale, segment, lineart, depth, deblur, face-restore, or interpolate"
             ))),
         }
     }
@@ -68,7 +89,7 @@ impl std::fmt::Display for CliError {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Args {
     pub job: Option<Job>,
     pub inspect: bool,
@@ -79,12 +100,29 @@ pub struct Args {
     pub model_only: Option<PathBuf>,
 }
 
+fn parse_clamped_f32(flag: &str, raw: &str, min: f32, max: f32) -> Result<f32, CliError> {
+    let val: f32 = raw
+        .parse()
+        .map_err(|_| CliError(format!("{flag} must be a number")))?;
+    if !val.is_finite() {
+        return Err(CliError(format!("{flag} must be a finite number")));
+    }
+    Ok(val.clamp(min, max))
+}
+
 pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, CliError> {
     let mut effect = None;
     let mut input = None;
+    let mut input2 = None;
     let mut output = None;
     let mut model = None;
+    let mut decoder = None;
     let mut mask = None;
+    let mut points = None;
+    let mut timestep = 0.5f32;
+    let mut depth_blur = 0.0f32;
+    let mut focus = 0.5f32;
+    let mut scale = None;
     let mut polarity = MaskPolarity::Erase;
     let mut channel = MaskChannel::Auto;
     let mut device = DevicePreference::Auto;
@@ -108,9 +146,36 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, CliErr
             "--inspect" => inspect = true,
             "--effect" => effect = Some(EffectName::parse(&value("--effect", &mut iter)?)?),
             "--input" => input = Some(PathBuf::from(value("--input", &mut iter)?)),
+            "--input2" => input2 = Some(PathBuf::from(value("--input2", &mut iter)?)),
             "--output" => output = Some(PathBuf::from(value("--output", &mut iter)?)),
             "--model" => model = Some(PathBuf::from(value("--model", &mut iter)?)),
+            "--decoder" => decoder = Some(PathBuf::from(value("--decoder", &mut iter)?)),
             "--mask" => mask = Some(PathBuf::from(value("--mask", &mut iter)?)),
+            "--points" => points = Some(value("--points", &mut iter)?),
+            "--timestep" => {
+                timestep =
+                    parse_clamped_f32("--timestep", &value("--timestep", &mut iter)?, 0.0, 1.0)?;
+            }
+            "--depth-blur" => {
+                depth_blur = parse_clamped_f32(
+                    "--depth-blur",
+                    &value("--depth-blur", &mut iter)?,
+                    0.0,
+                    64.0,
+                )?;
+            }
+            "--focus" => {
+                focus = parse_clamped_f32("--focus", &value("--focus", &mut iter)?, 0.0, 1.0)?;
+            }
+            "--scale" => {
+                let parsed: u32 = value("--scale", &mut iter)?
+                    .parse()
+                    .map_err(|_| CliError("--scale must be 2 or 4".into()))?;
+                if parsed != 2 && parsed != 4 {
+                    return Err(CliError("--scale must be 2 or 4".into()));
+                }
+                scale = Some(parsed);
+            }
             "--device" => device = DevicePreference::parse(&value("--device", &mut iter)?)?,
             "--mask-polarity" => {
                 polarity = match value("--mask-polarity", &mut iter)?.as_str() {
@@ -189,9 +254,16 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, CliErr
         job: Some(Job {
             effect,
             input,
+            input2,
             output,
             model,
+            decoder,
             mask,
+            points,
+            timestep,
+            depth_blur,
+            focus,
+            scale,
             polarity,
             channel,
             device,
@@ -211,14 +283,19 @@ pub fn help_text() -> &'static str {
     "vpaint-ai-sidecar — external CPU ONNX process for vpaint AI effects.\n\
      Not linked into the editor. Does not download weights. Does not use the GPU.\n\
      \n\
-     vpaint-ai-sidecar --effect inpaint|matte|colorize --input <png> --output <png> \\\n\
-         --model <local model> [--mask <png>] [--mask-polarity erase|known] \\\n\
-         [--mask-channel luma|alpha|auto] [--threads N] [--timeout SEC]\n\
+     vpaint-ai-sidecar --effect inpaint|matte|colorize|upscale|segment|lineart|depth|deblur|face-restore|interpolate \\\n\
+         --input <png> --output <png> --model <local model> \\\n\
+         [--input2 <png>] [--decoder <local model>] [--mask <png>] [--points <x,y,label;...>] \\\n\
+         [--timestep 0..1] [--depth-blur 0..64] [--focus 0..1] [--scale 2|4] \\\n\
+         [--mask-polarity erase|known] [--mask-channel luma|alpha|auto] \\\n\
+         [--device auto|gpu|cpu] [--threads N] [--timeout SEC] [--metrics <json>]\n\
      \n\
      inpaint requires --mask. Non-zero coverage is the region to erase unless\n\
      --mask-polarity known (official MI-GAN: 255 = keep). matte ignores --mask\n\
      and writes a same-size RGBA PNG: original RGB, alpha = subject matte.\n\
-     A missing program or model is an error. Nothing is fetched at runtime.\n"
+     segment requires --decoder and --points. interpolate requires --input2.\n\
+     upscale writes (width*scale)x(height*scale). A missing program or model is\n\
+     an error. Nothing is fetched at runtime.\n"
 }
 
 #[cfg(test)]

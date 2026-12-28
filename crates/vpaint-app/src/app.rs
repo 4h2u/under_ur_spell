@@ -2567,6 +2567,14 @@ pub(crate) struct EditorApp {
     pub(crate) show_ai_sharpen_dialog: bool,
     pub(crate) show_ai_eraser_dialog: bool,
     pub(crate) show_ai_matte_dialog: bool,
+    pub(crate) show_ai_superres_dialog: bool,
+    pub(crate) show_ai_sam_dialog: bool,
+    pub(crate) show_ai_lineart_dialog: bool,
+    pub(crate) show_ai_depth_dialog: bool,
+    pub(crate) show_ai_deblur_dialog: bool,
+    pub(crate) show_ai_face_dialog: bool,
+    pub(crate) show_ai_interpolate_dialog: bool,
+    pub(crate) ai_extra_state: crate::ai_extra_ui::AiExtraState,
     pub(crate) show_ai_models_dialog: bool,
     pub(crate) ai_install_note: String,
     pub(crate) ai_install_job: Option<crate::ai_effects_ui::AiInstallJob>,
@@ -3174,6 +3182,14 @@ impl EditorApp {
             show_ai_sharpen_dialog: false,
             show_ai_eraser_dialog: false,
             show_ai_matte_dialog: false,
+            show_ai_superres_dialog: false,
+            show_ai_sam_dialog: false,
+            show_ai_lineart_dialog: false,
+            show_ai_depth_dialog: false,
+            show_ai_deblur_dialog: false,
+            show_ai_face_dialog: false,
+            show_ai_interpolate_dialog: false,
+            ai_extra_state: crate::ai_extra_ui::AiExtraState::default(),
             show_ai_models_dialog: false,
             ai_install_note: String::new(),
             ai_install_job: None,
@@ -4436,6 +4452,13 @@ impl EditorApp {
             || self.show_ai_sharpen_dialog
             || self.show_ai_eraser_dialog
             || self.show_ai_matte_dialog
+            || self.show_ai_superres_dialog
+            || self.show_ai_sam_dialog
+            || self.show_ai_lineart_dialog
+            || self.show_ai_depth_dialog
+            || self.show_ai_deblur_dialog
+            || self.show_ai_face_dialog
+            || self.show_ai_interpolate_dialog
             || self.show_ai_models_dialog
             || self.show_reference_colorize_dialog
             || self.show_levels_dialog
@@ -4499,6 +4522,13 @@ impl EditorApp {
             self.show_ai_sharpen_dialog = false;
             self.show_ai_eraser_dialog = false;
             self.show_ai_matte_dialog = false;
+            self.show_ai_superres_dialog = false;
+            self.show_ai_sam_dialog = false;
+            self.show_ai_lineart_dialog = false;
+            self.show_ai_depth_dialog = false;
+            self.show_ai_deblur_dialog = false;
+            self.show_ai_face_dialog = false;
+            self.show_ai_interpolate_dialog = false;
             self.show_ai_models_dialog = false;
             self.show_levels_dialog = false;
             self.show_posterize_dialog = false;
