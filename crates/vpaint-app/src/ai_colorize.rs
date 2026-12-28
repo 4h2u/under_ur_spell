@@ -599,11 +599,22 @@ impl crate::app::EditorApp {
         )
     }
 
+    fn sync_reference_colorize_runtime(&mut self) {
+        if let Ok(Some((runtime, model))) = vpaint_core::ai_models::resolve_pair(
+            &self.ai_store_root,
+            vpaint_core::ai_models::AiTask::ReferenceColorize,
+        ) {
+            self.ai_tool_state.program = runtime.display().to_string();
+            self.ai_tool_state.reference_colorize_model = model.display().to_string();
+        }
+    }
+
     pub(crate) fn show_reference_colorize_dialog(&mut self, ctx: &egui::Context) {
         if !self.show_reference_colorize_dialog {
             return;
         }
         self.fill_installed_sidecar(vpaint_core::ai_models::AiTask::ReferenceColorize);
+        self.sync_reference_colorize_runtime();
         let mut open_models = false;
         let mut cancel_job = false;
         let mut reset = false;
@@ -708,6 +719,7 @@ impl crate::app::EditorApp {
             ));
             return;
         }
+        self.sync_reference_colorize_runtime();
         let program = self.ai_tool_state.program.trim().to_owned();
         let model = self
             .ai_tool_state
