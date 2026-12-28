@@ -113,6 +113,13 @@ impl EditorApp {
     }
 
     pub(crate) fn apply_ai_sidecar(&mut self, effect: &str, model: &str) {
+        if effect == "inpaint" && self.doc.selection().is_none() {
+            self.error = Some(
+                "Object Eraser needs a selection. Select the object or area to erase first.".into(),
+            );
+            self.status = "Object Eraser: no selection.".to_owned();
+            return;
+        }
         if self.active_is_group() {
             self.error = Some(format!("{effect} needs a bitmap layer."));
             return;
@@ -265,7 +272,23 @@ impl EditorApp {
         };
         let mut open_models = false;
         let (apply, close) = crate::effects::effect_dialog_frame(ctx, title, id, |ui| {
-            self.effect_layer_caption(ui);
+            if eraser {
+                ui.label(format!(
+                    "Target: active layer {} of {}",
+                    self.doc.active_index() + 1,
+                    self.doc.layers().len()
+                ));
+                if self.doc.selection().is_some() {
+                    ui.label("Selection active: the selected area is erased.");
+                } else {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(220, 150, 50),
+                        "No selection: select the object/area you want to erase first.",
+                    );
+                }
+            } else {
+                self.effect_layer_caption(ui);
+            }
             ui.separator();
             ui.label(note);
             let program = self.ai_tool_state.program.trim().to_owned();
@@ -274,12 +297,12 @@ impl EditorApp {
             } else {
                 self.ai_tool_state.matte_model.clone()
             };
-            let ready = !program.is_empty() && !model.trim().is_empty();
+            let ready = !program.is_empty()
+                && !model.trim().is_empty()
+                && (!eraser || self.doc.selection().is_some());
             if ready {
-                ui.label(format!("Runtime: {program}"));
-                ui.label(format!("Model: {}", model.trim()));
-                ui.label("Installed from Model Installer. Apply runs the local command once.");
-            } else {
+                // continue with normal installed-path display below
+            } else if !eraser || self.doc.selection().is_some() {
                 ui.colored_label(
                     egui::Color32::from_rgb(200, 140, 40),
                     "No sidecar runtime + model installed yet.",
@@ -287,6 +310,11 @@ impl EditorApp {
                 ui.label(
                     "Open Model Installer and install the runtime + model pack; then come back here.",
                 );
+            }
+            if ready {
+                ui.label(format!("Runtime: {program}"));
+                ui.label(format!("Model: {}", model.trim()));
+                ui.label("Installed from Model Installer. Apply runs the local command once.");
             }
             ui.horizontal(|ui| {
                 ui.label("Device:");
@@ -1056,6 +1084,9 @@ fn run_sidecar(
     std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
     let input = dir.join(format!("{effect}-in.png"));
     let output = dir.join(format!("{effect}-out.png"));
+    if effect == "inpaint" && selection.is_none() {
+        return Err("Object Eraser needs a selection. Nothing was erased.".into());
+    }
     let mask_file = dir.join(format!("{effect}-mask.png"));
     let _ = std::fs::remove_file(&output);
     write_png(&input, source)?;
@@ -1422,6 +1453,12 @@ mod tests {
         }
         let mut app = EditorApp::test_new(Document::new(2, 2));
         app.doc.active_layer_mut().surface = Surface::new(2, 2, Rgba8::new(9, 8, 7, 255));
+        app.doc
+            .set_selection(Some(vpaint_core::Selection::rectangle(
+                2,
+                2,
+                vpaint_core::Rect::new(0, 0, 2, 2),
+            )));
         app.ai_tool_state.program = script.display().to_string();
         app.apply_ai_sidecar(
             "inpaint",
