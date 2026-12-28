@@ -561,16 +561,16 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             id: "dacon-sidecar",
             kind: PackKind::Runtime,
             task: None,
-            version: "1.1",
+            version: "1.2",
             platform: "linux",
             arch: "x86_64",
             license: PackLicense::Mit,
-            size: 367_733_711,
+            size: 301_445_720,
             sha256: Some(verified_sha256(
-                "278da64728a665d8f94d04e8981cd63bfa4350b71e6bc689698644e72ae5907c",
+                "d85585b1f5719374b0d1da7727a8af91128eda19652d516df6a7f2cfd04d7259",
             )),
             https_url: Some(
-                "https://github.com/4h2u/vulkan-paint/releases/download/v0.1.0/vpaint-ai-runtime-dacon-linux-x86_64.tar.gz"
+                "https://github.com/4h2u/vulkan-paint/releases/download/v0.1.0/vpaint-ai-runtime-dacon-v1.2-linux-x86_64.tar.gz"
                     .to_owned(),
             ),
             runtime_id: None,
@@ -578,7 +578,7 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             min_vram_mb: 0,
             entry: "dacon-sidecar",
             is_archive: true,
-            note: "DACoN CPU PyTorch/DINOv2 runtime tar.gz (MIT). Requires host python3.",
+            note: "DACoN CPU PyTorch/DINOv2 runtime tar.gz (MIT, optimized single-process). Requires host python3; DINOv2 weights cache under ~/.cache/vpaint/dacon.",
             test_only: false,
         },
         PackManifest {
