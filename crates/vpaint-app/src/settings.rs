@@ -74,6 +74,15 @@ fn default_selection_fill_transparency() -> u8 {
 fn default_ai_auto_update() -> bool {
     DEFAULT_AI_AUTO_UPDATE
 }
+fn default_ai_colorize_strength() -> f32 {
+    DEFAULT_AI_COLORIZE_STRENGTH
+}
+fn default_ai_colorize_original_blend() -> f32 {
+    DEFAULT_AI_COLORIZE_ORIGINAL_BLEND
+}
+fn default_ai_colorize_neutralize_cast() -> bool {
+    DEFAULT_AI_COLORIZE_NEUTRALIZE_CAST
+}
 
 /// Maximum number of stored custom font files.
 pub(crate) const MAX_CUSTOM_FONTS: usize = 16;
@@ -380,6 +389,12 @@ const MAX_STROKE_WIDTH: f32 = 64.0;
 
 /// Automatically update installed AI runtime/model packs in the background.
 pub(crate) const DEFAULT_AI_AUTO_UPDATE: bool = true;
+/// Default DDColor post-processing strength (Lab ab multiplier).
+pub(crate) const DEFAULT_AI_COLORIZE_STRENGTH: f32 = 1.0;
+/// Default blend toward the original image (0 = colorized, 1 = original).
+pub(crate) const DEFAULT_AI_COLORIZE_ORIGINAL_BLEND: f32 = 0.0;
+/// Default for removing the average Lab a/b color cast.
+pub(crate) const DEFAULT_AI_COLORIZE_NEUTRALIZE_CAST: bool = false;
 
 /// Persisted settings (JSON, versioned).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -476,6 +491,15 @@ pub(crate) struct PersistedSettings {
     /// Automatically update installed AI packs when the registry has a newer version.
     #[serde(default = "default_ai_auto_update")]
     pub(crate) ai_auto_update: bool,
+    /// Lab a/b multiplier for Colorize (0 = grayscale, 1 = model output).
+    #[serde(default = "default_ai_colorize_strength")]
+    pub(crate) ai_colorize_color_strength: f32,
+    /// Blend the colorized result toward the original image (0 = colorized, 1 = original).
+    #[serde(default = "default_ai_colorize_original_blend")]
+    pub(crate) ai_colorize_original_blend: f32,
+    /// Subtract the average Lab a/b color cast from the colorized result.
+    #[serde(default = "default_ai_colorize_neutralize_cast")]
+    pub(crate) ai_colorize_neutralize_cast: bool,
     /// History memory limit in MiB (64..=8192).
     pub(crate) undo_memory_mb: u32,
     /// Recently opened files, newest first (max 10).
@@ -552,6 +576,9 @@ impl Default for PersistedSettings {
             ai_colorize_model: String::new(),
             ai_colorize_preset: crate::ai_colorize::AiPreset::Custom,
             ai_auto_update: DEFAULT_AI_AUTO_UPDATE,
+            ai_colorize_color_strength: DEFAULT_AI_COLORIZE_STRENGTH,
+            ai_colorize_original_blend: DEFAULT_AI_COLORIZE_ORIGINAL_BLEND,
+            ai_colorize_neutralize_cast: DEFAULT_AI_COLORIZE_NEUTRALIZE_CAST,
             undo_memory_mb: DEFAULT_UNDO_MEMORY_MB,
             recent_files: Vec::new(),
             recent_dirs: Vec::new(),
@@ -627,6 +654,18 @@ impl PersistedSettings {
         }
         self.radial_palette = self.radial_palette.map(sanitize_radial_palette);
         self.angle_snap = clamp_or(self.angle_snap, 0.0, 90.0, DEFAULT_ANGLE_SNAP);
+        self.ai_colorize_color_strength = clamp_or(
+            self.ai_colorize_color_strength,
+            0.0,
+            2.0,
+            DEFAULT_AI_COLORIZE_STRENGTH,
+        );
+        self.ai_colorize_original_blend = clamp_or(
+            self.ai_colorize_original_blend,
+            0.0,
+            1.0,
+            DEFAULT_AI_COLORIZE_ORIGINAL_BLEND,
+        );
         self.brush_spacing = clamp_or(self.brush_spacing, 0.01, 10.0, 0.25);
         self.brush_flow = clamp_or(self.brush_flow, 0.01, 1.0, 1.0);
         self.brush_presets = self

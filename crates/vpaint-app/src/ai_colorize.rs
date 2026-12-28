@@ -364,6 +364,46 @@ impl crate::app::EditorApp {
                             });
                     });
                 }
+                ui.separator();
+                ui.label("Color settings");
+                let mut strength_percent = self.ai_colorize_color_strength * 100.0;
+                if ui
+                    .add(
+                        egui::Slider::new(&mut strength_percent, 0.0..=200.0)
+                            .text("Color strength")
+                            .suffix("%")
+                            .fixed_decimals(0),
+                    )
+                    .on_hover_text("0 % = grayscale, 100 % = model output, 200 % = twice the color")
+                    .changed()
+                {
+                    self.ai_colorize_color_strength = strength_percent / 100.0;
+                    self.settings_dirty = true;
+                }
+                let mut blend_percent = self.ai_colorize_original_blend * 100.0;
+                if ui
+                    .add(
+                        egui::Slider::new(&mut blend_percent, 0.0..=100.0)
+                            .text("Blend with original")
+                            .suffix("%")
+                            .fixed_decimals(0),
+                    )
+                    .on_hover_text("0 % = full colorization, 100 % = keep the original image")
+                    .changed()
+                {
+                    self.ai_colorize_original_blend = blend_percent / 100.0;
+                    self.settings_dirty = true;
+                }
+                if ui
+                    .checkbox(
+                        &mut self.ai_colorize_neutralize_cast,
+                        "Neutralize color cast",
+                    )
+                    .on_hover_text("Subtract the average Lab a/b cast from the colorized result")
+                    .changed()
+                {
+                    self.settings_dirty = true;
+                }
                 ui.add_space(4.0);
                 egui::CollapsingHeader::new("Advanced: Custom External Command")
                     .default_open(false)
@@ -449,6 +489,9 @@ impl crate::app::EditorApp {
             self.ai_colorize_program.clear();
             self.ai_colorize_args = AiPreset::Custom.default_args().to_owned();
             self.ai_colorize_model.clear();
+            self.ai_colorize_color_strength = 1.0;
+            self.ai_colorize_original_blend = 0.0;
+            self.ai_colorize_neutralize_cast = false;
             self.settings_dirty = true;
         }
         if apply {
@@ -611,6 +654,13 @@ impl crate::app::EditorApp {
             self.error = Some("Colorize output size does not match the layer.".to_owned());
             return;
         }
+        apply_colorize_settings(
+            &mut surface,
+            &source,
+            self.ai_colorize_color_strength,
+            self.ai_colorize_original_blend,
+            self.ai_colorize_neutralize_cast,
+        );
         let selection = self
             .doc
             .selection()
@@ -646,6 +696,103 @@ fn colorize_model_label(id: &str) -> &str {
         "zhang2016" | "zhang2016-ncnn" => "Zhang 2016",
         "deoldify" | "deoldify-ncnn" => "DeOldify",
         other => other,
+    }
+}
+
+fn srgb_to_lab(rgb: [u8; 3]) -> (f32, f32, f32) {
+    fn linear(channel: u8) -> f32 {
+        let c = f32::from(channel) / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    let r = linear(rgb[0]);
+    let g = linear(rgb[1]);
+    let b = linear(rgb[2]);
+    let x = (0.4124564 * r + 0.3575761 * g + 0.1804375 * b) / 0.95047;
+    let y = 0.2126729 * r + 0.7151522 * g + 0.0721750 * b;
+    let z = (0.0193339 * r + 0.1191920 * g + 0.9503041 * b) / 1.08883;
+    fn f(t: f32) -> f32 {
+        if t > 0.008856 {
+            t.cbrt()
+        } else {
+            7.787 * t + 16.0 / 116.0
+        }
+    }
+    let (fx, fy, fz) = (f(x), f(y), f(z));
+    (116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz))
+}
+
+fn lab_to_srgb(l: f32, a: f32, b: f32) -> [u8; 3] {
+    let fy = (l + 16.0) / 116.0;
+    let fx = fy + a / 500.0;
+    let fz = fy - b / 200.0;
+    fn finv(t: f32) -> f32 {
+        if t > 0.206893 {
+            t * t * t
+        } else {
+            (t - 16.0 / 116.0) / 7.787
+        }
+    }
+    let x = 0.95047 * finv(fx);
+    let y = finv(fy);
+    let z = 1.08883 * finv(fz);
+    let r = 3.2404542 * x - 1.5371385 * y - 0.4985314 * z;
+    let g = -0.9692660 * x + 1.8760108 * y + 0.0415560 * z;
+    let bb = 0.0556434 * x - 0.2040259 * y + 1.0572252 * z;
+    fn encode(c: f32) -> u8 {
+        let c = c.clamp(0.0, 1.0);
+        let s = if c <= 0.0031308 {
+            12.92 * c
+        } else {
+            1.055 * c.powf(1.0 / 2.4) - 0.055
+        };
+        (s * 255.0).round().clamp(0.0, 255.0) as u8
+    }
+    [encode(r), encode(g), encode(bb)]
+}
+
+fn apply_colorize_settings(
+    surface: &mut vpaint_core::Surface,
+    source: &vpaint_core::Surface,
+    color_strength: f32,
+    original_blend: f32,
+    neutralize_cast: bool,
+) {
+    let strength = color_strength.clamp(0.0, 2.0);
+    let blend = original_blend.clamp(0.0, 1.0);
+    if (strength - 1.0).abs() < f32::EPSILON && !neutralize_cast && blend <= f32::EPSILON {
+        return;
+    }
+    let mut lab = Vec::with_capacity(surface.pixels().len());
+    let mut sum_a = 0.0f64;
+    let mut sum_b = 0.0f64;
+    let mut count = 0usize;
+    for pixel in surface.pixels() {
+        let (l, a, b) = srgb_to_lab([pixel.r, pixel.g, pixel.b]);
+        lab.push((l, a, b));
+        if pixel.a > 0 {
+            sum_a += f64::from(a);
+            sum_b += f64::from(b);
+            count += 1;
+        }
+    }
+    let (mean_a, mean_b) = if neutralize_cast && count > 0 {
+        ((sum_a / count as f64) as f32, (sum_b / count as f64) as f32)
+    } else {
+        (0.0, 0.0)
+    };
+    let source_pixels = source.pixels();
+    for (index, pixel) in surface.pixels_mut().iter_mut().enumerate() {
+        let (l, a, b) = lab[index];
+        let rgb = lab_to_srgb(l, (a - mean_a) * strength, (b - mean_b) * strength);
+        let original = source_pixels[index];
+        pixel.r = lerp_u8(rgb[0], original.r, blend);
+        pixel.g = lerp_u8(rgb[1], original.g, blend);
+        pixel.b = lerp_u8(rgb[2], original.b, blend);
+        pixel.a = original.a;
     }
 }
 
@@ -718,6 +865,28 @@ mod tests {
         assert!(build_arguments("{input} {output} {model}", input, output, "  ").is_err());
         assert!(validate_program("").is_err());
         assert!(validate_program("python").is_ok());
+    }
+
+    #[test]
+    fn colorize_settings_apply_strength_blend_and_neutralize() {
+        use vpaint_core::{Rgba8, Surface};
+        let source = Surface::new(2, 1, Rgba8::new(10, 20, 30, 200));
+        let mut colorized = Surface::new(2, 1, Rgba8::new(220, 80, 50, 255));
+        apply_colorize_settings(&mut colorized, &source, 0.0, 0.0, false);
+        let gray = colorized.pixels()[0];
+        assert_eq!((gray.r, gray.g, gray.b), (gray.r, gray.r, gray.r));
+        assert_eq!(gray.a, 200, "original alpha is preserved");
+        let mut blended = Surface::new(2, 1, Rgba8::new(220, 80, 50, 255));
+        apply_colorize_settings(&mut blended, &source, 1.0, 1.0, false);
+        assert_eq!(blended.pixels()[0], source.pixels()[0]);
+        let mut neutral = Surface::new(2, 1, Rgba8::new(220, 80, 50, 255));
+        apply_colorize_settings(&mut neutral, &source, 1.0, 0.0, true);
+        let (_, a, b) = srgb_to_lab([
+            neutral.pixels()[0].r,
+            neutral.pixels()[0].g,
+            neutral.pixels()[0].b,
+        ]);
+        assert!(a.abs() < 1.0 && b.abs() < 1.0, "a={a} b={b}");
     }
 
     #[test]
