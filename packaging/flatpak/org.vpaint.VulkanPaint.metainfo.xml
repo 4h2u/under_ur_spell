@@ -48,6 +48,15 @@
   </categories>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.3.0" date="2026-12-28">
+      <description>
+        <p>Reference-based DACoN anime colorization with a persistent CPU
+        daemon; eight additional AI sidecar effects with one-click runtime/model
+        installation; direct “install recommended model &amp; accept license”
+        actions in AI dialogs; timeline visibility controls; faster AI
+        pipelines and archive handling.</p>
+      </description>
+    </release>
     <release version="0.2.0" date="2026-12-28">
       <description>
         <p>AI sidecar improvements: GPU U²-Net, MI-GAN and multiple AI colorizers;

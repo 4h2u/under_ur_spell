@@ -3746,14 +3746,14 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vpaint-ai"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "vpaint-ai-bench"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "pollster 1.0.3",
  "vpaint-core",
@@ -3763,7 +3763,7 @@ dependencies = [
 
 [[package]]
 name = "vpaint-ai-sidecar"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cc",
  "image",
@@ -3773,7 +3773,7 @@ dependencies = [
 
 [[package]]
 name = "vpaint-app"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -3802,7 +3802,7 @@ dependencies = [
 
 [[package]]
 name = "vpaint-color"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libloading",
  "thiserror 2.0.21",
@@ -3810,7 +3810,7 @@ dependencies = [
 
 [[package]]
 name = "vpaint-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "flate2",
  "serde",
@@ -3820,7 +3820,7 @@ dependencies = [
 
 [[package]]
 name = "vpaint-gpu"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "pollster 1.0.3",
@@ -3831,7 +3831,7 @@ dependencies = [
 
 [[package]]
 name = "vpaint-io"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "avif-decode",
@@ -3852,7 +3852,7 @@ dependencies = [
 
 [[package]]
 name = "vpaint-plugin"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "vpaint-plugin-ascii-wake"
@@ -3864,14 +3864,14 @@ dependencies = [
 
 [[package]]
 name = "vpaint-plugin-sepia"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "vpaint-plugin",
 ]
 
 [[package]]
 name = "vpaint-plugin-v2-preview"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "vpaint-plugin",
 ]
