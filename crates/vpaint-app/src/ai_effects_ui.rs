@@ -355,7 +355,7 @@ impl EditorApp {
     ) {
         if self.ai_install_job.is_some() {
             self.status =
-                "An Model Installer install is already running in the background.".to_owned();
+                "A Model Installer install is already running in the background.".to_owned();
             return;
         }
         let root = self.ai_store_root.clone();
@@ -728,7 +728,18 @@ impl EditorApp {
     }
 
     pub(crate) fn fill_installed_sidecar(&mut self, task: vpaint_core::ai_models::AiTask) {
-        if !self.ai_tool_state.program.trim().is_empty() {
+        let task_model_empty = match task {
+            vpaint_core::ai_models::AiTask::Inpaint => {
+                self.ai_tool_state.eraser_model.trim().is_empty()
+            }
+            vpaint_core::ai_models::AiTask::Matte => {
+                self.ai_tool_state.matte_model.trim().is_empty()
+            }
+            vpaint_core::ai_models::AiTask::Colorize => {
+                self.ai_tool_state.colorize_model.trim().is_empty()
+            }
+        };
+        if !self.ai_tool_state.program.trim().is_empty() && !task_model_empty {
             return;
         }
         let Ok(Some((runtime, model))) =
@@ -1074,6 +1085,51 @@ mod tests {
             Some(mask),
         );
         assert!(!matte.iter().any(|arg| arg == "--mask"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn installed_colorize_binds_even_when_sidecar_program_is_already_set() {
+        let root = std::env::temp_dir().join(format!(
+            "vpaint-colorize-wire-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let registry = vpaint_core::ai_models::builtin_registry();
+        let runtime = registry
+            .iter()
+            .find(|pack| pack.id == "test-runtime")
+            .unwrap();
+        let model = registry
+            .iter()
+            .find(|pack| pack.id == "test-ddcolor")
+            .unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        vpaint_core::ai_models::install_bytes(
+            &root,
+            runtime,
+            vpaint_core::ai_models::test_runtime_bytes(),
+            true,
+            &cancel,
+        )
+        .unwrap();
+        vpaint_core::ai_models::install_bytes(
+            &root,
+            model,
+            vpaint_core::ai_models::test_model_bytes(vpaint_core::ai_models::AiTask::Colorize),
+            true,
+            &cancel,
+        )
+        .unwrap();
+        let mut app = EditorApp::test_new(Document::new(2, 2));
+        app.ai_store_root = root.clone();
+        app.ai_tool_state.program = "/old/program".into();
+        app.fill_installed_sidecar(vpaint_core::ai_models::AiTask::Colorize);
+        assert!(app.ai_tool_state.colorize_model.contains("model.bin"));
+        assert!(app.ai_tool_state.program.contains("runtime.bin"));
         let _ = std::fs::remove_dir_all(root);
     }
 

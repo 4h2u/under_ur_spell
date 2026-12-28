@@ -302,9 +302,9 @@ impl crate::app::EditorApp {
                     ui.label("Ready: AI Colorize (DDColor FP16 ONNX, CPU sidecar).");
                 } else {
                     ui.label(
-                        "AI Colorize pack is not installed. Install it in AI Models (one-click).",
+                        "AI Colorize pack is not installed. Install it in Model Installer (one-click).",
                     );
-                    if crate::theme::button(ui, "Open AI Models…").clicked() {
+                    if crate::theme::button(ui, "Open Model Installer…").clicked() {
                         open_models = true;
                     }
                 }
@@ -312,7 +312,7 @@ impl crate::app::EditorApp {
                 egui::CollapsingHeader::new("Advanced: Custom External Command")
                     .default_open(false)
                     .show(ui, |ui| {
-                        ui.label("Optional external program override. Leave empty to use the installed AI Colorize pack.");
+                        ui.label("Optional external program. Only used when the AI Colorize pack is not installed.");
                         ui.horizontal(|ui| {
                             ui.label("Preset:");
                             for preset in AiPreset::ALL {
@@ -456,8 +456,7 @@ impl crate::app::EditorApp {
             self.status = "External colorization needs a bitmap layer.".to_owned();
             return;
         }
-        let spec = if self.ai_colorize_program.trim().is_empty()
-            && !self.ai_tool_state.program.trim().is_empty()
+        let spec = if !self.ai_tool_state.program.trim().is_empty()
             && !self.ai_tool_state.colorize_model.trim().is_empty()
         {
             ExternalColorizeSpec {
@@ -477,7 +476,7 @@ impl crate::app::EditorApp {
         };
         if spec.program.trim().is_empty() {
             self.error = Some(
-                "Install AI Colorize in AI Models…, or expand Advanced to set a custom external command."
+                "Install AI Colorize in Model Installer…, or expand Advanced to set a custom external command."
                     .to_owned(),
             );
             return;
