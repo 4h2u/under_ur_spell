@@ -7970,6 +7970,40 @@ mod tests {
     }
 
     #[test]
+    fn confirm_dialog_ctrl_d_discards_close_tab() {
+        let ctx = egui::Context::default();
+        let mut app = crate::app::EditorApp::test_new(vpaint_core::Document::new(8, 8));
+        app.apply_theme(&ctx);
+        app.dirty = true;
+        app.close_session(0);
+        assert!(
+            app.pending.is_some(),
+            "dirty tab should open the confirmation dialog"
+        );
+        let ctrl = egui::Modifiers {
+            command: true,
+            ctrl: true,
+            ..Default::default()
+        };
+        let input = egui::RawInput {
+            modifiers: ctrl,
+            events: vec![egui::Event::Key {
+                key: egui::Key::D,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: ctrl,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.confirm_dialog(ctx));
+        assert!(
+            app.pending.is_none(),
+            "Ctrl+D should discard and close the tab"
+        );
+    }
+
+    #[test]
     fn confirm_shortcuts_are_specific_and_prioritize_save_as() {
         let event = |key, modifiers| egui::Event::Key {
             key,

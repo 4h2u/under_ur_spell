@@ -4843,7 +4843,12 @@ impl EditorApp {
             self.zoom_by(0.8);
         }
         if shortcut.deselect {
-            self.deselect();
+            if self.dirty {
+                self.remove_session(self.active_session);
+                self.status = "Active tab discarded and closed.".to_owned();
+            } else {
+                self.deselect();
+            }
         }
         if shortcut.delete {
             self.delete_selection();
@@ -7898,6 +7903,29 @@ mod tests {
         assert_eq!(app.doc.total_layer_count(), 2);
         assert_eq!(app.history.undo_len(), 1);
         assert_eq!(app.history.undo_label(), Some("B1"));
+    }
+
+    #[test]
+    fn ctrl_d_discards_and_closes_dirty_active_tab_without_dialog() {
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::test_new(Document::new(8, 8));
+        app.dirty = true;
+        assert_eq!(app.sessions.len(), 1);
+        let ctrl = egui::Modifiers {
+            command: true,
+            ctrl: true,
+            ..Default::default()
+        };
+        let input = key_input(egui::Key::D, ctrl);
+        let _ = ctx.run(input, |ctx| app.handle_shortcuts(ctx));
+        assert_eq!(
+            app.sessions.len(),
+            1,
+            "dirty tab is replaced by a fresh tab"
+        );
+        assert!(!app.dirty, "discarded tab is gone");
+        assert_eq!(app.doc.name, "Unnamed");
+        assert_eq!(app.status, "Active tab discarded and closed.");
     }
 
     #[test]
