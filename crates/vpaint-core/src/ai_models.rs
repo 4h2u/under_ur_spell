@@ -473,7 +473,7 @@ pub fn builtin_registry() -> Vec<PackManifest> {
                 "f15622d853e8260172812b657053460e20806f04b9e05147d49af7bed31a6e99",
             )),
             https_url: Some(
-                "https://github.com/danielgatis/rembg/releases/download/v0.0.0/isnet-anime.onnx"
+                "https://github.com/4h2u/vulkan-paint/releases/download/v0.3.0/vpaint-ai-model-isnet-anime.onnx"
                     .to_owned(),
             ),
             runtime_id: Some("ai-sidecar"),
@@ -497,7 +497,7 @@ pub fn builtin_registry() -> Vec<PackManifest> {
                 "5600024376f572a557870a5eb0afb1e5961636bef4e1e22132025467d0f03333",
             )),
             https_url: Some(
-                "https://github.com/danielgatis/rembg/releases/download/v0.0.0/BiRefNet-general-bb_swin_v1_tiny-epoch_232.onnx"
+                "https://github.com/4h2u/vulkan-paint/releases/download/v0.3.0/vpaint-ai-model-birefnet-lite.onnx"
                     .to_owned(),
             ),
             runtime_id: Some("ai-sidecar"),
@@ -681,16 +681,16 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             id: "ai-sidecar",
             kind: PackKind::Runtime,
             task: None,
-            version: "0.6.0",
+            version: "0.7.0",
             platform: "linux",
             arch: "x86_64",
             license: PackLicense::Gpl2OrLater,
-            size: 36659136,
+            size: 36670096,
             sha256: Some(verified_sha256(
-                "d964785cb8d193ec6b7cbfe631f984e19f5e26130a4180c321f63077e5c3216e",
+                "7974dffaa0ee908736976267bb203bb0d5bcf5f7c337864df2c256c99c8a4192",
             )),
             https_url: Some(
-                "https://github.com/4h2u/vulkan-paint/releases/download/v0.2.0/vpaint-ai-sidecar-linux-x86_64"
+                "https://github.com/4h2u/vulkan-paint/releases/download/v0.3.0/vpaint-ai-sidecar-linux-x86_64-0.7.0"
                     .to_owned(),
             ),
             runtime_id: None,
@@ -785,7 +785,7 @@ pub fn builtin_registry() -> Vec<PackManifest> {
                 "45bd54934aeabe8df744c8fdacb9e8846c9b55cb4e60c499db77405d1625a667",
             )),
             https_url: Some(
-                "https://huggingface.co/RekluzLabs/realesrgan_anime6b.onnx/resolve/main/realesrgan_anime6b.onnx"
+                "https://github.com/4h2u/vulkan-paint/releases/download/v0.3.0/vpaint-ai-model-realesrgan-x4-anime.onnx"
                     .to_owned(),
             ),
             runtime_id: Some("ai-sidecar"),
@@ -2233,7 +2233,7 @@ mod tests {
         assert_eq!(
             anime_sr.https_url.as_deref(),
             Some(
-                "https://huggingface.co/RekluzLabs/realesrgan_anime6b.onnx/resolve/main/realesrgan_anime6b.onnx"
+                "https://github.com/4h2u/vulkan-paint/releases/download/v0.3.0/vpaint-ai-model-realesrgan-x4-anime.onnx"
             )
         );
         assert_eq!(anime_sr.runtime_id, Some("ai-sidecar"));
@@ -2258,7 +2258,9 @@ mod tests {
         );
         assert_eq!(
             isnet.https_url.as_deref(),
-            Some("https://github.com/danielgatis/rembg/releases/download/v0.0.0/isnet-anime.onnx")
+            Some(
+                "https://github.com/4h2u/vulkan-paint/releases/download/v0.3.0/vpaint-ai-model-isnet-anime.onnx"
+            )
         );
         assert_eq!(isnet.runtime_id, Some("ai-sidecar"));
         assert_eq!(isnet.min_ram_mb, 2048);
@@ -2283,7 +2285,7 @@ mod tests {
         assert_eq!(
             birefnet.https_url.as_deref(),
             Some(
-                "https://github.com/danielgatis/rembg/releases/download/v0.0.0/BiRefNet-general-bb_swin_v1_tiny-epoch_232.onnx"
+                "https://github.com/4h2u/vulkan-paint/releases/download/v0.3.0/vpaint-ai-model-birefnet-lite.onnx"
             )
         );
         assert_eq!(birefnet.runtime_id, Some("ai-sidecar"));
