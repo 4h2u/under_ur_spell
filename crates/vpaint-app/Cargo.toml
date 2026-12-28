@@ -42,12 +42,14 @@ fontdb = { workspace = true, features = ["fontconfig"] }
 vpaint-io = { path = "../vpaint-io", features = ["avif"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+mimalloc = { version = "0.1", default-features = false }
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Media_Audio",
     "Win32_Media_KernelStreaming",
     "Win32_Media_Multimedia",
     "Win32_System_Com",
+    "Win32_System_Threading",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

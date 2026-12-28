@@ -33,9 +33,11 @@ typedef struct VpTensorOut {
 /* dlopen an extracted libonnxruntime. Must be called before open/run. */
 int vp_ort_load(const char* library_path, char* err, size_t err_n);
 int vp_ort_open(const char* model_path, int threads, VpOrt** out, char* err, size_t err_n);
+int vp_ort_open_with_device(const char* model_path, int threads, int prefer_gpu, VpOrt** out,
+                            char* err, size_t err_n);
 void vp_ort_close(VpOrt* session);
 const char* vp_ort_runtime_version(void);
-/* Always the CPU provider. This runner never appends a GPU execution provider. */
+/* CPUExecutionProvider on Linux, or DmlExecutionProvider on Windows when DirectML is present. */
 const char* vp_ort_provider(void);
 int vp_ort_describe(VpOrt* session, char* buf, size_t n, char* err, size_t err_n);
 int vp_ort_run(VpOrt* session, const VpTensorView* inputs, size_t n_in,

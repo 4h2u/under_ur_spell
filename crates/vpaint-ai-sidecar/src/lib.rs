@@ -119,13 +119,22 @@ pub fn execute(job: &Job) -> Result<Report, SidecarError> {
             )
         }
         ModelKind::Onnx => {
+            #[cfg(not(target_os = "windows"))]
             if job.device == DevicePreference::Gpu {
                 return Err(SidecarError::Runtime(
                     "ONNX Runtime 1.32 CPU EP has no GPU support; use --device auto or --device cpu, or use an ncnn-vulkan model".into(),
                 ));
             }
+            let prefer_gpu = cfg!(target_os = "windows") && job.device != DevicePreference::Cpu;
             let load_at = Instant::now();
-            let session = ort_backend::Session::open(&job.model, job.threads)?;
+            let session =
+                ort_backend::Session::open_with_device(&job.model, job.threads, prefer_gpu)?;
+            let gpu_used = session.gpu_used();
+            if job.device == DevicePreference::Gpu && !gpu_used {
+                return Err(SidecarError::Runtime(
+                    "ONNX Runtime GPU (DirectML) is unavailable in this build or system; use --device auto or --device cpu".into(),
+                ));
+            }
             let load_ms = load_at.elapsed().as_millis();
             let infer_at = Instant::now();
             let out = run_onnx(&session, job, &input, mask.as_ref())?;
@@ -133,8 +142,8 @@ pub fn execute(job: &Job) -> Result<Report, SidecarError> {
             (
                 out,
                 true,
-                "cpu",
-                false,
+                if gpu_used { "gpu" } else { "cpu" },
+                gpu_used,
                 session.provider(),
                 session.version(),
                 load_ms,

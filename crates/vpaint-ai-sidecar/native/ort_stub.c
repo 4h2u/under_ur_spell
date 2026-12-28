@@ -16,8 +16,14 @@ int vp_ort_load(const char* library_path, char* err, size_t err_n) {
 }
 
 int vp_ort_open(const char* model_path, int threads, VpOrt** out, char* err, size_t err_n) {
+  return vp_ort_open_with_device(model_path, threads, 0, out, err, err_n);
+}
+
+int vp_ort_open_with_device(const char* model_path, int threads, int prefer_gpu, VpOrt** out,
+                            char* err, size_t err_n) {
   (void)model_path;
   (void)threads;
+  (void)prefer_gpu;
   if (out != NULL) {
     *out = NULL;
   }

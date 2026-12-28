@@ -47,15 +47,24 @@ impl Drop for Session {
 
 impl Session {
     pub fn open(model: &Path, threads: i32) -> Result<Self, SidecarError> {
+        Self::open_with_device(model, threads, false)
+    }
+
+    pub fn open_with_device(
+        model: &Path,
+        threads: i32,
+        prefer_gpu: bool,
+    ) -> Result<Self, SidecarError> {
         ensure_loaded()?;
         let path = CString::new(model.to_string_lossy().as_bytes())
             .map_err(|_| SidecarError::Model("model path contains NUL".into()))?;
         let mut raw = ptr::null_mut();
         let mut err = [0u8; 512];
         let code = unsafe {
-            vp_ort_open(
+            vp_ort_open_with_device(
                 path.as_ptr(),
                 threads,
+                i32::from(prefer_gpu),
                 &mut raw,
                 err.as_mut_ptr() as *mut c_char,
                 err.len(),
@@ -78,6 +87,10 @@ impl Session {
         unsafe { CStr::from_ptr(vp_ort_provider()) }
             .to_string_lossy()
             .into_owned()
+    }
+
+    pub fn gpu_used(&self) -> bool {
+        self.provider() == "DmlExecutionProvider"
     }
 
     pub fn describe(&self) -> Result<String, SidecarError> {
@@ -371,9 +384,10 @@ struct VpOrt {
 
 unsafe extern "C" {
     fn vp_ort_load(library_path: *const c_char, err: *mut c_char, err_n: usize) -> c_int;
-    fn vp_ort_open(
+    fn vp_ort_open_with_device(
         model_path: *const c_char,
         threads: c_int,
+        prefer_gpu: c_int,
         out: *mut *mut VpOrt,
         err: *mut c_char,
         err_n: usize,

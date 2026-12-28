@@ -11,6 +11,22 @@
     windows_subsystem = "windows"
 )]
 
+// Use Microsoft's mimalloc on Windows: significantly faster than the default
+// Win32 HeapAlloc for multi-threaded brush/selection/UI allocations.
+#[cfg(target_os = "windows")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+// Hint NVIDIA Optimus and AMD Switchable Graphics drivers on Windows laptops
+// to pick the dedicated high-performance GPU instead of the integrated GPU.
+#[cfg(target_os = "windows")]
+#[unsafe(no_mangle)]
+pub static NvOptimusEnablement: u32 = 1;
+
+#[cfg(target_os = "windows")]
+#[unsafe(no_mangle)]
+pub static AmdPowerXpressRequestHighPerformance: i32 = 1;
+
 mod acquire;
 mod actions;
 mod ai_colorize;
@@ -329,15 +345,24 @@ fn run(
     eframe::run_native(APP_NAME, native_options, creator)
 }
 
-/// wgpu configuration that hard-requires the Vulkan backend.
+/// wgpu configuration for Vulkan Paint.
 ///
-/// `WgpuSetupCreateNew::default()` normally honors `WGPU_BACKEND`; here
-/// `Backends::VULKAN` is set explicitly instead. If a Vulkan driver is
-/// missing, startup fails with a clear error instead of silently
-/// falling back to OpenGL.
+/// On Linux, `Backends::VULKAN` is set explicitly so startup fails cleanly
+/// instead of silently falling back to OpenGL. On Windows, `Backends::VULKAN |
+/// Backends::DX12` is enabled so devices and VMs without a Vulkan ICD still run
+/// hardware-accelerated via DX12, with `HighPerformance` GPU selection and
+/// 1-frame swapchain latency for responsive brush input.
 fn vulkan_wgpu_config() -> WgpuConfiguration {
     let mut setup = WgpuSetupCreateNew::default();
-    setup.instance_descriptor.backends = Backends::VULKAN;
+    #[cfg(target_os = "windows")]
+    {
+        setup.instance_descriptor.backends = Backends::VULKAN | Backends::DX12;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        setup.instance_descriptor.backends = Backends::VULKAN;
+    }
+    setup.power_preference = wgpu::PowerPreference::HighPerformance;
     setup.device_descriptor = std::sync::Arc::new(|adapter: &wgpu::Adapter| {
         let limits = adapter.limits();
         wgpu::DeviceDescriptor {
@@ -354,6 +379,8 @@ fn vulkan_wgpu_config() -> WgpuConfiguration {
     });
     WgpuConfiguration {
         wgpu_setup: WgpuSetup::CreateNew(setup),
+        #[cfg(target_os = "windows")]
+        desired_maximum_frame_latency: Some(1),
         ..Default::default()
     }
 }

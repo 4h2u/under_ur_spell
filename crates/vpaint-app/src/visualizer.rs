@@ -728,17 +728,32 @@ enum WasapiSampleFormat {
 }
 
 #[cfg(target_os = "windows")]
+struct EventGuard(windows::Win32::Foundation::HANDLE);
+
+#[cfg(target_os = "windows")]
+impl Drop for EventGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn wasapi_capture_loop(stop: &AtomicBool, slot: &Mutex<Vec<f32>>, bars: usize) {
     use windows::Win32::Media::Audio::{
-        AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
-        IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX,
-        WAVEFORMATEXTENSIBLE, eConsole, eRender,
+        AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+        AUDCLNT_STREAMFLAGS_LOOPBACK, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator,
+        MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eConsole, eRender,
     };
     use windows::Win32::Media::KernelStreaming::WAVE_FORMAT_EXTENSIBLE;
     use windows::Win32::Media::Multimedia::{
         KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, WAVE_FORMAT_IEEE_FLOAT,
     };
     use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
     let Ok(_com) = init_com() else {
         return;
@@ -780,17 +795,44 @@ fn wasapi_capture_loop(stop: &AtomicBool, slot: &Mutex<Vec<f32>>, bars: usize) {
             WasapiSampleFormat::Int16
         };
 
-        // 100ms shared-mode loopback buffer (100ns units).
-        let init_res = audio_client.Initialize(
-            AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_LOOPBACK,
-            1_000_000,
-            0,
-            mix_ptr,
-            None,
-        );
+        // Prefer event-driven WASAPI loopback (exact buffer-ready wakeups, no
+        // 15.6 ms Windows timer quantization). Fall back to standard loopback
+        // if a virtual audio driver rejects EVENTCALLBACK.
+        let mut event_guard: Option<EventGuard> = None;
+        let event_init = CreateEventW(None, false, false, None)
+            .ok()
+            .and_then(|handle| {
+                let guard = EventGuard(handle);
+                let ok = audio_client
+                    .Initialize(
+                        AUDCLNT_SHAREMODE_SHARED,
+                        AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                        1_000_000,
+                        0,
+                        mix_ptr,
+                        None,
+                    )
+                    .is_ok()
+                    && audio_client.SetEventHandle(guard.0).is_ok();
+                ok.then_some(guard)
+            });
+        let init_ok = if let Some(guard) = event_init {
+            event_guard = Some(guard);
+            true
+        } else {
+            audio_client
+                .Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_LOOPBACK,
+                    1_000_000,
+                    0,
+                    mix_ptr,
+                    None,
+                )
+                .is_ok()
+        };
         CoTaskMemFree(Some(mix_ptr as *const _));
-        if init_res.is_err() {
+        if !init_ok {
             return;
         }
         let Ok(capture_client): Result<IAudioCaptureClient, _> = audio_client.GetService() else {
@@ -806,7 +848,12 @@ fn wasapi_capture_loop(stop: &AtomicBool, slot: &Mutex<Vec<f32>>, bars: usize) {
                 break;
             };
             if packet_frames == 0 {
-                std::thread::sleep(Duration::from_millis(10));
+                if let Some(guard) = &event_guard {
+                    // 50 ms timeout so stop requests are noticed promptly even in silence.
+                    WaitForSingleObject(guard.0, 50);
+                } else {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
                 continue;
             }
             while packet_frames > 0 && !stop.load(Ordering::Relaxed) {

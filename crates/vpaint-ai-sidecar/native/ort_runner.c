@@ -131,20 +131,26 @@ const char* vp_ort_runtime_version(void) {
   return base->GetVersionString();
 }
 
+static int active_dml = 0;
+
 const char* vp_ort_provider(void) {
-  /* The official CPU package used here ships the CPU execution provider only.
-   * This file never calls a CUDA, ROCm, WebGPU or Vulkan append API. */
-  return "CPUExecutionProvider";
+  return active_dml ? "DmlExecutionProvider" : "CPUExecutionProvider";
 }
 
 void vp_ort_free(void* ptr) { free(ptr); }
 
 int vp_ort_open(const char* model_path, int threads, VpOrt** out, char* err, size_t err_n) {
+  return vp_ort_open_with_device(model_path, threads, 0, out, err, err_n);
+}
+
+int vp_ort_open_with_device(const char* model_path, int threads, int prefer_gpu, VpOrt** out,
+                            char* err, size_t err_n) {
   const OrtApiBase* base;
   const OrtApi* api;
   OrtSessionOptions* options = NULL;
   VpOrt* session;
   int create_failed;
+  active_dml = 0;
   if (out == NULL) {
     set_err(err, err_n, "missing session out pointer");
     return 2;
@@ -196,6 +202,33 @@ int vp_ort_open(const char* model_path, int threads, VpOrt** out, char* err, siz
       check(api, api->SetSessionGraphOptimizationLevel(options, ORT_ENABLE_EXTENDED), err,
             err_n) ||
       check(api, api->SetSessionLogSeverityLevel(options, ORT_LOGGING_LEVEL_ERROR), err, err_n);
+#ifdef _WIN32
+  if (!create_failed && prefer_gpu && library_handle != NULL) {
+    typedef OrtStatus* (*AppendDmlFn)(OrtSessionOptions*, int);
+    FARPROC dml_proc =
+        GetProcAddress(library_handle, "OrtSessionOptionsAppendExecutionProvider_DML");
+    if (dml_proc != NULL) {
+      AppendDmlFn append_dml = (AppendDmlFn)(void*)dml_proc;
+      OrtStatus* mem_st = api->DisableMemPattern(options);
+      if (mem_st != NULL) {
+        api->ReleaseStatus(mem_st);
+      }
+      OrtStatus* mode_st = api->SetSessionExecutionMode(options, ORT_SEQUENTIAL);
+      if (mode_st != NULL) {
+        api->ReleaseStatus(mode_st);
+      }
+      OrtStatus* dml_st = append_dml(options, 0);
+      if (dml_st == NULL) {
+        active_dml = 1;
+      } else {
+        /* DirectML unavailable (e.g. VM without DX12 GPU): fall back cleanly to CPU. */
+        api->ReleaseStatus(dml_st);
+      }
+    }
+  }
+#else
+  (void)prefer_gpu;
+#endif
   if (!create_failed) {
 #ifdef _WIN32
     wchar_t* wide_model = utf8_to_wide(model_path);
