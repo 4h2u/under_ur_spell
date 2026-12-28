@@ -561,16 +561,16 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             id: "dacon-sidecar",
             kind: PackKind::Runtime,
             task: None,
-            version: "1.2",
+            version: "1.3",
             platform: "linux",
             arch: "x86_64",
             license: PackLicense::Mit,
-            size: 301_445_720,
+            size: 301_422_416,
             sha256: Some(verified_sha256(
-                "d85585b1f5719374b0d1da7727a8af91128eda19652d516df6a7f2cfd04d7259",
+                "b8b348159e11f3aea44626dbebaf7b086e3e551bdc581baa2dcd05aae138a6ea",
             )),
             https_url: Some(
-                "https://github.com/4h2u/vulkan-paint/releases/download/v0.1.0/vpaint-ai-runtime-dacon-v1.2-linux-x86_64.tar.gz"
+                "https://github.com/4h2u/vulkan-paint/releases/download/v0.1.0/vpaint-ai-runtime-dacon-v1.3-linux-x86_64.tar.gz"
                     .to_owned(),
             ),
             runtime_id: None,
