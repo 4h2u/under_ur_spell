@@ -282,6 +282,33 @@ impl crate::app::EditorApp {
         self.show_ai_colorize_dialog = true;
     }
 
+    fn colorize_model_choices(&self) -> Vec<(String, String, String)> {
+        let installed =
+            vpaint_core::ai_models::list_installed(&self.ai_store_root).unwrap_or_default();
+        let registry = vpaint_core::ai_models::builtin_registry();
+        let mut choices = Vec::new();
+        for model in installed.iter().filter(|pack| {
+            pack.kind == vpaint_core::ai_models::PackKind::Model
+                && pack.task == Some(vpaint_core::ai_models::AiTask::Colorize)
+        }) {
+            let Some(manifest) = registry.iter().find(|pack| pack.id == model.id) else {
+                continue;
+            };
+            let Some(runtime_id) = manifest.runtime_id else {
+                continue;
+            };
+            let Some(runtime) = installed.iter().find(|pack| pack.id == runtime_id) else {
+                continue;
+            };
+            choices.push((
+                colorize_model_label(&model.id).to_owned(),
+                runtime.path.display().to_string(),
+                model.path.display().to_string(),
+            ));
+        }
+        choices
+    }
+
     pub(crate) fn show_ai_colorize_dialog(&mut self, ctx: &egui::Context) {
         if !self.show_ai_colorize_dialog {
             return;
@@ -299,7 +326,7 @@ impl crate::app::EditorApp {
             |ui| {
                 ui.set_min_width(460.0);
                 if has_installed_pack {
-                    ui.label("Ready: AI Colorize (DDColor FP16 ONNX, CPU sidecar).");
+                    ui.label("Ready: AI Colorize.");
                 } else {
                     ui.label(
                         "AI Colorize pack is not installed. Install it in Model Installer (one-click).",
@@ -307,6 +334,35 @@ impl crate::app::EditorApp {
                     if crate::theme::button(ui, "Open Model Installer…").clicked() {
                         open_models = true;
                     }
+                }
+                let choices = self.colorize_model_choices();
+                if choices.len() > 1 || (!choices.is_empty() && has_installed_pack) {
+                    let selected = choices
+                        .iter()
+                        .find(|(_, _, model)| model == self.ai_tool_state.colorize_model.trim())
+                        .map(|(label, _, _)| label.clone())
+                        .unwrap_or_else(|| "Select installed model".to_owned());
+                    ui.horizontal(|ui| {
+                        ui.label("Model:");
+                        egui::ComboBox::from_id_salt("vpaint_ai_colorize_model_choice")
+                            .selected_text(selected)
+                            .show_ui(ui, |ui| {
+                                for (label, runtime, model) in &choices {
+                                    if crate::theme::selectable_value(
+                                        ui,
+                                        &mut self.ai_tool_state.colorize_model,
+                                        model.clone(),
+                                        label,
+                                    )
+                                    .changed()
+                                    {
+                                        self.ai_tool_state.program = runtime.clone();
+                                        self.ai_colorize_status =
+                                            format!("Using {label} for AI Colorize.");
+                                    }
+                                }
+                            });
+                    });
                 }
                 ui.add_space(4.0);
                 egui::CollapsingHeader::new("Advanced: Custom External Command")
@@ -581,6 +637,15 @@ impl crate::app::EditorApp {
         self.error = None;
         self.ai_colorize_status = "External colorize applied.".to_owned();
         self.status = "External colorize applied".to_owned();
+    }
+}
+
+fn colorize_model_label(id: &str) -> &str {
+    match id {
+        "ddcolor" | "ddcolor-ncnn" | "ddcolor-fp32" => "DDColor",
+        "zhang2016" | "zhang2016-ncnn" => "Zhang 2016",
+        "deoldify" | "deoldify-ncnn" => "DeOldify",
+        other => other,
     }
 }
 

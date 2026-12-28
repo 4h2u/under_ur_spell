@@ -684,6 +684,30 @@ impl EditorApp {
                         &mut message,
                         &mut changed,
                     );
+                    self.ai_models_card(
+                        ui,
+                        &root,
+                        &installed,
+                        &packs,
+                        "AI Colorize (GPU) — Zhang 2016",
+                        "gpu-sidecar",
+                        "zhang2016-ncnn",
+                        "Zhang 2016 ECCV16 on Vulkan (ncnn, BSD-2-Clause) — fast GPU colorization.",
+                        &mut message,
+                        &mut changed,
+                    );
+                    self.ai_models_card(
+                        ui,
+                        &root,
+                        &installed,
+                        &packs,
+                        "AI Colorize (GPU) — DeOldify",
+                        "gpu-sidecar",
+                        "deoldify-ncnn",
+                        "DeOldify Artistic on Vulkan (ncnn, MIT) — strong colorization.",
+                        &mut message,
+                        &mut changed,
+                    );
                 }
                 if !message.is_empty() {
                     ui.separator();

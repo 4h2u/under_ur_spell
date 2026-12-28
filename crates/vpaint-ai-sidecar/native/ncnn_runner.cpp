@@ -195,4 +195,72 @@ int vp_ncnn_run_ddcolor(
   return 0;
 }
 
+int vp_ncnn_run_zhang2016(
+    VpNcnn* net,
+    const float* input_l_256,
+    float* output_ab_256,
+    char* err,
+    size_t err_n) {
+  if (net == nullptr || input_l_256 == nullptr || output_ab_256 == nullptr) {
+    set_err(err, err_n, "invalid null argument to vp_ncnn_run_zhang2016");
+    return 2;
+  }
+  const size_t plane = 256 * 256;
+  ncnn::Mat in0(256, 256, 1);
+  std::memcpy(in0.channel(0), input_l_256, plane * sizeof(float));
+  ncnn::Extractor ex = net->net.create_extractor();
+  if (ex.input("in0", in0) != 0) {
+    set_err(err, err_n, "ncnn failed to bind input in0");
+    return 3;
+  }
+  ncnn::Mat out;
+  if (ex.extract("out0", out) != 0) {
+    set_err(err, err_n, "ncnn failed to extract output out0");
+    return 3;
+  }
+  if (out.w != 256 || out.h != 256 || out.c != 2) {
+    std::snprintf(err, err_n, "unexpected zhang2016 ncnn output shape %dx%dx%d", out.w, out.h, out.c);
+    return 3;
+  }
+  for (int c = 0; c < 2; ++c) {
+    std::memcpy(output_ab_256 + c * plane, out.channel(c), plane * sizeof(float));
+  }
+  return 0;
+}
+
+int vp_ncnn_run_deoldify(
+    VpNcnn* net,
+    const float* input_nchw_256,
+    float* output_rgb_256,
+    char* err,
+    size_t err_n) {
+  if (net == nullptr || input_nchw_256 == nullptr || output_rgb_256 == nullptr) {
+    set_err(err, err_n, "invalid null argument to vp_ncnn_run_deoldify");
+    return 2;
+  }
+  const size_t plane = 256 * 256;
+  ncnn::Mat in0(256, 256, 3);
+  for (int c = 0; c < 3; ++c) {
+    std::memcpy(in0.channel(c), input_nchw_256 + c * plane, plane * sizeof(float));
+  }
+  ncnn::Extractor ex = net->net.create_extractor();
+  if (ex.input("in0", in0) != 0) {
+    set_err(err, err_n, "ncnn failed to bind input in0");
+    return 3;
+  }
+  ncnn::Mat out;
+  if (ex.extract("out0", out) != 0) {
+    set_err(err, err_n, "ncnn failed to extract output out0");
+    return 3;
+  }
+  if (out.w != 256 || out.h != 256 || out.c != 3) {
+    std::snprintf(err, err_n, "unexpected deoldify ncnn output shape %dx%dx%d", out.w, out.h, out.c);
+    return 3;
+  }
+  for (int c = 0; c < 3; ++c) {
+    std::memcpy(output_rgb_256 + c * plane, out.channel(c), plane * sizeof(float));
+  }
+  return 0;
+}
+
 }  // extern "C"

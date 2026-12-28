@@ -40,6 +40,7 @@ impl AiTask {
 pub enum PackLicense {
     Mit,
     Apache2,
+    Bsd2,
     Gpl2OrLater,
 }
 
@@ -48,6 +49,7 @@ impl PackLicense {
         match self {
             Self::Mit => "MIT",
             Self::Apache2 => "Apache-2.0",
+            Self::Bsd2 => "BSD-2-Clause",
             Self::Gpl2OrLater => "GPL-2.0-or-later",
         }
     }
@@ -268,16 +270,16 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             id: "gpu-sidecar",
             kind: PackKind::Runtime,
             task: None,
-            version: "0.4.0",
+            version: "0.5.0",
             platform: "linux",
             arch: "x86_64",
             license: PackLicense::Gpl2OrLater,
-            size: 60_092_504,
+            size: 60_098_376,
             sha256: Some(verified_sha256(
-                "e4ec88bf6421184f4430dbdb6b75cd8e5df32a9075a21dea3150af0c6651b143",
+                "cd2c4cc23a22660f47ddef42534a863f742e48fbc07a0f4e98dfe7c33f2be7a4",
             )),
             https_url: Some(
-                "https://github.com/4h2u/vulkan-paint/releases/download/v0.1.0/vpaint-ai-gpu-runtime-colorize-v2-linux-x86_64"
+                "https://github.com/4h2u/vulkan-paint/releases/download/v0.1.0/vpaint-ai-gpu-runtime-colorizers-linux-x86_64"
                     .to_owned(),
             ),
             runtime_id: None,
@@ -406,6 +408,54 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             entry: "ddcolor.ncnn.param",
             is_archive: true,
             note: "DDColor ncnn-vulkan tar pack (.param + .bin, Apache-2.0) for GPU AI Colorize. Not stored in git.",
+            test_only: false,
+        },
+        PackManifest {
+            id: "zhang2016-ncnn",
+            kind: PackKind::Model,
+            task: Some(AiTask::Colorize),
+            version: "20261020",
+            platform: "any",
+            arch: "any",
+            license: PackLicense::Bsd2,
+            size: 64_532_480,
+            sha256: Some(verified_sha256(
+                "6c9add17437b35d67235ea26edf180aa57e026b52029e2d433c5eb80ee411e08",
+            )),
+            https_url: Some(
+                "https://github.com/4h2u/vulkan-paint/releases/download/v0.1.0/vpaint-ai-model-zhang2016-ncnn.tar"
+                    .to_owned(),
+            ),
+            runtime_id: Some("gpu-sidecar"),
+            min_ram_mb: 2048,
+            min_vram_mb: 512,
+            entry: "zhang2016.ncnn.param",
+            is_archive: true,
+            note: "Zhang 2016 ECCV16 ncnn-vulkan tar pack (.param + .bin, BSD-2-Clause) for GPU AI Colorize. Not stored in git.",
+            test_only: false,
+        },
+        PackManifest {
+            id: "deoldify-ncnn",
+            kind: PackKind::Model,
+            task: Some(AiTask::Colorize),
+            version: "20261020",
+            platform: "any",
+            arch: "any",
+            license: PackLicense::Mit,
+            size: 127_406_080,
+            sha256: Some(verified_sha256(
+                "f42a2938b39de88a2e8017256855e6bbded468fbc5c753ad06765227c4e95ff6",
+            )),
+            https_url: Some(
+                "https://github.com/4h2u/vulkan-paint/releases/download/v0.1.0/vpaint-ai-model-deoldify-ncnn.tar"
+                    .to_owned(),
+            ),
+            runtime_id: Some("gpu-sidecar"),
+            min_ram_mb: 4096,
+            min_vram_mb: 512,
+            entry: "deoldify.ncnn.param",
+            is_archive: true,
+            note: "DeOldify Artistic ncnn-vulkan tar pack (.param + .bin, MIT) for GPU AI Colorize. Not stored in git.",
             test_only: false,
         },
         PackManifest {

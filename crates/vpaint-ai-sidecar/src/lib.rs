@@ -176,7 +176,7 @@ pub fn execute(job: &Job) -> Result<Report, SidecarError> {
                     })?;
                     run_migan_ncnn(&session, &input, mask_img, &job)?
                 }
-                EffectName::Colorize => run_ddcolor_ncnn(&session, &input)?,
+                EffectName::Colorize => run_colorize_ncnn(&session, &param, &input)?,
             };
             let infer_ms = infer_at.elapsed().as_millis();
             let (dev, gpu_used, prov) = if session.gpu_used {
@@ -620,10 +620,16 @@ fn run_ddcolor(
     Ok(out)
 }
 
-fn run_ddcolor_ncnn(
+fn run_colorize_ncnn(
     session: &ncnn_backend::NcnnSession,
+    param_path: &Path,
     input: &RgbaImage,
 ) -> Result<RgbaImage, SidecarError> {
+    let name = param_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
     let target_w = 256u32;
     let target_h = 256u32;
     let resized = image::imageops::resize(
@@ -633,16 +639,44 @@ fn run_ddcolor_ncnn(
         image::imageops::FilterType::Triangle,
     );
     let plane = (target_w * target_h) as usize;
-    let mut tensor = vec![0f32; 3 * plane];
-    for (idx, pixel) in resized.pixels().enumerate() {
-        let (l, _, _) = srgb_to_lab([pixel.0[0], pixel.0[1], pixel.0[2]]);
-        let gray = lab_to_srgb(l, 0.0, 0.0);
-        tensor[idx] = f32::from(gray[0]) / 255.0;
-        tensor[plane + idx] = f32::from(gray[1]) / 255.0;
-        tensor[2 * plane + idx] = f32::from(gray[2]) / 255.0;
-    }
-
-    let pred = session.run_ddcolor(&tensor)?;
+    let pred: Vec<f32> = if name.contains("zhang") || name.contains("eccv16") {
+        let mut l_in = vec![0f32; plane];
+        for (idx, pixel) in resized.pixels().enumerate() {
+            let (l, _, _) = srgb_to_lab([pixel.0[0], pixel.0[1], pixel.0[2]]);
+            l_in[idx] = l;
+        }
+        session.run_zhang2016(&l_in)?
+    } else if name.contains("deoldify") {
+        let mut rgb_in = vec![0f32; 3 * plane];
+        for (idx, pixel) in resized.pixels().enumerate() {
+            let (l, _, _) = srgb_to_lab([pixel.0[0], pixel.0[1], pixel.0[2]]);
+            let gray = lab_to_srgb(l, 0.0, 0.0);
+            rgb_in[idx] = f32::from(gray[0]);
+            rgb_in[plane + idx] = f32::from(gray[1]);
+            rgb_in[2 * plane + idx] = f32::from(gray[2]);
+        }
+        let rgb_out = session.run_deoldify(&rgb_in)?;
+        let mut ab_out = vec![0f32; 2 * plane];
+        for idx in 0..plane {
+            let r = rgb_out[idx].round().clamp(0.0, 255.0) as u8;
+            let g = rgb_out[plane + idx].round().clamp(0.0, 255.0) as u8;
+            let b = rgb_out[2 * plane + idx].round().clamp(0.0, 255.0) as u8;
+            let (_, a, bb) = srgb_to_lab([r, g, b]);
+            ab_out[idx] = a;
+            ab_out[plane + idx] = bb;
+        }
+        ab_out
+    } else {
+        let mut tensor = vec![0f32; 3 * plane];
+        for (idx, pixel) in resized.pixels().enumerate() {
+            let (l, _, _) = srgb_to_lab([pixel.0[0], pixel.0[1], pixel.0[2]]);
+            let gray = lab_to_srgb(l, 0.0, 0.0);
+            tensor[idx] = f32::from(gray[0]) / 255.0;
+            tensor[plane + idx] = f32::from(gray[1]) / 255.0;
+            tensor[2 * plane + idx] = f32::from(gray[2]) / 255.0;
+        }
+        session.run_ddcolor(&tensor)?
+    };
     let ab = bilinear_ab(
         &pred,
         plane,

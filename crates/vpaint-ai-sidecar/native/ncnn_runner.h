@@ -39,6 +39,18 @@ int vp_ncnn_run_ddcolor(
     float* output_ab_256,
     char* err,
     size_t err_n);
+int vp_ncnn_run_zhang2016(
+    VpNcnn* net,
+    const float* input_l_256,
+    float* output_ab_256,
+    char* err,
+    size_t err_n);
+int vp_ncnn_run_deoldify(
+    VpNcnn* net,
+    const float* input_nchw_256,
+    float* output_rgb_256,
+    char* err,
+    size_t err_n);
 
 #ifdef __cplusplus
 }
