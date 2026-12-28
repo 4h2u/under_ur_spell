@@ -4687,7 +4687,7 @@ impl super::app::EditorApp {
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(message).strong());
                         if running.is_some() {
-                            if crate::theme::small_button(ui, "Cancel").clicked() {
+                            if crate::theme::small_button(ui, "Cancel download").clicked() {
                                 cancel = true;
                             }
                         } else if crate::theme::small_button(ui, "Dismiss").clicked() {

@@ -446,6 +446,15 @@ impl EditorApp {
                         self.error = None;
                         self.status = "Model Installer installed in the background.".to_owned();
                     }
+                    Err(err) if err.to_ascii_lowercase().contains("cancelled") => {
+                        self.refresh_ai_installs();
+                        self.ai_install_notice = Some(
+                            "Model Installer download cancelled — no files were installed. Click Install again to retry."
+                                .to_owned(),
+                        );
+                        self.error = None;
+                        self.status = "Model Installer download cancelled.".to_owned();
+                    }
                     Err(err) => {
                         self.refresh_ai_installs();
                         self.ai_install_notice =
@@ -1042,7 +1051,7 @@ fn install_remote_pack(
             url,
             &temp,
             cancel,
-            std::time::Duration::from_secs(120),
+            std::time::Duration::from_secs(600),
             vpaint_core::ai_models::MAX_PACK_BYTES,
         )?;
         let bytes = std::fs::read(&temp).map_err(|err| err.to_string())?;
