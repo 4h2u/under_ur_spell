@@ -71,6 +71,9 @@ impl VectorZoomMode {
 fn default_selection_fill_transparency() -> u8 {
     DEFAULT_SELECTION_FILL_TRANSPARENCY
 }
+fn default_ai_auto_update() -> bool {
+    DEFAULT_AI_AUTO_UPDATE
+}
 
 /// Maximum number of stored custom font files.
 pub(crate) const MAX_CUSTOM_FONTS: usize = 16;
@@ -375,6 +378,9 @@ const MAX_BRUSH_RADIUS: f32 = 128.0;
 const MIN_STROKE_WIDTH: f32 = 1.0;
 const MAX_STROKE_WIDTH: f32 = 64.0;
 
+/// Automatically update installed AI runtime/model packs in the background.
+pub(crate) const DEFAULT_AI_AUTO_UPDATE: bool = true;
+
 /// Persisted settings (JSON, versioned).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -467,6 +473,9 @@ pub(crate) struct PersistedSettings {
     pub(crate) ai_colorize_model: String,
     #[serde(default)]
     pub(crate) ai_colorize_preset: crate::ai_colorize::AiPreset,
+    /// Automatically update installed AI packs when the registry has a newer version.
+    #[serde(default = "default_ai_auto_update")]
+    pub(crate) ai_auto_update: bool,
     /// History memory limit in MiB (64..=8192).
     pub(crate) undo_memory_mb: u32,
     /// Recently opened files, newest first (max 10).
@@ -542,6 +551,7 @@ impl Default for PersistedSettings {
             ai_colorize_args: "{input} {output}".to_owned(),
             ai_colorize_model: String::new(),
             ai_colorize_preset: crate::ai_colorize::AiPreset::Custom,
+            ai_auto_update: DEFAULT_AI_AUTO_UPDATE,
             undo_memory_mb: DEFAULT_UNDO_MEMORY_MB,
             recent_files: Vec::new(),
             recent_dirs: Vec::new(),

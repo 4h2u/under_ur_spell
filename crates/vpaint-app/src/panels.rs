@@ -1573,7 +1573,7 @@ impl super::app::EditorApp {
 
     fn ai_settings_section(&mut self, ui: &mut egui::Ui) {
         crate::theme::heading(ui, "AI Effects");
-        ui.label("Runtime and model packs are installed separately; nothing is downloaded automatically.");
+        ui.label("Install missing packs with Model Installer. Already installed packs update automatically in the background; you can disable that below.");
         if crate::theme::button(ui, "Model Installer…").clicked() {
             self.open_ai_models_dialog();
         }
@@ -1598,6 +1598,13 @@ impl super::app::EditorApp {
                 "CPU",
             );
         });
+        let auto_update = ui.checkbox(
+            &mut self.ai_auto_update,
+            "Automatically update installed AI packs in the background",
+        );
+        if auto_update.changed() {
+            self.settings_dirty = true;
+        }
         ui.label(format!("Model store: {}", self.ai_store_root.display()));
         if self.ai_scan_dirty && self.ai_scan_rx.is_none() {
             self.trigger_ai_scan();

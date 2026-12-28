@@ -353,13 +353,22 @@ impl EditorApp {
         label: String,
         packs: Vec<vpaint_core::ai_models::PackManifest>,
     ) {
+        let license_accepted = self.ai_license_accepted;
+        self.start_ai_install_inner(label, packs, license_accepted);
+    }
+
+    fn start_ai_install_inner(
+        &mut self,
+        label: String,
+        packs: Vec<vpaint_core::ai_models::PackManifest>,
+        license_accepted: bool,
+    ) {
         if self.ai_install_job.is_some() {
             self.status =
                 "A Model Installer install is already running in the background.".to_owned();
             return;
         }
         let root = self.ai_store_root.clone();
-        let license_accepted = self.ai_license_accepted;
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let worker_cancel = cancel.clone();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -658,6 +667,49 @@ impl EditorApp {
         }
     }
 
+    fn maybe_auto_update_ai_packs(&mut self) {
+        if !self.ai_auto_update || self.ai_auto_update_attempted || self.ai_install_job.is_some() {
+            return;
+        }
+        let mut registry = vpaint_core::ai_models::builtin_registry();
+        if let Ok(path) = std::env::var("VPAINT_AI_REGISTRY")
+            && let Ok(text) = std::fs::read_to_string(path)
+        {
+            vpaint_core::ai_models::apply_registry_lines(&mut registry, &text);
+        }
+        let mut updates: Vec<vpaint_core::ai_models::PackManifest> = self
+            .ai_scan_cache
+            .iter()
+            .filter(|report| report.state == vpaint_core::ai_models::InstallState::Outdated)
+            .filter_map(|report| {
+                registry
+                    .iter()
+                    .find(|pack| {
+                        pack.id == report.id && pack.https_url.is_some() && !pack.test_only
+                    })
+                    .cloned()
+            })
+            .collect();
+        if updates.is_empty() {
+            return;
+        }
+        self.ai_auto_update_attempted = true;
+        updates.sort_by_key(|pack| {
+            if pack.kind == vpaint_core::ai_models::PackKind::Runtime {
+                0
+            } else {
+                1
+            }
+        });
+        self.start_ai_install_inner(
+            format!("AI pack auto-update ({} pack(s))", updates.len()),
+            updates,
+            true,
+        );
+        self.ai_install_notice =
+            Some("Installed AI packs are updating automatically in the background.".to_owned());
+    }
+
     pub(crate) fn open_ai_models_dialog(&mut self) {
         self.show_ai_models_dialog = true;
         self.ai_scan_dirty = true;
@@ -694,6 +746,7 @@ impl EditorApp {
                     if self.ai_scan_dirty {
                         self.trigger_ai_scan();
                     }
+                    self.maybe_auto_update_ai_packs();
                 }
                 ctx.request_repaint();
             }
