@@ -489,6 +489,45 @@ fn lab_to_srgb(l: f32, a: f32, b: f32) -> [u8; 3] {
     [encode(r), encode(g), encode(bb)]
 }
 
+fn bilinear_ab(
+    pred: &[f32],
+    plane: usize,
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Vec<[f32; 2]> {
+    let mut out = vec![[0.0f32; 2]; (dst_w * dst_h) as usize];
+    let src_wf = src_w as f32;
+    let src_hf = src_h as f32;
+    let dst_wf = dst_w as f32;
+    let dst_hf = dst_h as f32;
+    for y in 0..dst_h {
+        let fy = ((y as f32 + 0.5) * src_hf / dst_hf - 0.5).clamp(0.0, src_hf - 1.0);
+        let y0 = fy.floor() as u32;
+        let y1 = (y0 + 1).min(src_h - 1);
+        let ty = fy - y0 as f32;
+        for x in 0..dst_w {
+            let fx = ((x as f32 + 0.5) * src_wf / dst_wf - 0.5).clamp(0.0, src_wf - 1.0);
+            let x0 = fx.floor() as u32;
+            let x1 = (x0 + 1).min(src_w - 1);
+            let tx = fx - x0 as f32;
+            let at = |xx: u32, yy: u32| {
+                let idx = (yy * src_w + xx) as usize;
+                (pred[idx], pred[plane + idx])
+            };
+            let (a00, b00) = at(x0, y0);
+            let (a10, b10) = at(x1, y0);
+            let (a01, b01) = at(x0, y1);
+            let (a11, b11) = at(x1, y1);
+            let a = (a00 * (1.0 - tx) + a10 * tx) * (1.0 - ty) + (a01 * (1.0 - tx) + a11 * tx) * ty;
+            let b = (b00 * (1.0 - tx) + b10 * tx) * (1.0 - ty) + (b01 * (1.0 - tx) + b11 * tx) * ty;
+            out[(y * dst_w + x) as usize] = [a, b];
+        }
+    }
+    out
+}
+
 fn run_ddcolor(
     session: &ort_backend::Session,
     described: &str,
@@ -570,24 +609,11 @@ fn run_ddcolor(
             "DDColor output size differs from the model input size".into(),
         ));
     };
-    let mut ab_image: image::ImageBuffer<image::Rgb<f32>, Vec<f32>> =
-        image::ImageBuffer::new(out_w, out_h);
-    for y in 0..out_h {
-        for x in 0..out_w {
-            let idx = (y * out_w + x) as usize;
-            ab_image.put_pixel(x, y, image::Rgb([pred[idx], pred[plane + idx], 0.0]));
-        }
-    }
-    let ab_full = image::imageops::resize(
-        &ab_image,
-        input.width(),
-        input.height(),
-        image::imageops::FilterType::Triangle,
-    );
+    let ab = bilinear_ab(&pred, plane, out_w, out_h, input.width(), input.height());
     let mut out = RgbaImage::new(input.width(), input.height());
     for (x, y, src) in input.enumerate_pixels() {
         let (l, _, _) = srgb_to_lab([src.0[0], src.0[1], src.0[2]]);
-        let ab = ab_full.get_pixel(x, y).0;
+        let ab = ab[(y * input.width() + x) as usize];
         let rgb = lab_to_srgb(l, ab[0], ab[1]);
         out.put_pixel(x, y, image::Rgba([rgb[0], rgb[1], rgb[2], src.0[3]]));
     }
@@ -617,24 +643,18 @@ fn run_ddcolor_ncnn(
     }
 
     let pred = session.run_ddcolor(&tensor)?;
-    let mut ab_image: image::ImageBuffer<image::Rgb<f32>, Vec<f32>> =
-        image::ImageBuffer::new(target_w, target_h);
-    for y in 0..target_h {
-        for x in 0..target_w {
-            let idx = (y * target_w + x) as usize;
-            ab_image.put_pixel(x, y, image::Rgb([pred[idx], pred[plane + idx], 0.0]));
-        }
-    }
-    let ab_full = image::imageops::resize(
-        &ab_image,
+    let ab = bilinear_ab(
+        &pred,
+        plane,
+        target_w,
+        target_h,
         input.width(),
         input.height(),
-        image::imageops::FilterType::Triangle,
     );
     let mut out = RgbaImage::new(input.width(), input.height());
     for (x, y, src) in input.enumerate_pixels() {
         let (l, _, _) = srgb_to_lab([src.0[0], src.0[1], src.0[2]]);
-        let ab = ab_full.get_pixel(x, y).0;
+        let ab = ab[(y * input.width() + x) as usize];
         let rgb = lab_to_srgb(l, ab[0], ab[1]);
         out.put_pixel(x, y, image::Rgba([rgb[0], rgb[1], rgb[2], src.0[3]]));
     }
@@ -1008,6 +1028,14 @@ mod tests {
         let kind = read_model_kind(&param).unwrap();
         assert!(matches!(kind, ModelKind::Ncnn { .. }));
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn bilinear_ab_preserves_large_and_negative_lab_chroma() {
+        let out = bilinear_ab(&[50.0, 10.0, -30.0, 80.0], 2, 2, 1, 2, 1);
+        assert_eq!(out, vec![[50.0, -30.0], [10.0, 80.0]]);
+        let up = bilinear_ab(&[50.0, -30.0], 1, 1, 1, 2, 2);
+        assert_eq!(up, vec![[50.0, -30.0]; 4]);
     }
 
     #[test]

@@ -244,16 +244,16 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             id: "colorize-sidecar",
             kind: PackKind::Runtime,
             task: None,
-            version: "0.1.0",
+            version: "0.2.0",
             platform: "linux",
             arch: "x86_64",
             license: PackLicense::Gpl2OrLater,
-            size: 36_497_600,
+            size: 36_533_992,
             sha256: Some(verified_sha256(
-                "909dacf449051bf76e196f64e00ca5b12d63d4e16665cd71dbf913988c2eebaf",
+                "44131e079914050458a17e1f1822bbf735bb72f40b3879ab0a8a63c7e17b75d4",
             )),
             https_url: Some(
-                "https://github.com/4h2u/vulkan-paint/releases/download/v0.1.0/vpaint-ai-sidecar-colorize-linux-x86_64"
+                "https://github.com/4h2u/vulkan-paint/releases/download/v0.1.0/vpaint-ai-sidecar-colorize-v2-linux-x86_64"
                     .to_owned(),
             ),
             runtime_id: None,
@@ -268,16 +268,16 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             id: "gpu-sidecar",
             kind: PackKind::Runtime,
             task: None,
-            version: "0.3.0",
+            version: "0.4.0",
             platform: "linux",
             arch: "x86_64",
             license: PackLicense::Gpl2OrLater,
-            size: 60_071_112,
+            size: 60_092_504,
             sha256: Some(verified_sha256(
-                "fc6b84f2cc683da21137d7a7ccb6713f5dbefa5c633dd4264777b01c7ddd3308",
+                "e4ec88bf6421184f4430dbdb6b75cd8e5df32a9075a21dea3150af0c6651b143",
             )),
             https_url: Some(
-                "https://github.com/4h2u/vulkan-paint/releases/download/v0.1.0/vpaint-ai-gpu-runtime-colorize-linux-x86_64"
+                "https://github.com/4h2u/vulkan-paint/releases/download/v0.1.0/vpaint-ai-gpu-runtime-colorize-v2-linux-x86_64"
                     .to_owned(),
             ),
             runtime_id: None,
