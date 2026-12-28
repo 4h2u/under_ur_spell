@@ -1059,4 +1059,45 @@ mod tests {
         let _ = std::path::PathBuf::from(&app.ai_tool_state.program);
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn matte_sidecar_updates_layer_alpha_and_supports_undo() {
+        let dir = std::env::temp_dir().join(format!("vpaint-matte-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("matte-sidecar");
+        // Minimal POSIX sh script that delegates to python3/or copies input? No, we can't rely on python3/PIL;
+        // use the real built sidecar if present, or skip if not built, and test with matte-luma fixture!
+        let sidecar_bin = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("target/release/vpaint-ai-sidecar");
+        if !sidecar_bin.is_file() {
+            let _ = std::fs::remove_dir_all(dir);
+            return;
+        }
+        let model = dir.join("matte-luma.txt");
+        std::fs::write(&model, "vpaint-ai-fixture\nkind=matte-luma\n").unwrap();
+        let mut app = EditorApp::test_new(Document::new(4, 2));
+        let mut surface = Surface::new(4, 2, Rgba8::new(0, 0, 0, 255));
+        surface.set(
+            vpaint_core::Point::new(3, 1),
+            Rgba8::new(255, 255, 255, 255),
+        );
+        app.doc.active_layer_mut().surface = surface;
+        app.ai_tool_state.program = sidecar_bin.display().to_string();
+        app.ai_tool_state.device = "cpu".to_owned();
+        app.apply_ai_sidecar("matte", &model.display().to_string());
+        assert!(app.error.is_none(), "{:?}", app.error);
+        assert!(app.dirty);
+        assert!(app.gpu_dirty);
+        assert!(app.history.can_undo());
+        let out = &app.doc.active_layer().surface;
+        assert_eq!(out.get(vpaint_core::Point::new(0, 0)).unwrap().a, 0);
+        assert_eq!(out.get(vpaint_core::Point::new(3, 1)).unwrap().a, 255);
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = script;
+    }
 }
