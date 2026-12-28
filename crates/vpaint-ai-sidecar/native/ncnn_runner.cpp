@@ -116,4 +116,48 @@ int vp_ncnn_run_u2net(
   return 0;
 }
 
+int vp_ncnn_run_migan(
+    VpNcnn* net,
+    const float* image_nchw_512,
+    const float* mask_512,
+    float* output_nchw_512,
+    char* err,
+    size_t err_n) {
+  if (net == nullptr || image_nchw_512 == nullptr || mask_512 == nullptr ||
+      output_nchw_512 == nullptr) {
+    set_err(err, err_n, "invalid null argument to vp_ncnn_run_migan");
+    return 2;
+  }
+  const size_t plane = 512 * 512;
+  ncnn::Mat in0(512, 512, 3);
+  for (int c = 0; c < 3; ++c) {
+    std::memcpy(in0.channel(c), image_nchw_512 + c * plane, plane * sizeof(float));
+  }
+  ncnn::Mat in1(512, 512, 1);
+  std::memcpy(in1.channel(0), mask_512, plane * sizeof(float));
+
+  ncnn::Extractor ex = net->net.create_extractor();
+  if (ex.input("in0", in0) != 0) {
+    set_err(err, err_n, "ncnn failed to bind input in0");
+    return 3;
+  }
+  if (ex.input("in1", in1) != 0) {
+    set_err(err, err_n, "ncnn failed to bind input in1");
+    return 3;
+  }
+  ncnn::Mat out;
+  if (ex.extract("out0", out) != 0) {
+    set_err(err, err_n, "ncnn failed to extract output out0");
+    return 3;
+  }
+  if (out.w != 512 || out.h != 512 || out.c != 3) {
+    std::snprintf(err, err_n, "unexpected migan ncnn output shape %dx%dx%d", out.w, out.h, out.c);
+    return 3;
+  }
+  for (int c = 0; c < 3; ++c) {
+    std::memcpy(output_nchw_512 + c * plane, out.channel(c), plane * sizeof(float));
+  }
+  return 0;
+}
+
 }  // extern "C"

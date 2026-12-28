@@ -142,9 +142,9 @@ pub fn execute(job: &Job) -> Result<Report, SidecarError> {
             )
         }
         ModelKind::Ncnn { param, bin } => {
-            if job.effect != EffectName::Matte {
+            if !matches!(job.effect, EffectName::Matte | EffectName::Inpaint) {
                 return Err(SidecarError::Model(
-                    "ncnn-vulkan currently supports --effect matte (U²-Net) only; use ONNX for inpaint".into(),
+                    "ncnn-vulkan supports --effect matte (U²-Net) and --effect inpaint (MI-GAN); use ONNX for colorize".into(),
                 ));
             }
             let try_vulkan = match job.device {
@@ -169,9 +169,20 @@ pub fn execute(job: &Job) -> Result<Report, SidecarError> {
                 };
             let load_ms = load_at.elapsed().as_millis();
             let infer_at = Instant::now();
-            let tensor = image_ops::u2net_input(&input);
-            let pred = session.run_u2net(&tensor)?;
-            let out = image_ops::matte_from_u2net(&pred, &input)?;
+            let out = match job.effect {
+                EffectName::Matte => {
+                    let tensor = image_ops::u2net_input(&input);
+                    let pred = session.run_u2net(&tensor)?;
+                    image_ops::matte_from_u2net(&pred, &input)?
+                }
+                EffectName::Inpaint => {
+                    let mask_img = mask.as_ref().ok_or_else(|| {
+                        SidecarError::Usage("--effect inpaint requires --mask".into())
+                    })?;
+                    run_migan_ncnn(&session, &input, mask_img, &job)?
+                }
+                EffectName::Colorize => unreachable!(),
+            };
             let infer_ms = infer_at.elapsed().as_millis();
             let (dev, gpu_used, prov) = if session.gpu_used {
                 ("gpu", true, format!("ncnn-vulkan:{}", session.gpu_name))
@@ -300,6 +311,87 @@ fn run_migan(
         .first()
         .ok_or_else(|| SidecarError::Runtime("MI-GAN returned no result tensor".into()))?;
     image_ops::rgba_from_nchw_u8(result, width, height, input)
+}
+
+fn run_migan_ncnn(
+    session: &ncnn_backend::NcnnSession,
+    input: &RgbaImage,
+    mask: &RgbaImage,
+    job: &Job,
+) -> Result<RgbaImage, SidecarError> {
+    let (width, height) = input.dimensions();
+    let coverage = coverage_from_mask(mask, job.polarity, job.channel);
+    let known = image_ops::known_mask(&coverage, width, height);
+    if known.iter().all(|value| *value == 255) {
+        return Ok(input.clone());
+    }
+
+    let resized_img = if (width, height) == (512, 512) {
+        std::borrow::Cow::Borrowed(input)
+    } else {
+        std::borrow::Cow::Owned(image::imageops::resize(
+            input,
+            512,
+            512,
+            image::imageops::FilterType::Triangle,
+        ))
+    };
+    let known_512: Vec<f32> = if (width, height) == (512, 512) {
+        known.iter().map(|&v| f32::from(v)).collect()
+    } else {
+        let mut luma = image::GrayImage::new(width, height);
+        for (p, &v) in luma.pixels_mut().zip(known.iter()) {
+            p.0[0] = v;
+        }
+        let resized_luma =
+            image::imageops::resize(&luma, 512, 512, image::imageops::FilterType::Nearest);
+        resized_luma
+            .as_raw()
+            .iter()
+            .map(|&v| f32::from(v))
+            .collect()
+    };
+
+    let plane = 512 * 512;
+    let mut image_nchw = vec![0f32; 3 * plane];
+    let raw = resized_img.as_raw();
+    for i in 0..plane {
+        image_nchw[i] = f32::from(raw[i * 4]);
+        image_nchw[plane + i] = f32::from(raw[i * 4 + 1]);
+        image_nchw[2 * plane + i] = f32::from(raw[i * 4 + 2]);
+    }
+
+    let pred = session.run_migan(&image_nchw, &known_512)?;
+    let mut pred_rgba_512 = RgbaImage::new(512, 512);
+    for (i, px) in pred_rgba_512.pixels_mut().enumerate() {
+        px.0 = [
+            pred[i].round().clamp(0.0, 255.0) as u8,
+            pred[plane + i].round().clamp(0.0, 255.0) as u8,
+            pred[2 * plane + i].round().clamp(0.0, 255.0) as u8,
+            255,
+        ];
+    }
+
+    let pred_full = if (width, height) == (512, 512) {
+        pred_rgba_512
+    } else {
+        image::imageops::resize(
+            &pred_rgba_512,
+            width,
+            height,
+            image::imageops::FilterType::Triangle,
+        )
+    };
+
+    let mut out = input.clone();
+    for (i, (dst, src)) in out.pixels_mut().zip(pred_full.pixels()).enumerate() {
+        if known[i] < 255 {
+            dst.0[0] = src.0[0];
+            dst.0[1] = src.0[1];
+            dst.0[2] = src.0[2];
+        }
+    }
+    Ok(out)
 }
 
 fn run_u2net(

@@ -268,16 +268,16 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             id: "gpu-sidecar",
             kind: PackKind::Runtime,
             task: None,
-            version: "0.1.0",
+            version: "0.2.0",
             platform: "linux",
             arch: "x86_64",
             license: PackLicense::Gpl2OrLater,
-            size: 60_030_784,
+            size: 60_066_992,
             sha256: Some(verified_sha256(
-                "e1679be25ff127dfe358ab0b80482f8cb0ec7d42b787a876af5f206c2721a608",
+                "8ba16dd9b3d0d53eaee4b356d50b37bbcb93c0652a758579ec58f86389b9e10a",
             )),
             https_url: Some(
-                "https://github.com/4h2u/vulkan-paint/releases/download/v0.1.0/vpaint-ai-gpu-runtime-linux-x86_64"
+                "https://github.com/4h2u/vulkan-paint/releases/download/v0.1.0/vpaint-ai-gpu-runtime-migan-linux-x86_64"
                     .to_owned(),
             ),
             runtime_id: None,
@@ -358,6 +358,30 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             entry: "u2net.ncnn.param",
             is_archive: true,
             note: "U²-Net ncnn-vulkan tar pack (.param + .bin, Apache-2.0) for GPU Remove Background. Not stored in git.",
+            test_only: false,
+        },
+        PackManifest {
+            id: "migan-ncnn",
+            kind: PackKind::Model,
+            task: Some(AiTask::Inpaint),
+            version: "20261020",
+            platform: "any",
+            arch: "any",
+            license: PackLicense::Mit,
+            size: 16_209_920,
+            sha256: Some(verified_sha256(
+                "4f611f715db844b384a8207e7d42c6fd80ca99eae3177b0614c580f26308032b",
+            )),
+            https_url: Some(
+                "https://github.com/4h2u/vulkan-paint/releases/download/v0.1.0/vpaint-ai-model-migan-ncnn.tar"
+                    .to_owned(),
+            ),
+            runtime_id: Some("gpu-sidecar"),
+            min_ram_mb: 2048,
+            min_vram_mb: 512,
+            entry: "migan.ncnn.param",
+            is_archive: true,
+            note: "MI-GAN ncnn-vulkan tar pack (.param + .bin, MIT) for GPU Object Eraser. Not stored in git.",
             test_only: false,
         },
         PackManifest {
@@ -695,8 +719,8 @@ pub fn resolve_pair(root: &Path, task: AiTask) -> Result<Option<(PathBuf, PathBu
         .iter()
         .filter(|pack| pack.kind == PackKind::Model && pack.task == Some(task))
         .collect();
-    // Prefer GPU ncnn model when available for Matte.
-    candidates.sort_by_key(|pack| if pack.id == "u2net-ncnn" { 0 } else { 1 });
+    // Prefer GPU ncnn model when available for Matte or Inpaint.
+    candidates.sort_by_key(|pack| if pack.id.ends_with("-ncnn") { 0 } else { 1 });
     for model in candidates {
         let manifest = registry.iter().find(|pack| pack.id == model.id);
         let Some(runtime_id) = manifest.and_then(|pack| pack.runtime_id) else {

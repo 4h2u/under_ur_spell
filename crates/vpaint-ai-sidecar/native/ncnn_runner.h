@@ -26,6 +26,13 @@ int vp_ncnn_run_u2net(
     float* output_320,
     char* err,
     size_t err_n);
+int vp_ncnn_run_migan(
+    VpNcnn* net,
+    const float* image_nchw_512,
+    const float* mask_512,
+    float* output_nchw_512,
+    char* err,
+    size_t err_n);
 
 #ifdef __cplusplus
 }

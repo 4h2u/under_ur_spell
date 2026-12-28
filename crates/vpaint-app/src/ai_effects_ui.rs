@@ -234,7 +234,7 @@ impl EditorApp {
             ctx,
             "Object Eraser",
             "inpaint",
-            "Object Eraser uses the Model Installer sidecar runtime + MI-GAN model (currently CPU). Nothing is entered manually.",
+            "Object Eraser uses the Model Installer sidecar runtime + MI-GAN model. Auto picks GPU/Vulkan when available; CPU is the fallback. Nothing is entered manually.",
             true,
         );
     }
@@ -576,7 +576,7 @@ impl EditorApp {
                     &root,
                     &installed,
                     &packs,
-                    "Remove Background (GPU)",
+                    "Remove Background (GPU) — Recommended",
                     "gpu-sidecar",
                     "u2net-ncnn",
                     "U²-Net on Vulkan (ncnn) — fastest; falls back to CPU if needed.",
@@ -600,10 +600,22 @@ impl EditorApp {
                     &root,
                     &installed,
                     &packs,
+                    "Object Eraser (GPU) — Recommended",
+                    "gpu-sidecar",
+                    "migan-ncnn",
+                    "MI-GAN 512x512 on Vulkan (ncnn) — fastest; falls back to CPU if needed.",
+                    &mut message,
+                    &mut changed,
+                );
+                self.ai_models_card(
+                    ui,
+                    &root,
+                    &installed,
+                    &packs,
                     "Object Eraser (CPU)",
                     "cpu-sidecar",
                     "migan",
-                    "MI-GAN inpainting on CPU — GPU conversion is not available yet.",
+                    "MI-GAN inpainting on CPU (ONNX Runtime) — works without a Vulkan GPU.",
                     &mut message,
                     &mut changed,
                 );

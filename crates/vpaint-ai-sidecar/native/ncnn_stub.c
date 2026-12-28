@@ -37,3 +37,13 @@ int vp_ncnn_run_u2net(VpNcnn* net, const float* input_nchw_320, float* output_32
   snprintf(err, err_n, "ncnn Vulkan runtime is not compiled in");
   return 3;
 }
+
+int vp_ncnn_run_migan(VpNcnn* net, const float* image_nchw_512, const float* mask_512,
+                      float* output_nchw_512, char* err, size_t err_n) {
+  (void)net;
+  (void)image_nchw_512;
+  (void)mask_512;
+  (void)output_nchw_512;
+  snprintf(err, err_n, "ncnn Vulkan runtime is not compiled in");
+  return 3;
+}
