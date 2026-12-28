@@ -330,7 +330,7 @@ impl EditorApp {
         if open_models {
             self.show_ai_eraser_dialog = false;
             self.show_ai_matte_dialog = false;
-            self.show_ai_models_dialog = true;
+            self.open_ai_models_dialog();
         } else if apply {
             let model = if eraser {
                 self.ai_tool_state.eraser_model.clone()
@@ -401,6 +401,7 @@ impl EditorApp {
                         self.status = "AI Models installed in the background.".to_owned();
                     }
                     Err(err) => {
+                        self.refresh_ai_installs();
                         self.ai_install_notice = Some(format!("AI Models install failed: {err}"));
                         self.error = Some(err);
                     }
@@ -410,6 +411,7 @@ impl EditorApp {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 let label = job.label.clone();
                 self.ai_install_job = None;
+                self.refresh_ai_installs();
                 self.ai_install_notice = Some(format!(
                     "AI Models install worker ended unexpectedly: {label}"
                 ));
@@ -551,7 +553,13 @@ impl EditorApp {
                     "I accept the pack licenses (MIT / Apache-2.0 / GPL-2.0-or-later).",
                 );
                 ui.separator();
-                let installed = vpaint_core::ai_models::scan_installed(&root).unwrap_or_default();
+                if self.ai_scan_dirty && self.ai_scan_rx.is_none() {
+                    self.trigger_ai_scan();
+                }
+                if self.ai_scan_rx.is_some() {
+                    ui.label("Checking installed packs…");
+                }
+                let installed = self.ai_scan_cache.clone();
                 let mut packs = vpaint_core::ai_models::builtin_registry();
                 if let Ok(path) = std::env::var("VPAINT_AI_REGISTRY")
                     && let Ok(text) = std::fs::read_to_string(path)
@@ -602,6 +610,9 @@ impl EditorApp {
                 ui.separator();
                 ui.label(egui::RichText::new(&self.ai_install_note).small());
                 ui.horizontal(|ui| {
+                    if crate::theme::button(ui, "Refresh").clicked() {
+                        self.refresh_ai_installs();
+                    }
                     if crate::theme::button(ui, "Close").clicked() {
                         return (false, true);
                     }
@@ -618,20 +629,72 @@ impl EditorApp {
         }
     }
 
-    pub(crate) fn refresh_ai_installs(&mut self) {
+    pub(crate) fn open_ai_models_dialog(&mut self) {
+        self.show_ai_models_dialog = true;
+        self.ai_scan_dirty = true;
+        self.trigger_ai_scan();
+    }
+
+    pub(crate) fn trigger_ai_scan(&mut self) {
+        if self.ai_scan_rx.is_some() {
+            return;
+        }
+        self.ai_scan_dirty = false;
+        let root = self.ai_store_root.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.ai_scan_rx = Some(rx);
+        std::thread::spawn(move || {
+            let reports = vpaint_core::ai_models::scan_installed(&root).unwrap_or_default();
+            let _ = tx.send((root, reports));
+        });
+    }
+
+    pub(crate) fn poll_ai_scan(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.ai_scan_rx.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok((scanned_root, reports)) => {
+                self.ai_scan_rx = None;
+                if scanned_root != self.ai_store_root {
+                    self.ai_scan_dirty = true;
+                    self.trigger_ai_scan();
+                } else {
+                    self.ai_scan_cache = reports;
+                    self.update_ai_install_note();
+                    if self.ai_scan_dirty {
+                        self.trigger_ai_scan();
+                    }
+                }
+                ctx.request_repaint();
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.ai_scan_rx = None;
+                self.ai_scan_dirty = false;
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    fn update_ai_install_note(&mut self) {
         let registry_note = std::env::var("VPAINT_AI_REGISTRY")
             .map(|path| format!("Registry file: {path}"))
             .unwrap_or_else(|_| {
-                "Registry: built-in HTTPS sources for the CPU sidecar runtime, MI-GAN and U²-Net. VPAINT_AI_REGISTRY can add more. GPU is not used.".into()
+                "Registry: built-in HTTPS sources for the sidecar runtimes and MI-GAN/U²-Net models (CPU + GPU). VPAINT_AI_REGISTRY can add more.".into()
             });
-        let reports =
-            vpaint_core::ai_models::scan_installed(&self.ai_store_root).unwrap_or_default();
-        let bad = reports
+        let bad = self
+            .ai_scan_cache
             .iter()
             .filter(|item| item.state != vpaint_core::ai_models::InstallState::Verified)
             .count();
         self.ai_install_note = if bad == 0 {
-            format!("{registry_note} Installed packs: {}.", reports.len())
+            format!(
+                "{registry_note} Installed packs: {}.",
+                self.ai_scan_cache.len()
+            )
         } else {
             format!(
                 "{registry_note} {bad} pack(s) missing, corrupt, or outdated. AI will not run from those paths."
@@ -640,6 +703,11 @@ impl EditorApp {
         if bad > 0 && self.ai_tool_state.program.trim().is_empty() {
             self.error = Some(self.ai_install_note.clone());
         }
+    }
+
+    pub(crate) fn refresh_ai_installs(&mut self) {
+        self.ai_scan_dirty = true;
+        self.trigger_ai_scan();
     }
 
     fn fill_installed_sidecar(&mut self, task: vpaint_core::ai_models::AiTask) {
@@ -651,9 +719,7 @@ impl EditorApp {
         else {
             return;
         };
-        let reports =
-            vpaint_core::ai_models::scan_installed(&self.ai_store_root).unwrap_or_default();
-        if reports.iter().any(|item| {
+        if self.ai_scan_cache.iter().any(|item| {
             (item.path == runtime || item.path == model)
                 && item.state != vpaint_core::ai_models::InstallState::Verified
         }) {
@@ -988,6 +1054,60 @@ mod tests {
             Some(mask),
         );
         assert!(!matte.iter().any(|arg| arg == "--mask"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn ai_models_open_scans_asynchronously_and_caches_reports() {
+        let root = std::env::temp_dir().join(format!(
+            "vpaint-ai-scan-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let registry = vpaint_core::ai_models::builtin_registry();
+        let runtime = registry
+            .iter()
+            .find(|pack| pack.id == "test-runtime")
+            .unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        vpaint_core::ai_models::install_bytes(
+            &root,
+            runtime,
+            vpaint_core::ai_models::test_runtime_bytes(),
+            true,
+            &cancel,
+        )
+        .unwrap();
+
+        let mut app = EditorApp::test_new(Document::new(2, 2));
+        app.ai_store_root = root.clone();
+        app.ai_scan_cache.clear();
+        app.ai_scan_dirty = true;
+        app.ai_scan_rx = None;
+        app.open_ai_models_dialog();
+        assert!(app.show_ai_models_dialog);
+        assert!(
+            app.ai_scan_rx.is_some(),
+            "opening the dialog starts one background scan"
+        );
+        let ctx = egui::Context::default();
+        for _ in 0..400 {
+            app.poll_ai_scan(&ctx);
+            if app.ai_scan_rx.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.ai_scan_rx.is_none(), "background scan completes");
+        assert!(
+            app.ai_scan_cache
+                .iter()
+                .any(|item| item.id == "test-runtime")
+        );
+        assert!(!app.ai_scan_dirty);
         let _ = std::fs::remove_dir_all(root);
     }
 

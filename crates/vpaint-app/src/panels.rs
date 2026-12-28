@@ -1575,7 +1575,7 @@ impl super::app::EditorApp {
         crate::theme::heading(ui, "AI Effects");
         ui.label("Runtime and model packs are installed separately; nothing is downloaded automatically.");
         if crate::theme::button(ui, "AI Models…").clicked() {
-            self.show_ai_models_dialog = true;
+            self.open_ai_models_dialog();
         }
         ui.horizontal(|ui| {
             ui.label("Default device:");
@@ -1599,8 +1599,10 @@ impl super::app::EditorApp {
             );
         });
         ui.label(format!("Model store: {}", self.ai_store_root.display()));
-        let installed =
-            vpaint_core::ai_models::scan_installed(&self.ai_store_root).unwrap_or_default();
+        if self.ai_scan_dirty && self.ai_scan_rx.is_none() {
+            self.trigger_ai_scan();
+        }
+        let installed = self.ai_scan_cache.clone();
         let verified = installed
             .iter()
             .filter(|item| item.state == vpaint_core::ai_models::InstallState::Verified)

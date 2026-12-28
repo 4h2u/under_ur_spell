@@ -2489,6 +2489,11 @@ pub(crate) struct EditorApp {
     pub(crate) show_ai_models_dialog: bool,
     pub(crate) ai_install_note: String,
     pub(crate) ai_install_job: Option<crate::ai_effects_ui::AiInstallJob>,
+    pub(crate) ai_scan_cache: Vec<vpaint_core::ai_models::PackReport>,
+    pub(crate) ai_scan_dirty: bool,
+    pub(crate) ai_scan_rx: Option<
+        std::sync::mpsc::Receiver<(std::path::PathBuf, Vec<vpaint_core::ai_models::PackReport>)>,
+    >,
     pub(crate) ai_install_notice: Option<String>,
     ai_install_scanned: bool,
     pub(crate) ai_store_root: std::path::PathBuf,
@@ -3080,6 +3085,9 @@ impl EditorApp {
             show_ai_models_dialog: false,
             ai_install_note: String::new(),
             ai_install_job: None,
+            ai_scan_cache: Vec::new(),
+            ai_scan_dirty: true,
+            ai_scan_rx: None,
             ai_install_notice: None,
             ai_install_scanned: false,
             ai_store_root: vpaint_core::ai_models::default_ai_dir(),
@@ -5733,6 +5741,7 @@ impl eframe::App for EditorApp {
         self.poll_update_check();
         self.poll_update_install();
         self.poll_ai_install(ctx);
+        self.poll_ai_scan(ctx);
         self.poll_ai_colorize();
         self.tick_animation();
         self.apply_theme(ctx);

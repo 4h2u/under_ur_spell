@@ -865,7 +865,7 @@ impl EditorApp {
             EffectMenuId::AiColorize => self.open_ai_colorize_dialog(),
             EffectMenuId::ObjectEraser => self.show_ai_eraser_dialog = true,
             EffectMenuId::RemoveBackground => self.show_ai_matte_dialog = true,
-            EffectMenuId::AiModels => self.show_ai_models_dialog = true,
+            EffectMenuId::AiModels => self.open_ai_models_dialog(),
         }
     }
 
