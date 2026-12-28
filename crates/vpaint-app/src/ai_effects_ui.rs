@@ -346,183 +346,6 @@ impl EditorApp {
         }
     }
 
-    pub(crate) fn ai_models_dialog(&mut self, ctx: &egui::Context) {
-        let mut open = true;
-        let root = self.ai_store_root.clone();
-        let mut message = String::new();
-        let mut changed = false;
-        egui::Window::new("AI Models")
-            .open(&mut open)
-            .show(ctx, |ui| {
-                ui.label(&self.ai_install_note);
-                ui.label(format!("Store: {}", root.display()));
-                let install_busy = self.ai_install_job.is_some();
-                if let Some(job) = &self.ai_install_job {
-                    ui.label(format!(
-                        "Background install running: {} — you can close this dialog; you will be notified when it finishes.",
-                        job.label
-                    ));
-                }
-                ui.label(
-                    "Runtime and model are installed as a pair; the runtime pack is required before its model. HTTPS only, via rustls. The editor does not link a neural runtime.",
-                );
-                ui.label("Local import path");
-                ui.text_edit_singleline(&mut self.ai_tool_state.import_path);
-                ui.checkbox(
-                    &mut self.ai_license_accepted,
-                    "I accept the license of the selected pack (MIT, Apache-2.0, or GPL-2.0-or-later).",
-                );
-                let installed = vpaint_core::ai_models::scan_installed(&root).unwrap_or_default();
-                let mut packs = vpaint_core::ai_models::builtin_registry();
-                if let Ok(path) = std::env::var("VPAINT_AI_REGISTRY") {
-                    if let Ok(text) = std::fs::read_to_string(path) {
-                        vpaint_core::ai_models::apply_registry_lines(&mut packs, &text);
-                    }
-                }
-                let packs_for_pairs = packs.clone();
-                for pack in packs {
-                    let present = installed.iter().find(|item| item.id == pack.id);
-                    ui.separator();
-                    let fetched = pack
-                        .https_url
-                        .as_deref()
-                        .unwrap_or("no verified HTTPS source");
-                    ui.label(format!(
-                        "{} {} ({}) from {fetched} — {}",
-                        pack.id,
-                        pack.version,
-                        pack.license.label(),
-                        pack.note
-                    ));
-                    if let Some(item) = present {
-                        ui.label(format!(
-                            "Installed {:?} at {} from {}",
-                            item.state,
-                            item.path.display(),
-                            if item.source.is_empty() { "unknown source" } else { &item.source }
-                        ));
-                        if ui.button(format!("Verify {}", pack.id)).clicked() {
-                            message = match vpaint_core::ai_models::verify(&root, pack.id) {
-                                Ok(_) => format!("{} checksum matches.", pack.id),
-                                Err(err) => err.to_string(),
-                            };
-                        }
-                        if ui.button(format!("Uninstall {}", pack.id)).clicked() {
-                            message = match vpaint_core::ai_models::uninstall(&root, pack.id) {
-                                Ok(()) => {
-                                    changed = true;
-                                    format!("{} removed.", pack.id)
-                                }
-                                Err(err) => err.to_string(),
-                            };
-                        }
-                    } else if pack.test_only
-                        && ui.button(format!("Install test pack {}", pack.id)).clicked()
-                    {
-                        let bytes: &[u8] = if pack.id == "test-runtime" {
-                            vpaint_core::ai_models::test_runtime_bytes()
-                        } else if pack.task == Some(vpaint_core::ai_models::AiTask::Matte) {
-                            vpaint_core::ai_models::test_model_bytes(
-                                vpaint_core::ai_models::AiTask::Matte,
-                            )
-                        } else {
-                            vpaint_core::ai_models::test_model_bytes(
-                                vpaint_core::ai_models::AiTask::Inpaint,
-                            )
-                        };
-                        message = match vpaint_core::ai_models::install_bytes(
-                            &root,
-                            &pack,
-                            bytes,
-                            self.ai_license_accepted,
-                            &std::sync::atomic::AtomicBool::new(false),
-                        ) {
-                            Ok(item) => {
-                                changed = true;
-                                format!("Installed {} at {}", pack.id, item.path.display())
-                            }
-                            Err(err) => err.to_string(),
-                        };
-                    } else if !pack.test_only {
-                        if let Some(url) = &pack.https_url {
-                            ui.label(format!("Source: {url}"));
-                            let runtime_missing = pack
-                                .runtime_id
-                                .is_some_and(|runtime_id| !installed.iter().any(|item| item.id == runtime_id));
-                            let mut combined = false;
-                            if runtime_missing {
-                                if let Some(runtime_id) = pack.runtime_id {
-                                    if let Some(runtime_pack) = packs_for_pairs
-                                        .iter()
-                                        .find(|item| item.id == runtime_id && item.https_url.is_some())
-                                    {
-                                        if ui
-                                            .add_enabled(
-                                                !install_busy,
-                                                crate::theme::CornerButton::new(format!(
-                                                    "Install {} + {} from HTTPS",
-                                                    runtime_id, pack.id
-                                                )),
-                                            )
-                                            .clicked()
-                                        {
-                                            combined = true;
-                                            self.start_ai_install(
-                                                format!("{runtime_id} + {}", pack.id),
-                                                vec![runtime_pack.clone(), pack.clone()],
-                                            );
-                                            message = "Download started in the background. You can close this dialog; you will be notified when it is finished.".to_owned();
-                                        }
-                                    }
-                                }
-                            }
-                            if !combined
-                                && !runtime_missing
-                                && ui
-                                    .add_enabled(
-                                        !install_busy,
-                                        crate::theme::CornerButton::new(format!(
-                                            "Install {} from HTTPS",
-                                            pack.id
-                                        )),
-                                    )
-                                    .clicked()
-                            {
-                                self.start_ai_install(pack.id.to_owned(), vec![pack.clone()]);
-                                message = "Download started in the background. You can close this dialog; you will be notified when it is finished.".to_owned();
-                            }
-                        } else {
-                            ui.label("No verified HTTPS URL. Import a local file or set VPAINT_AI_REGISTRY. Nothing is downloaded.");
-                        }
-                        if ui.button(format!("Import local {}", pack.id)).clicked() {
-                            message = match vpaint_core::ai_models::import_file(
-                                &root,
-                                &pack,
-                                std::path::Path::new(&self.ai_tool_state.import_path),
-                                self.ai_license_accepted,
-                                &std::sync::atomic::AtomicBool::new(false),
-                            ) {
-                                Ok(item) => {
-                                    changed = true;
-                                    format!("Imported {} to {}", pack.id, item.path.display())
-                                }
-                                Err(err) => err.to_string(),
-                            };
-                        }
-                    }
-                }
-                if !message.is_empty() {
-                    ui.label(&message);
-                }
-            });
-        if changed {
-            self.refresh_ai_installs();
-        }
-        if !open {
-            self.show_ai_models_dialog = false;
-        }
-    }
-
     pub(crate) fn start_ai_install(
         &mut self,
         label: String,
@@ -593,6 +416,206 @@ impl EditorApp {
             }
         }
         ctx.request_repaint();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ai_models_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        root: &Path,
+        installed: &[vpaint_core::ai_models::PackReport],
+        packs: &[vpaint_core::ai_models::PackManifest],
+        title: &str,
+        runtime_id: &str,
+        model_id: &str,
+        note: &str,
+        message: &mut String,
+        changed: &mut bool,
+    ) {
+        let Some(runtime_pack) = packs.iter().find(|pack| pack.id == runtime_id) else {
+            return;
+        };
+        let Some(model_pack) = packs.iter().find(|pack| pack.id == model_id) else {
+            return;
+        };
+        let runtime_item = installed.iter().find(|item| item.id == runtime_id);
+        let model_item = installed.iter().find(|item| item.id == model_id);
+        let verified = |item: Option<&vpaint_core::ai_models::PackReport>| {
+            item.is_some_and(|item| item.state == vpaint_core::ai_models::InstallState::Verified)
+        };
+        let ready = verified(runtime_item) && verified(model_item);
+        let busy = self.ai_install_job.is_some();
+        ui.group(|ui| {
+            ui.set_min_width(400.0);
+            ui.label(egui::RichText::new(title).strong());
+            ui.label(note);
+            if ready {
+                ui.colored_label(egui::Color32::from_rgb(110, 190, 130), "Installed");
+                if let Some(item) = model_item {
+                    ui.label(format!("Model: {}", item.path.display()));
+                    ui.label(format!(
+                        "Source: {}",
+                        if item.source.is_empty() {
+                            "unknown source"
+                        } else {
+                            &item.source
+                        }
+                    ));
+                }
+                if let Some(item) = runtime_item {
+                    ui.label(format!("Runtime: {}", item.path.display()));
+                }
+                ui.horizontal(|ui| {
+                    if crate::theme::button(ui, "Verify").clicked() {
+                        *message = match vpaint_core::ai_models::verify(root, model_id) {
+                            Ok(_) => format!("{model_id}: checksum matches."),
+                            Err(err) => err.to_string(),
+                        };
+                    }
+                    if crate::theme::button(ui, "Remove").clicked() {
+                        *message = match vpaint_core::ai_models::uninstall(root, model_id) {
+                            Ok(()) => {
+                                *changed = true;
+                                format!("{model_id} removed.")
+                            }
+                            Err(err) => err.to_string(),
+                        };
+                    }
+                });
+            } else {
+                ui.colored_label(
+                    egui::Color32::from_rgb(200, 140, 40),
+                    if runtime_item.is_none() && model_item.is_none() {
+                        "Not installed"
+                    } else {
+                        "Incomplete or corrupt — install to repair"
+                    },
+                );
+                let need_runtime = !verified(runtime_item);
+                let files = if need_runtime {
+                    vec![runtime_pack.clone(), model_pack.clone()]
+                } else {
+                    vec![model_pack.clone()]
+                };
+                let can_install = !busy && self.ai_license_accepted;
+                if ui
+                    .add_enabled(
+                        can_install,
+                        crate::theme::CornerButton::new(format!("Install {title}")),
+                    )
+                    .clicked()
+                {
+                    self.start_ai_install(title.to_owned(), files);
+                    *message = "Download started in the background. You can close this dialog; you will be notified when it is finished.".to_owned();
+                }
+                if !self.ai_license_accepted {
+                    ui.label("Accept the license above, then install.");
+                }
+                if busy {
+                    ui.label("Another download is running in the background.");
+                }
+                if need_runtime {
+                    if let Some(url) = runtime_pack.https_url.as_deref() {
+                        ui.label(format!("Runtime source: {url}"));
+                    }
+                }
+                if let Some(url) = model_pack.https_url.as_deref() {
+                    ui.label(format!("Model source: {url}"));
+                }
+            }
+        });
+    }
+
+    pub(crate) fn ai_models_dialog(&mut self, ctx: &egui::Context) {
+        let root = self.ai_store_root.clone();
+        let mut message = String::new();
+        let mut changed = false;
+        let (_, close) = crate::effects::effect_dialog_frame(
+            ctx,
+            "AI Models",
+            "vpaint_ai_models_dialog",
+            |ui| {
+                ui.set_min_width(460.0);
+                ui.label(
+                    "Install the sidecar runtime and a model pack for the AI sidecar effects.",
+                );
+                ui.label(format!("Store: {}", root.display()));
+                if let Some(job) = &self.ai_install_job {
+                    ui.label(format!(
+                        "Downloading {} in the background — you can close this window; you will be notified when it finishes.",
+                        job.label
+                    ));
+                }
+                ui.checkbox(
+                    &mut self.ai_license_accepted,
+                    "I accept the pack licenses (MIT / Apache-2.0 / GPL-2.0-or-later).",
+                );
+                ui.separator();
+                let installed = vpaint_core::ai_models::scan_installed(&root).unwrap_or_default();
+                let mut packs = vpaint_core::ai_models::builtin_registry();
+                if let Ok(path) = std::env::var("VPAINT_AI_REGISTRY")
+                    && let Ok(text) = std::fs::read_to_string(path)
+                {
+                    vpaint_core::ai_models::apply_registry_lines(&mut packs, &text);
+                }
+                packs.retain(|pack| !pack.test_only);
+                self.ai_models_card(
+                    ui,
+                    &root,
+                    &installed,
+                    &packs,
+                    "Remove Background (GPU)",
+                    "gpu-sidecar",
+                    "u2net-ncnn",
+                    "U²-Net on Vulkan (ncnn) — fastest; falls back to CPU if needed.",
+                    &mut message,
+                    &mut changed,
+                );
+                self.ai_models_card(
+                    ui,
+                    &root,
+                    &installed,
+                    &packs,
+                    "Remove Background (CPU)",
+                    "cpu-sidecar",
+                    "u2net",
+                    "U²-Net on CPU (ONNX Runtime) — works without a Vulkan GPU.",
+                    &mut message,
+                    &mut changed,
+                );
+                self.ai_models_card(
+                    ui,
+                    &root,
+                    &installed,
+                    &packs,
+                    "Object Eraser (CPU)",
+                    "cpu-sidecar",
+                    "migan",
+                    "MI-GAN inpainting on CPU — GPU conversion is not available yet.",
+                    &mut message,
+                    &mut changed,
+                );
+                if !message.is_empty() {
+                    ui.separator();
+                    ui.label(&message);
+                }
+                ui.separator();
+                ui.label(egui::RichText::new(&self.ai_install_note).small());
+                ui.horizontal(|ui| {
+                    if crate::theme::button(ui, "Close").clicked() {
+                        return (false, true);
+                    }
+                    (false, false)
+                })
+                .inner
+            },
+        );
+        if changed {
+            self.refresh_ai_installs();
+        }
+        if close {
+            self.show_ai_models_dialog = false;
+        }
     }
 
     pub(crate) fn refresh_ai_installs(&mut self) {
