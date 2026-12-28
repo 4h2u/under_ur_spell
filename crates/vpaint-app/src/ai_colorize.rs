@@ -974,6 +974,13 @@ impl crate::app::EditorApp {
                 ui.label(
                     "DACoN copies colors from a colored reference image into closed line-art regions. Close line gaps for reliable regions; output is a machine-colored approximation.",
                 );
+                ui.colored_label(
+                    egui::Color32::from_rgb(210, 160, 70),
+                    "This is CPU processing and can take a while (tens of seconds for small images; large images or high detail can take minutes). Keep vpaint open while it runs.",
+                );
+                ui.label(
+                    "Accuracy limits: hair strands, hatching/shading, and solid-black eyes are not recognized as color regions. Use clean, closed, mostly unshaded line art and a reference with a matching pose/style; manually paint such details afterward.",
+                );
                 if ready_pack {
                     ui.label("Ready: DACoN reference colorizer (persistent daemon; auto GPU/CPU).");
                 } else {
