@@ -228,7 +228,7 @@ impl EditorApp {
             ctx,
             "Object Eraser",
             "inpaint",
-            "MI-GAN (MIT). Supply a local sidecar and weights. Nothing is downloaded.",
+            "Object Eraser uses the CPU sidecar runtime + MI-GAN model installed from AI Models. Nothing is entered manually.",
             true,
         );
     }
@@ -239,7 +239,7 @@ impl EditorApp {
             ctx,
             "Remove Background",
             "matte",
-            "U²-Net (Apache-2.0). Supply a local sidecar and weights. Nothing is downloaded.",
+            "Remove Background uses the CPU sidecar runtime + U²-Net model installed from AI Models. Nothing is entered manually.",
             false,
         );
     }
@@ -257,42 +257,56 @@ impl EditorApp {
         } else {
             "vpaint_ai_matte_dialog"
         };
-        let mut reset = false;
+        let mut open_models = false;
         let (apply, close) = crate::effects::effect_dialog_frame(ctx, title, id, |ui| {
             self.effect_layer_caption(ui);
             ui.separator();
             ui.label(note);
-            ui.label("Sidecar program");
-            ui.text_edit_singleline(&mut self.ai_tool_state.program);
-            ui.label("Local model path");
-            if eraser {
-                ui.text_edit_singleline(&mut self.ai_tool_state.eraser_model);
+            let program = self.ai_tool_state.program.trim().to_owned();
+            let model = if eraser {
+                self.ai_tool_state.eraser_model.clone()
             } else {
-                ui.text_edit_singleline(&mut self.ai_tool_state.matte_model);
+                self.ai_tool_state.matte_model.clone()
+            };
+            let ready = !program.is_empty() && !model.trim().is_empty();
+            if ready {
+                ui.label(format!("Runtime: {program}"));
+                ui.label(format!("Model: {}", model.trim()));
+                ui.label("Installed from AI Models. Apply runs the local command once.");
+            } else {
+                ui.colored_label(
+                    egui::Color32::from_rgb(200, 140, 40),
+                    "No sidecar runtime + model installed yet.",
+                );
+                ui.label(
+                    "Open AI Models and install the runtime + model pack; then come back here.",
+                );
             }
-            ui.label("Apply runs this local command once. Nothing is downloaded.");
             ui.label(
-                "Not linked to ONNX Runtime. A missing program is an error, not a fake AI result.",
+                "The sidecar is a separate CPU process; the editor does not link ONNX Runtime.",
             );
-            match crate::effects::effect_dialog_buttons(ui) {
-                crate::effects::EffectDialogClick::Reset => {
-                    reset = true;
-                    (false, false)
+            if ui
+                .add_enabled(ready, crate::theme::CornerButton::new("Apply"))
+                .clicked()
+            {
+                return (true, false);
+            }
+            ui.horizontal(|ui| {
+                if crate::theme::button(ui, "AI Models…").clicked() {
+                    open_models = true;
                 }
-                crate::effects::EffectDialogClick::Apply => (true, false),
-                crate::effects::EffectDialogClick::Cancel => (false, true),
-                crate::effects::EffectDialogClick::None => (false, false),
-            }
+                if crate::theme::button(ui, "Cancel").clicked() {
+                    return (false, true);
+                }
+                (false, false)
+            })
+            .inner
         });
-        if reset {
-            self.ai_tool_state.program.clear();
-            if eraser {
-                self.ai_tool_state.eraser_model.clear();
-            } else {
-                self.ai_tool_state.matte_model.clear();
-            }
-        }
-        if apply {
+        if open_models {
+            self.show_ai_eraser_dialog = false;
+            self.show_ai_matte_dialog = false;
+            self.show_ai_models_dialog = true;
+        } else if apply {
             let model = if eraser {
                 self.ai_tool_state.eraser_model.clone()
             } else {
