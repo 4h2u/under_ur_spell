@@ -42,6 +42,8 @@ usage() {
     cat <<USAGE
 Usage: $0 [--run] [--no-build] [--uninstall] [--help]
 
+Installs Vulkan Paint (vpaint) and, when built/present, vpaint-video into PREFIX.
+
   --run         Start vpaint after installation.
   --no-build    Do not run a release build (install an existing binary).
   --uninstall   Remove the installed files.
@@ -279,13 +281,43 @@ check_runtime_deps() {
     return 1
 }
 
+check_video_deps() {
+    # Optional native FFmpeg/VA-API headers and runtime ffmpeg for vpaint-video.
+    # Advisory only: missing video dependencies must never abort vpaint installation.
+    local missing=()
+    if ! command -v pkg-config >/dev/null 2>&1 \
+        || ! pkg-config --exists libavformat libavcodec libavutil 2>/dev/null; then
+        missing+=("FFmpeg dev headers (libavformat, libavcodec, libavutil) for native vpaint-video decoding")
+    fi
+    if ! command -v pkg-config >/dev/null 2>&1 \
+        || ! pkg-config --exists libva 2>/dev/null; then
+        missing+=("libva dev headers (optional VA-API zero-copy decode for vpaint-video)")
+    fi
+    if ! command -v ffmpeg >/dev/null 2>&1; then
+        missing+=("ffmpeg on PATH (runtime sequence export for vpaint-video)")
+    fi
+    if [ "${#missing[@]}" -eq 0 ]; then
+        return 0
+    fi
+    echo "Note: optional vpaint-video dependencies are missing (vpaint install will continue):" >&2
+    for item in "${missing[@]}"; do
+        echo "  - $item" >&2
+    done
+    echo "  Arch:          sudo pacman -S ffmpeg libva" >&2
+    echo "  Ubuntu/Debian: sudo apt install libavformat-dev libavcodec-dev libavutil-dev libva-dev ffmpeg" >&2
+    echo "  Fedora:        sudo dnf install ffmpeg-free-devel libva-devel ffmpeg-free" >&2
+    return 0
+}
+
+check_video_deps || true
+
 if [ "$NO_BUILD" -eq 0 ]; then
     ensure_rust
     ensure_build_deps
     echo "[install] Fetching Cargo dependencies (--locked)…"
     (cd "$REPO_ROOT" && rustup run "$CHANNEL" cargo fetch --locked)
-    echo "[install] Building release binary and ASCII Wake plugin…"
-    (cd "$REPO_ROOT" && rustup run "$CHANNEL" cargo build --release --locked -p vpaint-app -p vpaint-plugin-ascii-wake)
+    echo "[install] Building release binaries (vpaint, vpaint-video) and ASCII Wake plugin…"
+    (cd "$REPO_ROOT" && rustup run "$CHANNEL" cargo build --release --locked -p vpaint-app -p vpaint-video -p vpaint-plugin-ascii-wake)
 else
     [ -x "$REPO_ROOT/target/release/vpaint" ] \
         || fail "No release binary at target/release/vpaint; run without --no-build."

@@ -548,12 +548,12 @@ impl PlaybackEngine {
         }
     }
 
-    /// Mixes active audio clips at the current playhead timestamp into interleaved
-    /// stereo `out_lr` (`[L, R, L, R, ...]`), pushes to any attached [`RingProducer`],
-    /// and advances the master clock by the written frame count while playing.
+    /// Mixes active audio clips at the given timeline timestamp into interleaved
+    /// stereo `out_lr` (`[L, R, L, R, ...]`) without touching the master clock
+    /// or pushing to any attached [`RingProducer`].
     ///
     /// Returns the number of stereo frames written (`out_lr.len() / 2`).
-    pub fn fill_audio_buffer(&mut self, out_lr: &mut [f32]) -> usize {
+    fn mix_audio_window_at(&mut self, ticks: Ticks, out_lr: &mut [f32]) -> usize {
         let frames = out_lr.len() / 2;
         if frames == 0 {
             out_lr.fill(0.0);
@@ -564,7 +564,6 @@ impl PlaybackEngine {
             out_lr[stereo_len] = 0.0;
         }
 
-        let ticks = self.current_ticks();
         let sr = self.clock.sample_rate();
         self.schedule
             .evaluate_frame_into(ticks, &mut self.frame_plan_scratch);
@@ -636,6 +635,22 @@ impl PlaybackEngine {
             &mut out_lr[..stereo_len],
             1.0,
         );
+
+        frames
+    }
+
+    /// Mixes active audio clips at the current playhead timestamp into interleaved
+    /// stereo `out_lr` (`[L, R, L, R, ...]`), pushes to any attached [`RingProducer`],
+    /// and advances the master clock by the written frame count while playing.
+    ///
+    /// Returns the number of stereo frames written (`out_lr.len() / 2`).
+    pub fn fill_audio_buffer(&mut self, out_lr: &mut [f32]) -> usize {
+        let ticks = self.current_ticks();
+        let frames = self.mix_audio_window_at(ticks, out_lr);
+        if frames == 0 {
+            return 0;
+        }
+        let stereo_len = frames * 2;
 
         if let Some(producer) = &mut self.audio_producer {
             let _ = producer.push_slice(&out_lr[..stereo_len]);
@@ -993,10 +1008,12 @@ impl PlaybackEngine {
 
     /// Exports the entire sequence frame-by-frame through any [`MediaEncoder`].
     ///
-    /// Renders each frame via [`Self::render_preview_rgba8`], so all active clips,
-    /// transitions, and enabled effects are baked into the output stream.
-    /// Reports `(completed_frames, total_frames)` via `on_progress` after each frame
-    /// and returns the total number of exported frames.
+    /// Renders each frame via [`Self::render_preview_rgba8`] and mixes its drift-free
+    /// stereo audio window via [`Self::mix_audio_window_at`], so all active clips,
+    /// transitions, enabled effects, and audio tracks are baked into the output stream.
+    /// Pauses playback during export and restores the previous playhead position and
+    /// playing state on exit. Reports `(completed_frames, total_frames)` via `on_progress`
+    /// after each frame and returns the total number of exported frames.
     pub fn export_sequence_with<E: MediaEncoder, F: FnMut(u64, u64)>(
         &mut self,
         encoder: &mut E,
@@ -1010,6 +1027,30 @@ impl PlaybackEngine {
                 height,
             }));
         }
+
+        struct ClockGuard {
+            clock: AudioMasterClock,
+            saved_samples: i64,
+            was_playing: bool,
+        }
+        impl Drop for ClockGuard {
+            fn drop(&mut self) {
+                self.clock.seek_samples(self.saved_samples);
+                if self.was_playing {
+                    self.clock.play();
+                } else {
+                    self.clock.pause();
+                }
+            }
+        }
+        let was_playing = self.is_playing();
+        let saved_samples = self.clock.current_samples();
+        self.clock.pause();
+        let _clock_guard = ClockGuard {
+            clock: self.clock.clone(),
+            saved_samples,
+            was_playing,
+        };
 
         let fps = self.schedule.fps;
         let duration = self.total_duration();
@@ -1032,16 +1073,21 @@ impl PlaybackEngine {
 
         encoder.begin(&probe)?;
 
+        let mut audio_buf: Vec<f32> = Vec::new();
         for frame in 0..total_frames {
-            let ticks = fps.frame_to_ticks(frame as i64);
-            let next_ticks = fps.frame_to_ticks(frame as i64 + 1);
-            let frame_duration_ticks = next_ticks.0.saturating_sub(ticks.0).max(1);
-            let rgba = self.render_preview_rgba8(ticks, width, height);
+            let t0 = fps.frame_to_ticks(frame as i64);
+            let t1 = fps.frame_to_ticks(frame as i64 + 1);
+            let frame_duration_ticks = t1.0.saturating_sub(t0.0).max(1);
+            let s0 = ticks_to_samples(t0, sample_rate);
+            let s1 = ticks_to_samples(t1, sample_rate);
+            let frame_samples = (s1 - s0).max(0) as usize;
+
+            let rgba = self.render_preview_rgba8(t0, width, height);
             let decoded = DecodedFrame {
                 meta: VideoFrameMeta {
                     width,
                     height,
-                    pts_ticks: ticks.0,
+                    pts_ticks: t0.0,
                     duration_ticks: frame_duration_ticks,
                     format: PixelFormat::Rgba8,
                     color_space: ColorSpace::LinearSrgb,
@@ -1056,6 +1102,13 @@ impl PlaybackEngine {
                 }]),
             };
             encoder.encode_video(&decoded)?;
+
+            if frame_samples > 0 {
+                audio_buf.resize(frame_samples * 2, 0.0);
+                self.mix_audio_window_at(t0, &mut audio_buf);
+                encoder.encode_audio(&audio_buf)?;
+            }
+
             on_progress(frame + 1, total_frames);
         }
 

@@ -1032,11 +1032,12 @@ fn export_sequence_with_mock_encoder_writes_all_frames() {
         ColorSpace, DecodedFrame, FramePayload, HwInteropKind, MediaEncoder, MediaError,
         MediaProbeInfo, PixelFormat, SyntheticMediaDecoder, SyntheticScene,
     };
-    use vpaint_video_model::{MediaRef, RationalFps, TIMEBASE_HZ};
+    use vpaint_video_model::{MediaRef, RationalFps, TIMEBASE_HZ, ticks_to_samples};
 
     struct MockEncoder {
         begin_config: Option<MediaProbeInfo>,
         frames: Vec<(u32, u32, usize, i64)>,
+        audio_chunks: Vec<Vec<f32>>,
         finished: bool,
     }
 
@@ -1065,7 +1066,13 @@ fn export_sequence_with_mock_encoder_writes_all_frames() {
             Ok(())
         }
 
-        fn encode_audio(&mut self, _samples: &[f32]) -> Result<(), MediaError> {
+        fn encode_audio(&mut self, samples: &[f32]) -> Result<(), MediaError> {
+            assert!(
+                self.begin_config.is_some(),
+                "begin must precede encode_audio"
+            );
+            assert_eq!(samples.len() % 2, 0, "expected interleaved stereo samples");
+            self.audio_chunks.push(samples.to_vec());
             Ok(())
         }
 
@@ -1138,6 +1145,7 @@ fn export_sequence_with_mock_encoder_writes_all_frames() {
     let mut mock = MockEncoder {
         begin_config: None,
         frames: Vec::new(),
+        audio_chunks: Vec::new(),
         finished: false,
     };
     let mut progress = Vec::new();
@@ -1163,6 +1171,13 @@ fn export_sequence_with_mock_encoder_writes_all_frames() {
     assert_eq!(cfg.hw_accel, HwInteropKind::CpuFallback);
 
     assert_eq!(mock.frames.len(), 10);
+    assert_eq!(mock.audio_chunks.len(), 10);
+    let total_stereo_frames: i64 = mock
+        .audio_chunks
+        .iter()
+        .map(|chunk| (chunk.len() / 2) as i64)
+        .sum();
+    assert_eq!(total_stereo_frames, ticks_to_samples(duration, 48_000));
     for (idx, &(fw, fh, bytes, pts)) in mock.frames.iter().enumerate() {
         assert_eq!((fw, fh), (64, 36));
         assert_eq!(bytes, 64 * 36 * 4);
@@ -1171,4 +1186,207 @@ fn export_sequence_with_mock_encoder_writes_all_frames() {
 
     let expected_progress: Vec<(u64, u64)> = (1..=10).map(|i| (i, 10)).collect();
     assert_eq!(progress, expected_progress);
+}
+
+#[test]
+fn export_sequence_with_mixes_audio_drift_free_and_restores_playhead() {
+    use vpaint_video_media::{DecodedFrame, MediaEncoder, MediaError, MediaProbeInfo};
+    use vpaint_video_model::{RationalFps, ticks_to_samples};
+
+    struct RecordingEncoder {
+        video_calls: usize,
+        audio_calls: usize,
+        audio_samples_total: i64,
+        has_nonzero_audio: bool,
+        saw_playing_during_encode: bool,
+        clock: vpaint_video_audio::AudioMasterClock,
+    }
+
+    impl MediaEncoder for RecordingEncoder {
+        fn begin(&mut self, _config: &MediaProbeInfo) -> Result<(), MediaError> {
+            Ok(())
+        }
+
+        fn encode_video(&mut self, _frame: &DecodedFrame) -> Result<(), MediaError> {
+            if self.clock.is_playing() {
+                self.saw_playing_during_encode = true;
+            }
+            self.video_calls += 1;
+            Ok(())
+        }
+
+        fn encode_audio(&mut self, samples: &[f32]) -> Result<(), MediaError> {
+            assert_eq!(samples.len() % 2, 0);
+            self.audio_calls += 1;
+            self.audio_samples_total += (samples.len() / 2) as i64;
+            if samples.iter().any(|&s| s.abs() > 1e-5) {
+                self.has_nonzero_audio = true;
+            }
+            Ok(())
+        }
+
+        fn finish(&mut self) -> Result<(), MediaError> {
+            Ok(())
+        }
+    }
+
+    // 1. Demo engine trimmed to 10 frames so precomputed audio buffers are active and fast.
+    let mut engine = PlaybackEngine::new_demo();
+    let fps = engine.snapshot().fps;
+    let short_dur = fps.frame_to_ticks(10);
+    let snap = engine.snapshot().clone();
+    let video_keep = snap.clips.clip_id[0];
+    let audio_keep = (0..snap.clips.len())
+        .find(|&i| {
+            snap.track(snap.clips.clip_track[i])
+                .is_some_and(|t| t.kind == TrackKind::Audio)
+        })
+        .map(|i| snap.clips.clip_id[i])
+        .expect("demo timeline has an audio clip");
+    let to_remove: Vec<_> = snap
+        .clips
+        .clip_id
+        .iter()
+        .copied()
+        .filter(|&id| id != video_keep && id != audio_keep)
+        .collect();
+    for clip in to_remove {
+        engine
+            .execute(TimelineCommand::RemoveClip { clip })
+            .expect("remove clip");
+    }
+    for clip in [video_keep, audio_keep] {
+        engine
+            .execute(TimelineCommand::TrimClip {
+                clip,
+                new_start: Ticks::ZERO,
+                new_duration: short_dur,
+                new_source_in: Ticks::from_seconds(1),
+            })
+            .expect("trim clip");
+    }
+    assert_eq!(engine.total_duration(), short_dur);
+
+    // Position playhead mid-timeline and start playing; verify both are restored identically.
+    let saved_ticks = fps.frame_to_ticks(4);
+    engine.seek_ticks(saved_ticks);
+    engine.play();
+    let saved_samples = engine.clock().current_samples();
+    assert!(engine.is_playing());
+
+    let mut rec = RecordingEncoder {
+        video_calls: 0,
+        audio_calls: 0,
+        audio_samples_total: 0,
+        has_nonzero_audio: false,
+        saw_playing_during_encode: false,
+        clock: engine.clock(),
+    };
+    let exported = engine
+        .export_sequence_with(&mut rec, 64, 36, |_, _| {})
+        .expect("export demo with audio");
+
+    assert_eq!(exported, 10);
+    assert_eq!(rec.video_calls, 10);
+    assert_eq!(rec.audio_calls, 10);
+    assert_eq!(
+        rec.audio_samples_total,
+        ticks_to_samples(engine.total_duration(), engine.snapshot().sample_rate)
+    );
+    assert!(
+        rec.has_nonzero_audio,
+        "expected non-zero mixed audio during export"
+    );
+    assert!(
+        !rec.saw_playing_during_encode,
+        "clock must be paused while exporting"
+    );
+    assert!(engine.is_playing(), "playing state must be restored");
+    assert_eq!(
+        engine.clock().current_samples(),
+        saved_samples,
+        "playhead sample position must be restored identically"
+    );
+
+    // Also verify paused state restoration.
+    engine.pause();
+    let mut rec_paused = RecordingEncoder {
+        video_calls: 0,
+        audio_calls: 0,
+        audio_samples_total: 0,
+        has_nonzero_audio: false,
+        saw_playing_during_encode: false,
+        clock: engine.clock(),
+    };
+    engine
+        .export_sequence_with(&mut rec_paused, 64, 36, |_, _| {})
+        .expect("export paused demo");
+    assert!(!engine.is_playing(), "paused state must be restored");
+    assert_eq!(engine.clock().current_samples(), saved_samples);
+
+    // 2. Verify drift-free sample totals at fractional frame rate (30000/1001 fps).
+    let frac_fps = RationalFps {
+        num: 30_000,
+        den: 1001,
+    };
+    let frac_dur = frac_fps.frame_to_ticks(15);
+    let frac_snap = Arc::new(TimelineSnapshot::new(
+        "FracExport",
+        frac_fps,
+        32,
+        18,
+        48_000,
+    ));
+    let mut frac_engine = PlaybackEngine::from_snapshot(frac_snap);
+    frac_engine
+        .execute(TimelineCommand::AddTrack {
+            kind: TrackKind::Video,
+            name: "V1".to_owned(),
+        })
+        .expect("add V1");
+    let media_id = frac_engine.snapshot().next_media_id();
+    frac_engine
+        .execute(TimelineCommand::AddMedia(vpaint_video_model::MediaRef {
+            id: media_id,
+            name: "Placeholder".to_owned(),
+            path: "placeholder".to_owned(),
+            duration: frac_dur,
+            has_video: true,
+            has_audio: false,
+            width: 32,
+            height: 18,
+        }))
+        .expect("add media");
+    let v1 = frac_engine.snapshot().tracks[0].id;
+    frac_engine
+        .execute(TimelineCommand::AddClip {
+            track: v1,
+            media: media_id,
+            start: Ticks::ZERO,
+            duration: frac_dur,
+            source_in: Ticks::ZERO,
+            name: "FracClip".to_owned(),
+            color_rgba: [120, 120, 120, 255],
+            flags: ClipFlags::NONE,
+        })
+        .expect("add clip");
+
+    let mut frac_rec = RecordingEncoder {
+        video_calls: 0,
+        audio_calls: 0,
+        audio_samples_total: 0,
+        has_nonzero_audio: false,
+        saw_playing_during_encode: false,
+        clock: frac_engine.clock(),
+    };
+    let frac_exported = frac_engine
+        .export_sequence_with(&mut frac_rec, 32, 18, |_, _| {})
+        .expect("export fractional fps");
+    assert_eq!(frac_exported, 15);
+    assert_eq!(frac_rec.video_calls, 15);
+    assert_eq!(frac_rec.audio_calls, 15);
+    assert_eq!(
+        frac_rec.audio_samples_total,
+        ticks_to_samples(frac_engine.total_duration(), 48_000)
+    );
 }

@@ -49,6 +49,7 @@ pub struct VideoEditorApp {
     export_codec: ExportCodec,
     export_crf: u8,
     export_hw_vaapi: bool,
+    export_include_audio: bool,
     export_status: String,
     pub(crate) show_media_bin: bool,
     pub(crate) media_bin: MediaBinState,
@@ -145,6 +146,7 @@ impl VideoEditorApp {
             export_codec: ExportCodec::H264,
             export_crf: 20,
             export_hw_vaapi: false,
+            export_include_audio: true,
             export_status: String::new(),
             show_media_bin: true,
             media_bin: MediaBinState::default(),
@@ -1095,6 +1097,10 @@ impl VideoEditorApp {
                         ui.label(egui::RichText::new("Hardware").size(11.5).color(muted));
                         ui.checkbox(&mut self.export_hw_vaapi, "VA-API hardware encode");
                         ui.end_row();
+
+                        ui.label(egui::RichText::new("Audio").size(11.5).color(muted));
+                        ui.checkbox(&mut self.export_include_audio, "Include audio (AAC / Opus)");
+                        ui.end_row();
                     });
 
                 ui.add_space(8.0);
@@ -1151,6 +1157,9 @@ impl VideoEditorApp {
             codec: self.export_codec,
             crf: self.export_crf,
             hw_vaapi: self.export_hw_vaapi,
+            include_audio: self.export_include_audio,
+            sample_rate: self.engine.snapshot().sample_rate,
+            audio_channels: 2,
         };
         let mut exporter = FfmpegSequenceExporter::new(config);
         let mut last_progress = (0_u64, 0_u64);

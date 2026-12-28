@@ -10,7 +10,9 @@ pub mod synthetic;
 pub mod vulkan_surface;
 
 pub use decoder::{MediaDecoder, MediaEncoder, MediaError, MediaProbeInfo};
-pub use export::{ExportCodec, ExportConfig, FfmpegSequenceExporter, build_ffmpeg_args};
+pub use export::{
+    ExportCodec, ExportConfig, FfmpegSequenceExporter, build_audio_mux_args, build_ffmpeg_args,
+};
 pub use ffmpeg_vaapi::{
     FfmpegVaapiDecoder, FfmpegVaapiSupport, VaDrmPrimeLayer, VaDrmPrimeObject,
     VaDrmPrimeSurfaceDescriptor, decode_sw_planes_from_nv12_yuv420p,

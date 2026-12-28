@@ -26,13 +26,13 @@ usage() {
     cat <<USAGE
 Usage: $0 [--help]
 
-Builds the release binary (cargo build --release -p vpaint-app) and packs
-dist/$APP_NAME-<version>-$TARGET_TRIPLE/ plus .tar.gz and .sha256.
+Builds the release binaries (cargo build --release -p vpaint-app -p vpaint-video)
+and packs dist/$APP_NAME-<version>-$TARGET_TRIPLE/ plus .tar.gz and .sha256.
 
 Environment:
   DIST         Zielverzeichnis (Default: dist/)
   CARGO        cargo-Binary (Default: cargo)
-  SKIP_BUILD   1 = use the existing target/release/$APP_NAME
+  SKIP_BUILD   1 = use the existing target/release/$APP_NAME (and vpaint-video if present)
   VERSION      Override the version (default: from Cargo.toml)
 
 No files are downloaded.
@@ -80,14 +80,17 @@ do
     [ -f "$required" ] || fail "Package file missing: $required"
 done
 
+VIDEO_NAME=vpaint-video
 if [ "$SKIP_BUILD" = "1" ]; then
     BIN="$REPO_ROOT/target/release/$APP_NAME"
     [ -x "$BIN" ] || fail "SKIP_BUILD=1, but the release binary is missing: $BIN"
+    VIDEO_BIN="$REPO_ROOT/target/release/$VIDEO_NAME"
 else
-    echo "[release] Building release binary ($CARGO build --release -p vpaint-app)…"
-    ( cd "$REPO_ROOT" && "$CARGO" build --release -p vpaint-app )
+    echo "[release] Building release binaries ($CARGO build --release -p vpaint-app -p vpaint-video)…"
+    ( cd "$REPO_ROOT" && "$CARGO" build --release -p vpaint-app -p vpaint-video )
     BIN="$REPO_ROOT/target/release/$APP_NAME"
     [ -x "$BIN" ] || fail "Release binary not found: $BIN"
+    VIDEO_BIN="$REPO_ROOT/target/release/$VIDEO_NAME"
 fi
 
 STAGE="$DIST/$APP_NAME-$VERSION-$TARGET_TRIPLE"
@@ -103,6 +106,9 @@ install -d -m 0755 \
     "$STAGE/share/doc/$APP_NAME"
 
 install -m 0755 "$BIN" "$STAGE/bin/$APP_NAME"
+if [ -x "$VIDEO_BIN" ]; then
+    install -m 0755 "$VIDEO_BIN" "$STAGE/bin/$VIDEO_NAME"
+fi
 install -m 0644 "$REPO_ROOT/README.md" "$STAGE/README.md"
 install -m 0644 "$REPO_ROOT/assets/LICENSES.txt" "$STAGE/LICENSES-thirdparty.txt"
 install -m 0644 "$REPO_ROOT/assets/vpaint.svg" \
