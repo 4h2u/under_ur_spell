@@ -871,6 +871,9 @@ impl super::app::EditorApp {
                     });
 
                     ui.menu_button("Window", |ui| {
+                        ui.checkbox(&mut self.show_timeline, "Timeline")
+                            .on_hover_text("Show the animation frames timeline at the bottom");
+                        ui.separator();
                         for panel in crate::app::PanelKind::ALL {
                             let mut visible = self.panel_visible(panel);
                             let shortcut = panel.function_key();
