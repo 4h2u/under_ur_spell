@@ -19,6 +19,8 @@ Vulkan Paint (`vpaint`) is a Paint.NET-inspired raster editor with an egui inter
 
 ![Vulkan Paint editor](assets/vpaint-screenshot.jpg)
 
+**Current Linux release:** [v0.3.0](https://github.com/4h2u/vulkan-paint/releases/tag/v0.3.0) — Linux x86_64 tarball and unified AI sidecar. Windows portable builds are published by the release workflow when available.
+
 ## Install & run
 
 ### Windows
@@ -28,7 +30,7 @@ Vulkan Paint (`vpaint`) is a Paint.NET-inspired raster editor with an egui inter
 The zip contains:
 
 - `vpaint.exe` — the editor
-- `vpaint-ai-sidecar.exe` — bundled AI runtime for Object Eraser / Remove Background (models are downloaded on demand via **AI Models…**)
+- `vpaint-ai-sidecar.exe` — bundled AI runtime for Object Eraser / Remove Background (models are downloaded on demand via **Model Installer…**)
 - `plugins\` — example plugins (`.dll`)
 - `README.md`, `THIRD-PARTY.md`
 
@@ -176,7 +178,14 @@ Full reference: [`docs/HOTKEYS.md`](docs/HOTKEYS.md).
 - **Selections/masks:** rectangle, ellipse, lasso, Magic Wand, transform, feather, combine modes, selection masks, layer masks and mask editing.
 - **Layers/compositing:** groups, visibility/opacity, 21 blend modes, adjustment layers, free transform, resize/rotate/flip/crop/canvas operations.
 - **Effects:** Color, Tone, Blur, Photo, Stylize, Glitch, Dither, Line Art, Distort and Render categories, with live previews, parameters, presets and selection masking.
-- **AI Effects (Effects → AI Effects):** GPU shader **AI Upscale**, **AI Denoise** and **AI Sharpen**; **External AI Colorize** (user-configured command); **Reference Colorize** (DACoN v1.1, reference-based anime paint-bucket colorization on CPU; runtime + model installed via **AI Models…**, needs host `python3`, Linux x86_64 runtime pack only for now); **Object Eraser** and **Remove Background** via the built-in **AI Models…** installer, which downloads a sidecar runtime and verified MI-GAN/U²-Net model packs over HTTPS (licenses, sizes, SHA-256 and source URLs shown). Additional neural effects available via one-click install in **Effects → AI Effects → Model Installer…** (using the unified `ai-sidecar` runtime): **Real-ESRGAN Super-Resolution** (4× `v3-dn50` / 2× `x2plus`), **MobileSAM Smart Select** (interactive click-to-select), **LaMa Inpainting** (Object Eraser option for large areas), **AI Line-Art Extraction** (Anime/Manga), **Depth-Anything V2 Depth & Bokeh**, **NAFNet Neural Deblur**, **GFPGAN v1.4 Face Restore** and **RIFE v4.9 Animation Frame Interpolation**. On Windows the CPU sidecar (`vpaint-ai-sidecar.exe`) ships with the portable zip (optional `-DirectML` build), and an **ncnn-vulkan** GPU sidecar (`vpaint-ai-gpu-runtime-windows-x86_64.exe`) is built by CI/releases via `-Ncnn`. Neural weights are not bundled in git/CI; no runtime/model means a clear error, not a fake result.
+- **AI Effects (Effects → AI Effects):**
+  - GPU shader **AI Upscale**, **AI Denoise** and **AI Sharpen** (local wgpu effects).
+  - **Object Eraser** (MI-GAN GPU/CPU or LaMa), **Remove Background** (U²-Net GPU/CPU), **AI Colorize** (DDColor, Zhang 2016, DeOldify; GPU/CPU) and **Reference Colorize** (DACoN v1.1, reference-based anime paint-bucket colorization).
+  - Eight additional one-click sidecar effects using the unified `ai-sidecar`: **Real-ESRGAN** (4× v3-dn50 / 2× x2plus), **MobileSAM Smart Select**, **LaMa Inpainting**, **AI Line-Art Extraction**, **Depth-Anything V2 Depth & Bokeh**, **NAFNet Neural Deblur**, **GFPGAN v1.4 Face Restore** and **RIFE v4.9 Frame Interpolation**.
+  - Install everything through **Effects → AI Effects → Model Installer…** (or directly from an effect dialog). If no model is found for an effect, the dialog offers **Install recommended model & accept license**; clicking it installs the runtime + recommended model(s), shows the accepted licenses, and the button disappears once the model is ready. Packs show license, size, SHA-256 and source.
+  - Models, unified sidecars and ncnn GPU runtimes are published as GitHub release assets; nothing is stored in git. Downloads are SHA-256-verified. On Windows the CPU sidecar ships in the portable zip and optional DirectML/ncnn builds are produced by the release workflow. A missing runtime/model is a clear error, never a fake result.
+
+- **Animation timeline:** multi-frame editing with **+ Add**, **Duplicate**, delete, FPS/delay, loop and onion skin; show it via **View → Show timeline** or **Window → Timeline**. **AI Frame Interpolation (RIFE)** needs at least two frames and can insert intermediate frames or double the frame rate. Animated GIF/WebP editing uses the existing timeline/export path.
 - **Audio visualizer:** reacts to system audio — PulseAudio/PipeWire (`parec`) on Linux, native **WASAPI loopback** on Windows (no extra software needed).
 - **Workflow:** multi-document tabs with separate histories, labels/undo history, clipboard semantics, batch folder processing, animation timeline/GIF export, ORA/PSD import, PNG/JPEG/WebP/AVIF/JXL/DDS/TIFF/TGA/QOI/PDN3 images (AVIF uses `libdav1d`/`avifenc` on Linux and pure-Rust `avif-decode` + `ravif` on Windows), PDF print/export, `.vpaint` projects, color management and print/scan/thumbnailer integration (Linux: CUPS/`lp`, `scanimage`; Windows: system print dialog, WIA scanner dialog, built-in screenshots).
 - **Interface:** Sakura/Dark/Light themes, custom UI/font settings, optional vector zoom for images, docked/floating/radial window designs, plugin ABI (`.so` / `.dll`), portable mode and single-instance support.
@@ -201,9 +210,9 @@ Docs: [Formats](docs/FORMATS.md) · [Effects](docs/EFFECTS.md) · [Blend modes](
 ## Notes and limitations
 
 - **Linux: Vulkan is required**; without a usable adapter vpaint reports the problem instead of switching display backends. **Windows** uses Vulkan or DirectX 12, whichever is available.
-- **AI neural tools are sidecar-based:** Object Eraser/Remove Background run in a separate local process (downloaded via **AI Models…**, bundled on Windows); External AI Colorize is an external command. AI Upscale/Denoise/Sharpen are local shader tools. Models are only downloaded when you click install, and every download is SHA-256-verified; no `ort`/Burn runtime is linked into the editor.
-- **Reference Colorize (DACoN)** currently has a Linux x86_64 runtime pack only and requires `python3` on the host; there is no Windows runtime pack yet.
-- **Windows release binaries:** the Windows portable zip and `vpaint-ai-gpu-runtime-windows-x86_64.exe` are built and published by the GitHub Actions release workflow on tagged releases.
+- **AI neural tools are sidecar-based:** Object Eraser/Remove Background run in a separate local process (downloaded via **Model Installer…**, bundled on Windows); External AI Colorize is an external command. AI Upscale/Denoise/Sharpen are local shader tools. Models are only downloaded when you click install, and every download is SHA-256-verified; no `ort`/Burn runtime is linked into the editor.
+- **Reference Colorize (DACoN)** has a Linux x86_64 runtime pack and requires `python3` on the host; there is no Windows runtime pack yet. The runtime uses a persistent CPU daemon (model/DINO warm between applies) and can take tens of seconds to minutes depending on image size. DACoN is region/reference based: hair hatching/shading and solid-black eyes are not recognized as color regions, and the reference should match pose/style; these limits are shown in the dialog.
+- **Windows release binaries:** the Windows portable zip and `vpaint-ai-gpu-runtime-windows-x86_64.exe` are built and published by the GitHub Actions release workflow on tagged releases when their platform build succeeds. Check the release assets for the available platform; a failed Windows CI job does not affect the Linux release.
 - ORA import is read-only; PSD import is a basic composite reader; PDN export bakes masks/adjustments/blend modes to a Normal composite.
 - Batch processing is synchronous with one effect per run; animation frames are session-only (animated WebP needs external `img2webp`).
 - Vector zoom is a display approximation (cached bicubic or edge-directed upscale); it never changes document pixels or UI scale.
