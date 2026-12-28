@@ -4,7 +4,8 @@ use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, vec2};
 use vpaint_video_model::{ClipId, MediaId, MediaRef, TimelineSnapshot};
 
 use crate::theme::{
-    ACCENT_PINK, AUDIO_WAVE, BG_PANEL, TEXT_MUTED, TEXT_PRIMARY, jp_heading, small_button,
+    AUDIO_WAVE, accent_color, active_theme, jp_heading, muted_text_color, small_button,
+    surface_fill, text_color,
 };
 
 /// Persistent UI state for the Project Files viewer.
@@ -33,8 +34,10 @@ pub fn render_media_bin(
     state: &mut MediaBinState,
 ) -> Option<MediaBinAction> {
     let mut action = None;
+    let theme = active_theme(ui.ctx());
 
-    ui.painter().rect_filled(ui.max_rect(), 0.0, BG_PANEL);
+    ui.painter()
+        .rect_filled(ui.max_rect(), 0.0, surface_fill(theme));
 
     egui::Frame::new()
         .inner_margin(egui::Margin::symmetric(10, 8))
@@ -82,7 +85,11 @@ pub fn render_media_bin(
                     } else {
                         "No files match filter."
                     };
-                    ui.label(egui::RichText::new(msg).size(11.0).color(TEXT_MUTED));
+                    ui.label(
+                        egui::RichText::new(msg)
+                            .size(11.0)
+                            .color(muted_text_color(theme)),
+                    );
                 });
                 return;
             }
@@ -156,12 +163,23 @@ fn draw_media_row(
 
     if ui.is_rect_visible(outer_rect) {
         let hovered = card_resp.hovered();
+        let theme = active_theme(ui.ctx());
+        let is_dark = ui.visuals().dark_mode;
+        let accent = accent_color(theme);
+        let fg_primary = text_color(theme);
+        let fg_muted = muted_text_color(theme);
         let painter = ui.painter();
         let radius = CornerRadius::same(6);
-        let bg = if selected {
-            Color32::from_white_alpha(22)
+        let bg = if is_dark {
+            if selected {
+                Color32::from_white_alpha(22)
+            } else {
+                Color32::from_white_alpha(8)
+            }
+        } else if selected {
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 28)
         } else {
-            Color32::from_white_alpha(8)
+            Color32::from_black_alpha(8)
         };
         painter.rect_filled(inner, radius, bg);
 
@@ -176,9 +194,9 @@ fn draw_media_row(
                 inner,
                 radius,
                 Color32::from_rgba_unmultiplied(
-                    ACCENT_PINK.r(),
-                    ACCENT_PINK.g(),
-                    ACCENT_PINK.b(),
+                    accent.r(),
+                    accent.g(),
+                    accent.b(),
                     (26.0 * hover_p) as u8,
                 ),
             );
@@ -191,13 +209,13 @@ fn draw_media_row(
                     Pos2::new(inner.left() + 2.5, inner.bottom() - 4.0),
                 ),
                 1.5,
-                ACCENT_PINK,
+                accent,
             );
         }
 
-        // Borderless type badge (VID in sakura / AUD in teal).
+        // Borderless type badge (VID in accent / AUD in teal).
         let (badge_text, badge_color) = if media.has_video {
-            ("VID", ACCENT_PINK)
+            ("VID", accent)
         } else {
             ("AUD", AUDIO_WAVE)
         };
@@ -222,7 +240,7 @@ fn draw_media_row(
             Align2::LEFT_CENTER,
             truncate_chars(&media.name, max_name_chars),
             FontId::proportional(11.0),
-            if selected { ACCENT_PINK } else { TEXT_PRIMARY },
+            if selected { accent } else { fg_primary },
         );
 
         // Metadata line: resolution/type • timecode • usage.
@@ -248,7 +266,7 @@ fn draw_media_row(
             Align2::LEFT_CENTER,
             truncate_chars(&meta_line, max_meta_chars),
             FontId::monospace(8.8),
-            TEXT_MUTED,
+            fg_muted,
         );
 
         // Borderless "+" CornerButton chip.

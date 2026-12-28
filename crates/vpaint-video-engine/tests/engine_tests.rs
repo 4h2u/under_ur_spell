@@ -960,3 +960,215 @@ fn clock_shares_atomic_position_and_import_missing_file_is_clean() {
     assert_eq!(engine.snapshot().media.len(), media_before);
     assert_eq!(engine.snapshot().clip_count(), clips_before);
 }
+
+#[test]
+fn clip_effects_color_grade_blur_and_grain_modify_preview_and_undo() {
+    use vpaint_video_model::EffectInstance;
+
+    let mut engine = PlaybackEngine::new_demo();
+    let clip0 = engine.snapshot().clips.clip_id[0];
+    let t = Ticks::from_seconds(5);
+    let (w, h) = (64u32, 36u32);
+
+    let orig = engine.render_preview_rgba8(t, w, h);
+
+    // 1. Add color_grade (gain = 1.5) -> visibly brighter / modified.
+    engine
+        .execute(TimelineCommand::AddClipEffect {
+            clip: clip0,
+            effect: EffectInstance {
+                id: "color_grade".to_owned(),
+                enabled: true,
+                params: vec![("gain".to_owned(), 1.5)],
+            },
+        })
+        .expect("add color_grade");
+    let graded = engine.render_preview_rgba8(t, w, h);
+    assert_ne!(graded, orig, "color_grade should modify preview pixels");
+
+    // 2. Add gaussian_blur (sigma = 2.0) -> visibly smoothed / modified.
+    engine
+        .execute(TimelineCommand::AddClipEffect {
+            clip: clip0,
+            effect: EffectInstance {
+                id: "gaussian_blur".to_owned(),
+                enabled: true,
+                params: vec![("sigma".to_owned(), 2.0)],
+            },
+        })
+        .expect("add gaussian_blur");
+    let blurred = engine.render_preview_rgba8(t, w, h);
+    assert_ne!(
+        blurred, graded,
+        "gaussian_blur should modify preview pixels"
+    );
+
+    // 3. Add film_grain (strength = 0.1) -> visibly noisy / modified.
+    engine
+        .execute(TimelineCommand::AddClipEffect {
+            clip: clip0,
+            effect: EffectInstance {
+                id: "film_grain".to_owned(),
+                enabled: true,
+                params: vec![("strength".to_owned(), 0.1)],
+            },
+        })
+        .expect("add film_grain");
+    let grained = engine.render_preview_rgba8(t, w, h);
+    assert_ne!(grained, blurred, "film_grain should modify preview pixels");
+
+    // 4. Undo all three effects -> exact original pixels restored.
+    assert!(engine.undo());
+    assert_eq!(engine.render_preview_rgba8(t, w, h), blurred);
+    assert!(engine.undo());
+    assert_eq!(engine.render_preview_rgba8(t, w, h), graded);
+    assert!(engine.undo());
+    assert_eq!(engine.render_preview_rgba8(t, w, h), orig);
+}
+
+#[test]
+fn export_sequence_with_mock_encoder_writes_all_frames() {
+    use vpaint_video_media::{
+        ColorSpace, DecodedFrame, FramePayload, HwInteropKind, MediaEncoder, MediaError,
+        MediaProbeInfo, PixelFormat, SyntheticMediaDecoder, SyntheticScene,
+    };
+    use vpaint_video_model::{MediaRef, RationalFps, TIMEBASE_HZ};
+
+    struct MockEncoder {
+        begin_config: Option<MediaProbeInfo>,
+        frames: Vec<(u32, u32, usize, i64)>,
+        finished: bool,
+    }
+
+    impl MediaEncoder for MockEncoder {
+        fn begin(&mut self, config: &MediaProbeInfo) -> Result<(), MediaError> {
+            self.begin_config = Some(config.clone());
+            Ok(())
+        }
+
+        fn encode_video(&mut self, frame: &DecodedFrame) -> Result<(), MediaError> {
+            assert!(
+                self.begin_config.is_some(),
+                "begin must precede encode_video"
+            );
+            assert_eq!(frame.meta.format, PixelFormat::Rgba8);
+            let FramePayload::CpuPlanes(planes) = &frame.payload else {
+                panic!("expected CpuPlanes payload");
+            };
+            assert_eq!(planes.len(), 1);
+            self.frames.push((
+                frame.meta.width,
+                frame.meta.height,
+                planes[0].data.len(),
+                frame.meta.pts_ticks,
+            ));
+            Ok(())
+        }
+
+        fn encode_audio(&mut self, _samples: &[f32]) -> Result<(), MediaError> {
+            Ok(())
+        }
+
+        fn finish(&mut self) -> Result<(), MediaError> {
+            assert!(self.begin_config.is_some(), "begin must precede finish");
+            self.finished = true;
+            Ok(())
+        }
+    }
+
+    // Build a short 10-frame (30 fps) sequence so the export test runs fast.
+    let fps = RationalFps::FPS_30;
+    let duration = fps.frame_to_ticks(10);
+    let mut snap = Arc::new(TimelineSnapshot::new("ExportTest", fps, 64, 36, 48_000));
+    let media_id = snap.next_media_id();
+    snap = apply_command(
+        &snap,
+        &TimelineCommand::AddMedia(MediaRef {
+            id: media_id,
+            name: "Short.mp4".to_owned(),
+            path: "Short.mp4".to_owned(),
+            duration,
+            has_video: true,
+            has_audio: false,
+            width: 64,
+            height: 36,
+        }),
+    )
+    .expect("add media");
+    snap = apply_command(
+        &snap,
+        &TimelineCommand::AddTrack {
+            kind: TrackKind::Video,
+            name: "V1".to_owned(),
+        },
+    )
+    .expect("add track");
+    let track_id = snap.tracks[0].id;
+    snap = apply_command(
+        &snap,
+        &TimelineCommand::AddClip {
+            track: track_id,
+            media: media_id,
+            start: Ticks::ZERO,
+            duration,
+            source_in: Ticks::ZERO,
+            name: "ShortClip".to_owned(),
+            color_rgba: [100, 150, 200, 255],
+            flags: ClipFlags::NONE,
+        },
+    )
+    .expect("add clip");
+
+    let mut engine = PlaybackEngine::from_snapshot(snap);
+    engine.register_decoder(
+        media_id,
+        Box::new(
+            SyntheticMediaDecoder::new(
+                SyntheticScene::ScenicMountain,
+                64,
+                36,
+                duration.0,
+                fps.num,
+                fps.den,
+            )
+            .with_timebase(TIMEBASE_HZ),
+        ),
+    );
+
+    let mut mock = MockEncoder {
+        begin_config: None,
+        frames: Vec::new(),
+        finished: false,
+    };
+    let mut progress = Vec::new();
+    let exported = engine
+        .export_sequence_with(&mut mock, 64, 36, |done, total| {
+            progress.push((done, total));
+        })
+        .expect("export_sequence_with");
+
+    assert_eq!(exported, 10);
+    assert!(mock.finished);
+    let cfg = mock.begin_config.expect("begin should have been called");
+    assert_eq!(cfg.width, 64);
+    assert_eq!(cfg.height, 36);
+    assert_eq!(cfg.duration_ticks, duration.0);
+    assert_eq!(cfg.fps_num, fps.num);
+    assert_eq!(cfg.fps_den, fps.den);
+    assert_eq!(cfg.sample_rate, 48_000);
+    assert_eq!(cfg.channels, 2);
+    assert_eq!(cfg.pixel_format, PixelFormat::Rgba8);
+    assert_eq!(cfg.color_space, ColorSpace::LinearSrgb);
+    assert_eq!(cfg.codec_name, "rawvideo");
+    assert_eq!(cfg.hw_accel, HwInteropKind::CpuFallback);
+
+    assert_eq!(mock.frames.len(), 10);
+    for (idx, &(fw, fh, bytes, pts)) in mock.frames.iter().enumerate() {
+        assert_eq!((fw, fh), (64, 36));
+        assert_eq!(bytes, 64 * 36 * 4);
+        assert_eq!(pts, fps.frame_to_ticks(idx as i64).0);
+    }
+
+    let expected_progress: Vec<(u64, u64)> = (1..=10).map(|i| (i, 10)).collect();
+    assert_eq!(progress, expected_progress);
+}

@@ -12,7 +12,7 @@ pub mod viewport;
 pub use app::VideoEditorApp;
 pub use media_bin::{MediaBinAction, MediaBinState};
 pub use picker::{BrowserView, MediaFilePicker};
-pub use theme::apply_theme;
+pub use theme::{FOLD_SECS, Theme, UiFont, WindowDesign, apply_theme, fold_amount, fold_width};
 pub use timeline::TimelineUiState;
 pub use tools::{ToolSection, VideoTool};
 pub use viewport::ViewportState;
@@ -331,5 +331,180 @@ mod tests {
         assert_eq!(app.timeline.selected_clip, Some(c2));
         assert_eq!(app.engine.snapshot().clip_count(), initial_clips + 2);
         assert_eq!(app.engine.snapshot().validate_invariants(), Ok(()));
+    }
+
+    #[test]
+    fn themes_fonts_and_window_designs_render_cleanly() {
+        let ctx = egui::Context::default();
+        let mut app = VideoEditorApp::new_headless();
+        app.show_tools = true;
+        app.show_media_bin = true;
+        app.show_inspector = true;
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+
+        for theme in Theme::ALL {
+            app.theme = theme;
+            let _ = ctx.run(raw.clone(), |ctx| app.render_ui(ctx));
+            assert_eq!(theme::active_theme(&ctx), theme);
+            assert_eq!(ctx.style().visuals.dark_mode, theme == Theme::Dark);
+        }
+
+        for font in UiFont::ALL {
+            app.ui_font = font;
+            let _ = ctx.run(raw.clone(), |ctx| app.render_ui(ctx));
+        }
+
+        for design in WindowDesign::ALL {
+            app.window_design = design;
+            app.show_radial_menu = design == WindowDesign::Radial;
+            app.radial_origin = egui::pos2(720.0, 420.0);
+            let _ = ctx.run(raw.clone(), |ctx| app.render_ui(ctx));
+        }
+    }
+
+    #[test]
+    fn fold_helpers_interpolate_smoothly() {
+        let open_w = 230.0_f32;
+        let closed = fold_width(0.0, open_w);
+        let mid = fold_width(0.5, open_w);
+        let open = fold_width(1.0, open_w);
+
+        assert!((closed - theme::RAIL_WIDTH).abs() < 1e-4);
+        assert!((open - open_w).abs() < 1e-4);
+        assert!(closed < mid && mid < open);
+        assert!((fold_width(-0.5, open_w) - closed).abs() < 1e-4);
+        assert!((fold_width(1.5, open_w) - open).abs() < 1e-4);
+
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let mut a_open = 0.0;
+        let mut a_closed = 1.0;
+        let _ = ctx.run(raw, |ctx| {
+            a_open = fold_amount(ctx, "test_fold_open", true);
+            a_closed = fold_amount(ctx, "test_fold_closed", false);
+        });
+        assert!((0.0..=1.0).contains(&a_open));
+        assert!((0.0..=1.0).contains(&a_closed));
+    }
+
+    #[test]
+    fn effects_rack_add_update_remove_and_renders_cleanly() {
+        use vpaint_video_model::{EffectInstance, TimelineCommand};
+
+        let mut app = VideoEditorApp::new_headless();
+        app.show_inspector = true;
+        let clip = app.timeline.selected_clip.expect("selected demo clip");
+
+        let count_effects = |app: &VideoEditorApp| {
+            let snap = app.engine.snapshot();
+            let idx = snap.clips.find_index(clip).expect("clip index");
+            snap.clips.clip_meta[idx].effects.len()
+        };
+        let initial = count_effects(&app);
+
+        // Add all three preset effects.
+        for fx in [
+            EffectInstance {
+                id: "color_grade".to_owned(),
+                enabled: true,
+                params: vec![
+                    ("lift".to_owned(), 0.0),
+                    ("gamma".to_owned(), 1.0),
+                    ("gain".to_owned(), 1.0),
+                ],
+            },
+            EffectInstance {
+                id: "gaussian_blur".to_owned(),
+                enabled: true,
+                params: vec![("sigma".to_owned(), 1.5)],
+            },
+            EffectInstance {
+                id: "film_grain".to_owned(),
+                enabled: true,
+                params: vec![("strength".to_owned(), 0.05)],
+            },
+        ] {
+            app.engine
+                .execute(TimelineCommand::AddClipEffect { clip, effect: fx })
+                .expect("add clip effect");
+        }
+        assert_eq!(count_effects(&app), initial + 3);
+
+        // Update the added color_grade effect.
+        app.engine
+            .execute(TimelineCommand::UpdateClipEffect {
+                clip,
+                index: initial,
+                enabled: false,
+                params: vec![
+                    ("lift".to_owned(), 0.1),
+                    ("gamma".to_owned(), 1.25),
+                    ("gain".to_owned(), 0.9),
+                ],
+            })
+            .expect("update clip effect");
+        {
+            let snap = app.engine.snapshot();
+            let idx = snap.clips.find_index(clip).expect("clip index");
+            let fx = &snap.clips.clip_meta[idx].effects[initial];
+            assert!(!fx.enabled);
+            assert_eq!(fx.params[1], ("gamma".to_owned(), 1.25));
+        }
+
+        // Render inspector across themes with effects rack populated.
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        for theme in Theme::ALL {
+            app.theme = theme;
+            let _ = ctx.run(raw.clone(), |ctx| app.render_ui(ctx));
+        }
+
+        // Remove the film_grain effect.
+        app.engine
+            .execute(TimelineCommand::RemoveClipEffect {
+                clip,
+                index: initial + 2,
+            })
+            .expect("remove clip effect");
+        assert_eq!(count_effects(&app), initial + 2);
+    }
+
+    #[test]
+    fn export_dialog_opens_and_renders_cleanly() {
+        let mut app = VideoEditorApp::new_headless();
+        assert!(!app.show_export_dialog);
+        app.show_export_dialog = true;
+
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        for theme in Theme::ALL {
+            app.theme = theme;
+            let _ = ctx.run(raw.clone(), |ctx| app.render_ui(ctx));
+            assert!(app.show_export_dialog);
+        }
     }
 }

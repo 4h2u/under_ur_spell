@@ -11,3 +11,7 @@ thiserror.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
 libloading.workspace = true
+
+[build-dependencies]
+cc = "1"
+

@@ -14,10 +14,15 @@ use vpaint_video_audio::{
 use vpaint_video_cache::{
     BudgetLru, CacheKey, DiskProxyCache, FrameView, TILE_SIZE, TileFormat, TileHandle, TilePool,
 };
-use vpaint_video_math::FrameTimeHistogram;
+use vpaint_video_math::{
+    FrameTimeHistogram, apply_film_grain_rgba_f32, apply_lift_gamma_gain_rgba_f32,
+    gaussian_kernel_1d, separable_gaussian_blur_rgba_f32,
+};
 use vpaint_video_media::{
-    DEFAULT_TIMEBASE_TICKS_PER_SEC, FfmpegVaapiDecoder, FramePayload, GopRingBuffer, MediaDecoder,
-    MediaError, PixelFormat, SyntheticMediaDecoder, SyntheticScene, nv12_or_yuv420p_to_rgba8,
+    ColorRange, ColorSpace, CpuPlane, DEFAULT_TIMEBASE_TICKS_PER_SEC, DecodedFrame,
+    FfmpegVaapiDecoder, FramePayload, GopRingBuffer, HwInteropKind, MediaDecoder, MediaEncoder,
+    MediaError, MediaProbeInfo, PixelFormat, SyntheticMediaDecoder, SyntheticScene, VideoFrameMeta,
+    nv12_or_yuv420p_to_rgba8,
 };
 use vpaint_video_model::{
     ClipFlags, ClipId, CommandHistory, MediaId, MediaRef, ModelError, TIMEBASE_HZ, Ticks,
@@ -81,6 +86,8 @@ pub struct PlaybackEngine {
     frame_metrics: FrameTimeHistogram,
     looped: bool,
     frame_plan_scratch: FramePlan,
+    fx_f32_buf: Vec<f32>,
+    fx_scratch_buf: Vec<f32>,
 }
 
 impl PlaybackEngine {
@@ -122,6 +129,8 @@ impl PlaybackEngine {
             frame_metrics: FrameTimeHistogram::new(),
             looped: false,
             frame_plan_scratch: FramePlan::new(),
+            fx_f32_buf: Vec::new(),
+            fx_scratch_buf: Vec::new(),
         }
     }
 
@@ -803,13 +812,21 @@ impl PlaybackEngine {
                         &mut self.gop_rings,
                         layer.media_id,
                         layer.source_ticks,
-                    );
+                    )
+                    .map(|(fw, fh, mut fpx)| {
+                        self.apply_clip_effects_rgba8(&mut fpx, fw, fh, layer.clip_id, ticks);
+                        (fw, fh, fpx)
+                    });
                     let to_buf = decode_layer_rgba8(
                         &mut self.decoders,
                         &mut self.gop_rings,
                         next_layer.media_id,
                         next_layer.source_ticks,
-                    );
+                    )
+                    .map(|(tw, th, mut tpx)| {
+                        self.apply_clip_effects_rgba8(&mut tpx, tw, th, next_layer.clip_id, ticks);
+                        (tw, th, tpx)
+                    });
                     match (from_buf, to_buf) {
                         (Some((fw, fh, fpx)), Some((tw, th, tpx))) => {
                             blend_cross_dissolve(
@@ -858,13 +875,14 @@ impl PlaybackEngine {
 
             let alpha = (layer.opacity * layer.mix_factor).clamp(0.0, 1.0);
             if alpha > 0.0
-                && let Some((sw, sh, spx)) = decode_layer_rgba8(
+                && let Some((sw, sh, mut spx)) = decode_layer_rgba8(
                     &mut self.decoders,
                     &mut self.gop_rings,
                     layer.media_id,
                     layer.source_ticks,
                 )
             {
+                self.apply_clip_effects_rgba8(&mut spx, sw, sh, layer.clip_id, ticks);
                 blend_scaled_rgba8(&mut canvas, out_w, out_h, &spx, sw, sh, alpha);
             }
             i += 1;
@@ -873,6 +891,176 @@ impl PlaybackEngine {
         let size_bytes = canvas.len();
         self.frame_cache.insert(key, canvas.clone(), size_bytes);
         canvas
+    }
+
+    /// Applies enabled per-clip SIMD effects in rack order to an RGBA8 frame buffer.
+    ///
+    /// Early-returns with zero allocations when the clip has no enabled effects.
+    fn apply_clip_effects_rgba8(
+        &mut self,
+        rgba: &mut [u8],
+        width: u32,
+        height: u32,
+        clip_id: ClipId,
+        ticks: Ticks,
+    ) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let Some(idx) = self.history.current().clips.find_index(clip_id) else {
+            return;
+        };
+        let effects = &self.history.current().clips.clip_meta[idx].effects;
+        if !effects.iter().any(|e| e.enabled) {
+            return;
+        }
+
+        let w = width as usize;
+        let h = height as usize;
+        let Some(len) = w.checked_mul(h).and_then(|n| n.checked_mul(4)) else {
+            return;
+        };
+        if rgba.len() < len {
+            return;
+        }
+
+        const INV_255: f32 = 1.0 / 255.0;
+        self.fx_f32_buf.resize(len, 0.0);
+        for (dst, &src) in self.fx_f32_buf[..len].iter_mut().zip(&rgba[..len]) {
+            *dst = f32::from(src) * INV_255;
+        }
+
+        let param_or = |params: &[(String, f32)], name: &str, default: f32| -> f32 {
+            params
+                .iter()
+                .find(|(k, _)| k == name)
+                .map_or(default, |(_, v)| if v.is_finite() { *v } else { default })
+        };
+
+        for eff in effects {
+            if !eff.enabled {
+                continue;
+            }
+            match eff.id.as_str() {
+                "color_grade" => {
+                    let lift = param_or(&eff.params, "lift", 0.0);
+                    let gamma = param_or(&eff.params, "gamma", 1.0);
+                    let gain = param_or(&eff.params, "gain", 1.0);
+                    apply_lift_gamma_gain_rgba_f32(
+                        &mut self.fx_f32_buf[..len],
+                        [lift; 3],
+                        [gamma; 3],
+                        [gain; 3],
+                    );
+                }
+                "gaussian_blur" => {
+                    let sigma = param_or(&eff.params, "sigma", 1.5).clamp(0.0, 16.0);
+                    if sigma > 0.0 {
+                        let Some(double_len) = len.checked_mul(2) else {
+                            continue;
+                        };
+                        let kernel = gaussian_kernel_1d(sigma);
+                        self.fx_scratch_buf.resize(double_len, 0.0);
+                        let (dst_buf, tmp_buf) =
+                            self.fx_scratch_buf[..double_len].split_at_mut(len);
+                        if separable_gaussian_blur_rgba_f32(
+                            &self.fx_f32_buf[..len],
+                            dst_buf,
+                            tmp_buf,
+                            w,
+                            h,
+                            &kernel,
+                        )
+                        .is_ok()
+                        {
+                            self.fx_f32_buf[..len].copy_from_slice(dst_buf);
+                        }
+                    }
+                }
+                "film_grain" => {
+                    let strength = param_or(&eff.params, "strength", 0.05).clamp(0.0, 0.5);
+                    let seed = ticks.0 as u64;
+                    apply_film_grain_rgba_f32(&mut self.fx_f32_buf[..len], w, h, strength, seed);
+                }
+                _ => {}
+            }
+        }
+
+        for (dst, &src) in rgba[..len].iter_mut().zip(&self.fx_f32_buf[..len]) {
+            *dst = (src.clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+    }
+
+    /// Exports the entire sequence frame-by-frame through any [`MediaEncoder`].
+    ///
+    /// Renders each frame via [`Self::render_preview_rgba8`], so all active clips,
+    /// transitions, and enabled effects are baked into the output stream.
+    /// Reports `(completed_frames, total_frames)` via `on_progress` after each frame
+    /// and returns the total number of exported frames.
+    pub fn export_sequence_with<E: MediaEncoder, F: FnMut(u64, u64)>(
+        &mut self,
+        encoder: &mut E,
+        width: u32,
+        height: u32,
+        mut on_progress: F,
+    ) -> Result<u64, EngineError> {
+        if width == 0 || height == 0 {
+            return Err(EngineError::Media(MediaError::InvalidDimensions {
+                width,
+                height,
+            }));
+        }
+
+        let fps = self.schedule.fps;
+        let duration = self.total_duration();
+        let total_frames = fps.ticks_to_frame(duration).max(1) as u64;
+        let sample_rate = self.clock.sample_rate();
+
+        let probe = MediaProbeInfo {
+            width,
+            height,
+            duration_ticks: duration.0,
+            fps_num: fps.num,
+            fps_den: fps.den,
+            sample_rate,
+            channels: 2,
+            pixel_format: PixelFormat::Rgba8,
+            color_space: ColorSpace::LinearSrgb,
+            codec_name: "rawvideo".to_owned(),
+            hw_accel: HwInteropKind::CpuFallback,
+        };
+
+        encoder.begin(&probe)?;
+
+        for frame in 0..total_frames {
+            let ticks = fps.frame_to_ticks(frame as i64);
+            let next_ticks = fps.frame_to_ticks(frame as i64 + 1);
+            let frame_duration_ticks = next_ticks.0.saturating_sub(ticks.0).max(1);
+            let rgba = self.render_preview_rgba8(ticks, width, height);
+            let decoded = DecodedFrame {
+                meta: VideoFrameMeta {
+                    width,
+                    height,
+                    pts_ticks: ticks.0,
+                    duration_ticks: frame_duration_ticks,
+                    format: PixelFormat::Rgba8,
+                    color_space: ColorSpace::LinearSrgb,
+                    color_range: ColorRange::Full,
+                    keyframe: true,
+                },
+                payload: FramePayload::CpuPlanes(vec![CpuPlane {
+                    data: rgba,
+                    stride: width.saturating_mul(4),
+                    width,
+                    height,
+                }]),
+            };
+            encoder.encode_video(&decoded)?;
+            on_progress(frame + 1, total_frames);
+        }
+
+        encoder.finish()?;
+        Ok(total_frames)
     }
 
     /// Returns the precomputed waveform peaks for `clip_id`, or an empty slice if none exist.

@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use crate::ids::{ClipFlags, ClipId, MediaId, TrackId, TransitionId};
 use crate::time::{Ticks, TimeRange};
 use crate::timeline::{
-    ClipMeta, MediaRef, ModelError, TimelineSnapshot, Track, TrackKind, Transition, TransitionKind,
-    VpaintClipLink,
+    ClipMeta, EffectInstance, MediaRef, ModelError, TimelineSnapshot, Track, TrackKind, Transition,
+    TransitionKind, VpaintClipLink,
 };
 
 /// Atomic editing command applied to an immutable [`TimelineSnapshot`].
@@ -74,6 +74,20 @@ pub enum TimelineCommand {
     },
     /// Links a `vpaint` edit document to a clip and marks [`ClipFlags::HAS_VPAINT_EDIT`].
     LinkVpaintEdit { clip: ClipId, link: VpaintClipLink },
+    /// Appends an effect instance to a clip's effects rack.
+    AddClipEffect {
+        clip: ClipId,
+        effect: EffectInstance,
+    },
+    /// Updates the enabled state and parameters of an effect at `index` on `clip`.
+    UpdateClipEffect {
+        clip: ClipId,
+        index: usize,
+        enabled: bool,
+        params: Vec<(String, f32)>,
+    },
+    /// Removes the effect at `index` from a clip's effects rack.
+    RemoveClipEffect { clip: ClipId, index: usize },
 }
 
 /// Applies `cmd` to `snapshot`, producing a new immutable [`TimelineSnapshot`] on success.
@@ -481,11 +495,75 @@ pub fn apply_command(
             next.clips.clip_flags[idx].insert(ClipFlags::HAS_VPAINT_EDIT);
             dirty.push(next.clips.clip_range(idx));
         }
+        TimelineCommand::AddClipEffect { clip, effect } => {
+            let idx = next
+                .clips
+                .find_index(*clip)
+                .ok_or(ModelError::ClipNotFound(*clip))?;
+            ensure_clip_editable(&next, idx)?;
+            validate_effect_params(*clip, &effect.id, &effect.params)?;
+            next.clips.clip_meta[idx].effects.push(effect.clone());
+            dirty.push(next.clips.clip_range(idx));
+        }
+        TimelineCommand::UpdateClipEffect {
+            clip,
+            index,
+            enabled,
+            params,
+        } => {
+            let idx = next
+                .clips
+                .find_index(*clip)
+                .ok_or(ModelError::ClipNotFound(*clip))?;
+            ensure_clip_editable(&next, idx)?;
+            let effects = &mut next.clips.clip_meta[idx].effects;
+            let eff = effects
+                .get_mut(*index)
+                .ok_or(ModelError::InvalidEffectIndex {
+                    clip: *clip,
+                    index: *index,
+                })?;
+            validate_effect_params(*clip, &eff.id, params)?;
+            eff.enabled = *enabled;
+            eff.params = params.clone();
+            dirty.push(next.clips.clip_range(idx));
+        }
+        TimelineCommand::RemoveClipEffect { clip, index } => {
+            let idx = next
+                .clips
+                .find_index(*clip)
+                .ok_or(ModelError::ClipNotFound(*clip))?;
+            ensure_clip_editable(&next, idx)?;
+            let effects = &mut next.clips.clip_meta[idx].effects;
+            if *index >= effects.len() {
+                return Err(ModelError::InvalidEffectIndex {
+                    clip: *clip,
+                    index: *index,
+                });
+            }
+            effects.remove(*index);
+            dirty.push(next.clips.clip_range(idx));
+        }
     }
 
     next.validate_invariants()?;
     next.dirty_ranges = coalesce_dirty_ranges(dirty);
     Ok(Arc::new(next))
+}
+
+fn validate_effect_params(
+    clip: ClipId,
+    effect_id: &str,
+    params: &[(String, f32)],
+) -> Result<(), ModelError> {
+    for (name, val) in params {
+        if !val.is_finite() {
+            return Err(ModelError::InvalidEffectParam(format!(
+                "param `{name}` = {val} on {clip} (effect `{effect_id}`)"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn ensure_track_unlocked(snapshot: &TimelineSnapshot, track: TrackId) -> Result<(), ModelError> {

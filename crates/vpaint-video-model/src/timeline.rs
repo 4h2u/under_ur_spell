@@ -67,6 +67,10 @@ pub enum ModelError {
     InvalidSampleRate(u32),
     #[error("invalid vpaint link: {0}")]
     InvalidVpaintLink(String),
+    #[error("invalid effect index {index} on clip {clip}")]
+    InvalidEffectIndex { clip: ClipId, index: usize },
+    #[error("invalid effect parameter: {0}")]
+    InvalidEffectParam(String),
     #[error("serialization error: {0}")]
     Serialization(String),
 }
@@ -340,6 +344,16 @@ impl TimelineSoA {
                     "clip {id}: source_in={} source_out={}",
                     link.source_in, link.source_out
                 )));
+            }
+            for eff in &self.clip_meta[i].effects {
+                for (name, val) in &eff.params {
+                    if !val.is_finite() {
+                        return Err(ModelError::InvalidEffectParam(format!(
+                            "param `{name}` = {val} on {id} (effect `{}`)",
+                            eff.id
+                        )));
+                    }
+                }
             }
             by_track.entry(self.clip_track[i]).or_default().push(i);
         }

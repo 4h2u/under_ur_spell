@@ -3,7 +3,8 @@
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2, vec2};
 
 use crate::theme::{
-    ACCENT_PINK, BG_TOOLBAR, TEXT_MUTED, TEXT_PRIMARY, jp_heading, tool_group_heading,
+    accent_color, active_theme, jp_heading, muted_text_color, text_color, tool_group_heading,
+    toolbar_fill,
 };
 
 /// Top-level tool section header in the left tool rail.
@@ -242,11 +243,13 @@ impl VideoTool {
 /// Renders the left vertical tool rail (`~205px` wide) and returns the newly selected tool if clicked.
 pub fn render_tool_rail(ui: &mut egui::Ui, active_tool: VideoTool) -> Option<VideoTool> {
     let mut picked = None;
+    let theme = active_theme(ui.ctx());
 
     ui.set_min_width(185.0);
-    ui.painter().rect_filled(ui.max_rect(), 0.0, BG_TOOLBAR);
+    ui.painter()
+        .rect_filled(ui.max_rect(), 0.0, toolbar_fill(theme));
 
-    // Header: TOOLS 道具 with sakura-pink rule and lead-in underneath.
+    // Header: TOOLS 道具 with accent rule and lead-in underneath.
     egui::Frame::new()
         .inner_margin(egui::Margin::symmetric(10, 8))
         .show(ui, |ui| {
@@ -286,23 +289,35 @@ fn draw_tool_row(ui: &mut egui::Ui, tool: VideoTool, active: bool) -> egui::Resp
     if ui.is_rect_visible(rect) {
         let hovered = ui.is_enabled() && (response.hovered() || response.highlighted());
         let pressed = ui.is_enabled() && response.is_pointer_button_down_on();
+        let theme = active_theme(ui.ctx());
+        let is_dark = ui.visuals().dark_mode;
+        let bg_toolbar = toolbar_fill(theme);
+        let accent = accent_color(theme);
+        let fg_primary = text_color(theme);
+        let fg_muted = muted_text_color(theme);
         let painter = ui.painter();
         let inner = rect.shrink2(vec2(6.0, 1.5));
         let radius = egui::CornerRadius::same(5);
 
-        let base_fill = if active {
-            Color32::from_white_alpha(22)
+        let base_fill = if is_dark {
+            if active {
+                Color32::from_white_alpha(22)
+            } else {
+                Color32::from_white_alpha(6)
+            }
+        } else if active {
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 28)
         } else {
-            Color32::from_white_alpha(6)
+            Color32::from_black_alpha(8)
         };
         let stroke = if response.has_focus() {
-            Stroke::new(1.5_f32, ACCENT_PINK)
+            Stroke::new(1.5_f32, accent)
         } else {
             Stroke::NONE
         };
 
         if pressed {
-            painter.rect(inner, radius, ACCENT_PINK, stroke, StrokeKind::Inside);
+            painter.rect(inner, radius, accent, stroke, StrokeKind::Inside);
         } else {
             painter.rect(inner, radius, base_fill, stroke, StrokeKind::Inside);
             let progress = ui.ctx().animate_bool_with_time_and_easing(
@@ -320,12 +335,7 @@ fn draw_tool_row(ui: &mut egui::Ui, tool: VideoTool, active: bool) -> egui::Resp
                 clip.rect(
                     inner,
                     radius,
-                    Color32::from_rgba_unmultiplied(
-                        ACCENT_PINK.r(),
-                        ACCENT_PINK.g(),
-                        ACCENT_PINK.b(),
-                        46,
-                    ),
+                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 46),
                     Stroke::NONE,
                     StrokeKind::Inside,
                 );
@@ -333,23 +343,23 @@ fn draw_tool_row(ui: &mut egui::Ui, tool: VideoTool, active: bool) -> egui::Resp
         }
 
         if active {
-            // Left vertical sakura-pink indicator bar matching vpaint's flat active chip.
+            // Left vertical accent indicator bar matching vpaint's flat active chip.
             painter.rect_filled(
                 Rect::from_min_max(
                     inner.left_top() + vec2(0.0, 2.0),
                     Pos2::new(inner.left() + 2.5, inner.bottom() - 2.0),
                 ),
                 1.5,
-                ACCENT_PINK,
+                accent,
             );
         }
 
         let icon_color = if pressed {
-            BG_TOOLBAR
+            bg_toolbar
         } else if active || hovered {
-            ACCENT_PINK
+            accent
         } else {
-            TEXT_MUTED
+            fg_muted
         };
         let icon_rect = Rect::from_center_size(
             Pos2::new(inner.left() + 13.0, inner.center().y),
@@ -357,10 +367,10 @@ fn draw_tool_row(ui: &mut egui::Ui, tool: VideoTool, active: bool) -> egui::Resp
         );
         paint_tool_icon(painter, icon_rect, tool, icon_color);
 
-        let text_color = if pressed {
-            BG_TOOLBAR
-        } else if active || hovered {
-            TEXT_PRIMARY
+        let label_color = if pressed {
+            bg_toolbar
+        } else if active || hovered || !is_dark {
+            fg_primary
         } else {
             Color32::from_rgb(0xdc, 0xdc, 0xe4)
         };
@@ -369,7 +379,7 @@ fn draw_tool_row(ui: &mut egui::Ui, tool: VideoTool, active: bool) -> egui::Resp
             Align2::LEFT_CENTER,
             tool.label(),
             FontId::proportional(11.0),
-            text_color,
+            label_color,
         );
 
         let jp_right = if let Some(key) = tool.shortcut() {
@@ -379,11 +389,11 @@ fn draw_tool_row(ui: &mut egui::Ui, tool: VideoTool, active: bool) -> egui::Resp
                 key,
                 FontId::monospace(9.0),
                 if pressed {
-                    BG_TOOLBAR
+                    bg_toolbar
                 } else if active {
-                    ACCENT_PINK
+                    accent
                 } else {
-                    TEXT_MUTED
+                    fg_muted
                 },
             );
             inner.right() - 21.0
@@ -396,7 +406,7 @@ fn draw_tool_row(ui: &mut egui::Ui, tool: VideoTool, active: bool) -> egui::Resp
             Align2::RIGHT_CENTER,
             tool.jp_label(),
             FontId::proportional(9.0),
-            if pressed { BG_TOOLBAR } else { ACCENT_PINK },
+            if pressed { bg_toolbar } else { accent },
         );
     }
 

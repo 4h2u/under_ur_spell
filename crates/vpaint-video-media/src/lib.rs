@@ -2,6 +2,7 @@
 //! GOP caching, and a deterministic zero-dependency synthetic decoder.
 
 pub mod decoder;
+pub mod export;
 pub mod ffmpeg_vaapi;
 pub mod format;
 pub mod gop;
@@ -9,10 +10,12 @@ pub mod synthetic;
 pub mod vulkan_surface;
 
 pub use decoder::{MediaDecoder, MediaEncoder, MediaError, MediaProbeInfo};
+pub use export::{ExportCodec, ExportConfig, FfmpegSequenceExporter, build_ffmpeg_args};
 pub use ffmpeg_vaapi::{
     FfmpegVaapiDecoder, FfmpegVaapiSupport, VaDrmPrimeLayer, VaDrmPrimeObject,
     VaDrmPrimeSurfaceDescriptor, decode_sw_planes_from_nv12_yuv420p,
-    drm_prime_to_dmabuf_descriptor, nv12_or_yuv420p_to_rgba8, probe_ffmpeg_vaapi_support,
+    drm_prime_to_dmabuf_descriptor, is_native_ffmpeg_compiled, nv12_or_yuv420p_to_rgba8,
+    probe_ffmpeg_vaapi_support,
 };
 pub use format::{
     ColorRange, ColorSpace, CpuPlane, DecodedFrame, FramePayload, PixelFormat, VideoFrameMeta,

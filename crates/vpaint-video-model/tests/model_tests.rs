@@ -880,3 +880,192 @@ fn add_media_command_and_undo_redo() {
     assert_eq!(redone.media.len(), initial_len + 1);
     assert_eq!(redone.media(new_id), Some(&media_ref));
 }
+
+#[test]
+fn clip_effect_commands_validation_and_undo_redo() {
+    let initial = demo_timeline();
+    let v1 = initial.tracks[1].id;
+    let c_intro = initial.clips.clip_id[0];
+    let intro_range = initial.clips.clip_range(0);
+    let mut history = CommandHistory::new(Arc::clone(&initial), 16);
+
+    let grade = EffectInstance {
+        id: "color_grade".to_owned(),
+        enabled: true,
+        params: vec![
+            ("lift".to_owned(), 0.0),
+            ("gamma".to_owned(), 1.0),
+            ("gain".to_owned(), 1.25),
+        ],
+    };
+    let blur = EffectInstance {
+        id: "gaussian_blur".to_owned(),
+        enabled: true,
+        params: vec![("sigma".to_owned(), 2.0)],
+    };
+
+    // AddClipEffect succeeds, bumps version, and marks clip_range dirty.
+    let s1 = history
+        .execute(&TimelineCommand::AddClipEffect {
+            clip: c_intro,
+            effect: grade.clone(),
+        })
+        .expect("add color_grade");
+    assert_eq!(s1.version, initial.version + 1);
+    assert_eq!(s1.clips.clip_meta[0].effects, vec![grade.clone()]);
+    assert_eq!(s1.dirty_ranges, vec![intro_range]);
+
+    let s2 = history
+        .execute(&TimelineCommand::AddClipEffect {
+            clip: c_intro,
+            effect: blur.clone(),
+        })
+        .expect("add gaussian_blur");
+    assert_eq!(s2.clips.clip_meta[0].effects.len(), 2);
+    assert_eq!(s2.dirty_ranges, vec![intro_range]);
+
+    // UpdateClipEffect updates enabled flag and params.
+    let updated_params = vec![
+        ("lift".to_owned(), 0.05),
+        ("gamma".to_owned(), 0.9),
+        ("gain".to_owned(), 1.5),
+    ];
+    let s3 = history
+        .execute(&TimelineCommand::UpdateClipEffect {
+            clip: c_intro,
+            index: 0,
+            enabled: false,
+            params: updated_params.clone(),
+        })
+        .expect("update color_grade");
+    assert!(!s3.clips.clip_meta[0].effects[0].enabled);
+    assert_eq!(s3.clips.clip_meta[0].effects[0].params, updated_params);
+    assert_eq!(s3.dirty_ranges, vec![intro_range]);
+
+    // RemoveClipEffect removes index 0, shifting blur down to index 0.
+    let s4 = history
+        .execute(&TimelineCommand::RemoveClipEffect {
+            clip: c_intro,
+            index: 0,
+        })
+        .expect("remove color_grade");
+    assert_eq!(s4.clips.clip_meta[0].effects, vec![blur]);
+    assert_eq!(s4.dirty_ranges, vec![intro_range]);
+
+    // Out-of-bounds index rejected for Update and Remove.
+    assert!(matches!(
+        history.execute(&TimelineCommand::UpdateClipEffect {
+            clip: c_intro,
+            index: 1,
+            enabled: true,
+            params: vec![],
+        }),
+        Err(ModelError::InvalidEffectIndex { clip, index: 1 }) if clip == c_intro
+    ));
+    assert!(matches!(
+        history.execute(&TimelineCommand::RemoveClipEffect {
+            clip: c_intro,
+            index: 5,
+        }),
+        Err(ModelError::InvalidEffectIndex { clip, index: 5 }) if clip == c_intro
+    ));
+
+    // Non-finite parameter values rejected for Add and Update.
+    assert!(matches!(
+        history.execute(&TimelineCommand::AddClipEffect {
+            clip: c_intro,
+            effect: EffectInstance {
+                id: "film_grain".to_owned(),
+                enabled: true,
+                params: vec![("strength".to_owned(), f32::NAN)],
+            },
+        }),
+        Err(ModelError::InvalidEffectParam(_))
+    ));
+    assert!(matches!(
+        history.execute(&TimelineCommand::UpdateClipEffect {
+            clip: c_intro,
+            index: 0,
+            enabled: true,
+            params: vec![("sigma".to_owned(), f32::INFINITY)],
+        }),
+        Err(ModelError::InvalidEffectParam(_))
+    ));
+
+    // Missing clip rejected.
+    let bogus_clip = ClipId::new(999, 999);
+    assert!(matches!(
+        history.execute(&TimelineCommand::RemoveClipEffect {
+            clip: bogus_clip,
+            index: 0,
+        }),
+        Err(ModelError::ClipNotFound(id)) if id == bogus_clip
+    ));
+
+    // Locked track blocks Add/Update/Remove.
+    let locked = apply_command(
+        &s4,
+        &TimelineCommand::SetTrackFlags {
+            track: v1,
+            muted: None,
+            solo: None,
+            locked: Some(true),
+        },
+    )
+    .expect("lock v1");
+    assert!(matches!(
+        apply_command(
+            &locked,
+            &TimelineCommand::AddClipEffect {
+                clip: c_intro,
+                effect: grade.clone(),
+            }
+        ),
+        Err(ModelError::TrackLocked(id)) if id == v1
+    ));
+    assert!(matches!(
+        apply_command(
+            &locked,
+            &TimelineCommand::UpdateClipEffect {
+                clip: c_intro,
+                index: 0,
+                enabled: false,
+                params: vec![],
+            }
+        ),
+        Err(ModelError::TrackLocked(id)) if id == v1
+    ));
+    assert!(matches!(
+        apply_command(
+            &locked,
+            &TimelineCommand::RemoveClipEffect {
+                clip: c_intro,
+                index: 0,
+            }
+        ),
+        Err(ModelError::TrackLocked(id)) if id == v1
+    ));
+
+    // Direct invariant validation also rejects non-finite effect params.
+    let mut bad = (*s4).clone();
+    bad.clips.clip_meta[0].effects[0]
+        .params
+        .push(("sigma".to_owned(), f32::NEG_INFINITY));
+    assert!(matches!(
+        bad.validate_invariants(),
+        Err(ModelError::InvalidEffectParam(_))
+    ));
+
+    // Full undo/redo equivalence across all 4 commands.
+    assert_eq!(history.undo(), Some(s3.clone()));
+    assert_eq!(history.undo(), Some(s2.clone()));
+    assert_eq!(history.undo(), Some(s1.clone()));
+    assert_eq!(history.undo(), Some(initial));
+    assert!(!history.can_undo());
+
+    assert_eq!(history.redo(), Some(s1));
+    assert_eq!(history.redo(), Some(s2));
+    assert_eq!(history.redo(), Some(s3));
+    assert_eq!(history.redo(), Some(s4));
+    assert!(!history.can_redo());
+}

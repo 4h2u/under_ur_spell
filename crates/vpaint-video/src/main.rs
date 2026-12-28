@@ -75,6 +75,10 @@ fn run_diagnostics(files: &[PathBuf]) {
         "  is_vaapi_zero_copy_ready:   {}",
         media.is_vaapi_zero_copy_ready()
     );
+    println!(
+        "  native_ffmpeg_compiled:     {}",
+        vpaint_video_media::is_native_ffmpeg_compiled()
+    );
     println!();
 
     println!("[3/5] Audio");

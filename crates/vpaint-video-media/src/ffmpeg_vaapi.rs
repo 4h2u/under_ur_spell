@@ -52,6 +52,12 @@ pub fn probe_ffmpeg_vaapi_support() -> FfmpegVaapiSupport {
     }
 }
 
+/// Returns `true` when this crate was compiled against host FFmpeg C headers via `build.rs`.
+#[must_use]
+pub const fn is_native_ffmpeg_compiled() -> bool {
+    cfg!(vpaint_ffmpeg_native)
+}
+
 /// Backing DRM PRIME object entry matching libva `VADRMPRIMESurfaceDescriptor::objects[i]`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -408,29 +414,33 @@ pub fn nv12_or_yuv420p_to_rgba8(
     Some(out)
 }
 
-/// Runtime-loaded FFmpeg/VA-API decoder handle.
+/// FFmpeg/VA-API decoder handle.
 ///
-/// Opens container inputs via dynamically loaded `libavformat`, `libavcodec`, and
-/// `libavutil`, optionally initializing a VA-API hardware device context when `libva`
-/// and a DRM render node are present. Supports packet/frame decode loops for software
-/// `NV12`/`YUV420P` planes and `VA-API` `DRM_PRIME_2` zero-copy DMA-BUF export when
-/// running on a compatible FFmpeg ABI (`libavformat 60` / `libavcodec 60` / `libavutil 58`,
-/// x86_64).
+/// When host FFmpeg C development headers are present at build time, `build.rs`
+/// compiles an ABI-safe C shim (`vpaint_ffmpeg_native`) with zero hardcoded struct
+/// offsets across FFmpeg 6/7/8+. Otherwise, falls back to dynamically loaded
+/// `libavformat`, `libavcodec`, and `libavutil` via `libloading` on Linux.
 pub struct FfmpegVaapiDecoder {
     support: FfmpegVaapiSupport,
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", vpaint_ffmpeg_native))]
+    inner: native_ffi::NativeDecoderState,
+    #[cfg(all(target_os = "linux", not(vpaint_ffmpeg_native)))]
     inner: linux_ffi::DecoderState,
 }
 
-// SAFETY: On Linux, `DecoderState` uniquely owns its `AVFormatContext`, `AVCodecContext`,
-// `AVPacket`, `AVFrame`, and optional `AVBufferRef` pointers and only mutates them
-// through `&mut self` or `Drop`.
+// SAFETY: On Linux, `DecoderState` / `NativeDecoderState` uniquely own their FFmpeg
+// context pointers and only mutate them through `&mut self` or `Drop`.
 unsafe impl Send for FfmpegVaapiDecoder {}
 
 impl FfmpegVaapiDecoder {
     /// Probes runtime libraries and opens `path` through FFmpeg if available.
     pub fn open(path: &Path) -> Result<Self, MediaError> {
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", vpaint_ffmpeg_native))]
+        {
+            let (support, inner) = native_ffi::NativeDecoderState::open(path)?;
+            Ok(Self { support, inner })
+        }
+        #[cfg(all(target_os = "linux", not(vpaint_ffmpeg_native)))]
         {
             let (support, inner) = linux_ffi::DecoderState::open(path)?;
             Ok(Self { support, inner })
@@ -524,7 +534,400 @@ impl MediaDecoder for FfmpegVaapiDecoder {
     }
 }
 
+#[cfg(all(target_os = "linux", vpaint_ffmpeg_native))]
+mod native_ffi {
+    use std::ffi::{CStr, CString, c_char, c_int};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+    use std::ptr;
+
+    use super::{
+        ColorRange, ColorSpace, CpuPlane, DecodedFrame, DmaBufDescriptor, FfmpegVaapiSupport,
+        FramePayload, HwFrameHandle, HwInteropKind, PixelFormat, VideoFrameMeta, linux_ffi,
+    };
+    use crate::decoder::{MediaError, MediaProbeInfo};
+
+    const VP_PIX_FMT_NV12: i32 = 0;
+    const VP_PIX_FMT_YUV420P: i32 = 1;
+    const VP_PIX_FMT_RGBA8: i32 = 2;
+    const VP_PIX_FMT_RGBA16F: i32 = 3;
+
+    const VP_COLOR_SPACE_REC601: i32 = 1;
+    const VP_COLOR_SPACE_REC2020: i32 = 2;
+    const VP_COLOR_SPACE_LINEAR_SRGB: i32 = 3;
+
+    const VP_COLOR_RANGE_FULL: i32 = 1;
+
+    const VP_FRAME_KIND_EMPTY: i32 = 0;
+    const VP_FRAME_KIND_SW_NV12: i32 = 1;
+    const VP_FRAME_KIND_SW_YUV420P: i32 = 2;
+    const VP_FRAME_KIND_HW_DMABUF: i32 = 3;
+
+    #[repr(C)]
+    struct VpFfmpegCtx {
+        _private: [u8; 0],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct VpProbeInfo {
+        width: u32,
+        height: u32,
+        duration_us: i64,
+        fps_num: u32,
+        fps_den: u32,
+        sample_rate: u32,
+        channels: u16,
+        pixel_format: i32,
+        color_space: i32,
+        codec_name: [c_char; 64],
+        has_vaapi: i32,
+    }
+
+    impl Default for VpProbeInfo {
+        fn default() -> Self {
+            Self {
+                width: 0,
+                height: 0,
+                duration_us: 0,
+                fps_num: 0,
+                fps_den: 0,
+                sample_rate: 0,
+                channels: 0,
+                pixel_format: 0,
+                color_space: 0,
+                codec_name: [0; 64],
+                has_vaapi: 0,
+            }
+        }
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct VpDmaBufInfo {
+        fd: i32,
+        width: u32,
+        height: u32,
+        drm_fourcc: u32,
+        modifier: u64,
+        plane_offsets: [u32; 4],
+        plane_strides: [u32; 4],
+        plane_count: u8,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct VpDecodedFrame {
+        kind: i32,
+        width: u32,
+        height: u32,
+        pts_us: i64,
+        duration_us: i64,
+        color_space: i32,
+        color_range: i32,
+        keyframe: i32,
+        dmabuf: VpDmaBufInfo,
+        planes: [*mut u8; 3],
+        plane_strides: [u32; 3],
+        plane_heights: [u32; 3],
+    }
+
+    impl Default for VpDecodedFrame {
+        fn default() -> Self {
+            Self {
+                kind: 0,
+                width: 0,
+                height: 0,
+                pts_us: 0,
+                duration_us: 0,
+                color_space: 0,
+                color_range: 0,
+                keyframe: 0,
+                dmabuf: VpDmaBufInfo::default(),
+                planes: [ptr::null_mut(); 3],
+                plane_strides: [0; 3],
+                plane_heights: [0; 3],
+            }
+        }
+    }
+
+    unsafe extern "C" {
+        fn vp_ff_open(
+            path: *const c_char,
+            try_vaapi: c_int,
+            out: *mut *mut VpFfmpegCtx,
+            err: *mut c_char,
+            err_len: usize,
+        ) -> c_int;
+        fn vp_ff_probe(ctx: *const VpFfmpegCtx, out: *mut VpProbeInfo) -> c_int;
+        fn vp_ff_seek(ctx: *mut VpFfmpegCtx, target_us: i64) -> c_int;
+        fn vp_ff_decode_next(
+            ctx: *mut VpFfmpegCtx,
+            out: *mut VpDecodedFrame,
+            err: *mut c_char,
+            err_len: usize,
+        ) -> c_int;
+        fn vp_ff_free_frame(frame: *mut VpDecodedFrame);
+        fn vp_ff_close(ctx: *mut VpFfmpegCtx);
+    }
+
+    struct RawFrameGuard(VpDecodedFrame);
+
+    impl Drop for RawFrameGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` was populated by `vp_ff_decode_next` and is owned by this guard.
+            unsafe { vp_ff_free_frame(&mut self.0) };
+        }
+    }
+
+    fn err_buf_to_string(buf: &[c_char]) -> String {
+        // SAFETY: The C shim always NUL-terminates `err` when non-empty.
+        unsafe { CStr::from_ptr(buf.as_ptr()) }
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn map_pixel_format(raw: i32) -> PixelFormat {
+        match raw {
+            VP_PIX_FMT_NV12 => PixelFormat::Nv12,
+            VP_PIX_FMT_YUV420P => PixelFormat::Yuv420p,
+            VP_PIX_FMT_RGBA8 => PixelFormat::Rgba8,
+            VP_PIX_FMT_RGBA16F => PixelFormat::Rgba16f,
+            _ => PixelFormat::Yuv420p,
+        }
+    }
+
+    fn map_color_space(raw: i32) -> ColorSpace {
+        match raw {
+            VP_COLOR_SPACE_REC601 => ColorSpace::Rec601,
+            VP_COLOR_SPACE_REC2020 => ColorSpace::Rec2020,
+            VP_COLOR_SPACE_LINEAR_SRGB => ColorSpace::LinearSrgb,
+            _ => ColorSpace::Rec709,
+        }
+    }
+
+    fn map_color_range(raw: i32) -> ColorRange {
+        if raw == VP_COLOR_RANGE_FULL {
+            ColorRange::Full
+        } else {
+            ColorRange::Limited
+        }
+    }
+
+    pub struct NativeDecoderState {
+        ctx: *mut VpFfmpegCtx,
+        has_vaapi: bool,
+    }
+
+    impl NativeDecoderState {
+        pub fn open(path: &Path) -> Result<(FfmpegVaapiSupport, Self), MediaError> {
+            let mut support = linux_ffi::probe();
+            support.libavformat = true;
+            support.libavcodec = true;
+            support.libavutil = true;
+            if cfg!(vpaint_libva_native) {
+                support.libva = true;
+            }
+
+            let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+                MediaError::Io(format!("media path contains interior NUL byte: {path:?}"))
+            })?;
+            let try_vaapi = c_int::from(cfg!(vpaint_libva_native) && support.render_node.is_some());
+
+            let mut ctx: *mut VpFfmpegCtx = ptr::null_mut();
+            let mut err_buf = [0 as c_char; 512];
+            // SAFETY: `c_path` is NUL-terminated and out/err buffers are valid.
+            let rc = unsafe {
+                vp_ff_open(
+                    c_path.as_ptr(),
+                    try_vaapi,
+                    &mut ctx,
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            if rc != 0 || ctx.is_null() {
+                let msg = err_buf_to_string(&err_buf);
+                return Err(MediaError::Io(format!(
+                    "failed to open {path:?} via native FFmpeg shim: {msg}"
+                )));
+            }
+
+            let mut probe = VpProbeInfo::default();
+            // SAFETY: `ctx` was just initialized by `vp_ff_open`.
+            let probe_rc = unsafe { vp_ff_probe(ctx, &mut probe) };
+            let has_vaapi = probe_rc == 0 && probe.has_vaapi != 0;
+
+            Ok((support, Self { ctx, has_vaapi }))
+        }
+
+        pub fn is_hw_device_active(&self) -> bool {
+            self.has_vaapi
+        }
+
+        pub fn probe(&self) -> Result<MediaProbeInfo, MediaError> {
+            let mut raw = VpProbeInfo::default();
+            // SAFETY: `self.ctx` is valid for the lifetime of `self`.
+            let rc = unsafe { vp_ff_probe(self.ctx, &mut raw) };
+            if rc != 0 {
+                return Err(MediaError::Backend("vp_ff_probe failed".to_string()));
+            }
+            // SAFETY: `vp_ff_probe` zero-initializes `codec_name` and writes a NUL-terminated string.
+            let codec_name = unsafe { CStr::from_ptr(raw.codec_name.as_ptr()) }
+                .to_string_lossy()
+                .into_owned();
+            let hw_accel = if raw.has_vaapi != 0 {
+                HwInteropKind::LinuxVulkanDmaBuf
+            } else {
+                HwInteropKind::CpuFallback
+            };
+            Ok(MediaProbeInfo {
+                width: raw.width,
+                height: raw.height,
+                duration_ticks: raw.duration_us,
+                fps_num: raw.fps_num,
+                fps_den: raw.fps_den,
+                sample_rate: raw.sample_rate,
+                channels: raw.channels,
+                pixel_format: map_pixel_format(raw.pixel_format),
+                color_space: map_color_space(raw.color_space),
+                codec_name,
+                hw_accel,
+            })
+        }
+
+        pub fn seek(&mut self, pts_ticks: i64) -> Result<(), MediaError> {
+            if pts_ticks < 0 {
+                return Err(MediaError::SeekOutOfRange {
+                    pts_ticks,
+                    duration_ticks: -1,
+                });
+            }
+            // SAFETY: `self.ctx` is valid and uniquely borrowed.
+            let rc = unsafe { vp_ff_seek(self.ctx, pts_ticks) };
+            if rc != 0 {
+                return Err(MediaError::Backend(format!(
+                    "vp_ff_seek failed for pts={pts_ticks}"
+                )));
+            }
+            Ok(())
+        }
+
+        pub fn decode_next_video(&mut self) -> Result<Option<DecodedFrame>, MediaError> {
+            let mut guard = RawFrameGuard(VpDecodedFrame::default());
+            let mut err_buf = [0 as c_char; 512];
+            // SAFETY: `self.ctx`, `guard.0`, and `err_buf` are valid.
+            let rc = unsafe {
+                vp_ff_decode_next(self.ctx, &mut guard.0, err_buf.as_mut_ptr(), err_buf.len())
+            };
+            if rc != 0 {
+                return Err(MediaError::Backend(err_buf_to_string(&err_buf)));
+            }
+
+            let raw = &guard.0;
+            if raw.kind == VP_FRAME_KIND_EMPTY {
+                return Ok(None);
+            }
+
+            let color_space = map_color_space(raw.color_space);
+            let color_range = map_color_range(raw.color_range);
+            let keyframe = raw.keyframe != 0;
+
+            match raw.kind {
+                VP_FRAME_KIND_HW_DMABUF => {
+                    let dmabuf = DmaBufDescriptor {
+                        fd: raw.dmabuf.fd,
+                        width: raw.dmabuf.width,
+                        height: raw.dmabuf.height,
+                        drm_fourcc: raw.dmabuf.drm_fourcc,
+                        modifier: raw.dmabuf.modifier,
+                        plane_offsets: raw.dmabuf.plane_offsets,
+                        plane_strides: raw.dmabuf.plane_strides,
+                        plane_count: raw.dmabuf.plane_count,
+                    };
+                    dmabuf.validate()?;
+                    Ok(Some(DecodedFrame {
+                        meta: VideoFrameMeta {
+                            width: raw.width,
+                            height: raw.height,
+                            pts_ticks: raw.pts_us,
+                            duration_ticks: raw.duration_us,
+                            format: PixelFormat::Nv12,
+                            color_space,
+                            color_range,
+                            keyframe,
+                        },
+                        payload: FramePayload::HwSurface(HwFrameHandle::LinuxDmaBuf(dmabuf)),
+                    }))
+                }
+                VP_FRAME_KIND_SW_NV12 | VP_FRAME_KIND_SW_YUV420P => {
+                    let format = if raw.kind == VP_FRAME_KIND_SW_NV12 {
+                        PixelFormat::Nv12
+                    } else {
+                        PixelFormat::Yuv420p
+                    };
+                    let plane_count = format.plane_count();
+                    let mut planes = Vec::with_capacity(plane_count);
+                    for i in 0..plane_count {
+                        let ptr = raw.planes[i];
+                        let stride = raw.plane_strides[i];
+                        let height = raw.plane_heights[i];
+                        let byte_len = (stride as usize).checked_mul(height as usize).ok_or(
+                            MediaError::InvalidDimensions {
+                                width: raw.width,
+                                height: raw.height,
+                            },
+                        )?;
+                        if ptr.is_null() || byte_len == 0 {
+                            return Err(MediaError::Backend(format!(
+                                "native FFmpeg shim returned empty plane {i}"
+                            )));
+                        }
+                        // SAFETY: `vp_ff_decode_next` allocated `byte_len` bytes and `guard` keeps
+                        // the buffer alive until after `to_vec()` returns.
+                        let data = unsafe { std::slice::from_raw_parts(ptr, byte_len) }.to_vec();
+                        let width = if i == 0 { raw.width } else { raw.width / 2 };
+                        planes.push(CpuPlane {
+                            data,
+                            stride,
+                            width,
+                            height,
+                        });
+                    }
+                    Ok(Some(DecodedFrame {
+                        meta: VideoFrameMeta {
+                            width: raw.width,
+                            height: raw.height,
+                            pts_ticks: raw.pts_us,
+                            duration_ticks: raw.duration_us,
+                            format,
+                            color_space,
+                            color_range,
+                            keyframe,
+                        },
+                        payload: FramePayload::CpuPlanes(planes),
+                    }))
+                }
+                other => Err(MediaError::Backend(format!(
+                    "native FFmpeg shim returned unknown frame kind {other}"
+                ))),
+            }
+        }
+    }
+
+    impl Drop for NativeDecoderState {
+        fn drop(&mut self) {
+            if !self.ctx.is_null() {
+                // SAFETY: `self.ctx` was returned by `vp_ff_open` and is uniquely owned.
+                unsafe { vp_ff_close(self.ctx) };
+                self.ctx = ptr::null_mut();
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
+#[cfg_attr(vpaint_ffmpeg_native, allow(dead_code))]
 mod linux_ffi {
     use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
     use std::os::unix::ffi::OsStrExt;
@@ -542,6 +945,8 @@ mod linux_ffi {
     use crate::synthetic::DEFAULT_TIMEBASE_TICKS_PER_SEC;
 
     const AVFORMAT_SONAMES: &[&str] = &[
+        "libavformat.so.63",
+        "libavformat.so.62",
         "libavformat.so.61",
         "libavformat.so.60",
         "libavformat.so.59",
@@ -549,6 +954,8 @@ mod linux_ffi {
         "libavformat.so",
     ];
     const AVCODEC_SONAMES: &[&str] = &[
+        "libavcodec.so.63",
+        "libavcodec.so.62",
         "libavcodec.so.61",
         "libavcodec.so.60",
         "libavcodec.so.59",
@@ -556,6 +963,8 @@ mod linux_ffi {
         "libavcodec.so",
     ];
     const AVUTIL_SONAMES: &[&str] = &[
+        "libavutil.so.61",
+        "libavutil.so.60",
         "libavutil.so.59",
         "libavutil.so.58",
         "libavutil.so.57",
@@ -1125,17 +1534,26 @@ mod linux_ffi {
         fn check_abi_compatible(&self) -> Result<(), MediaError> {
             if !cfg!(target_arch = "x86_64") {
                 return Err(MediaError::BackendUnavailable(
-                    "FFmpeg runtime ABI offsets are only verified for x86_64 Linux".to_string(),
+                    "FFmpeg runtime ABI offsets are only verified for x86_64 Linux; install \
+                     FFmpeg development headers (libavformat, libavcodec, libavutil, libva) and \
+                     rebuild so build.rs compiles the ABI-safe native C shim"
+                        .to_string(),
                 ));
             }
             match self.abi_major_versions {
                 Some(v) if v == abi_ffmpeg6::EXPECTED_MAJOR_VERSIONS => Ok(()),
                 Some((f, c, u)) => Err(MediaError::BackendUnavailable(format!(
-                    "unsupported FFmpeg ABI major versions (avformat={f}, avcodec={c}, avutil={u}); expected {:?}",
+                    "dynamic FFmpeg fallback only supports ABI {:?}, found \
+                     (avformat={f}, avcodec={c}, avutil={u}); install FFmpeg development headers \
+                     (libavformat, libavcodec, libavutil, libva) and rebuild so build.rs compiles \
+                     the ABI-safe native C shim",
                     abi_ffmpeg6::EXPECTED_MAJOR_VERSIONS
                 ))),
                 None => Err(MediaError::BackendUnavailable(
-                    "could not query FFmpeg runtime library major versions".to_string(),
+                    "could not query FFmpeg runtime library major versions; install FFmpeg \
+                     development headers (libavformat, libavcodec, libavutil, libva) and rebuild \
+                     so build.rs compiles the ABI-safe native C shim"
+                        .to_string(),
                 )),
             }
         }
