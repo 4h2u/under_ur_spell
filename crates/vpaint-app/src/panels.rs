@@ -3457,86 +3457,88 @@ impl super::app::EditorApp {
                     let row_id = egui::Id::new(("vpaint_layer_drag", row.id));
                     let (zone, dropped) =
                         ui.dnd_drop_zone::<Vec<usize>, _>(egui::Frame::NONE, |ui| {
-                            ui.dnd_drag_source(row_id, row.path.clone(), |ui| {
-                                ui.set_min_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    if row.depth > 0 {
-                                        ui.add_space(20.0);
-                                    } else if row.is_group {
-                                        let arrow = if row.group_collapsed { "▸" } else { "▾" };
-                                        if crate::theme::small_button(ui, arrow)
-                                            .on_hover_text("Expand/collapse group")
-                                            .clicked()
-                                        {
-                                            self.toggle_group_collapsed(row.path[0]);
-                                        }
-                                    } else {
-                                        ui.add_space(20.0);
-                                    }
-                                    // Thumbnail (max. 40 px box, aspect preserved) before checkbox/name.
-                                    const THUMB_BOX: f32 = 40.0;
-                                    if let Some(texture) = self.layer_thumbnails.get(row.id) {
-                                        let size = texture.size();
-                                        let (width, height) = (size[0] as f32, size[1] as f32);
-                                        let scale = (THUMB_BOX / width.max(height)).min(1.0);
-                                        let display = egui::vec2(
-                                            (width * scale).max(1.0),
-                                            (height * scale).max(1.0),
-                                        );
-                                        ui.add(egui::Image::new((texture.id(), display)))
-                                            .on_hover_text("Layer preview");
-                                    } else {
-                                        let (rect, _) = ui.allocate_exact_size(
-                                            egui::vec2(THUMB_BOX, THUMB_BOX),
-                                            egui::Sense::hover(),
-                                        );
-                                        ui.painter().rect_filled(
-                                            rect,
-                                            2.0,
-                                            egui::Color32::from_gray(54),
-                                        );
-                                        ui.painter().rect_stroke(
-                                            rect,
-                                            2.0,
-                                            egui::Stroke::new(
-                                                1.0_f32,
-                                                egui::Color32::from_gray(90),
-                                            ),
-                                            egui::StrokeKind::Inside,
-                                        );
-                                    }
-                                    let mut visible = row.visible;
-                                    if ui
-                                        .checkbox(&mut visible, "")
-                                        .on_hover_text("Visible")
-                                        .changed()
-                                    {
-                                        self.record_before_labeled("Layer: visibility");
-                                        self.set_layer_visible_at(&row.path, visible);
-                                    }
-                                    let label = if row.is_group {
-                                        format!(
-                                            "{}  [group · {} children]",
-                                            row.name, row.child_count
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.dnd_drag_source(row_id, row.path.clone(), |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new("⠿")
+                                                .small()
+                                                .color(egui::Color32::from_gray(150)),
                                         )
-                                    } else {
-                                        row.name.clone()
-                                    };
-                                    let response =
-                                        crate::theme::selectable(ui, row.selected, label)
-                                            .on_hover_text(if row.is_group {
-                                                "Select group (bitmap actions disabled)"
-                                            } else {
-                                                "Select layer"
-                                            });
-                                    if response.clicked() {
-                                        self.set_active_path(&row.path);
-                                    }
-                                    if response.double_clicked() {
-                                        // Double-clicking the layer name opens properties.
-                                        self.open_layer_properties_for_path(&row.path);
-                                    }
+                                        .selectable(false),
+                                    )
+                                    .on_hover_text("Drag to reorder layer");
                                 });
+                                if row.depth > 0 {
+                                    ui.add_space(20.0);
+                                } else if row.is_group {
+                                    let arrow = if row.group_collapsed { "▸" } else { "▾" };
+                                    if crate::theme::small_button(ui, arrow)
+                                        .on_hover_text("Expand/collapse group")
+                                        .clicked()
+                                    {
+                                        self.toggle_group_collapsed(row.path[0]);
+                                    }
+                                } else {
+                                    ui.add_space(20.0);
+                                }
+                                // Thumbnail (max. 40 px box, aspect preserved) before checkbox/name.
+                                const THUMB_BOX: f32 = 40.0;
+                                if let Some(texture) = self.layer_thumbnails.get(row.id) {
+                                    let size = texture.size();
+                                    let (width, height) = (size[0] as f32, size[1] as f32);
+                                    let scale = (THUMB_BOX / width.max(height)).min(1.0);
+                                    let display = egui::vec2(
+                                        (width * scale).max(1.0),
+                                        (height * scale).max(1.0),
+                                    );
+                                    ui.add(egui::Image::new((texture.id(), display)))
+                                        .on_hover_text("Layer preview");
+                                } else {
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(THUMB_BOX, THUMB_BOX),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        2.0,
+                                        egui::Color32::from_gray(54),
+                                    );
+                                    ui.painter().rect_stroke(
+                                        rect,
+                                        2.0,
+                                        egui::Stroke::new(1.0_f32, egui::Color32::from_gray(90)),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
+                                let mut visible = row.visible;
+                                if ui
+                                    .checkbox(&mut visible, "")
+                                    .on_hover_text("Visible")
+                                    .changed()
+                                {
+                                    self.record_before_labeled("Layer: visibility");
+                                    self.set_layer_visible_at(&row.path, visible);
+                                }
+                                let label = if row.is_group {
+                                    format!("{}  [group · {} children]", row.name, row.child_count)
+                                } else {
+                                    row.name.clone()
+                                };
+                                let response = crate::theme::selectable(ui, row.selected, label)
+                                    .on_hover_text(if row.is_group {
+                                        "Select group (bitmap actions disabled)"
+                                    } else {
+                                        "Select layer"
+                                    });
+                                if response.clicked() {
+                                    self.set_active_path(&row.path);
+                                }
+                                if response.double_clicked() {
+                                    // Double-clicking the layer name opens properties.
+                                    self.open_layer_properties_for_path(&row.path);
+                                }
                             });
                         });
                     if let Some(source) = dropped {
