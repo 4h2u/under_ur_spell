@@ -309,11 +309,25 @@ impl crate::app::EditorApp {
         choices
     }
 
+    fn sync_colorize_runtime_to_model(&mut self) {
+        let model = self.ai_tool_state.colorize_model.trim().to_owned();
+        if model.is_empty() {
+            return;
+        }
+        let choices = self.colorize_model_choices();
+        if let Some((_, runtime, _)) = choices.iter().find(|(_, _, m)| m == &model) {
+            if self.ai_tool_state.program.trim() != runtime {
+                self.ai_tool_state.program = runtime.clone();
+            }
+        }
+    }
+
     pub(crate) fn show_ai_colorize_dialog(&mut self, ctx: &egui::Context) {
         if !self.show_ai_colorize_dialog {
             return;
         }
         self.fill_installed_sidecar(vpaint_core::ai_models::AiTask::Colorize);
+        self.sync_colorize_runtime_to_model();
         let mut cancel_job = false;
         let mut reset = false;
         let mut open_models = false;
@@ -557,6 +571,7 @@ impl crate::app::EditorApp {
             self.status = "External colorization needs a bitmap layer.".to_owned();
             return;
         }
+        self.sync_colorize_runtime_to_model();
         let spec = if !self.ai_tool_state.program.trim().is_empty()
             && !self.ai_tool_state.colorize_model.trim().is_empty()
         {
@@ -867,6 +882,54 @@ mod tests {
         assert!(build_arguments("{input} {output} {model}", input, output, "  ").is_err());
         assert!(validate_program("").is_err());
         assert!(validate_program("python").is_ok());
+    }
+
+    #[test]
+    fn sync_colorize_runtime_switches_from_cpu_to_gpu_model_runtime() {
+        let root = std::env::temp_dir().join(format!(
+            "vpaint-colorize-sync-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let registry = vpaint_core::ai_models::builtin_registry();
+        let runtime = registry
+            .iter()
+            .find(|pack| pack.id == "test-runtime")
+            .unwrap();
+        let model = registry
+            .iter()
+            .find(|pack| pack.id == "test-ddcolor")
+            .unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        vpaint_core::ai_models::install_bytes(
+            &root,
+            runtime,
+            vpaint_core::ai_models::test_runtime_bytes(),
+            true,
+            &cancel,
+        )
+        .unwrap();
+        vpaint_core::ai_models::install_bytes(
+            &root,
+            model,
+            vpaint_core::ai_models::test_model_bytes(vpaint_core::ai_models::AiTask::Colorize),
+            true,
+            &cancel,
+        )
+        .unwrap();
+        let mut app = crate::app::EditorApp::test_new(vpaint_core::Document::new(2, 2));
+        app.ai_store_root = root.clone();
+        app.ai_tool_state.program = "/old/cpu-sidecar".into();
+        app.ai_tool_state.colorize_model = root
+            .join("models/test-ddcolor/0.0.0-test/model.bin")
+            .display()
+            .to_string();
+        app.sync_colorize_runtime_to_model();
+        assert!(app.ai_tool_state.program.contains("runtime.bin"));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
