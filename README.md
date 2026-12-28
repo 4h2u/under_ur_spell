@@ -5,14 +5,14 @@
 <h1 align="center">Vulkan Paint</h1>
 
 <p align="center">
-  <strong>Native, GPU-accelerated image editor for Linux — Rust + Vulkan.</strong>
+  <strong>Native, GPU-accelerated image editor for Linux and Windows — Rust + Vulkan.</strong>
 </p>
 
 <p align="center">
   <a href="LICENSE"><img alt="License: GPL-2.0-or-later" src="https://img.shields.io/badge/license-GPL--2.0--or--later-2f7d6d"></a>
   <img alt="Rust" src="https://img.shields.io/badge/rust-1.98.1-orange">
-  <img alt="Backend" src="https://img.shields.io/badge/backend-wgpu%20%2F%20Vulkan-6d4aff">
-  <img alt="Platform" src="https://img.shields.io/badge/platform-Linux-2b3440">
+  <img alt="Backend" src="https://img.shields.io/badge/backend-wgpu%20%2F%20Vulkan%20%7C%20DX12-6d4aff">
+  <img alt="Platform" src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows-2b3440">
 </p>
 
 Vulkan Paint (`vpaint`) is a Paint.NET-inspired raster editor with an egui interface and a wgpu/Vulkan compositor. It is written from scratch in Rust; no Paint.NET code is included. Paint.NET is a behavioral/architectural reference only.
@@ -20,6 +20,33 @@ Vulkan Paint (`vpaint`) is a Paint.NET-inspired raster editor with an egui inter
 ![Vulkan Paint editor](assets/vpaint-screenshot.jpg)
 
 ## Install & run
+
+### Windows
+
+**Prebuilt portable build (Windows 10/11 x86_64):** download `vpaint-<version>-x86_64-windows.zip` from [GitHub Releases](https://github.com/4h2u/vulkan-paint/releases), extract it anywhere and start `vpaint.exe`. No installer, no admin rights and no extra tools are needed.
+
+The zip contains:
+
+- `vpaint.exe` — the editor
+- `vpaint-ai-sidecar.exe` — bundled AI runtime for Object Eraser / Remove Background (models are downloaded on demand via **AI Models…**)
+- `plugins\` — example plugins (`.dll`)
+- `README.md`, `THIRD-PARTY.md`
+
+Settings live in `%APPDATA%\vpaint`, AI models and runtime caches in `%LOCALAPPDATA%\vpaint`. To update, download the new zip and replace the folder; settings and models are kept.
+
+**From source on Windows** (Rust 1.98.1 via `rustup`, MSVC Build Tools):
+
+```powershell
+git clone https://github.com/4h2u/vulkan-paint.git
+cd vulkan-paint
+cargo build --release -p vpaint-app
+.\target\release\vpaint.exe
+
+# optional: build the AI sidecar (add -DirectML for GPU acceleration)
+.\packaging\ai\build-windows-sidecar.ps1
+```
+
+### Linux
 
 **Prebuilt release (Linux x86_64):** download the latest tarball from [GitHub Releases](https://github.com/4h2u/vulkan-paint/releases), extract it, and run `bin/vpaint`:
 
@@ -66,6 +93,13 @@ Remove the installation with `./install.sh --uninstall`.
 
 ### Requirements
 
+**Windows**
+
+- Windows 10 or 11, x86_64
+- GPU with a **Vulkan** or **DirectX 12** driver (vpaint prefers the high-performance GPU on hybrid laptops and falls back to DX12 automatically)
+
+**Linux**
+
 - Linux x86_64, X11 or Wayland
 - Working **Vulkan** loader + ICD/driver (the app explicitly uses Vulkan; no silent fallback)
 - To build: Rust **1.98.1** (pinned in `rust-toolchain.toml`; `./install.sh` fetches it user-local if needed), C linker, `pkg-config`, Fontconfig, libdav1d and Vulkan development/runtime packages
@@ -81,7 +115,9 @@ Started from a terminal, `vpaint` detaches so the shell returns and closing the 
 
 ## Update
 
-**Git checkout:** prebuilt release tarballs are published on GitHub Releases, but the updater builds from the checkout instead of downloading assets:
+**Windows:** download the new portable zip from [GitHub Releases](https://github.com/4h2u/vulkan-paint/releases) and replace the old folder.
+
+**Linux git checkout:** prebuilt release tarballs are published on GitHub Releases, but the updater builds from the checkout instead of downloading assets:
 
 ```bash
 ./update.sh                # fetch, fast-forward, rebuild, reinstall
@@ -117,9 +153,10 @@ Full reference: [`docs/HOTKEYS.md`](docs/HOTKEYS.md).
 - **Selections/masks:** rectangle, ellipse, lasso, Magic Wand, transform, feather, combine modes, selection masks, layer masks and mask editing.
 - **Layers/compositing:** groups, visibility/opacity, 21 blend modes, adjustment layers, free transform, resize/rotate/flip/crop/canvas operations.
 - **Effects:** Color, Tone, Blur, Photo, Stylize, Glitch, Dither, Line Art, Distort and Render categories, with live previews, parameters, presets and selection masking.
-- **AI Effects (Effects → AI Effects):** GPU shader **AI Upscale**, **AI Denoise** and **AI Sharpen**; **External AI Colorize** (user-configured command); **Object Eraser** and **Remove Background** via the built-in **AI Models…** installer (external CPU sidecar runtime + verified MI-GAN/U²-Net model packs with licenses, sizes, SHA-256 and source URLs). Neural weights are not bundled in git/CI; no runtime/model means a clear error, not a fake result.
-- **Workflow:** multi-document tabs with separate histories, labels/undo history, clipboard semantics, batch folder processing, animation timeline/GIF export, ORA/PSD import, PNG/JPEG/WebP/AVIF/JXL/DDS/TIFF/TGA/QOI/PDN3 images, PDF print/export, `.vpaint` projects, color management and print/scan/thumbnailer integration.
-- **Interface:** Sakura/Dark/Light themes, custom UI/font settings, optional vector zoom for images, docked/floating/radial window designs, plugin ABI, portable mode and single-instance support.
+- **AI Effects (Effects → AI Effects):** GPU shader **AI Upscale**, **AI Denoise** and **AI Sharpen**; **External AI Colorize** (user-configured command); **Object Eraser** and **Remove Background** via the built-in **AI Models…** installer, which downloads a sidecar runtime and verified MI-GAN/U²-Net model packs over HTTPS (licenses, sizes, SHA-256 and source URLs shown). On Windows the sidecar (`vpaint-ai-sidecar.exe`) ships with the portable zip and can use **DirectML** GPU acceleration with CPU fallback. Neural weights are not bundled in git/CI; no runtime/model means a clear error, not a fake result.
+- **Audio visualizer:** reacts to system audio — PulseAudio/PipeWire (`parec`) on Linux, native **WASAPI loopback** on Windows (no extra software needed).
+- **Workflow:** multi-document tabs with separate histories, labels/undo history, clipboard semantics, batch folder processing, animation timeline/GIF export, ORA/PSD import, PNG/JPEG/WebP/AVIF/JXL/DDS/TIFF/TGA/QOI/PDN3 images, PDF print/export, `.vpaint` projects, color management and print/scan/thumbnailer integration (Linux: CUPS/`lp`, `scanimage`; Windows: system print dialog, WIA scanner dialog, built-in screenshots).
+- **Interface:** Sakura/Dark/Light themes, custom UI/font settings, optional vector zoom for images, docked/floating/radial window designs, plugin ABI (`.so` / `.dll`), portable mode and single-instance support.
 
 ## Build, test and docs
 
@@ -128,16 +165,21 @@ cargo test -p vpaint-app
 cargo test --workspace
 cargo test --manifest-path tests/qa/Cargo.toml
 scripts/headless-gpu-check.sh   # optional, needs a Vulkan driver
+
+# Windows cross-check from Linux
+rustup target add x86_64-pc-windows-gnu
+cargo check -p vpaint-app --target x86_64-pc-windows-gnu
 ```
 
 Project layout: `vpaint-core` (document/tools/effects), `vpaint-gpu` (wgpu/Vulkan compositor and shaders), `vpaint-io` (formats/projects), `vpaint-color` (ICC/color), `vpaint-plugin` (plugin ABI), `vpaint-app` (egui editor). See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
-Docs: [Formats](docs/FORMATS.md) · [Effects](docs/EFFECTS.md) · [Blend modes](docs/BLEND-MODES.md) · [Hotkeys](docs/HOTKEYS.md) · [Packaging](docs/PACKAGING.md) · [Plugins](docs/PLUGINS.md) · [Color management](docs/COLOR-MANAGEMENT.md) · [Audio visualizer](docs/AUDIO-VISUALIZER.md). Packaging helpers: AppImage, Flatpak, Arch and release tarball in [`scripts/`](scripts/).
+Docs: [Formats](docs/FORMATS.md) · [Effects](docs/EFFECTS.md) · [Blend modes](docs/BLEND-MODES.md) · [Hotkeys](docs/HOTKEYS.md) · [Packaging](docs/PACKAGING.md) · [Plugins](docs/PLUGINS.md) · [Color management](docs/COLOR-MANAGEMENT.md) · [Audio visualizer](docs/AUDIO-VISUALIZER.md). Packaging helpers: AppImage, Flatpak, Arch and release tarball in [`scripts/`](scripts/); Windows sidecar build in [`packaging/ai/`](packaging/ai/).
 
 ## Notes and limitations
 
-- **Vulkan is required**; without a usable adapter vpaint reports the problem instead of switching display backends.
-- **AI neural tools are sidecar-based:** Object Eraser/Remove Background require a user-provided local program and weights; External AI Colorize is an external command. AI Upscale/Denoise/Sharpen are local shader tools. No automatic weight downloads and no `ort`/Burn runtime are linked into the editor.
+- **Linux: Vulkan is required**; without a usable adapter vpaint reports the problem instead of switching display backends. **Windows** uses Vulkan or DirectX 12, whichever is available.
+- **AI neural tools are sidecar-based:** Object Eraser/Remove Background run in a separate local process (downloaded via **AI Models…**, bundled on Windows); External AI Colorize is an external command. AI Upscale/Denoise/Sharpen are local shader tools. Models are only downloaded when you click install, and every download is SHA-256-verified; no `ort`/Burn runtime is linked into the editor.
+- **Windows build specifics:** AVIF import/export is not available yet (no dav1d in the Windows build); the GPU (ncnn/Vulkan) AI pack is not yet published for Windows — the CPU/DirectML sidecar is used instead; `install.sh`/`update.sh` are Linux-only.
 - ORA import is read-only; PSD import is a basic composite reader; PDN export bakes masks/adjustments/blend modes to a Normal composite.
 - Batch processing is synchronous with one effect per run; animation frames are session-only (animated WebP needs external `img2webp`).
 - Vector zoom is a display approximation (cached bicubic or edge-directed upscale); it never changes document pixels or UI scale.
