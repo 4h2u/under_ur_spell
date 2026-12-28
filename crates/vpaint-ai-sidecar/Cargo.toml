@@ -12,6 +12,8 @@ default = []
 # Links the official ONNX Runtime CPU shared library. Off unless ORT_ROOT is set.
 # Does not download binaries and does not open a Vulkan device.
 ort = []
+# Links ncnn-vulkan shared library. Off unless NCNN_ROOT is set.
+ncnn = []
 
 [dependencies]
 image = { workspace = true }

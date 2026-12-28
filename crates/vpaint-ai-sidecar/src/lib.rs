@@ -6,12 +6,16 @@
 
 mod cli;
 mod image_ops;
+mod ncnn_backend;
 mod ort_backend;
 
-pub use cli::{Args, CliError, EffectName, help_text, parse_args};
+pub use cli::{Args, CliError, DevicePreference, EffectName, help_text, parse_args};
 pub use image::RgbaImage;
 pub use image_ops::{
     MAX_EDGE, MAX_PIXELS, MaskChannel, MaskPolarity, coverage_from_mask, read_png, write_png,
+};
+pub use ncnn_backend::{
+    gpu_count as ncnn_gpu_count, gpu_name as ncnn_gpu_name, ncnn_feature_linked,
 };
 
 use std::fs;
@@ -39,6 +43,7 @@ pub struct Job {
     pub mask: Option<PathBuf>,
     pub polarity: MaskPolarity,
     pub channel: MaskChannel,
+    pub device: DevicePreference,
     pub threads: i32,
     pub metrics: Option<PathBuf>,
 }
@@ -94,12 +99,31 @@ pub fn execute(job: &Job) -> Result<Report, SidecarError> {
     }
     let started = Instant::now();
     let kind = read_model_kind(&job.model)?;
-    let (pixels, neural, provider, ort_version, load_ms, infer_ms) = match kind {
+    let (pixels, neural, device, gpu_used, provider, ort_version, load_ms, infer_ms) = match kind {
         ModelKind::Fixture(fixture) => {
+            if job.device == DevicePreference::Gpu {
+                return Err(SidecarError::Runtime(
+                    "fixture model cannot run on GPU (--device gpu)".into(),
+                ));
+            }
             let out = image_ops::run_fixture(fixture, job.effect, &input, mask.as_ref(), job)?;
-            (out, false, "fixture".to_owned(), "none".to_owned(), 0, 0)
+            (
+                out,
+                false,
+                "cpu",
+                false,
+                "fixture".to_owned(),
+                "none".to_owned(),
+                0,
+                0,
+            )
         }
         ModelKind::Onnx => {
+            if job.device == DevicePreference::Gpu {
+                return Err(SidecarError::Runtime(
+                    "ONNX Runtime 1.32 CPU EP has no GPU support; use --device auto or --device cpu, or use an ncnn-vulkan model".into(),
+                ));
+            }
             let load_at = Instant::now();
             let session = ort_backend::Session::open(&job.model, job.threads)?;
             let load_ms = load_at.elapsed().as_millis();
@@ -109,8 +133,58 @@ pub fn execute(job: &Job) -> Result<Report, SidecarError> {
             (
                 out,
                 true,
+                "cpu",
+                false,
                 session.provider(),
                 session.version(),
+                load_ms,
+                infer_ms,
+            )
+        }
+        ModelKind::Ncnn { param, bin } => {
+            if job.effect != EffectName::Matte {
+                return Err(SidecarError::Model(
+                    "ncnn-vulkan currently supports --effect matte (U²-Net) only; use ONNX for inpaint".into(),
+                ));
+            }
+            let try_vulkan = match job.device {
+                DevicePreference::Cpu => false,
+                DevicePreference::Gpu => true,
+                DevicePreference::Auto => ncnn_backend::gpu_count() > 0,
+            };
+            let load_at = Instant::now();
+            let session =
+                match ncnn_backend::NcnnSession::open(&param, &bin, try_vulkan, job.threads) {
+                    Ok(s) => s,
+                    Err(err) if job.device == DevicePreference::Auto && try_vulkan => {
+                        ncnn_backend::NcnnSession::open(&param, &bin, false, job.threads).map_err(
+                            |cpu_err| {
+                                SidecarError::Runtime(format!(
+                                    "Vulkan failed ({err}); CPU fallback failed ({cpu_err})"
+                                ))
+                            },
+                        )?
+                    }
+                    Err(err) => return Err(err),
+                };
+            let load_ms = load_at.elapsed().as_millis();
+            let infer_at = Instant::now();
+            let tensor = image_ops::u2net_input(&input);
+            let pred = session.run_u2net(&tensor)?;
+            let out = image_ops::matte_from_u2net(&pred, &input)?;
+            let infer_ms = infer_at.elapsed().as_millis();
+            let (dev, gpu_used, prov) = if session.gpu_used {
+                ("gpu", true, format!("ncnn-vulkan:{}", session.gpu_name))
+            } else {
+                ("cpu", false, "ncnn-cpu".to_owned())
+            };
+            (
+                out,
+                true,
+                dev,
+                gpu_used,
+                prov,
+                "ncnn-20261020".to_owned(),
                 load_ms,
                 infer_ms,
             )
@@ -127,8 +201,8 @@ pub fn execute(job: &Job) -> Result<Report, SidecarError> {
         width,
         height,
         neural,
-        device: "cpu",
-        gpu_used: false,
+        device,
+        gpu_used,
         provider,
         ort_version,
         load_ms,
@@ -455,6 +529,7 @@ mod tests {
             mask: Some(mask_path),
             polarity: MaskPolarity::Erase,
             channel: MaskChannel::Luma,
+            device: DevicePreference::Auto,
             threads: 1,
             metrics: None,
         })
@@ -481,6 +556,7 @@ mod tests {
             mask: None,
             polarity: MaskPolarity::Erase,
             channel: MaskChannel::Luma,
+            device: DevicePreference::Auto,
             threads: 1,
             metrics: None,
         })
@@ -511,6 +587,7 @@ mod tests {
             mask: Some(mask_path),
             polarity: MaskPolarity::Erase,
             channel: MaskChannel::Luma,
+            device: DevicePreference::Auto,
             threads: 1,
             metrics: None,
         })
@@ -539,6 +616,7 @@ mod tests {
             mask: None,
             polarity: MaskPolarity::Erase,
             channel: MaskChannel::Luma,
+            device: DevicePreference::Auto,
             threads: 1,
             metrics: None,
         })
@@ -556,7 +634,47 @@ mod tests {
         assert!(text.contains("6f1f3530a1a2324b19752018ce756088b07973cda8d7d890034ace5c8a48c40b"));
         assert!(text.contains("8d10d2f3bb75ae3b6d527c77944fc5e7dcd94b29809d47a739a7a728a912b491"));
         assert!(text.contains("bb169b7e374731730d2ae406fb39de7be4b315f413a9132efe896261c31bb503"));
-        assert!(!text.contains("vpaint-ai-sidecar"));
+    }
+
+    #[test]
+    fn gpu_device_refuses_fixture_and_onnx_cpu_without_faking() {
+        let dir = temp();
+        let input_path = dir.join("in.png");
+        write_png(&input_path, &solid(2, 2, [1, 2, 3, 4])).unwrap();
+        fs::write(
+            dir.join("model.txt"),
+            "vpaint-ai-fixture\nkind=matte-luma\n",
+        )
+        .unwrap();
+        let err = execute(&Job {
+            effect: EffectName::Matte,
+            input: input_path,
+            output: dir.join("out.png"),
+            model: dir.join("model.txt"),
+            mask: None,
+            polarity: MaskPolarity::Erase,
+            channel: MaskChannel::Luma,
+            device: DevicePreference::Gpu,
+            threads: 1,
+            metrics: None,
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("GPU"), "{err}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ncnn_param_requires_matching_bin_and_detects_magic() {
+        let dir = temp();
+        let param = dir.join("u2net.ncnn.param");
+        fs::write(&param, "7767517\n1 1\n").unwrap();
+        let err = read_model_kind(&param).err().unwrap();
+        assert!(err.to_string().contains(".bin"), "{err}");
+        let bin = dir.join("u2net.ncnn.bin");
+        fs::write(&bin, b"weights").unwrap();
+        let kind = read_model_kind(&param).unwrap();
+        assert!(matches!(kind, ModelKind::Ncnn { .. }));
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

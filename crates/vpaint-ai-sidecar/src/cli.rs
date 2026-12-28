@@ -4,6 +4,34 @@ use crate::Job;
 use crate::image_ops::{MaskChannel, MaskPolarity};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DevicePreference {
+    Auto,
+    Gpu,
+    Cpu,
+}
+
+impl DevicePreference {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Gpu => "gpu",
+            Self::Cpu => "cpu",
+        }
+    }
+
+    fn parse(text: &str) -> Result<Self, CliError> {
+        match text {
+            "auto" => Ok(Self::Auto),
+            "gpu" => Ok(Self::Gpu),
+            "cpu" => Ok(Self::Cpu),
+            other => Err(CliError(format!(
+                "unknown device {other}; expected auto, gpu, or cpu"
+            ))),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EffectName {
     Inpaint,
     Matte,
@@ -56,6 +84,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, CliErr
     let mut mask = None;
     let mut polarity = MaskPolarity::Erase;
     let mut channel = MaskChannel::Auto;
+    let mut device = DevicePreference::Auto;
     let mut threads = 8i32;
     let mut timeout = 110u64;
     let mut metrics = None;
@@ -79,6 +108,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, CliErr
             "--output" => output = Some(PathBuf::from(value("--output", &mut iter)?)),
             "--model" => model = Some(PathBuf::from(value("--model", &mut iter)?)),
             "--mask" => mask = Some(PathBuf::from(value("--mask", &mut iter)?)),
+            "--device" => device = DevicePreference::parse(&value("--device", &mut iter)?)?,
             "--mask-polarity" => {
                 polarity = match value("--mask-polarity", &mut iter)?.as_str() {
                     "erase" => MaskPolarity::Erase,
@@ -161,6 +191,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, CliErr
             mask,
             polarity,
             channel,
+            device,
             threads,
             metrics,
         }),

@@ -28,6 +28,7 @@ pub(crate) struct AiToolState {
     pub(crate) eraser_model: String,
     pub(crate) matte_model: String,
     pub(crate) import_path: String,
+    pub(crate) device: String,
 }
 
 impl Default for AiToolState {
@@ -39,6 +40,7 @@ impl Default for AiToolState {
             eraser_model: String::new(),
             matte_model: String::new(),
             import_path: String::new(),
+            device: "auto".to_owned(),
         }
     }
 }
@@ -122,12 +124,14 @@ impl EditorApp {
         let before = self.doc.snapshot();
         let source = self.doc.active_layer().surface.clone();
         let selection = self.doc.selection().cloned();
+        let device = self.ai_tool_state.device.clone();
         match run_sidecar(
             &program,
             effect,
             model,
             &source,
             selection.as_ref(),
+            &device,
             Duration::from_secs(120),
         ) {
             Ok(output) => {
@@ -282,8 +286,29 @@ impl EditorApp {
                     "Open AI Models and install the runtime + model pack; then come back here.",
                 );
             }
+            ui.horizontal(|ui| {
+                ui.label("Device:");
+                crate::theme::selectable_value(
+                    ui,
+                    &mut self.ai_tool_state.device,
+                    "auto".to_owned(),
+                    "Auto",
+                );
+                crate::theme::selectable_value(
+                    ui,
+                    &mut self.ai_tool_state.device,
+                    "gpu".to_owned(),
+                    "GPU (Vulkan)",
+                );
+                crate::theme::selectable_value(
+                    ui,
+                    &mut self.ai_tool_state.device,
+                    "cpu".to_owned(),
+                    "CPU",
+                );
+            });
             ui.label(
-                "The sidecar is a separate CPU process; the editor does not link ONNX Runtime.",
+                "The sidecar is a separate process; the editor does not link ONNX Runtime. Device Auto prefers GPU when available.",
             );
             if ui
                 .add_enabled(ready, crate::theme::CornerButton::new("Apply"))
@@ -718,6 +743,7 @@ fn run_sidecar(
     model: &str,
     source: &Surface,
     selection: Option<&vpaint_core::Selection>,
+    device: &str,
     timeout: Duration,
 ) -> Result<Surface, String> {
     validate_sidecar(program, model)?;
@@ -734,7 +760,14 @@ fn run_sidecar(
     } else {
         None
     };
-    let args = sidecar_args(effect, &input, &output, Path::new(model.trim()), mask_path);
+    let args = sidecar_args_with_device(
+        effect,
+        &input,
+        &output,
+        Path::new(model.trim()),
+        mask_path,
+        device,
+    );
     let mut child = Command::new(program)
         .args(&args)
         .stdin(Stdio::null())
@@ -800,6 +833,17 @@ pub(crate) fn sidecar_args(
     model: &Path,
     mask: Option<&Path>,
 ) -> Vec<String> {
+    sidecar_args_with_device(effect, input, output, model, mask, "auto")
+}
+
+pub(crate) fn sidecar_args_with_device(
+    effect: &str,
+    input: &Path,
+    output: &Path,
+    model: &Path,
+    mask: Option<&Path>,
+    device: &str,
+) -> Vec<String> {
     let mut args = vec![
         "--effect".into(),
         effect.into(),
@@ -809,6 +853,12 @@ pub(crate) fn sidecar_args(
         output.display().to_string(),
         "--model".into(),
         model.display().to_string(),
+        "--device".into(),
+        match device {
+            "gpu" | "cpu" => device,
+            _ => "auto",
+        }
+        .into(),
     ];
     if effect == "inpaint" {
         let Some(mask) = mask else {

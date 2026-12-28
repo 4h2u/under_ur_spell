@@ -3,7 +3,10 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use vpaint_ai_sidecar::{SidecarError, execute, help_text, ort_feature_linked, parse_args};
+use vpaint_ai_sidecar::{
+    SidecarError, execute, help_text, ncnn_feature_linked, ncnn_gpu_count, ncnn_gpu_name,
+    ort_feature_linked, parse_args,
+};
 
 static FINISHED: AtomicBool = AtomicBool::new(false);
 
@@ -21,9 +24,18 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if parsed.version {
+        let gpu_count = ncnn_gpu_count();
+        let gpu_name = if gpu_count > 0 {
+            ncnn_gpu_name(0)
+        } else {
+            "none".to_owned()
+        };
         println!(
-            "vpaint-ai-sidecar 0.1.0\nruntime=onnxruntime-cpu\ndevice=cpu\ngpu=false\nort_linked={}\nprovider=CPUExecutionProvider",
-            ort_feature_linked()
+            "vpaint-ai-sidecar 0.1.0\nruntime=onnxruntime-cpu+ncnn-vulkan\nort_linked={}\nncnn_linked={}\nncnn_gpu_count={}\nncnn_gpu_0={}",
+            ort_feature_linked(),
+            ncnn_feature_linked(),
+            gpu_count,
+            gpu_name
         );
         return ExitCode::SUCCESS;
     }

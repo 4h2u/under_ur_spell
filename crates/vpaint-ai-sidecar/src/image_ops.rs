@@ -37,6 +37,10 @@ pub enum FixtureKind {
 pub enum ModelKind {
     Fixture(FixtureKind),
     Onnx,
+    Ncnn {
+        param: std::path::PathBuf,
+        bin: std::path::PathBuf,
+    },
 }
 
 pub fn check_dimensions(width: u32, height: u32) -> Result<(), SidecarError> {
@@ -105,7 +109,40 @@ pub fn read_model_kind(path: &Path) -> Result<ModelKind, SidecarError> {
         let body = fs::read_to_string(path).map_err(|err| SidecarError::Model(err.to_string()))?;
         return Ok(ModelKind::Fixture(parse_fixture(&body)?));
     }
+    let is_ncnn_param = text.starts_with("7767517")
+        || path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with(".param"));
+    if is_ncnn_param {
+        let bin = resolve_ncnn_bin(path)?;
+        return Ok(ModelKind::Ncnn {
+            param: path.to_path_buf(),
+            bin,
+        });
+    }
     Ok(ModelKind::Onnx)
+}
+
+fn resolve_ncnn_bin(param: &Path) -> Result<std::path::PathBuf, SidecarError> {
+    let mut candidates = Vec::new();
+    let text = param.to_string_lossy();
+    if let Some(stem) = text.strip_suffix(".ncnn.param") {
+        candidates.push(std::path::PathBuf::from(format!("{stem}.ncnn.bin")));
+    }
+    if let Some(stem) = text.strip_suffix(".param") {
+        candidates.push(std::path::PathBuf::from(format!("{stem}.bin")));
+    }
+    candidates.push(param.with_extension("bin"));
+    for candidate in candidates {
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err(SidecarError::Model(format!(
+        "ncnn param {} has no matching .bin weights file",
+        param.display()
+    )))
 }
 
 fn parse_fixture(body: &str) -> Result<FixtureKind, SidecarError> {

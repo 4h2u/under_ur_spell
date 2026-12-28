@@ -27,7 +27,11 @@ On first run the executable extracts `libonnxruntime.so.1.32.0` beside itself, o
 ## argv
 
 ```text
-sidecar --effect inpaint|matte --input <png> --output <png> --model <file> [--mask <png>]
+sidecar --effect inpaint|matte --input <png> --output <png> --model <file> [--mask <png>] [--device auto|gpu|cpu]
 ```
+
+- `--device auto` (default): uses ncnn-vulkan GPU when `--model` is an ncnn `.param` (with sibling `.bin`) and a Vulkan GPU is available; falls back to CPU if no Vulkan GPU is present. Uses ONNX Runtime CPU for `.onnx` models.
+- `--device gpu`: requires Vulkan GPU (fails explicitly on `.onnx` or fixture models; never fakes GPU use).
+- `--device cpu`: forces CPU execution.
 
 `inpaint` requires `--mask`. Non-zero coverage is the region to erase (`--mask-polarity erase`, the default). White RGB is the hole. An alpha-only mask (RGB 0, alpha = coverage) is detected. `--mask-polarity known` is the official MI-GAN convention (255 = keep). `matte` ignores `--mask` and writes a same-size RGBA PNG: original RGB, alpha = subject. A size mismatch is an error. Inference does not use the network or a shell.
