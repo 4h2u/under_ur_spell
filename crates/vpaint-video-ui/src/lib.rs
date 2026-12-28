@@ -2,12 +2,16 @@
 
 pub mod app;
 pub mod inspector;
+pub mod media_bin;
+pub mod picker;
 pub mod theme;
 pub mod timeline;
 pub mod tools;
 pub mod viewport;
 
 pub use app::VideoEditorApp;
+pub use media_bin::{MediaBinAction, MediaBinState};
+pub use picker::{BrowserView, MediaFilePicker};
 pub use theme::apply_theme;
 pub use timeline::TimelineUiState;
 pub use tools::{ToolSection, VideoTool};
@@ -194,5 +198,138 @@ mod tests {
             app.status_message
         );
         assert_eq!(app.engine.snapshot().clip_count(), initial_clips);
+    }
+
+    #[test]
+    fn toolbar_background_is_strictly_darker_than_panel() {
+        let sum = |c: egui::Color32| u16::from(c.r()) + u16::from(c.g()) + u16::from(c.b());
+        assert!(
+            sum(theme::BG_TOOLBAR) < sum(theme::BG_PANEL),
+            "expected BG_TOOLBAR ({:?}) darker than BG_PANEL ({:?})",
+            theme::BG_TOOLBAR,
+            theme::BG_PANEL
+        );
+    }
+
+    #[test]
+    fn every_video_tool_has_non_ascii_japanese_label() {
+        for tool in VideoTool::ALL {
+            let jp = tool.jp_label();
+            assert!(!jp.is_empty(), "empty jp_label for {tool:?}");
+            assert!(
+                !jp.is_ascii(),
+                "expected non-ASCII Japanese characters in jp_label for {tool:?}: {jp}"
+            );
+        }
+        for section in ToolSection::ALL {
+            assert_eq!(
+                format!("{} {}", section.en(), section.jp()),
+                section.header()
+            );
+        }
+    }
+
+    #[test]
+    fn media_file_picker_sorts_dirs_first_filters_media_and_renders() {
+        let unique = format!(
+            "vpaint_video_picker_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(dir.join("zebra_dir")).expect("create subdir");
+        std::fs::write(dir.join("alpha.mp4"), b"fake video").expect("write mp4");
+        std::fs::write(dir.join("beta.wav"), b"fake audio").expect("write wav");
+        std::fs::write(dir.join("notes.txt"), b"not media").expect("write txt");
+        std::fs::write(dir.join(".hidden.mp4"), b"hidden").expect("write hidden");
+
+        let mut picker = MediaFilePicker::default();
+        picker.open_at(dir.clone());
+        assert!(picker.open);
+
+        // media_only = true, show_hidden = false: directory first, then mp4 & wav; no txt or hidden.
+        let names: Vec<&str> = picker.entries().iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["zebra_dir", "alpha.mp4", "beta.wav"]);
+
+        // Disable media_only to include notes.txt while keeping directories first.
+        picker.media_only = false;
+        picker.refresh();
+        let all_names: Vec<&str> = picker.entries().iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            all_names,
+            vec!["zebra_dir", "alpha.mp4", "beta.wav", "notes.txt"]
+        );
+
+        // Render both List and Grid views cleanly in headless egui.
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        picker.media_only = true;
+        picker.refresh();
+        picker.view = BrowserView::List;
+        let _ = ctx.run(raw.clone(), |ctx| {
+            let _ = picker.show(ctx);
+        });
+        picker.view = BrowserView::Grid;
+        let _ = ctx.run(raw, |ctx| {
+            let _ = picker.show(ctx);
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn media_bin_renders_demo_files_and_adds_media_to_timeline() {
+        let mut app = VideoEditorApp::new_headless();
+        assert!(app.show_media_bin);
+        let snap = app.engine.snapshot().clone();
+        assert!(!snap.media.is_empty());
+
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| app.render_ui(ctx));
+
+        let initial_clips = app.engine.snapshot().clip_count();
+        let video_media = snap
+            .media
+            .iter()
+            .find(|m| m.has_video)
+            .expect("demo video media")
+            .id;
+        let audio_media = snap
+            .media
+            .iter()
+            .find(|m| !m.has_video && m.has_audio)
+            .expect("demo audio media")
+            .id;
+
+        let c1 = app
+            .add_media_to_timeline(video_media)
+            .expect("add video media");
+        assert_eq!(app.timeline.selected_clip, Some(c1));
+        assert_eq!(app.engine.snapshot().clip_count(), initial_clips + 1);
+
+        let c2 = app
+            .add_media_to_timeline(audio_media)
+            .expect("add audio media");
+        assert_eq!(app.timeline.selected_clip, Some(c2));
+        assert_eq!(app.engine.snapshot().clip_count(), initial_clips + 2);
+        assert_eq!(app.engine.snapshot().validate_invariants(), Ok(()));
     }
 }

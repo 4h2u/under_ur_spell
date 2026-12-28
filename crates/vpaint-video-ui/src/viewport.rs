@@ -2,12 +2,14 @@
 
 use egui::{
     Align2, Color32, ColorImage, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle,
-    TextureOptions, Vec2, vec2,
+    TextureOptions, vec2,
 };
 use vpaint_video_engine::PlaybackEngine;
 use vpaint_video_model::Ticks;
 
-use crate::theme::{ACCENT_PINK, BG_PANEL, BG_ROOT, BORDER, TEXT_MUTED, TEXT_PRIMARY};
+use crate::theme::{
+    ACCENT_PINK, BG_ROOT, BG_TOOLBAR, BG_TRACK, BORDER, TEXT_PRIMARY, selectable, small_button,
+};
 
 /// Cached texture and transport UI state for the preview viewport.
 #[derive(Clone)]
@@ -138,20 +140,16 @@ pub fn render_viewport(
         );
     }
 
-    // 2. Transport bar directly underneath preview.
+    // 2. Borderless flat transport bar directly underneath preview (`BG_TOOLBAR`).
     let transport_rect = Rect::from_min_size(
         Pos2::new(total_rect.left(), preview_area_rect.bottom()),
         vec2(total_rect.width(), transport_height),
     );
-    ui.painter().rect_filled(transport_rect, 0.0, BG_PANEL);
-    ui.painter().line_segment(
-        [transport_rect.left_top(), transport_rect.right_top()],
-        Stroke::new(1.0_f32, BORDER),
-    );
+    ui.painter().rect_filled(transport_rect, 0.0, BG_TOOLBAR);
 
     let mut transport_ui = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(transport_rect.shrink2(vec2(12.0, 4.0)))
+            .max_rect(transport_rect.shrink2(vec2(12.0, 5.0)))
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
 
@@ -196,13 +194,9 @@ pub fn render_viewport(
         TEXT_PRIMARY,
     );
 
-    // Center: transport buttons.
-    let btn_size = vec2(28.0, 24.0);
-    let total_btn_w = btn_size.x * 5.0 + 4.0 * 4.0;
-    let center_rect = Rect::from_center_size(
-        Pos2::new(row_rect.center().x, row_y),
-        vec2(total_btn_w, 26.0),
-    );
+    // Center: transport buttons using `vpaint` CornerButton / UnderlineSelect chips.
+    let center_rect =
+        Rect::from_center_size(Pos2::new(row_rect.center().x, row_y), vec2(250.0, 26.0));
     let mut center_ui = transport_ui.new_child(
         egui::UiBuilder::new()
             .max_rect(center_rect)
@@ -210,70 +204,41 @@ pub fn render_viewport(
     );
     center_ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
 
-    if transport_icon_button(
-        &mut center_ui,
-        btn_size,
-        TransportIcon::StepBack,
-        false,
-        "Step Back",
-    )
-    .clicked()
+    if small_button(&mut center_ui, "|<")
+        .on_hover_text("Step Back")
+        .clicked()
     {
         engine.step_frames(-1);
     }
-    if transport_icon_button(
-        &mut center_ui,
-        btn_size,
-        TransportIcon::Rewind,
-        false,
-        "Rewind 1s",
-    )
-    .clicked()
+    if small_button(&mut center_ui, "<<")
+        .on_hover_text("Rewind 1s")
+        .clicked()
     {
         let step =
             engine.snapshot().fps.num.max(1) as i64 / engine.snapshot().fps.den.max(1) as i64;
         engine.step_frames(-step.max(1));
     }
     let playing = engine.is_playing();
-    if transport_icon_button(
-        &mut center_ui,
-        btn_size,
-        if playing {
-            TransportIcon::Pause
-        } else {
-            TransportIcon::Play
-        },
-        true,
-        if playing {
+    if selectable(&mut center_ui, true, if playing { "Pause" } else { "Play" })
+        .on_hover_text(if playing {
             "Pause (Space)"
         } else {
             "Play (Space)"
-        },
-    )
-    .clicked()
+        })
+        .clicked()
     {
         engine.toggle_play();
     }
-    if transport_icon_button(
-        &mut center_ui,
-        btn_size,
-        TransportIcon::StepForward,
-        false,
-        "Step Forward",
-    )
-    .clicked()
+    if small_button(&mut center_ui, ">>")
+        .on_hover_text("Step Forward")
+        .clicked()
     {
         engine.step_frames(1);
     }
     let looped = engine.is_looped();
-    if transport_icon_button(
-        &mut center_ui,
-        btn_size,
-        TransportIcon::Loop,
-        looped,
-        "Toggle Loop",
-    )
-    .clicked()
+    if selectable(&mut center_ui, looped, "Loop")
+        .on_hover_text("Toggle Loop")
+        .clicked()
     {
         engine.set_looped(!looped);
     }
@@ -281,7 +246,7 @@ pub fn render_viewport(
     // Right: Mute + Volume slider + Fullscreen + Scale dropdown.
     let right_rect = Rect::from_min_max(
         Pos2::new(
-            (row_rect.right() - 250.0).max(center_rect.right() + 8.0),
+            (row_rect.right() - 290.0).max(center_rect.right() + 8.0),
             row_y - 13.0,
         ),
         Pos2::new(row_rect.right(), row_y + 13.0),
@@ -309,14 +274,9 @@ pub fn render_viewport(
             }
         });
 
-    if transport_icon_button(
-        &mut right_ui,
-        vec2(24.0, 22.0),
-        TransportIcon::Fullscreen,
-        state.fullscreen,
-        "Toggle Fullscreen",
-    )
-    .clicked()
+    if selectable(&mut right_ui, state.fullscreen, "Full")
+        .on_hover_text("Toggle Fullscreen")
+        .clicked()
     {
         state.fullscreen = !state.fullscreen;
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(state.fullscreen));
@@ -327,17 +287,12 @@ pub fn render_viewport(
         ui.add(egui::Slider::new(&mut state.volume, 0.0..=1.0).show_value(false));
     });
 
-    if transport_icon_button(
+    if selectable(
         &mut right_ui,
-        vec2(24.0, 22.0),
-        if state.muted {
-            TransportIcon::Muted
-        } else {
-            TransportIcon::Volume
-        },
         state.muted,
-        if state.muted { "Unmute" } else { "Mute" },
+        if state.muted { "Muted" } else { "Mute" },
     )
+    .on_hover_text(if state.muted { "Unmute" } else { "Mute" })
     .clicked()
     {
         state.muted = !state.muted;
@@ -347,7 +302,7 @@ pub fn render_viewport(
 fn paint_sakura_scrubber(painter: &egui::Painter, rect: Rect, frac: f32, active: bool) {
     let track_h = 4.0;
     let track_rect = Rect::from_center_size(rect.center(), vec2(rect.width(), track_h));
-    painter.rect_filled(track_rect, 2.0, Color32::from_rgb(0x2a, 0x2a, 0x32));
+    painter.rect_filled(track_rect, 2.0, BG_TRACK);
 
     let fill_x = track_rect.left() + track_rect.width() * frac.clamp(0.0, 1.0);
     let fill_rect = Rect::from_min_max(track_rect.min, Pos2::new(fill_x, track_rect.max.y));
@@ -362,200 +317,6 @@ fn paint_sakura_scrubber(painter: &egui::Painter, rect: Rect, frac: f32, active:
     painter.circle_stroke(
         Pos2::new(fill_x, track_rect.center().y),
         radius,
-        Stroke::new(1.0_f32, Color32::from_rgb(0x14, 0x14, 0x16)),
+        Stroke::new(1.0_f32, BG_TOOLBAR),
     );
-}
-
-#[derive(Copy, Clone)]
-enum TransportIcon {
-    StepBack,
-    Rewind,
-    Play,
-    Pause,
-    StepForward,
-    Loop,
-    Volume,
-    Muted,
-    Fullscreen,
-}
-
-fn transport_icon_button(
-    ui: &mut egui::Ui,
-    size: Vec2,
-    icon: TransportIcon,
-    accent: bool,
-    tooltip: &str,
-) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    if ui.is_rect_visible(rect) {
-        let p = ui.painter();
-        let bg = if accent {
-            Color32::from_rgba_unmultiplied(0xe8, 0x8c, 0xa5, 42)
-        } else if resp.hovered() {
-            Color32::from_rgb(0x28, 0x28, 0x30)
-        } else {
-            Color32::from_rgb(0x1f, 0x1f, 0x25)
-        };
-        let border = if accent || resp.hovered() {
-            ACCENT_PINK
-        } else {
-            BORDER
-        };
-        let fg = if accent { ACCENT_PINK } else { TEXT_PRIMARY };
-        p.rect_filled(rect, 3.0, bg);
-        p.rect_stroke(rect, 3.0, Stroke::new(1.0_f32, border), StrokeKind::Inside);
-
-        let c = rect.center();
-        let s = Stroke::new(1.4_f32, fg);
-        match icon {
-            TransportIcon::StepBack => {
-                p.line_segment(
-                    [
-                        Pos2::new(c.x - 4.0, c.y - 4.5),
-                        Pos2::new(c.x - 4.0, c.y + 4.5),
-                    ],
-                    s,
-                );
-                p.add(egui::Shape::convex_polygon(
-                    vec![
-                        Pos2::new(c.x + 4.0, c.y - 4.5),
-                        Pos2::new(c.x - 2.0, c.y),
-                        Pos2::new(c.x + 4.0, c.y + 4.5),
-                    ],
-                    fg,
-                    Stroke::NONE,
-                ));
-            }
-            TransportIcon::Rewind => {
-                for ox in [-3.5_f32, 2.0] {
-                    p.add(egui::Shape::convex_polygon(
-                        vec![
-                            Pos2::new(c.x + ox + 3.0, c.y - 4.0),
-                            Pos2::new(c.x + ox - 2.5, c.y),
-                            Pos2::new(c.x + ox + 3.0, c.y + 4.0),
-                        ],
-                        fg,
-                        Stroke::NONE,
-                    ));
-                }
-            }
-            TransportIcon::Play => {
-                p.add(egui::Shape::convex_polygon(
-                    vec![
-                        Pos2::new(c.x - 3.5, c.y - 5.0),
-                        Pos2::new(c.x + 5.0, c.y),
-                        Pos2::new(c.x - 3.5, c.y + 5.0),
-                    ],
-                    fg,
-                    Stroke::NONE,
-                ));
-            }
-            TransportIcon::Pause => {
-                p.rect_filled(
-                    Rect::from_center_size(Pos2::new(c.x - 2.8, c.y), vec2(2.6, 9.5)),
-                    0.5,
-                    fg,
-                );
-                p.rect_filled(
-                    Rect::from_center_size(Pos2::new(c.x + 2.8, c.y), vec2(2.6, 9.5)),
-                    0.5,
-                    fg,
-                );
-            }
-            TransportIcon::StepForward => {
-                p.line_segment(
-                    [
-                        Pos2::new(c.x + 4.0, c.y - 4.5),
-                        Pos2::new(c.x + 4.0, c.y + 4.5),
-                    ],
-                    s,
-                );
-                p.add(egui::Shape::convex_polygon(
-                    vec![
-                        Pos2::new(c.x - 4.0, c.y - 4.5),
-                        Pos2::new(c.x + 2.0, c.y),
-                        Pos2::new(c.x - 4.0, c.y + 4.5),
-                    ],
-                    fg,
-                    Stroke::NONE,
-                ));
-            }
-            TransportIcon::Loop => {
-                let r = Rect::from_center_size(c, vec2(11.0, 7.0));
-                p.rect_stroke(r, 2.5, s, StrokeKind::Inside);
-                p.add(egui::Shape::convex_polygon(
-                    vec![
-                        Pos2::new(r.right() - 3.5, r.top() - 2.5),
-                        Pos2::new(r.right() + 0.5, r.top()),
-                        Pos2::new(r.right() - 3.5, r.top() + 2.5),
-                    ],
-                    fg,
-                    Stroke::NONE,
-                ));
-            }
-            TransportIcon::Volume | TransportIcon::Muted => {
-                p.add(egui::Shape::convex_polygon(
-                    vec![
-                        Pos2::new(c.x - 5.0, c.y - 2.0),
-                        Pos2::new(c.x - 2.5, c.y - 2.0),
-                        Pos2::new(c.x + 0.5, c.y - 5.0),
-                        Pos2::new(c.x + 0.5, c.y + 5.0),
-                        Pos2::new(c.x - 2.5, c.y + 2.0),
-                        Pos2::new(c.x - 5.0, c.y + 2.0),
-                    ],
-                    if matches!(icon, TransportIcon::Muted) {
-                        TEXT_MUTED
-                    } else {
-                        fg
-                    },
-                    Stroke::NONE,
-                ));
-                if matches!(icon, TransportIcon::Muted) {
-                    let xs = Stroke::new(1.4_f32, ACCENT_PINK);
-                    p.line_segment(
-                        [
-                            Pos2::new(c.x + 2.0, c.y - 3.0),
-                            Pos2::new(c.x + 6.0, c.y + 3.0),
-                        ],
-                        xs,
-                    );
-                    p.line_segment(
-                        [
-                            Pos2::new(c.x + 6.0, c.y - 3.0),
-                            Pos2::new(c.x + 2.0, c.y + 3.0),
-                        ],
-                        xs,
-                    );
-                } else {
-                    p.line_segment(
-                        [
-                            Pos2::new(c.x + 2.5, c.y - 3.0),
-                            Pos2::new(c.x + 2.5, c.y + 3.0),
-                        ],
-                        s,
-                    );
-                    p.line_segment(
-                        [
-                            Pos2::new(c.x + 5.0, c.y - 4.5),
-                            Pos2::new(c.x + 5.0, c.y + 4.5),
-                        ],
-                        s,
-                    );
-                }
-            }
-            TransportIcon::Fullscreen => {
-                let r = Rect::from_center_size(c, vec2(10.0, 8.0));
-                let l = 3.0;
-                p.line_segment([r.left_top(), Pos2::new(r.left() + l, r.top())], s);
-                p.line_segment([r.left_top(), Pos2::new(r.left(), r.top() + l)], s);
-                p.line_segment([r.right_top(), Pos2::new(r.right() - l, r.top())], s);
-                p.line_segment([r.right_top(), Pos2::new(r.right(), r.top() + l)], s);
-                p.line_segment([r.left_bottom(), Pos2::new(r.left() + l, r.bottom())], s);
-                p.line_segment([r.left_bottom(), Pos2::new(r.left(), r.bottom() - l)], s);
-                p.line_segment([r.right_bottom(), Pos2::new(r.right() - l, r.bottom())], s);
-                p.line_segment([r.right_bottom(), Pos2::new(r.right(), r.bottom() - l)], s);
-            }
-        }
-    }
-    resp.on_hover_text(tooltip)
 }

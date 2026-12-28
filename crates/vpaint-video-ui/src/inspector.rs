@@ -1,12 +1,13 @@
-//! Collapsible right clip Inspector panel with opacity, gain, effects list, and live vpaint edit linking.
+//! Collapsible right clip Inspector panel styled with the complete `vpaint` design system.
 
 use std::path::Path;
 
-use egui::{Color32, Pos2, Stroke};
 use vpaint_video_engine::PlaybackEngine;
 use vpaint_video_model::{ClipId, TimelineCommand};
 
-use crate::theme::{ACCENT_PINK, BG_PANEL, BORDER, TEXT_MUTED, TEXT_PRIMARY};
+use crate::theme::{
+    ACCENT_PINK, BG_PANEL, CornerButton, TEXT_MUTED, TEXT_PRIMARY, jp_heading, tool_group_heading,
+};
 
 /// Action emitted by [`render_inspector`] after a user interaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,23 +34,9 @@ pub fn render_inspector(
     ui.set_min_width(240.0);
     ui.painter().rect_filled(ui.max_rect(), 0.0, BG_PANEL);
 
-    ui.add_space(6.0);
-    ui.label(
-        egui::RichText::new("INSPECTOR インスペクタ")
-            .size(12.0)
-            .strong()
-            .color(TEXT_PRIMARY),
-    );
-    let line_y = ui.cursor().top() + 2.0;
-    let rect = ui.available_rect_before_wrap();
-    ui.painter().line_segment(
-        [
-            Pos2::new(rect.left(), line_y),
-            Pos2::new(rect.right(), line_y),
-        ],
-        Stroke::new(1.5_f32, ACCENT_PINK),
-    );
-    ui.add_space(8.0);
+    ui.add_space(2.0);
+    jp_heading(ui, "INSPECTOR", "インスペクタ");
+    ui.add_space(3.0);
 
     let Some(clip_id) = selected_clip else {
         ui.label(
@@ -109,7 +96,7 @@ pub fn render_inspector(
 
     egui::Grid::new("inspector_meta_grid")
         .num_columns(2)
-        .spacing([8.0, 4.0])
+        .spacing([8.0, 5.0])
         .show(ui, |ui| {
             ui.label(egui::RichText::new("Clip").size(11.0).color(TEXT_MUTED));
             ui.label(
@@ -155,9 +142,9 @@ pub fn render_inspector(
             ui.end_row();
         });
 
-    ui.add_space(10.0);
-    ui.separator();
-    ui.add_space(4.0);
+    ui.add_space(12.0);
+    tool_group_heading(ui, "TRANSFORM", "調整");
+    ui.add_space(2.0);
 
     ui.label(egui::RichText::new("Opacity").size(11.0).color(TEXT_MUTED));
     let op_resp = ui.add(
@@ -192,15 +179,9 @@ pub fn render_inspector(
         )));
     }
 
-    ui.add_space(10.0);
-    ui.separator();
-    ui.add_space(4.0);
-    ui.label(
-        egui::RichText::new("EFFECTS エフェクト")
-            .size(10.5)
-            .strong()
-            .color(TEXT_MUTED),
-    );
+    ui.add_space(12.0);
+    tool_group_heading(ui, "EFFECTS", "エフェクト");
+    ui.add_space(2.0);
     if effects.is_empty() {
         ui.label(
             egui::RichText::new("No effects applied.")
@@ -221,15 +202,9 @@ pub fn render_inspector(
         }
     }
 
-    ui.add_space(12.0);
-    ui.separator();
-    ui.add_space(6.0);
-    ui.label(
-        egui::RichText::new("VPAINT ROUND-TRIP")
-            .size(10.5)
-            .strong()
-            .color(TEXT_MUTED),
-    );
+    ui.add_space(14.0);
+    tool_group_heading(ui, "VPAINT ROUND-TRIP", "ライブ連携");
+    ui.add_space(2.0);
     if let Some(link) = &vpaint_link {
         ui.label(
             egui::RichText::new(format!(
@@ -249,16 +224,10 @@ pub fn render_inspector(
     }
     ui.add_space(6.0);
 
-    let edit_btn = egui::Button::new(
-        egui::RichText::new("Edit in vpaint")
-            .size(11.5)
-            .strong()
-            .color(Color32::from_rgb(0x14, 0x14, 0x16)),
-    )
-    .fill(ACCENT_PINK)
-    .stroke(Stroke::new(1.0_f32, BORDER))
-    .min_size(egui::vec2(ui.available_width(), 26.0));
-    if ui.add(edit_btn).clicked() {
+    if ui
+        .add(CornerButton::new("Edit in vpaint").min_width(ui.available_width()))
+        .clicked()
+    {
         let doc_path = format!("vpaint://{name}.vpaint");
         match request_and_apply_vpaint_link(engine, clip_id, &doc_path) {
             Ok(version) => {
@@ -276,7 +245,7 @@ pub fn render_inspector(
         }
     }
 
-    ui.add_space(6.0);
+    ui.add_space(8.0);
     let ipc_label = if let Some(path) = ipc_socket_path {
         format!("IPC: {}", path.display())
     } else {

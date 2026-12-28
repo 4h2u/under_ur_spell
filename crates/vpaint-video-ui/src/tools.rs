@@ -2,7 +2,9 @@
 
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2, vec2};
 
-use crate::theme::{ACCENT_PINK, ACCENT_PINK_SOFT, BG_PANEL, BORDER, TEXT_MUTED, TEXT_PRIMARY};
+use crate::theme::{
+    ACCENT_PINK, BG_TOOLBAR, TEXT_MUTED, TEXT_PRIMARY, jp_heading, tool_group_heading,
+};
 
 /// Top-level tool section header in the left tool rail.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -26,7 +28,33 @@ impl ToolSection {
         Self::View,
     ];
 
-    /// Uniform Japanese + English section header label.
+    /// English section header label.
+    #[inline]
+    pub const fn en(self) -> &'static str {
+        match self {
+            Self::Edit => "EDIT",
+            Self::Tracks => "TRACKS",
+            Self::Effects => "EFFECTS",
+            Self::Navigate => "NAVIGATE",
+            Self::Audio => "AUDIO",
+            Self::View => "VIEW",
+        }
+    }
+
+    /// Japanese section header label.
+    #[inline]
+    pub const fn jp(self) -> &'static str {
+        match self {
+            Self::Edit => "編集",
+            Self::Tracks => "トラック",
+            Self::Effects => "エフェクト",
+            Self::Navigate => "移動",
+            Self::Audio => "オーディオ",
+            Self::View => "表示",
+        }
+    }
+
+    /// Uniform English + Japanese section header label.
     #[inline]
     pub const fn header(self) -> &'static str {
         match self {
@@ -156,6 +184,37 @@ impl VideoTool {
         }
     }
 
+    /// Japanese display label for the tool button.
+    #[inline]
+    pub const fn jp_label(self) -> &'static str {
+        match self {
+            Self::Select => "選択",
+            Self::Razor => "カット",
+            Self::Ripple => "リップル",
+            Self::Slip => "スリップ",
+            Self::Rolling => "ロール",
+            Self::Pen => "ペン",
+            Self::TrackSelect => "トラック選択",
+            Self::MultiCut => "連続カット",
+            Self::TimeStretch => "伸縮",
+            Self::Transition => "切替",
+            Self::TextTitle => "文字",
+            Self::Keyframe => "キー",
+            Self::Transform => "変形",
+            Self::Crop => "切抜",
+            Self::Mask => "マスク",
+            Self::Zoom => "拡大",
+            Self::Hand => "移動",
+            Self::InOutPoints => "範囲",
+            Self::AudioGain => "音量",
+            Self::Fade => "フェード",
+            Self::Voiceover => "録音",
+            Self::AudioLevel => "レベル",
+            Self::ZoomLevel => "倍率",
+            Self::PlaybackQuality => "画質",
+        }
+    }
+
     /// Optional keyboard shortcut hint shown right-aligned.
     #[inline]
     pub const fn shortcut(self) -> Option<&'static str> {
@@ -180,60 +239,31 @@ impl VideoTool {
     }
 }
 
-/// Renders the left vertical tool rail (`~185px` wide) and returns the newly selected tool if clicked.
+/// Renders the left vertical tool rail (`~205px` wide) and returns the newly selected tool if clicked.
 pub fn render_tool_rail(ui: &mut egui::Ui, active_tool: VideoTool) -> Option<VideoTool> {
     let mut picked = None;
 
-    ui.set_min_width(175.0);
-    ui.painter().rect_filled(ui.max_rect(), 0.0, BG_PANEL);
+    ui.set_min_width(185.0);
+    ui.painter().rect_filled(ui.max_rect(), 0.0, BG_TOOLBAR);
 
-    // Header: TOOLS 道具 with sakura-pink rule underneath.
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        ui.add_space(8.0);
-        ui.label(
-            egui::RichText::new("TOOLS 道具")
-                .size(12.0)
-                .strong()
-                .color(TEXT_PRIMARY),
-        );
-    });
-    let header_line_y = ui.cursor().top() + 2.0;
-    let rect = ui.available_rect_before_wrap();
-    ui.painter().line_segment(
-        [
-            Pos2::new(rect.left() + 8.0, header_line_y),
-            Pos2::new(rect.right() - 8.0, header_line_y),
-        ],
-        Stroke::new(1.5_f32, ACCENT_PINK),
-    );
-    ui.add_space(6.0);
+    // Header: TOOLS 道具 with sakura-pink rule and lead-in underneath.
+    egui::Frame::new()
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            jp_heading(ui, "TOOLS", "道具");
+        });
 
     egui::ScrollArea::vertical()
         .id_salt("tool_rail_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
             for section in ToolSection::ALL {
-                ui.add_space(4.0);
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.add_space(8.0);
-                    ui.label(
-                        egui::RichText::new(section.header())
-                            .size(10.0)
-                            .strong()
-                            .color(TEXT_MUTED),
-                    );
+                    ui.add_space(10.0);
+                    tool_group_heading(ui, section.en(), section.jp());
                 });
-                let rule_y = ui.cursor().top();
-                let r = ui.available_rect_before_wrap();
-                ui.painter().line_segment(
-                    [
-                        Pos2::new(r.left() + 8.0, rule_y),
-                        Pos2::new(r.right() - 8.0, rule_y),
-                    ],
-                    Stroke::new(1.0_f32, BORDER),
-                );
-                ui.add_space(3.0);
+                ui.add_space(2.0);
 
                 for tool in VideoTool::tools_in_section(section) {
                     let is_active = tool == active_tool;
@@ -242,82 +272,139 @@ pub fn render_tool_rail(ui: &mut egui::Ui, active_tool: VideoTool) -> Option<Vid
                     }
                 }
             }
-            ui.add_space(8.0);
+            ui.add_space(10.0);
         });
 
     picked
 }
 
 fn draw_tool_row(ui: &mut egui::Ui, tool: VideoTool, active: bool) -> egui::Response {
-    let width = ui.available_width().max(120.0);
-    let desired = vec2(width, 23.0);
+    let width = ui.available_width().max(150.0);
+    let desired = vec2(width, 25.0);
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
 
     if ui.is_rect_visible(rect) {
+        let hovered = ui.is_enabled() && (response.hovered() || response.highlighted());
+        let pressed = ui.is_enabled() && response.is_pointer_button_down_on();
         let painter = ui.painter();
-        let inner = rect.shrink2(vec2(4.0, 1.0));
-        if active {
-            painter.rect_filled(inner, 3.0, ACCENT_PINK_SOFT);
-            painter.rect_stroke(
-                inner,
-                3.0,
-                Stroke::new(
-                    1.0_f32,
-                    Color32::from_rgba_unmultiplied(0xe8, 0x8c, 0xa5, 110),
-                ),
-                StrokeKind::Inside,
+        let inner = rect.shrink2(vec2(6.0, 1.5));
+        let radius = egui::CornerRadius::same(5);
+
+        let base_fill = if active {
+            Color32::from_white_alpha(22)
+        } else {
+            Color32::from_white_alpha(6)
+        };
+        let stroke = if response.has_focus() {
+            Stroke::new(1.5_f32, ACCENT_PINK)
+        } else {
+            Stroke::NONE
+        };
+
+        if pressed {
+            painter.rect(inner, radius, ACCENT_PINK, stroke, StrokeKind::Inside);
+        } else {
+            painter.rect(inner, radius, base_fill, stroke, StrokeKind::Inside);
+            let progress = ui.ctx().animate_bool_with_time_and_easing(
+                response.id.with("vpaint_video_tool_hover"),
+                hovered && !active,
+                0.16,
+                egui::emath::easing::cubic_out,
             );
-            // Left vertical sakura-pink accent bar.
-            painter.rect_filled(
-                Rect::from_min_max(
-                    inner.left_top(),
-                    Pos2::new(inner.left() + 2.5, inner.bottom()),
-                ),
-                1.0,
-                ACCENT_PINK,
-            );
-        } else if response.hovered() {
-            painter.rect_filled(inner, 3.0, Color32::from_rgb(0x23, 0x23, 0x29));
+            if progress > 0.0 {
+                let filled = Rect::from_min_max(
+                    inner.min,
+                    Pos2::new(inner.min.x + inner.width() * progress, inner.max.y),
+                );
+                let clip = painter.with_clip_rect(filled);
+                clip.rect(
+                    inner,
+                    radius,
+                    Color32::from_rgba_unmultiplied(
+                        ACCENT_PINK.r(),
+                        ACCENT_PINK.g(),
+                        ACCENT_PINK.b(),
+                        46,
+                    ),
+                    Stroke::NONE,
+                    StrokeKind::Inside,
+                );
+            }
         }
 
-        let icon_color = if active {
+        if active {
+            // Left vertical sakura-pink indicator bar matching vpaint's flat active chip.
+            painter.rect_filled(
+                Rect::from_min_max(
+                    inner.left_top() + vec2(0.0, 2.0),
+                    Pos2::new(inner.left() + 2.5, inner.bottom() - 2.0),
+                ),
+                1.5,
+                ACCENT_PINK,
+            );
+        }
+
+        let icon_color = if pressed {
+            BG_TOOLBAR
+        } else if active || hovered {
             ACCENT_PINK
-        } else if response.hovered() {
-            TEXT_PRIMARY
         } else {
             TEXT_MUTED
         };
         let icon_rect = Rect::from_center_size(
-            Pos2::new(inner.left() + 14.0, inner.center().y),
+            Pos2::new(inner.left() + 13.0, inner.center().y),
             Vec2::splat(11.0),
         );
         paint_tool_icon(painter, icon_rect, tool, icon_color);
 
-        let text_color = if active || response.hovered() {
+        let text_color = if pressed {
+            BG_TOOLBAR
+        } else if active || hovered {
             TEXT_PRIMARY
         } else {
-            Color32::from_rgb(0xc8, 0xc8, 0xd2)
+            Color32::from_rgb(0xdc, 0xdc, 0xe4)
         };
         painter.text(
-            Pos2::new(inner.left() + 28.0, inner.center().y),
+            Pos2::new(inner.left() + 26.0, inner.center().y),
             Align2::LEFT_CENTER,
             tool.label(),
-            FontId::proportional(11.5),
+            FontId::proportional(11.0),
             text_color,
         );
 
-        if let Some(key) = tool.shortcut() {
+        let jp_right = if let Some(key) = tool.shortcut() {
             painter.text(
-                Pos2::new(inner.right() - 8.0, inner.center().y),
+                Pos2::new(inner.right() - 7.0, inner.center().y),
                 Align2::RIGHT_CENTER,
                 key,
-                FontId::monospace(9.5),
-                if active { ACCENT_PINK } else { TEXT_MUTED },
+                FontId::monospace(9.0),
+                if pressed {
+                    BG_TOOLBAR
+                } else if active {
+                    ACCENT_PINK
+                } else {
+                    TEXT_MUTED
+                },
             );
-        }
+            inner.right() - 21.0
+        } else {
+            inner.right() - 7.0
+        };
+
+        painter.text(
+            Pos2::new(jp_right, inner.center().y),
+            Align2::RIGHT_CENTER,
+            tool.jp_label(),
+            FontId::proportional(9.0),
+            if pressed { BG_TOOLBAR } else { ACCENT_PINK },
+        );
     }
 
-    response
+    let tooltip = match tool.shortcut() {
+        Some(key) => format!("{}  {} ({key})", tool.label(), tool.jp_label()),
+        None => format!("{}  {}", tool.label(), tool.jp_label()),
+    };
+    response.on_hover_text(tooltip)
 }
 
 /// Paints a crisp 11×11 vector glyph for each tool so the rail never depends on icon fonts.

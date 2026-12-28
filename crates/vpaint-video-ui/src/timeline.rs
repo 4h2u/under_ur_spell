@@ -12,8 +12,9 @@ use vpaint_video_model::{
 };
 
 use crate::theme::{
-    ACCENT_PINK, AUDIO_BG, AUDIO_TINT, AUDIO_WAVE, BG_HEADER, BG_PANEL, BG_TIMELINE, BORDER,
-    CLIP_VIDEO_BG, CLIP_VIDEO_BORDER, PLAYHEAD_RED, TEXT_MUTED, TEXT_PRIMARY,
+    ACCENT_PINK, AUDIO_BG, AUDIO_TINT, AUDIO_WAVE, BG_HEADER, BG_PANEL, BG_TIMELINE, BG_TOOLBAR,
+    BORDER, CLIP_VIDEO_BG, CLIP_VIDEO_BORDER, CornerButton, PLAYHEAD_RED, TEXT_MUTED, TEXT_PRIMARY,
+    selectable, small_button, style_menu_submenu_button,
 };
 use crate::tools::VideoTool;
 
@@ -99,11 +100,7 @@ pub fn render_timeline(
 
             // Corner above track headers.
             let corner_rect = Rect::from_min_size(full_rect.min, vec2(HEADER_WIDTH, RULER_HEIGHT));
-            ui.painter().rect_filled(corner_rect, 0.0, BG_HEADER);
-            ui.painter().line_segment(
-                [corner_rect.left_bottom(), corner_rect.right_bottom()],
-                Stroke::new(1.0_f32, BORDER),
-            );
+            ui.painter().rect_filled(corner_rect, 0.0, BG_TOOLBAR);
             ui.painter().text(
                 corner_rect.left_center() + vec2(10.0, 0.0),
                 Align2::LEFT_CENTER,
@@ -431,13 +428,9 @@ fn render_timeline_toolbar(
     let mut status = None;
 
     let toolbar_rect = ui
-        .allocate_exact_size(vec2(ui.available_width().max(120.0), 28.0), Sense::hover())
+        .allocate_exact_size(vec2(ui.available_width().max(120.0), 32.0), Sense::hover())
         .0;
-    ui.painter().rect_filled(toolbar_rect, 0.0, BG_HEADER);
-    ui.painter().line_segment(
-        [toolbar_rect.left_bottom(), toolbar_rect.right_bottom()],
-        Stroke::new(1.0_f32, BORDER),
-    );
+    ui.painter().rect_filled(toolbar_rect, 0.0, BG_TOOLBAR);
 
     let mut bar = ui.new_child(
         egui::UiBuilder::new()
@@ -446,32 +439,32 @@ fn render_timeline_toolbar(
     );
     bar.spacing_mut().item_spacing = vec2(6.0, 0.0);
 
-    bar.menu_button("+", |ui| {
-        if ui.button("Add Video Track").clicked() {
-            let n = engine.snapshot().video_track_count() + 1;
-            let _ = engine.execute(TimelineCommand::AddTrack {
-                kind: TrackKind::Video,
-                name: format!("Video {n}"),
-            });
-            status = Some(format!("Added Video track V{n}"));
-            ui.close_menu();
-        }
-        if ui.button("Add Audio Track").clicked() {
-            let n = engine.snapshot().audio_track_count() + 1;
-            let _ = engine.execute(TimelineCommand::AddTrack {
-                kind: TrackKind::Audio,
-                name: format!("Audio {n}"),
-            });
-            status = Some(format!("Added Audio track A{n}"));
-            ui.close_menu();
-        }
-    })
-    .response
-    .on_hover_text("Add track");
+    bar.scope(|ui| {
+        style_menu_submenu_button(ui);
+        ui.menu_button("+", |ui| {
+            if ui.button("Add Video Track").clicked() {
+                let n = engine.snapshot().video_track_count() + 1;
+                let _ = engine.execute(TimelineCommand::AddTrack {
+                    kind: TrackKind::Video,
+                    name: format!("Video {n}"),
+                });
+                status = Some(format!("Added Video track V{n}"));
+                ui.close_menu();
+            }
+            if ui.button("Add Audio Track").clicked() {
+                let n = engine.snapshot().audio_track_count() + 1;
+                let _ = engine.execute(TimelineCommand::AddTrack {
+                    kind: TrackKind::Audio,
+                    name: format!("Audio {n}"),
+                });
+                status = Some(format!("Added Audio track A{n}"));
+                ui.close_menu();
+            }
+        })
+        .response
+        .on_hover_text("Add track");
+    });
 
-    bar.separator();
-
-    // Track controls badge.
     bar.label(
         egui::RichText::new("M / S / L")
             .size(10.0)
@@ -479,38 +472,18 @@ fn render_timeline_toolbar(
             .color(TEXT_MUTED),
     );
 
-    bar.separator();
-
-    // Snap toggle.
-    let snap_btn = bar.add(
-        egui::Button::new(
-            egui::RichText::new(if state.snap_enabled {
-                "Snap ON"
-            } else {
-                "Snap OFF"
-            })
-            .size(11.0)
-            .color(if state.snap_enabled {
-                ACCENT_PINK
-            } else {
-                TEXT_MUTED
-            }),
-        )
-        .stroke(Stroke::new(
-            1.0_f32,
-            if state.snap_enabled {
-                ACCENT_PINK
-            } else {
-                BORDER
-            },
-        ))
-        .fill(if state.snap_enabled {
-            Color32::from_rgba_unmultiplied(0xe8, 0x8c, 0xa5, 28)
+    if selectable(
+        &mut bar,
+        state.snap_enabled,
+        if state.snap_enabled {
+            "Snap ON"
         } else {
-            BG_PANEL
-        }),
-    );
-    if snap_btn.on_hover_text("Toggle magnetic snapping").clicked() {
+            "Snap OFF"
+        },
+    )
+    .on_hover_text("Toggle magnetic snapping")
+    .clicked()
+    {
         state.snap_enabled = !state.snap_enabled;
         status = Some(if state.snap_enabled {
             "Snap enabled".to_owned()
@@ -519,16 +492,16 @@ fn render_timeline_toolbar(
         });
     }
 
-    bar.separator();
+    bar.add_space(4.0);
 
     // Timeline Zoom slider.
     bar.label(egui::RichText::new("Zoom").size(11.0).color(TEXT_MUTED));
-    if bar.small_button("-").clicked() {
+    if small_button(&mut bar, "-").clicked() {
         state.pixels_per_sec = (state.pixels_per_sec - 4.0).clamp(4.0, 80.0);
     }
     bar.spacing_mut().slider_width = 100.0;
     bar.add(egui::Slider::new(&mut state.pixels_per_sec, 4.0..=80.0).show_value(false));
-    if bar.small_button("+").clicked() {
+    if small_button(&mut bar, "+").clicked() {
         state.pixels_per_sec = (state.pixels_per_sec + 4.0).clamp(4.0, 80.0);
     }
     bar.label(
@@ -538,14 +511,11 @@ fn render_timeline_toolbar(
             .color(TEXT_MUTED),
     );
 
-    bar.separator();
+    bar.add_space(4.0);
 
     // Undo / Redo.
     if bar
-        .add_enabled(
-            engine.can_undo(),
-            egui::Button::new(egui::RichText::new("Undo").size(11.0)),
-        )
+        .add_enabled(engine.can_undo(), CornerButton::new("Undo").small())
         .on_hover_text("Undo (Ctrl+Z)")
         .clicked()
         && engine.undo()
@@ -553,10 +523,7 @@ fn render_timeline_toolbar(
         status = Some("Undid last action".to_owned());
     }
     if bar
-        .add_enabled(
-            engine.can_redo(),
-            egui::Button::new(egui::RichText::new("Redo").size(11.0)),
-        )
+        .add_enabled(engine.can_redo(), CornerButton::new("Redo").small())
         .on_hover_text("Redo (Ctrl+Y)")
         .clicked()
         && engine.redo()
@@ -638,13 +605,7 @@ fn render_track_header(
         ACCENT_PINK
     };
     let badge_rect = Rect::from_min_size(rect.left_top() + vec2(8.0, 6.0), vec2(26.0, 18.0));
-    painter.rect_filled(badge_rect, 2.0, Color32::from_rgb(0x23, 0x23, 0x2a));
-    painter.rect_stroke(
-        badge_rect,
-        2.0,
-        Stroke::new(1.0_f32, badge_color),
-        StrokeKind::Inside,
-    );
+    painter.rect_filled(badge_rect, 4.0, badge_color.linear_multiply(0.2));
     painter.text(
         badge_rect.center(),
         Align2::CENTER_CENTER,
@@ -707,19 +668,17 @@ fn render_track_header(
 }
 
 fn flag_chip(ui: &mut egui::Ui, label: &str, active: bool, color: Color32) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(19.0, 16.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(20.0, 17.0), Sense::click());
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         let bg = if active {
-            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 60)
+            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 64)
         } else if resp.hovered() {
-            Color32::from_rgb(0x2b, 0x2b, 0x33)
+            Color32::from_white_alpha(24)
         } else {
-            Color32::from_rgb(0x20, 0x20, 0x26)
+            Color32::from_white_alpha(10)
         };
-        let border = if active { color } else { BORDER };
-        p.rect_filled(rect, 2.0, bg);
-        p.rect_stroke(rect, 2.0, Stroke::new(1.0_f32, border), StrokeKind::Inside);
+        p.rect_filled(rect, 5.0, bg);
         p.text(
             rect.center(),
             Align2::CENTER_CENTER,

@@ -4,17 +4,22 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use egui::{Color32, Pos2, Stroke, TextureHandle, vec2};
+use egui::{Pos2, Stroke, TextureHandle};
 use vpaint_video_audio::{
     AudioBackendKind, AudioOutputBackend, DEFAULT_SAMPLE_RATE, open_best_audio_backend,
     spsc_channel,
 };
 use vpaint_video_engine::{IpcSessionServer, PlaybackEngine, SessionUpdateStatus};
-use vpaint_video_model::{ClipId, Ticks, TimelineCommand, TrackKind, ticks_to_samples};
+use vpaint_video_model::{
+    ClipFlags, ClipId, MediaId, Ticks, TimelineCommand, TrackKind, ticks_to_samples,
+};
 
 use crate::inspector::{InspectorAction, render_inspector, request_and_apply_vpaint_link};
+use crate::media_bin::{MediaBinAction, MediaBinState, render_media_bin};
+use crate::picker::{MediaFilePicker, is_media_extension};
 use crate::theme::{
-    ACCENT_PINK, BG_HEADER, BG_PANEL, BG_ROOT, BORDER, TEXT_MUTED, TEXT_PRIMARY, apply_theme,
+    ACCENT_PINK, BG_ROOT, TEXT_MUTED, apply_theme, selectable, small_button,
+    style_menu_submenu_button, surface_frame, toolbar_frame,
 };
 use crate::timeline::{TimelineUiState, render_timeline};
 use crate::tools::{VideoTool, render_tool_rail};
@@ -27,14 +32,15 @@ pub struct VideoEditorApp {
     pub viewport: ViewportState,
     pub timeline: TimelineUiState,
     pub show_inspector: bool,
+    pub(crate) show_media_bin: bool,
+    pub(crate) media_bin: MediaBinState,
+    pub(crate) file_picker: MediaFilePicker,
     pub interop_label: String,
     pub status_message: String,
     pub(crate) ipc_server: Option<IpcSessionServer>,
     audio_backend: Option<Box<dyn AudioOutputBackend>>,
     audio_backend_label: String,
     audio_scratch: Vec<f32>,
-    show_import_dialog: bool,
-    import_path_input: String,
     filmstrips: HashMap<ClipId, TextureHandle>,
     last_frame_time: Option<Instant>,
     last_prefetch_ticks: Option<Ticks>,
@@ -108,14 +114,15 @@ impl VideoEditorApp {
                 ..TimelineUiState::default()
             },
             show_inspector: false,
+            show_media_bin: true,
+            media_bin: MediaBinState::default(),
+            file_picker: MediaFilePicker::default(),
             interop_label,
             status_message,
             ipc_server,
             audio_backend: None,
             audio_backend_label: "headless".to_owned(),
             audio_scratch: Vec::new(),
-            show_import_dialog: false,
-            import_path_input: String::new(),
             filmstrips: HashMap::new(),
             last_frame_time: None,
             last_prefetch_ticks: Some(initial_ticks),
@@ -142,14 +149,92 @@ impl VideoEditorApp {
         }
     }
 
-    /// Opens the Import Media dialog (used by the File menu and automated tests).
+    /// Opens the built-in Import Media file browser.
     pub fn open_import_dialog(&mut self) {
-        self.show_import_dialog = true;
+        self.file_picker.open();
     }
 
-    /// Returns whether the Import Media dialog is currently open.
+    /// Returns whether the built-in Import Media file browser is currently open.
     pub fn is_import_dialog_open(&self) -> bool {
-        self.show_import_dialog
+        self.file_picker.open
+    }
+
+    /// Appends an existing project media item to the first unlocked matching track without overlap.
+    pub fn add_media_to_timeline(&mut self, media_id: MediaId) -> Result<ClipId, String> {
+        let (track_id, start, duration, name, color_rgba) = {
+            let snap = self.engine.snapshot();
+            let media = snap
+                .media(media_id)
+                .ok_or_else(|| format!("Media not found: {media_id}"))?;
+            let wanted_kind = if media.has_video {
+                TrackKind::Video
+            } else if media.has_audio {
+                TrackKind::Audio
+            } else {
+                TrackKind::Video
+            };
+            let track_id = snap
+                .tracks
+                .iter()
+                .find(|t| t.kind == wanted_kind && !t.locked)
+                .map(|t| t.id)
+                .ok_or_else(|| match wanted_kind {
+                    TrackKind::Video => "No unlocked video track available".to_owned(),
+                    TrackKind::Audio => "No unlocked audio track available".to_owned(),
+                })?;
+
+            let mut max_end = Ticks::ZERO;
+            for i in 0..snap.clips.len() {
+                if snap.clips.clip_track[i] == track_id {
+                    max_end = max_end.max(snap.clips.clip_range(i).end());
+                }
+            }
+            let color_rgba = if wanted_kind == TrackKind::Video {
+                [66, 133, 214, 255]
+            } else {
+                [74, 179, 128, 255]
+            };
+            (
+                track_id,
+                max_end,
+                media.duration.max(Ticks(1)),
+                media.name.clone(),
+                color_rgba,
+            )
+        };
+
+        let next = self
+            .engine
+            .execute(TimelineCommand::AddClip {
+                track: track_id,
+                media: media_id,
+                start,
+                duration,
+                source_in: Ticks::ZERO,
+                name: name.clone(),
+                color_rgba,
+                flags: ClipFlags::NONE,
+            })
+            .map_err(|e| e.to_string())?;
+        let clip_id = *next
+            .clips
+            .clip_id
+            .last()
+            .ok_or_else(|| "AddClip did not append a clip".to_owned())?;
+        self.timeline.selected_clip = Some(clip_id);
+        self.viewport.cached_key = (0, -1, 0, 0);
+        self.status_message = format!("Added {name} to timeline");
+        Ok(clip_id)
+    }
+
+    /// Toggles visibility of the left Project Files panel.
+    pub fn toggle_media_bin(&mut self) {
+        self.show_media_bin = !self.show_media_bin;
+        self.status_message = if self.show_media_bin {
+            "Project Files shown".to_owned()
+        } else {
+            "Project Files hidden".to_owned()
+        };
     }
 
     fn enforce_playback_bounds(&mut self) {
@@ -305,44 +390,23 @@ impl VideoEditorApp {
         self.handle_shortcuts(ctx);
         self.handle_dropped_files(ctx);
 
-        // 1. Project tab strip.
+        // 1. Project tab strip (`toolbar_frame`).
         egui::TopBottomPanel::top("project_tabs")
-            .exact_height(28.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(BG_ROOT)
-                    .inner_margin(egui::Margin::symmetric(8, 0)),
-            )
+            .exact_height(32.0)
+            .frame(toolbar_frame(ctx.style().as_ref()).inner_margin(egui::Margin::symmetric(8, 0)))
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     let project_name = self.engine.snapshot().name.clone();
-                    let tab_resp = ui.add(
-                        egui::Button::new(
-                            egui::RichText::new(format!("{project_name} •"))
-                                .size(11.5)
-                                .strong()
-                                .color(TEXT_PRIMARY),
-                        )
-                        .fill(BG_PANEL)
-                        .stroke(Stroke::new(1.0_f32, BORDER))
-                        .min_size(vec2(106.0, 22.0)),
-                    );
+                    let tab_resp = selectable(ui, true, format!("{project_name} •"));
                     let r = tab_resp.rect;
                     ui.painter().line_segment(
                         [
-                            Pos2::new(r.left() + 2.0, r.bottom()),
-                            Pos2::new(r.right() - 2.0, r.bottom()),
+                            Pos2::new(r.left() + 6.0, r.bottom() - 1.0),
+                            Pos2::new(r.right() - 6.0, r.bottom() - 1.0),
                         ],
                         Stroke::new(2.0_f32, ACCENT_PINK),
                     );
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new("+").size(12.0).color(TEXT_MUTED),
-                            )
-                            .fill(Color32::TRANSPARENT)
-                            .stroke(Stroke::NONE),
-                        )
+                    if small_button(ui, "+")
                         .on_hover_text("New project tab")
                         .clicked()
                     {
@@ -350,43 +414,26 @@ impl VideoEditorApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let inspector_btn =
-                            egui::Button::new(egui::RichText::new("Inspector").size(11.0).color(
-                                if self.show_inspector {
-                                    ACCENT_PINK
-                                } else {
-                                    TEXT_PRIMARY
-                                },
-                            ))
-                            .fill(if self.show_inspector {
-                                Color32::from_rgba_unmultiplied(0xe8, 0x8c, 0xa5, 32)
-                            } else {
-                                BG_PANEL
-                            })
-                            .stroke(Stroke::new(
-                                1.0_f32,
-                                if self.show_inspector {
-                                    ACCENT_PINK
-                                } else {
-                                    BORDER
-                                },
-                            ));
-                        if ui.add(inspector_btn).clicked() {
+                        if selectable(ui, self.show_inspector, "Inspector").clicked() {
                             self.toggle_inspector();
+                        }
+                        if selectable(ui, self.show_media_bin, "Project Files").clicked() {
+                            self.toggle_media_bin();
                         }
                     });
                 });
             });
 
-        // 2. NLE Menu bar.
+        // 2. NLE Menu bar (`toolbar_frame` + `vpaint` chip menu style).
         egui::TopBottomPanel::top("menu_bar")
-            .exact_height(24.0)
-            .frame(egui::Frame::new().fill(BG_HEADER).inner_margin(egui::Margin::symmetric(8, 0)))
+            .exact_height(30.0)
+            .frame(toolbar_frame(ctx.style().as_ref()).inner_margin(egui::Margin::symmetric(8, 0)))
             .show(ctx, |ui| {
+                style_menu_submenu_button(ui);
                 egui::menu::bar(ui, |ui| {
                     ui.menu_button("File", |ui| {
                         if ui.button("Import Media…").clicked() {
-                            self.show_import_dialog = true;
+                            self.file_picker.open();
                             ui.close_menu();
                         }
                         if ui.button("Reset Demo Project").clicked() {
@@ -493,6 +540,10 @@ impl VideoEditorApp {
                         if ui.checkbox(&mut snap_on, "Snap").changed() {
                             self.toggle_snap();
                         }
+                        let mut files_on = self.show_media_bin;
+                        if ui.checkbox(&mut files_on, "Project Files").changed() {
+                            self.toggle_media_bin();
+                        }
                         let mut insp = self.show_inspector;
                         if ui.checkbox(&mut insp, "Inspector").changed() {
                             self.toggle_inspector();
@@ -500,6 +551,10 @@ impl VideoEditorApp {
                         ui.checkbox(&mut self.viewport.quality_half, "Half-Resolution Preview");
                     });
                     ui.menu_button("Window", |ui| {
+                        if ui.button("Toggle Project Files").clicked() {
+                            self.toggle_media_bin();
+                            ui.close_menu();
+                        }
                         if ui.button("Toggle Inspector").clicked() {
                             self.toggle_inspector();
                             ui.close_menu();
@@ -521,10 +576,10 @@ impl VideoEditorApp {
                 });
             });
 
-        // 3. Bottom status bar.
+        // 3. Bottom status bar (`toolbar_frame`).
         egui::TopBottomPanel::bottom("status_bar")
-            .exact_height(22.0)
-            .frame(egui::Frame::new().fill(BG_HEADER).inner_margin(egui::Margin::symmetric(10, 0)))
+            .exact_height(24.0)
+            .frame(toolbar_frame(ctx.style().as_ref()).inner_margin(egui::Margin::symmetric(10, 0)))
             .show(ctx, |ui| {
                 let snap = self.engine.snapshot();
                 let tc = snap.fps.format_timecode(self.engine.current_ticks());
@@ -562,16 +617,12 @@ impl VideoEditorApp {
                 });
             });
 
-        // 4. Bottom timeline dock.
+        // 4. Bottom timeline dock (`surface_frame`).
         egui::TopBottomPanel::bottom("timeline_panel")
             .resizable(true)
             .default_height(286.0)
             .min_height(180.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(BG_PANEL)
-                    .stroke(Stroke::new(1.0_f32, BORDER)),
-            )
+            .frame(surface_frame(ctx.style().as_ref()).inner_margin(egui::Margin::ZERO))
             .show(ctx, |ui| {
                 if let Some(msg) = render_timeline(
                     ui,
@@ -585,34 +636,53 @@ impl VideoEditorApp {
                 }
             });
 
-        // 5. Left vertical tool rail.
-        egui::SidePanel::left("tool_rail")
+        // 5. Left vertical tool rail (`toolbar_frame`, darker chrome matching vpaint).
+        egui::SidePanel::left("vpaint_video_tools")
             .resizable(false)
-            .exact_width(185.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(BG_PANEL)
-                    .stroke(Stroke::new(1.0_f32, BORDER)),
-            )
+            .exact_width(205.0)
+            .frame(toolbar_frame(ctx.style().as_ref()).inner_margin(egui::Margin::ZERO))
             .show(ctx, |ui| {
                 if let Some(picked) = render_tool_rail(ui, self.active_tool) {
                     self.active_tool = picked;
-                    self.status_message = format!("Tool: {}", picked.label());
+                    self.status_message =
+                        format!("Tool: {} ({})", picked.label(), picked.jp_label());
                 }
             });
 
-        // 6. Optional collapsible right Inspector panel.
+        // 5b. Project Files viewer right beside the tool rail (`surface_frame`).
+        if self.show_media_bin {
+            egui::SidePanel::left("vpaint_video_media_bin")
+                .resizable(true)
+                .default_width(230.0)
+                .width_range(170.0..=360.0)
+                .frame(surface_frame(ctx.style().as_ref()).inner_margin(egui::Margin::ZERO))
+                .show(ctx, |ui| {
+                    let snap = self.engine.snapshot().clone();
+                    if let Some(action) = render_media_bin(ui, &snap, &mut self.media_bin) {
+                        match action {
+                            MediaBinAction::OpenImportPicker => {
+                                self.file_picker.open();
+                            }
+                            MediaBinAction::SelectClip(clip_id) => {
+                                self.timeline.selected_clip = Some(clip_id);
+                            }
+                            MediaBinAction::AddMediaToTimeline(media_id) => {
+                                if let Err(err) = self.add_media_to_timeline(media_id) {
+                                    self.status_message = err;
+                                }
+                            }
+                        }
+                    }
+                });
+        }
+
+        // 6. Optional collapsible right Inspector panel (`surface_frame`).
         if self.show_inspector {
             egui::SidePanel::right("inspector_panel")
                 .resizable(true)
                 .default_width(250.0)
                 .min_width(210.0)
-                .frame(
-                    egui::Frame::new()
-                        .fill(BG_PANEL)
-                        .inner_margin(egui::Margin::same(10))
-                        .stroke(Stroke::new(1.0_f32, BORDER)),
-                )
+                .frame(surface_frame(ctx.style().as_ref()).inner_margin(egui::Margin::same(10)))
                 .show(ctx, |ui| {
                     if let Some(action) = render_inspector(
                         ui,
@@ -646,8 +716,8 @@ impl VideoEditorApp {
                 render_viewport(ui, ctx, &mut self.engine, &mut self.viewport);
             });
 
-        if self.show_import_dialog {
-            self.render_import_dialog(ctx);
+        if let Some(path) = self.file_picker.show(ctx) {
+            self.import_media_path(&path);
         }
 
         let cur_ticks = self.engine.current_ticks();
@@ -743,7 +813,7 @@ impl VideoEditorApp {
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         for file in dropped {
             if let Some(path) = file.path {
-                if is_supported_media_extension(&path) {
+                if is_media_extension(&path) {
                     self.import_media_path(&path);
                 } else {
                     let name = path
@@ -755,104 +825,6 @@ impl VideoEditorApp {
             }
         }
     }
-
-    fn render_import_dialog(&mut self, ctx: &egui::Context) {
-        let mut open = self.show_import_dialog;
-        let mut do_import = false;
-        let mut do_cancel = false;
-        let mut do_browse = false;
-
-        egui::Window::new("Import Media")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
-            .show(ctx, |ui| {
-                ui.label(
-                    egui::RichText::new(
-                        "Enter a media file path (.mp4, .mkv, .mov, .webm, .avi, .m4v):",
-                    )
-                    .size(11.5)
-                    .color(TEXT_MUTED),
-                );
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    let edit = egui::TextEdit::singleline(&mut self.import_path_input)
-                        .hint_text("/path/to/video.mp4")
-                        .desired_width(320.0);
-                    let resp = ui.add(edit);
-                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        do_import = true;
-                    }
-                    if ui.button("Browse…").clicked() {
-                        do_browse = true;
-                    }
-                });
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Import").clicked() {
-                        do_import = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        do_cancel = true;
-                    }
-                });
-            });
-
-        if do_browse {
-            if let Some(path) = browse_media_file_dialog() {
-                self.import_path_input = path.to_string_lossy().into_owned();
-            } else {
-                self.status_message =
-                    "File chooser unavailable — enter path manually or drag-and-drop".to_owned();
-            }
-        }
-        if do_import {
-            let trimmed = self.import_path_input.trim().to_owned();
-            if trimmed.is_empty() {
-                self.status_message = "Enter a media file path to import".to_owned();
-            } else {
-                self.import_media_path(Path::new(&trimmed));
-                open = false;
-            }
-        }
-        if do_cancel {
-            open = false;
-        }
-        self.show_import_dialog = open;
-    }
-}
-
-fn is_supported_media_extension(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| {
-            matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "mp4" | "mkv" | "mov" | "webm" | "avi" | "m4v"
-            )
-        })
-}
-
-fn browse_media_file_dialog() -> Option<PathBuf> {
-    #[cfg(target_os = "linux")]
-    {
-        let candidates: [(&str, &[&str]); 2] = [
-            ("zenity", &["--file-selection", "--title=Import Video"]),
-            ("kdialog", &["--getopenfilename", "."]),
-        ];
-        for (cmd, args) in candidates {
-            if let Ok(output) = std::process::Command::new(cmd).args(args).output()
-                && output.status.success()
-            {
-                let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-                if !path.is_empty() {
-                    return Some(PathBuf::from(path));
-                }
-            }
-        }
-    }
-    None
 }
 
 impl eframe::App for VideoEditorApp {
