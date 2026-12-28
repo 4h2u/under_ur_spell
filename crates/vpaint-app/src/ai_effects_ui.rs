@@ -565,10 +565,41 @@ impl EditorApp {
                         job.label
                     ));
                 }
-                ui.checkbox(
-                    &mut self.ai_license_accepted,
-                    "I accept the pack licenses (MIT / Apache-2.0 / GPL-2.0-or-later).",
-                );
+                ui.add_space(2.0);
+                egui::Frame::group(ui.style())
+                    .fill(ui.visuals().faint_bg_color)
+                    .stroke(egui::Stroke::new(
+                        1.5,
+                        if self.ai_license_accepted {
+                            egui::Color32::from_rgb(90, 160, 110)
+                        } else {
+                            egui::Color32::from_rgb(210, 150, 50)
+                        },
+                    ))
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new("License acceptance required")
+                                .strong()
+                                .size(16.0),
+                        );
+                        ui.scope(|ui| {
+                            ui.style_mut().spacing.interact_size.y = 28.0;
+                            ui.add(egui::Checkbox::new(
+                                &mut self.ai_license_accepted,
+                                egui::RichText::new(
+                                    "I accept the pack licenses (MIT / Apache-2.0 / BSD-2-Clause / GPL-2.0-or-later).",
+                                )
+                                .strong(),
+                            ));
+                        });
+                        if !self.ai_license_accepted {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(220, 150, 50),
+                                "Check this box first — Install buttons stay disabled until you accept.",
+                            );
+                        }
+                    });
                 ui.separator();
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Show:");
