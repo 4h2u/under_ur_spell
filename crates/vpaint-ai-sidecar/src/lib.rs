@@ -142,11 +142,6 @@ pub fn execute(job: &Job) -> Result<Report, SidecarError> {
             )
         }
         ModelKind::Ncnn { param, bin } => {
-            if !matches!(job.effect, EffectName::Matte | EffectName::Inpaint) {
-                return Err(SidecarError::Model(
-                    "ncnn-vulkan supports --effect matte (U²-Net) and --effect inpaint (MI-GAN); use ONNX for colorize".into(),
-                ));
-            }
             let try_vulkan = match job.device {
                 DevicePreference::Cpu => false,
                 DevicePreference::Gpu => true,
@@ -181,7 +176,7 @@ pub fn execute(job: &Job) -> Result<Report, SidecarError> {
                     })?;
                     run_migan_ncnn(&session, &input, mask_img, &job)?
                 }
-                EffectName::Colorize => unreachable!(),
+                EffectName::Colorize => run_ddcolor_ncnn(&session, &input)?,
             };
             let infer_ms = infer_at.elapsed().as_millis();
             let (dev, gpu_used, prov) = if session.gpu_used {
@@ -580,6 +575,53 @@ fn run_ddcolor(
     for y in 0..out_h {
         for x in 0..out_w {
             let idx = (y * out_w + x) as usize;
+            ab_image.put_pixel(x, y, image::Rgb([pred[idx], pred[plane + idx], 0.0]));
+        }
+    }
+    let ab_full = image::imageops::resize(
+        &ab_image,
+        input.width(),
+        input.height(),
+        image::imageops::FilterType::Triangle,
+    );
+    let mut out = RgbaImage::new(input.width(), input.height());
+    for (x, y, src) in input.enumerate_pixels() {
+        let (l, _, _) = srgb_to_lab([src.0[0], src.0[1], src.0[2]]);
+        let ab = ab_full.get_pixel(x, y).0;
+        let rgb = lab_to_srgb(l, ab[0], ab[1]);
+        out.put_pixel(x, y, image::Rgba([rgb[0], rgb[1], rgb[2], src.0[3]]));
+    }
+    Ok(out)
+}
+
+fn run_ddcolor_ncnn(
+    session: &ncnn_backend::NcnnSession,
+    input: &RgbaImage,
+) -> Result<RgbaImage, SidecarError> {
+    let target_w = 256u32;
+    let target_h = 256u32;
+    let resized = image::imageops::resize(
+        input,
+        target_w,
+        target_h,
+        image::imageops::FilterType::Triangle,
+    );
+    let plane = (target_w * target_h) as usize;
+    let mut tensor = vec![0f32; 3 * plane];
+    for (idx, pixel) in resized.pixels().enumerate() {
+        let (l, _, _) = srgb_to_lab([pixel.0[0], pixel.0[1], pixel.0[2]]);
+        let gray = lab_to_srgb(l, 0.0, 0.0);
+        tensor[idx] = f32::from(gray[0]) / 255.0;
+        tensor[plane + idx] = f32::from(gray[1]) / 255.0;
+        tensor[2 * plane + idx] = f32::from(gray[2]) / 255.0;
+    }
+
+    let pred = session.run_ddcolor(&tensor)?;
+    let mut ab_image: image::ImageBuffer<image::Rgb<f32>, Vec<f32>> =
+        image::ImageBuffer::new(target_w, target_h);
+    for y in 0..target_h {
+        for x in 0..target_w {
+            let idx = (y * target_w + x) as usize;
             ab_image.put_pixel(x, y, image::Rgb([pred[idx], pred[plane + idx], 0.0]));
         }
     }

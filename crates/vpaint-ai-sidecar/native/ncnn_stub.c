@@ -47,3 +47,12 @@ int vp_ncnn_run_migan(VpNcnn* net, const float* image_nchw_512, const float* mas
   snprintf(err, err_n, "ncnn Vulkan runtime is not compiled in");
   return 3;
 }
+
+int vp_ncnn_run_ddcolor(VpNcnn* net, const float* input_nchw_256, float* output_ab_256,
+                        char* err, size_t err_n) {
+  (void)net;
+  (void)input_nchw_256;
+  (void)output_ab_256;
+  snprintf(err, err_n, "ncnn Vulkan runtime is not compiled in");
+  return 3;
+}

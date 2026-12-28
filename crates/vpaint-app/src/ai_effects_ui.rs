@@ -634,6 +634,18 @@ impl EditorApp {
                     &root,
                     &installed,
                     &packs,
+                    "AI Colorize (GPU) — Recommended",
+                    "gpu-sidecar",
+                    "ddcolor-ncnn",
+                    "DDColor on Vulkan (ncnn, Apache-2.0) — GPU accelerated; falls back to CPU if needed.",
+                    &mut message,
+                    &mut changed,
+                );
+                self.ai_models_card(
+                    ui,
+                    &root,
+                    &installed,
+                    &packs,
                     "AI Colorize (CPU)",
                     "colorize-sidecar",
                     "ddcolor",

@@ -268,16 +268,16 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             id: "gpu-sidecar",
             kind: PackKind::Runtime,
             task: None,
-            version: "0.2.0",
+            version: "0.3.0",
             platform: "linux",
             arch: "x86_64",
             license: PackLicense::Gpl2OrLater,
-            size: 60_066_992,
+            size: 60_071_112,
             sha256: Some(verified_sha256(
-                "8ba16dd9b3d0d53eaee4b356d50b37bbcb93c0652a758579ec58f86389b9e10a",
+                "fc6b84f2cc683da21137d7a7ccb6713f5dbefa5c633dd4264777b01c7ddd3308",
             )),
             https_url: Some(
-                "https://github.com/4h2u/vulkan-paint/releases/download/v0.1.0/vpaint-ai-gpu-runtime-migan-linux-x86_64"
+                "https://github.com/4h2u/vulkan-paint/releases/download/v0.1.0/vpaint-ai-gpu-runtime-colorize-linux-x86_64"
                     .to_owned(),
             ),
             runtime_id: None,
@@ -285,7 +285,7 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             min_vram_mb: 512,
             entry: "sidecar",
             is_archive: false,
-            note: "External GPU+CPU sidecar executable (ncnn-vulkan + ONNX Runtime 1.32 CPU). Not linked into the editor.",
+            note: "External GPU+CPU sidecar executable (ncnn-vulkan U²-Net/MI-GAN/DDColor + ONNX Runtime 1.32 CPU). Not linked into the editor.",
             test_only: false,
         },
         PackManifest {
@@ -382,6 +382,30 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             entry: "migan.ncnn.param",
             is_archive: true,
             note: "MI-GAN ncnn-vulkan tar pack (.param + .bin, MIT) for GPU Object Eraser. Not stored in git.",
+            test_only: false,
+        },
+        PackManifest {
+            id: "ddcolor-ncnn",
+            kind: PackKind::Model,
+            task: Some(AiTask::Colorize),
+            version: "20261020",
+            platform: "any",
+            arch: "any",
+            license: PackLicense::Apache2,
+            size: 115_896_320,
+            sha256: Some(verified_sha256(
+                "530cff63af5ba9f8de1eca13af85adf1c6c0611b7ba69b94bfe3743bfebc9aac",
+            )),
+            https_url: Some(
+                "https://github.com/4h2u/vulkan-paint/releases/download/v0.1.0/vpaint-ai-model-ddcolor-ncnn.tar"
+                    .to_owned(),
+            ),
+            runtime_id: Some("gpu-sidecar"),
+            min_ram_mb: 2048,
+            min_vram_mb: 512,
+            entry: "ddcolor.ncnn.param",
+            is_archive: true,
+            note: "DDColor ncnn-vulkan tar pack (.param + .bin, Apache-2.0) for GPU AI Colorize. Not stored in git.",
             test_only: false,
         },
         PackManifest {

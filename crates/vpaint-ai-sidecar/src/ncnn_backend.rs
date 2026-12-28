@@ -116,6 +116,29 @@ impl NcnnSession {
         }
         Ok(out)
     }
+
+    pub fn run_ddcolor(&self, input_nchw_256: &[f32]) -> Result<Vec<f32>, SidecarError> {
+        if input_nchw_256.len() != 3 * 256 * 256 {
+            return Err(SidecarError::Runtime(
+                "ddcolor ncnn input must be 3x256x256 floats".into(),
+            ));
+        }
+        let mut out = vec![0f32; 2 * 256 * 256];
+        let mut err = [0u8; 512];
+        let code = unsafe {
+            vp_ncnn_run_ddcolor(
+                self.raw,
+                input_nchw_256.as_ptr(),
+                out.as_mut_ptr(),
+                err.as_mut_ptr() as *mut c_char,
+                err.len(),
+            )
+        };
+        if code != 0 {
+            return Err(SidecarError::Runtime(err_text(&err)));
+        }
+        Ok(out)
+    }
 }
 
 pub fn gpu_count() -> i32 {
@@ -172,6 +195,13 @@ unsafe extern "C" {
         image_nchw_512: *const f32,
         mask_512: *const f32,
         output_nchw_512: *mut f32,
+        err: *mut c_char,
+        err_n: usize,
+    ) -> c_int;
+    fn vp_ncnn_run_ddcolor(
+        net: *mut VpNcnn,
+        input_nchw_256: *const f32,
+        output_ab_256: *mut f32,
         err: *mut c_char,
         err_n: usize,
     ) -> c_int;

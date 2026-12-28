@@ -33,6 +33,12 @@ int vp_ncnn_run_migan(
     float* output_nchw_512,
     char* err,
     size_t err_n);
+int vp_ncnn_run_ddcolor(
+    VpNcnn* net,
+    const float* input_nchw_256,
+    float* output_ab_256,
+    char* err,
+    size_t err_n);
 
 #ifdef __cplusplus
 }
