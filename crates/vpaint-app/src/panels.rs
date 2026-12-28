@@ -437,10 +437,20 @@ impl super::app::EditorApp {
                             self.copy_active_layer_to_clipboard();
                             ui.close_menu();
                         }
+                        let cut_label = if self
+                            .doc
+                            .selection()
+                            .and_then(|selection| selection.bounds())
+                            .is_some()
+                        {
+                            "Cut Selection    Ctrl+X"
+                        } else {
+                            "Cut    Ctrl+X"
+                        };
                         if ui
                             .add_enabled(
                                 has_bitmap,
-                                crate::theme::CornerButton::new("Cut    Ctrl+X"),
+                                crate::theme::CornerButton::new(cut_label),
                             )
                             .clicked()
                         {
@@ -4242,6 +4252,31 @@ impl super::app::EditorApp {
             )),
             None => ui.label("No selection"),
         };
+        let has_selection = self
+            .doc
+            .selection()
+            .and_then(|selection| selection.bounds())
+            .is_some();
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    has_selection,
+                    crate::theme::CornerButton::new("Cut selection    Ctrl+X"),
+                )
+                .clicked()
+            {
+                self.cut_active_layer_to_clipboard();
+            }
+            if ui
+                .add_enabled(
+                    has_selection,
+                    crate::theme::CornerButton::new("Delete selection    Del"),
+                )
+                .clicked()
+            {
+                self.delete_selection();
+            }
+        });
         if ui
             .add_enabled(
                 self.doc.selection().is_some(),
