@@ -1567,6 +1567,50 @@ impl super::app::EditorApp {
         self.color_management_section(ui, "sidebar");
         ui.separator();
         self.tool_settings_section(ui);
+        ui.separator();
+        self.ai_settings_section(ui);
+    }
+
+    fn ai_settings_section(&mut self, ui: &mut egui::Ui) {
+        crate::theme::heading(ui, "AI Effects");
+        ui.label("Runtime and model packs are installed separately; nothing is downloaded automatically.");
+        if crate::theme::button(ui, "AI Models…").clicked() {
+            self.show_ai_models_dialog = true;
+        }
+        ui.horizontal(|ui| {
+            ui.label("Default device:");
+            crate::theme::selectable_value(
+                ui,
+                &mut self.ai_tool_state.device,
+                "auto".to_owned(),
+                "Auto",
+            );
+            crate::theme::selectable_value(
+                ui,
+                &mut self.ai_tool_state.device,
+                "gpu".to_owned(),
+                "GPU (Vulkan)",
+            );
+            crate::theme::selectable_value(
+                ui,
+                &mut self.ai_tool_state.device,
+                "cpu".to_owned(),
+                "CPU",
+            );
+        });
+        ui.label(format!("Model store: {}", self.ai_store_root.display()));
+        let installed =
+            vpaint_core::ai_models::scan_installed(&self.ai_store_root).unwrap_or_default();
+        let verified = installed
+            .iter()
+            .filter(|item| item.state == vpaint_core::ai_models::InstallState::Verified)
+            .count();
+        ui.label(format!(
+            "Installed packs: {} ({} verified) — AI Models… to install, verify or remove.",
+            installed.len(),
+            verified
+        ));
+        ui.label("Auto prefers the Vulkan GPU path for Remove Background when the GPU pack is installed; CPU is the fallback. Object Eraser is CPU-only for now.");
     }
 
     fn radial_settings_section(&mut self, ui: &mut egui::Ui, id_salt: &str) {
@@ -5316,6 +5360,8 @@ impl super::app::EditorApp {
                         self.color_management_section(ui, "dialog");
                         ui.separator();
                         self.tool_settings_section(ui);
+                        ui.separator();
+                        self.ai_settings_section(ui);
                         ui.separator();
                         ui.checkbox(&mut self.checkerboard, "Show transparency as checkerboard");
                         crate::theme::note_slider(ui.ctx());
