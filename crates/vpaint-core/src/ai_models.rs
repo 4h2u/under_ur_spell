@@ -1301,6 +1301,32 @@ fn resolve_runtime_for_id(
     None
 }
 
+/// Runtime + model packs installed by an effect dialog's one-click
+/// "Install recommended model & accept license" button.
+pub fn recommended_pack_ids(task: AiTask) -> &'static [&'static str] {
+    match task {
+        AiTask::Inpaint => &["gpu-sidecar", "migan-ncnn"],
+        AiTask::Matte => &["gpu-sidecar", "u2net-ncnn"],
+        AiTask::Colorize => &["gpu-sidecar", "ddcolor-ncnn"],
+        AiTask::ReferenceColorize => &["dacon-sidecar", "dacon-v1.1"],
+        AiTask::Upscale => &["ai-sidecar", "realesrgan-x4v3"],
+        AiTask::Segment => &["ai-sidecar", "mobilesam-encoder", "mobilesam-decoder"],
+        AiTask::LineArt => &["ai-sidecar", "lineart-anime"],
+        AiTask::Depth => &["ai-sidecar", "depth-anything-v2"],
+        AiTask::Deblur => &["ai-sidecar", "nafnet-deblur"],
+        AiTask::FaceRestore => &["ai-sidecar", "gfpgan-v1.4"],
+        AiTask::Interpolate => &["ai-sidecar", "rife-v4.9"],
+    }
+}
+
+pub fn recommended_packs(task: AiTask) -> Vec<PackManifest> {
+    let registry = builtin_registry();
+    recommended_pack_ids(task)
+        .iter()
+        .filter_map(|id| registry.iter().find(|pack| pack.id == *id).cloned())
+        .collect()
+}
+
 pub fn resolve_installed_models_for_task(
     root: &Path,
     task: AiTask,
@@ -1595,6 +1621,32 @@ mod tests {
             hex32(&digest),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
+    }
+
+    #[test]
+    fn recommended_packs_resolve_for_every_ai_task() {
+        for task in [
+            AiTask::Inpaint,
+            AiTask::Matte,
+            AiTask::Colorize,
+            AiTask::ReferenceColorize,
+            AiTask::Upscale,
+            AiTask::Segment,
+            AiTask::LineArt,
+            AiTask::Depth,
+            AiTask::Deblur,
+            AiTask::FaceRestore,
+            AiTask::Interpolate,
+        ] {
+            let ids = recommended_pack_ids(task);
+            let packs = recommended_packs(task);
+            assert_eq!(packs.len(), ids.len(), "{task:?}");
+            assert!(packs[0].kind == PackKind::Runtime, "{task:?}");
+            assert!(
+                packs.iter().all(|p| p.https_url.is_some() && p.size > 0),
+                "{task:?}"
+            );
+        }
     }
 
     #[test]

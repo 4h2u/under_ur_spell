@@ -350,6 +350,26 @@ impl EditorApp {
             } else {
                 self.ai_tool_state.matte_model.clone()
             };
+            let has_model = if eraser {
+                !inpaint_models.is_empty()
+            } else {
+                !self.ai_tool_state.matte_model.trim().is_empty()
+            };
+            if !has_model {
+                self.ai_recommended_install_ui(
+                    ui,
+                    if eraser {
+                        vpaint_core::ai_models::AiTask::Inpaint
+                    } else {
+                        vpaint_core::ai_models::AiTask::Matte
+                    },
+                    if eraser {
+                        "Object Eraser"
+                    } else {
+                        "Remove Background"
+                    },
+                );
+            }
             let ready = !program.is_empty()
                 && !model.trim().is_empty()
                 && (!eraser || self.doc.selection().is_some());
@@ -444,6 +464,52 @@ impl EditorApp {
             self.show_ai_eraser_dialog = false;
             self.show_ai_matte_dialog = false;
         }
+    }
+
+    /// One-click install of the recommended runtime + model(s) for an AI effect.
+    /// The click is the explicit license acceptance for the listed packs.
+    pub(crate) fn ai_recommended_install_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        task: vpaint_core::ai_models::AiTask,
+        title: &str,
+    ) {
+        let packs = vpaint_core::ai_models::recommended_packs(task);
+        if packs.is_empty() {
+            return;
+        }
+        let mut licenses: Vec<&str> = packs.iter().map(|pack| pack.license.label()).collect();
+        licenses.sort_unstable();
+        licenses.dedup();
+        let runtimes = packs
+            .iter()
+            .filter(|p| p.kind == vpaint_core::ai_models::PackKind::Runtime)
+            .count();
+        let models = packs
+            .iter()
+            .filter(|p| p.kind == vpaint_core::ai_models::PackKind::Model)
+            .count();
+        ui.group(|ui| {
+            ui.label(format!(
+                "Recommended: {title} ({runtimes} runtime, {models} model pack{}).",
+                if models == 1 { "" } else { "s" }
+            ));
+            ui.label(format!(
+                "By clicking Install, you accept the pack licenses: {}.",
+                licenses.join(", ")
+            ));
+            let busy = self.ai_install_job.is_some();
+            if ui
+                .add_enabled(
+                    !busy,
+                    crate::theme::CornerButton::new("Install recommended model & accept license"),
+                )
+                .clicked()
+            {
+                self.ai_license_accepted = true;
+                self.start_ai_install(format!("Recommended {title} runtime + model"), packs);
+            }
+        });
     }
 
     pub(crate) fn start_ai_install(

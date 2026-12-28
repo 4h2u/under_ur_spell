@@ -557,6 +557,7 @@ impl EditorApp {
                     ui.label(format!("Model: {}", model.display()));
                 } else {
                     not_installed_warning(ui, "Real-ESRGAN");
+                    self.ai_recommended_install_ui(ui, AiTask::Upscale, "Real-ESRGAN");
                 }
                 device_selector(ui, &mut self.ai_tool_state.device);
                 dialog_footer(ui, ready, "Apply", &mut open_models)
@@ -662,6 +663,7 @@ impl EditorApp {
                     ui.label(format!("Decoder: {}", dec.display()));
                 } else {
                     not_installed_warning(ui, "Smart Select (MobileSAM)");
+                    self.ai_recommended_install_ui(ui, AiTask::Segment, "Smart Select (MobileSAM)");
                 }
                 device_selector(ui, &mut self.ai_tool_state.device);
                 dialog_footer(ui, ready, "Apply", &mut open_models)
@@ -710,6 +712,7 @@ impl EditorApp {
                     ui.label(format!("Model: {}", model.display()));
                 } else {
                     not_installed_warning(ui, "Line-Art Extraction");
+                    self.ai_recommended_install_ui(ui, AiTask::LineArt, "Line-Art Extraction");
                 }
                 device_selector(ui, &mut self.ai_tool_state.device);
                 dialog_footer(ui, ready, "Apply", &mut open_models)
@@ -770,6 +773,7 @@ impl EditorApp {
                     ui.label(format!("Model: {}", model.display()));
                 } else {
                     not_installed_warning(ui, "Depth / Bokeh");
+                    self.ai_recommended_install_ui(ui, AiTask::Depth, "Depth / Bokeh");
                 }
                 device_selector(ui, &mut self.ai_tool_state.device);
                 dialog_footer(ui, ready, "Apply", &mut open_models)
@@ -811,6 +815,7 @@ impl EditorApp {
                     ui.label(format!("Model: {}", model.display()));
                 } else {
                     not_installed_warning(ui, "Neural Deblur");
+                    self.ai_recommended_install_ui(ui, AiTask::Deblur, "Neural Deblur");
                 }
                 device_selector(ui, &mut self.ai_tool_state.device);
                 dialog_footer(ui, ready, "Apply", &mut open_models)
@@ -857,6 +862,7 @@ impl EditorApp {
                     ui.label(format!("Model: {}", model.display()));
                 } else {
                     not_installed_warning(ui, "Face Restore");
+                    self.ai_recommended_install_ui(ui, AiTask::FaceRestore, "Face Restore");
                 }
                 device_selector(ui, &mut self.ai_tool_state.device);
                 dialog_footer(ui, ready, "Apply", &mut open_models)
@@ -917,6 +923,11 @@ impl EditorApp {
                     ui.label(format!("Model: {}", model.display()));
                 } else {
                     not_installed_warning(ui, "Frame Interpolation (RIFE)");
+                    self.ai_recommended_install_ui(
+                        ui,
+                        AiTask::Interpolate,
+                        "Frame Interpolation (RIFE)",
+                    );
                 }
                 device_selector(ui, &mut self.ai_tool_state.device);
                 dialog_footer(ui, ready, "Apply", &mut open_models)

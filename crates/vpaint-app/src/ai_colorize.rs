@@ -694,6 +694,11 @@ impl crate::app::EditorApp {
                     ui.label(
                         "AI Colorize pack is not installed. Install it in Model Installer (one-click).",
                     );
+                    self.ai_recommended_install_ui(
+                        ui,
+                        vpaint_core::ai_models::AiTask::Colorize,
+                        "AI Colorize",
+                    );
                 }
                 let choices = self.colorize_model_choices();
                 let dacon_installed = self.reference_colorize_installed();
@@ -987,6 +992,11 @@ impl crate::app::EditorApp {
                     ui.colored_label(
                         egui::Color32::from_rgb(200, 140, 40),
                         "Reference Colorize pack is not installed.",
+                    );
+                    self.ai_recommended_install_ui(
+                        ui,
+                        vpaint_core::ai_models::AiTask::ReferenceColorize,
+                        "Reference Colorize (DACoN)",
                     );
                     if crate::theme::button(ui, "Model Installer…").clicked() {
                         open_models = true;
