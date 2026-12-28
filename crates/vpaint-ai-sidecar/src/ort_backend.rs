@@ -47,15 +47,24 @@ impl Drop for Session {
 
 impl Session {
     pub fn open(model: &Path, threads: i32) -> Result<Self, SidecarError> {
+        Self::open_with_device(model, threads, false)
+    }
+
+    pub fn open_with_device(
+        model: &Path,
+        threads: i32,
+        prefer_gpu: bool,
+    ) -> Result<Self, SidecarError> {
         ensure_loaded()?;
         let path = CString::new(model.to_string_lossy().as_bytes())
             .map_err(|_| SidecarError::Model("model path contains NUL".into()))?;
         let mut raw = ptr::null_mut();
         let mut err = [0u8; 512];
         let code = unsafe {
-            vp_ort_open(
+            vp_ort_open_with_device(
                 path.as_ptr(),
                 threads,
+                i32::from(prefer_gpu),
                 &mut raw,
                 err.as_mut_ptr() as *mut c_char,
                 err.len(),
@@ -78,6 +87,10 @@ impl Session {
         unsafe { CStr::from_ptr(vp_ort_provider()) }
             .to_string_lossy()
             .into_owned()
+    }
+
+    pub fn gpu_used(&self) -> bool {
+        self.provider() == "DmlExecutionProvider"
     }
 
     pub fn describe(&self) -> Result<String, SidecarError> {
@@ -258,24 +271,36 @@ fn library_path() -> Result<std::path::PathBuf, SidecarError> {
 }
 
 #[cfg(feature = "ort")]
+const ORT_LIB_NAME: &str = if cfg!(target_os = "windows") {
+    "onnxruntime.dll"
+} else {
+    "libonnxruntime.so.1.32.0"
+};
+
+#[cfg(feature = "ort")]
 fn extract_blob(bytes: &[u8]) -> Result<std::path::PathBuf, SidecarError> {
     let exe = std::env::current_exe()
         .map_err(|err| SidecarError::Runtime(format!("could not locate sidecar: {err}")))?;
     let beside = exe
         .parent()
         .unwrap_or(std::path::Path::new("."))
-        .join("libonnxruntime.so.1.32.0");
+        .join(ORT_LIB_NAME);
     if write_if_needed(&beside, bytes).is_ok() {
         return Ok(beside);
     }
-    let cache = cache_dir()?.join("libonnxruntime.so.1.32.0");
+    let cache = cache_dir()?.join(ORT_LIB_NAME);
     write_if_needed(&cache, bytes)?;
     Ok(cache)
 }
 
 #[cfg(feature = "ort")]
 fn cache_dir() -> Result<std::path::PathBuf, SidecarError> {
-    let root = if let Some(cache) = std::env::var_os("XDG_CACHE_HOME") {
+    let root = if cfg!(target_os = "windows") {
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|value| !value.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+    } else if let Some(cache) = std::env::var_os("XDG_CACHE_HOME") {
         std::path::PathBuf::from(cache)
     } else if let Some(home) = std::env::var_os("HOME") {
         std::path::PathBuf::from(home).join(".cache")
@@ -295,10 +320,7 @@ fn write_if_needed(path: &std::path::Path, bytes: &[u8]) -> Result<(), SidecarEr
             return Ok(());
         }
     }
-    let tmp = path.with_file_name(format!(
-        ".libonnxruntime.so.1.32.0.{}.partial",
-        std::process::id()
-    ));
+    let tmp = path.with_file_name(format!(".{ORT_LIB_NAME}.{}.partial", std::process::id()));
     std::fs::write(&tmp, bytes)
         .map_err(|err| SidecarError::Runtime(format!("could not extract ONNX Runtime: {err}")))?;
     #[cfg(unix)]
@@ -310,6 +332,10 @@ fn write_if_needed(path: &std::path::Path, bytes: &[u8]) -> Result<(), SidecarEr
         permissions.set_mode(0o755);
         std::fs::set_permissions(&tmp, permissions)
             .map_err(|err| SidecarError::Runtime(err.to_string()))?;
+    }
+    #[cfg(target_os = "windows")]
+    if path.exists() {
+        let _ = std::fs::remove_file(path);
     }
     std::fs::rename(&tmp, path).map_err(|err| {
         let _ = std::fs::remove_file(&tmp);
@@ -358,9 +384,10 @@ struct VpOrt {
 
 unsafe extern "C" {
     fn vp_ort_load(library_path: *const c_char, err: *mut c_char, err_n: usize) -> c_int;
-    fn vp_ort_open(
+    fn vp_ort_open_with_device(
         model_path: *const c_char,
         threads: c_int,
+        prefer_gpu: c_int,
         out: *mut *mut VpOrt,
         err: *mut c_char,
         err_n: usize,

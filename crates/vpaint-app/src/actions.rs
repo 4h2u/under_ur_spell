@@ -4739,7 +4739,7 @@ impl EditorApp {
         vpaint_io::save_pdf(&self.doc, path, options)
     }
 
-    /// Prints the document via `lp` (CUPS) using a temporary PDF file.
+    /// Prints the document (`lp`/CUPS on Linux, native Windows print dialog on Windows).
     pub(crate) fn print_document(
         &mut self,
         page: vpaint_io::PdfPageSize,
@@ -4752,43 +4752,93 @@ impl EditorApp {
             copies,
         }
         .sanitized();
-        let pdf = crate::app::unique_temp_pdf_path();
-        if let Err(err) = self.write_print_pdf(&pdf, state.page, state.margin) {
-            let _ = std::fs::remove_file(&pdf);
-            self.status = "Printing failed: PDF could not be created.".to_owned();
-            self.error = Some(format!(
-                "Print: could not create temporary PDF ({err:#}). Please use \"Export as PDF…\"."
-            ));
-            return;
-        }
-        let (program, args) = crate::app::print_command(state.copies, &pdf);
-        match std::process::Command::new(&program).args(&args).status() {
-            Ok(status) if status.success() => {
+
+        #[cfg(target_os = "windows")]
+        {
+            // Render a temporary PNG for the built-in Windows Photo Printing
+            // dialog (available on all Windows 10/11 systems) and fall back to
+            // opening the generated PDF in the system viewer if needed.
+            let png = crate::app::unique_temp_pdf_path().with_extension("png");
+            if let Ok(()) = vpaint_io::save_image(&self.doc, &png)
+                && windows_shell_execute("print", &png).is_ok()
+            {
                 self.error = None;
                 self.status = format!(
-                    "Sent to the printer ({} copy/copies, {}).",
-                    state.copies,
+                    "Opened Windows print dialog ({}).",
                     crate::app::pdf_page_label(state.page)
                 );
+                return;
             }
-            Ok(status) => {
+            let _ = std::fs::remove_file(&png);
+            let pdf = crate::app::unique_temp_pdf_path();
+            if let Err(err) = self.write_print_pdf(&pdf, state.page, state.margin) {
+                let _ = std::fs::remove_file(&pdf);
+                self.status = "Printing failed: PDF could not be created.".to_owned();
+                self.error = Some(format!(
+                    "Print: could not create temporary PDF ({err:#}). Please use \"Export as PDF…\"."
+                ));
+                return;
+            }
+            if windows_shell_execute("print", &pdf).is_ok() {
+                self.error = None;
+                self.status = format!(
+                    "Sent to the Windows printer ({}).",
+                    crate::app::pdf_page_label(state.page)
+                );
+            } else if windows_shell_execute("open", &pdf).is_ok() {
+                self.error = None;
+                self.status = "Opened PDF in system viewer for printing (Ctrl+P).".to_owned();
+            } else {
+                let _ = std::fs::remove_file(&pdf);
                 self.status = "Printing failed.".to_owned();
-                self.error = Some(format!(
-                    "lp exited with {status}. Alternatively use \"Export as PDF…\"."
-                ));
+                self.error = Some(
+                    "Could not start the Windows print dialog. Please use \"Export as PDF…\"."
+                        .to_owned(),
+                );
             }
-            Err(err) => {
-                self.status = "Cannot print (lp missing).".to_owned();
-                self.error = Some(format!(
-                    "lp could not be started ({err}). Use \"Export as PDF…\" and print the file externally."
-                ));
-            }
+            return;
         }
-        // lp queued the file before exiting; clean up the temp PDF.
-        let _ = std::fs::remove_file(&pdf);
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            let pdf = crate::app::unique_temp_pdf_path();
+            if let Err(err) = self.write_print_pdf(&pdf, state.page, state.margin) {
+                let _ = std::fs::remove_file(&pdf);
+                self.status = "Printing failed: PDF could not be created.".to_owned();
+                self.error = Some(format!(
+                    "Print: could not create temporary PDF ({err:#}). Please use \"Export as PDF…\"."
+                ));
+                return;
+            }
+            let (program, args) = crate::app::print_command(state.copies, &pdf);
+            match std::process::Command::new(&program).args(&args).status() {
+                Ok(status) if status.success() => {
+                    self.error = None;
+                    self.status = format!(
+                        "Sent to the printer ({} copy/copies, {}).",
+                        state.copies,
+                        crate::app::pdf_page_label(state.page)
+                    );
+                }
+                Ok(status) => {
+                    self.status = "Printing failed.".to_owned();
+                    self.error = Some(format!(
+                        "lp exited with {status}. Alternatively use \"Export as PDF…\"."
+                    ));
+                }
+                Err(err) => {
+                    self.status = "Cannot print (lp missing).".to_owned();
+                    self.error = Some(format!(
+                        "lp could not be started ({err}). Use \"Export as PDF…\" and print the file externally."
+                    ));
+                }
+            }
+            // lp queued the file before exiting; clean up the temp PDF.
+            let _ = std::fs::remove_file(&pdf);
+        }
     }
 
-    /// Opens a temporary PDF preview via `xdg-open`.
+    /// Opens a temporary PDF preview (`xdg-open` on Linux, `ShellExecuteW` on Windows).
     pub(crate) fn preview_print_pdf(&mut self, page: vpaint_io::PdfPageSize, margin: f32) {
         let margin = crate::app::sanitize_print_margin(margin);
         let pdf = crate::app::unique_temp_pdf_path();
@@ -4800,18 +4850,38 @@ impl EditorApp {
             ));
             return;
         }
-        let (program, args) = crate::app::preview_command(&pdf);
-        match std::process::Command::new(&program).args(&args).spawn() {
-            Ok(_child) => {
-                self.error = None;
-                self.status = format!("PDF preview opened: {}", pdf.display());
+        #[cfg(target_os = "windows")]
+        {
+            match windows_shell_execute("open", &pdf) {
+                Ok(()) => {
+                    self.error = None;
+                    self.status = format!("PDF preview opened: {}", pdf.display());
+                }
+                Err(err) => {
+                    let _ = std::fs::remove_file(&pdf);
+                    self.status = "PDF preview not possible.".to_owned();
+                    self.error = Some(format!(
+                        "Could not open PDF preview ({err}). Use \"Export as PDF…\"."
+                    ));
+                }
             }
-            Err(err) => {
-                let _ = std::fs::remove_file(&pdf);
-                self.status = "PDF preview not possible.".to_owned();
-                self.error = Some(format!(
-                    "xdg-open could not be started ({err}). Use \"Export as PDF…\"."
-                ));
+            return;
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let (program, args) = crate::app::preview_command(&pdf);
+            match std::process::Command::new(&program).args(&args).spawn() {
+                Ok(_child) => {
+                    self.error = None;
+                    self.status = format!("PDF preview opened: {}", pdf.display());
+                }
+                Err(err) => {
+                    let _ = std::fs::remove_file(&pdf);
+                    self.status = "PDF preview not possible.".to_owned();
+                    self.error = Some(format!(
+                        "xdg-open could not be started ({err}). Use \"Export as PDF…\"."
+                    ));
+                }
             }
         }
     }
@@ -9826,5 +9896,41 @@ mod tests {
             (64, 40),
             "edge text must not resize the document"
         );
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_shell_execute(verb: &str, path: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::PCWSTR;
+
+    let verb_wide: Vec<u16> = std::ffi::OsStr::new(verb)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let file_wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(verb_wide.as_ptr()),
+            PCWSTR(file_wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (result.0 as isize) > 32 {
+        Ok(())
+    } else {
+        Err(format!(
+            "ShellExecuteW({verb}) failed with code {}",
+            result.0 as isize
+        ))
     }
 }

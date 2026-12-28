@@ -127,7 +127,9 @@ mod tests {
     use vpaint_core::{Point, Rgba8, Surface};
 
     use super::*;
-    use crate::testutil::{TestDir, retry_executable_busy, tool_script};
+    use crate::testutil::TestDir;
+    #[cfg(unix)]
+    use crate::testutil::{retry_executable_busy, tool_script};
 
     #[cfg(feature = "avif")]
     fn avifenc_available() -> bool {

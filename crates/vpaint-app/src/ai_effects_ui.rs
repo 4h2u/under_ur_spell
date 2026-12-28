@@ -490,7 +490,13 @@ impl EditorApp {
         let verified = |item: Option<&vpaint_core::ai_models::PackReport>| {
             item.is_some_and(|item| item.state == vpaint_core::ai_models::InstallState::Verified)
         };
-        let ready = verified(runtime_item) && verified(model_item);
+        let bundled_runtime = if vpaint_core::ai_models::bundled_sidecar_satisfies(runtime_id) {
+            vpaint_core::ai_models::bundled_sidecar_path()
+        } else {
+            None
+        };
+        let runtime_ready = verified(runtime_item) || bundled_runtime.is_some();
+        let ready = runtime_ready && verified(model_item);
         let busy = self.ai_install_job.is_some();
         ui.group(|ui| {
             ui.set_min_width(400.0);
@@ -511,6 +517,8 @@ impl EditorApp {
                 }
                 if let Some(item) = runtime_item {
                     ui.label(format!("Runtime: {}", item.path.display()));
+                } else if let Some(path) = bundled_runtime.as_ref() {
+                    ui.label(format!("Runtime: {} (bundled)", path.display()));
                 }
                 ui.horizontal(|ui| {
                     if crate::theme::button(ui, "Verify").clicked() {
@@ -538,13 +546,14 @@ impl EditorApp {
                         "Incomplete or corrupt — install to repair"
                     },
                 );
-                let need_runtime = !verified(runtime_item);
+                let need_runtime = !runtime_ready;
+                let runtime_available = !need_runtime || runtime_pack.https_url.is_some();
                 let files = if need_runtime {
                     vec![runtime_pack.clone(), model_pack.clone()]
                 } else {
                     vec![model_pack.clone()]
                 };
-                let can_install = !busy && self.ai_license_accepted;
+                let can_install = !busy && self.ai_license_accepted && runtime_available;
                 if ui
                     .add_enabled(
                         can_install,
@@ -555,7 +564,9 @@ impl EditorApp {
                     self.start_ai_install(title.to_owned(), files);
                     *message = "Download started in the background. You can close this dialog; you will be notified when it is finished.".to_owned();
                 }
-                if !self.ai_license_accepted {
+                if !runtime_available {
+                    ui.label(runtime_pack.note);
+                } else if !self.ai_license_accepted {
                     ui.label("Accept the license above, then install.");
                 }
                 if busy {
@@ -565,6 +576,8 @@ impl EditorApp {
                     if let Some(url) = runtime_pack.https_url.as_deref() {
                         ui.label(format!("Runtime source: {url}"));
                     }
+                } else if let Some(path) = bundled_runtime.as_ref() {
+                    ui.label(format!("Runtime: {} (bundled)", path.display()));
                 }
                 if let Some(url) = model_pack.https_url.as_deref() {
                     ui.label(format!("Model source: {url}"));
@@ -1048,14 +1061,20 @@ pub(crate) fn validate_sidecar(program: &str, model: &str) -> Result<(), String>
     if program.is_empty() {
         return Err("Set a local sidecar program. Nothing is downloaded.".into());
     }
-    if program.contains([' ', ';', '|', '&', '\n']) {
+    let has_shell_meta = program.contains([';', '|', '&', '\n', '\r', '\0']);
+    let has_path_sep = program.contains('/') || program.contains('\\');
+    let has_invalid_space =
+        program.chars().any(char::is_whitespace) && (!has_path_sep || program.contains('\t'));
+    if has_shell_meta || has_invalid_space {
         return Err("Sidecar program must be a path, not a shell command.".into());
     }
     let name = Path::new(program)
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or(program);
-    if matches!(name, "curl" | "wget" | "cargo" | "pip" | "pip3") {
+    let lower_name = name.to_ascii_lowercase();
+    let stem = lower_name.strip_suffix(".exe").unwrap_or(&lower_name);
+    if matches!(stem, "curl" | "wget" | "cargo" | "pip" | "pip3") {
         return Err(format!(
             "{name} is not a sidecar. Weights are never downloaded."
         ));
@@ -1104,11 +1123,17 @@ fn run_sidecar(
         mask_path,
         device,
     );
-    let mut child = Command::new(program)
-        .args(&args)
+    let mut cmd = Command::new(program);
+    cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd
         .spawn()
         .map_err(|err| format!("Could not start sidecar: {err}"))?;
     let started = Instant::now();

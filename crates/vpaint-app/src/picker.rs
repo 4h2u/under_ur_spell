@@ -668,6 +668,7 @@ pub(crate) fn format_modified(time: SystemTime) -> String {
     format_local_from_unix(secs)
 }
 
+#[cfg(unix)]
 fn format_local_from_unix(secs: i64) -> String {
     #[repr(C)]
     struct LibcTm {
@@ -700,6 +701,44 @@ fn format_local_from_unix(secs: i64) -> String {
             tm.tm_min
         )
     }
+}
+
+#[cfg(windows)]
+fn format_local_from_unix(secs: i64) -> String {
+    #[repr(C)]
+    struct WindowsTm {
+        tm_sec: i32,
+        tm_min: i32,
+        tm_hour: i32,
+        tm_mday: i32,
+        tm_mon: i32,
+        tm_year: i32,
+        tm_wday: i32,
+        tm_yday: i32,
+        tm_isdst: i32,
+    }
+    unsafe extern "C" {
+        fn _localtime64_s(result: *mut WindowsTm, timep: *const i64) -> i32;
+    }
+    unsafe {
+        let mut tm = std::mem::zeroed::<WindowsTm>();
+        if _localtime64_s(&mut tm, &secs) != 0 {
+            return format_unix_utc(secs);
+        }
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}",
+            tm.tm_year.saturating_add(1900),
+            tm.tm_mon.saturating_add(1),
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min
+        )
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn format_local_from_unix(secs: i64) -> String {
+    format_unix_utc(secs)
 }
 
 struct FileFacts {

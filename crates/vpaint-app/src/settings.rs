@@ -794,12 +794,29 @@ fn settings_path_from(
     config_dir_from(xdg, home).map(|dir| dir.join("settings.json"))
 }
 
-/// Full path of the settings file (if HOME/XDG is present).
+/// Full path of the settings file (if HOME/XDG or Windows APPDATA is present).
 pub(crate) fn settings_path() -> Option<PathBuf> {
-    settings_path_from(
-        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
-        std::env::var_os("HOME").as_deref(),
-    )
+    let config_root = std::env::var_os("XDG_CONFIG_HOME").or_else(|| {
+        #[cfg(target_os = "windows")]
+        {
+            std::env::var_os("APPDATA")
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            None
+        }
+    });
+    let home = std::env::var_os("HOME").or_else(|| {
+        #[cfg(target_os = "windows")]
+        {
+            std::env::var_os("USERPROFILE")
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            None
+        }
+    });
+    settings_path_from(config_root.as_deref(), home.as_deref())
 }
 
 /// Loads settings robustly: a missing/corrupt file → defaults.

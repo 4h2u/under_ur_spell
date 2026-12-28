@@ -26,11 +26,11 @@ anyhow = "1.0.104"
 arboard = "3.7.0"
 base64 = "0.22.1"
 bytemuck = { version = "1.25.2", features = ["derive"] }
-eframe = { version = "0.31.1", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland"] }
+eframe = { version = "0.31.1", default-features = false, features = ["wgpu", "default_fonts"] }
 egui = "0.31.1"
 env_logger = "0.11.11"
 fontdue = "0.9.4"
-fontdb = { version = "0.24.0", default-features = false, features = ["std", "fs", "fontconfig"] }
+fontdb = { version = "0.24.0", default-features = false, features = ["std", "fs"] }
 flate2 = "1.1.11"
 jflib-img-pdn = "0.2.2"
 jflib-img-core = "0.2.2"

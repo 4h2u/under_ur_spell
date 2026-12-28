@@ -201,12 +201,23 @@ impl PluginHost {
         }
     }
 
-    /// Default directory: `$XDG_DATA_HOME/vpaint/plugins`, otherwise
-    /// `~/.local/share/vpaint/plugins`.
+    /// Default directory: `$XDG_DATA_HOME/vpaint/plugins` (or `%LOCALAPPDATA%\vpaint\plugins`
+    /// on Windows), otherwise `~/.local/share/vpaint/plugins`.
     pub(crate) fn default_dir() -> PathBuf {
-        if let Some(data_home) = std::env::var_os("XDG_DATA_HOME") {
-            PathBuf::from(data_home).join("vpaint").join("plugins")
-        } else if let Some(home) = std::env::var_os("HOME") {
+        if let Some(data_home) = std::env::var_os("XDG_DATA_HOME")
+            && !data_home.is_empty()
+        {
+            return PathBuf::from(data_home).join("vpaint").join("plugins");
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA")
+            && !local_app_data.is_empty()
+        {
+            return PathBuf::from(local_app_data).join("vpaint").join("plugins");
+        }
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+            && !home.is_empty()
+        {
             PathBuf::from(home)
                 .join(".local")
                 .join("share")
@@ -224,24 +235,32 @@ impl PluginHost {
             .unwrap_or_else(Self::default_dir)
     }
 
-    /// Installed prefix plugin directory for `<prefix>/lib/vpaint/vpaint`.
+    /// Installed prefix plugin directory: `<prefix>/share/vpaint/plugins` on
+    /// Unix (`<prefix>/lib/vpaint/vpaint`), or `<exe_dir>/plugins` on Windows.
     pub(crate) fn installed_share_dir() -> Option<PathBuf> {
         let exe = std::env::current_exe().ok()?;
         let exe_dir = exe.parent()?;
-        if exe_dir.file_name()?.to_str()? != "vpaint" {
-            return None;
+        #[cfg(target_os = "windows")]
+        {
+            return Some(exe_dir.join("plugins"));
         }
-        let lib_dir = exe_dir.parent()?;
-        if lib_dir.file_name()?.to_str()? != "lib" {
-            return None;
+        #[cfg(not(target_os = "windows"))]
+        {
+            if exe_dir.file_name()?.to_str()? != "vpaint" {
+                return None;
+            }
+            let lib_dir = exe_dir.parent()?;
+            if lib_dir.file_name()?.to_str()? != "lib" {
+                return None;
+            }
+            Some(
+                lib_dir
+                    .parent()?
+                    .join("share")
+                    .join("vpaint")
+                    .join("plugins"),
+            )
         }
-        Some(
-            lib_dir
-                .parent()?
-                .join("share")
-                .join("vpaint")
-                .join("plugins"),
-        )
     }
 
     /// All plugin directories searched in the current mode. A normal install
@@ -260,12 +279,12 @@ impl PluginHost {
         dirs
     }
 
-    /// Loads every `.so` file from the default directory.
+    /// Loads every native plugin library from the default directory.
     pub(crate) fn load_default() -> Self {
         Self::load_default_in(None)
     }
 
-    /// Loads every `.so` file from every applicable default directory.
+    /// Loads every native plugin library from every applicable default directory.
     pub(crate) fn load_default_in(portable_root: Option<&Path>) -> Self {
         let mut host = Self::empty();
         for dir in Self::default_dirs_in(portable_root) {
@@ -274,7 +293,7 @@ impl PluginHost {
         host
     }
 
-    /// Loads every `.so` file from `dir` (missing directory = no plugins).
+    /// Loads every native plugin library from `dir` (missing directory = no plugins).
     pub(crate) fn load_from_dir(dir: &Path) -> Self {
         let mut host = Self::empty();
         host.load_dir_into(dir);
@@ -293,7 +312,9 @@ impl PluginHost {
                     && path
                         .extension()
                         .and_then(|ext| ext.to_str())
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("so"))
+                        .is_some_and(|ext| {
+                            ext.eq_ignore_ascii_case(std::env::consts::DLL_EXTENSION)
+                        })
             })
             .collect();
         paths.sort();

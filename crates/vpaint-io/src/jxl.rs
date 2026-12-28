@@ -146,16 +146,18 @@ fn save_jxl_with(doc: &Document, path: &Path, tools: &JxlTools) -> anyhow::Resul
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::path::PathBuf;
     use std::process::Command;
 
     use vpaint_core::{Point, Rgba8, Surface};
 
     use super::*;
+    #[cfg(unix)]
     use crate::external::run_tool;
-    use crate::testutil::{
-        TestDir, is_etxtbsy_error, pixel_document, png_bytes, retry_executable_busy, tool_script,
-    };
+    use crate::testutil::{TestDir, pixel_document};
+    #[cfg(unix)]
+    use crate::testutil::{is_etxtbsy_error, png_bytes, retry_executable_busy, tool_script};
 
     fn tools_available() -> bool {
         let available = |tool: &str| {

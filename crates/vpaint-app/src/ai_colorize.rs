@@ -124,11 +124,17 @@ pub(crate) fn run_command(
     cancel: &AtomicBool,
 ) -> Result<(), String> {
     validate_program(program)?;
-    let mut child = Command::new(program.trim())
-        .args(args)
+    let mut cmd = Command::new(program.trim());
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd
         .spawn()
         .map_err(|error| format!("Could not start {program}: {error}"))?;
     let stderr_log = drain_stderr(child.stderr.take());

@@ -3,7 +3,9 @@
 //! The band math is an original log-spaced magnitude average. It does not copy
 //! CAVA. Capture uses `pactl` + `parec` and accepts only `*.monitor` sources.
 
+#[cfg(not(target_os = "windows"))]
 use std::io::Read;
+#[cfg(not(target_os = "windows"))]
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -364,6 +366,7 @@ pub(crate) fn parec_args(device: &str) -> Result<Vec<String>, String> {
     ])
 }
 
+#[cfg(not(target_os = "windows"))]
 fn command_output(program: &str, args: &[&str]) -> Result<String, String> {
     let output = Command::new(program)
         .args(args)
@@ -378,9 +381,16 @@ fn command_output(program: &str, args: &[&str]) -> Result<String, String> {
 }
 
 pub(crate) fn probe_monitor() -> Result<String, String> {
-    let sink = command_output("pactl", &["get-default-sink"])?;
-    let sources = command_output("pactl", &["list", "short", "sources"])?;
-    select_monitor(&sink, &sources)
+    #[cfg(target_os = "windows")]
+    {
+        wasapi_probe_default_render_device()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let sink = command_output("pactl", &["get-default-sink"])?;
+        let sources = command_output("pactl", &["list", "short", "sources"])?;
+        select_monitor(&sink, &sources)
+    }
 }
 
 pub(crate) struct AudioSession {
@@ -388,6 +398,7 @@ pub(crate) struct AudioSession {
     device: Option<String>,
     error: Option<String>,
     stop: Option<Arc<AtomicBool>>,
+    #[cfg(not(target_os = "windows"))]
     child: Option<Child>,
     join: Option<JoinHandle<()>>,
     bands: Arc<Mutex<Vec<f32>>>,
@@ -395,8 +406,8 @@ pub(crate) struct AudioSession {
     capture_bars: usize,
     probe: Option<JoinHandle<Result<String, String>>>,
     /// Periodic default-sink check while capture is running. If the user
-    /// switches from e.g. speakers to Bluetooth after startup, parec must be
-    /// restarted on the new default monitor.
+    /// switches from e.g. speakers to Bluetooth after startup, capture must be
+    /// restarted on the new default output device.
     device_check: Option<JoinHandle<Result<String, String>>>,
     last_device_check: Option<Instant>,
 }
@@ -414,6 +425,7 @@ impl AudioSession {
             device: None,
             error: None,
             stop: None,
+            #[cfg(not(target_os = "windows"))]
             child: None,
             join: None,
             bands: Arc::new(Mutex::new(Vec::new())),
@@ -448,6 +460,7 @@ impl AudioSession {
         if let Some(flag) = &self.stop {
             flag.store(true, Ordering::Relaxed);
         }
+        #[cfg(not(target_os = "windows"))]
         if let Some(child) = self.child.as_mut() {
             let _ = child.kill();
             let _ = child.wait();
@@ -455,7 +468,10 @@ impl AudioSession {
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
-        self.child = None;
+        #[cfg(not(target_os = "windows"))]
+        {
+            self.child = None;
+        }
         self.stop = None;
         self.running = false;
         self.device = None;
@@ -496,15 +512,25 @@ impl AudioSession {
                 }
             }
             if self.running {
+                #[cfg(not(target_os = "windows"))]
                 let exited = self
                     .child
                     .as_mut()
                     .and_then(|child| child.try_wait().ok())
                     .flatten()
                     .is_some();
+                #[cfg(target_os = "windows")]
+                let exited = self.join.as_ref().is_some_and(|join| join.is_finished());
                 if exited {
                     self.stop();
-                    self.error = Some("parec exited.".to_owned());
+                    #[cfg(not(target_os = "windows"))]
+                    {
+                        self.error = Some("parec exited.".to_owned());
+                    }
+                    #[cfg(target_os = "windows")]
+                    {
+                        self.error = Some("Audio capture stopped; reconnecting…".to_owned());
+                    }
                     self.next_try = Some(Instant::now() + Duration::from_secs(2));
                 } else {
                     let should_check = self.device_check.is_none()
@@ -559,6 +585,7 @@ impl AudioSession {
         self.error = None;
     }
 
+    #[cfg(not(target_os = "windows"))]
     fn spawn(&mut self, device: &str, bars: usize) -> Result<(), String> {
         let args = parec_args(device)?;
         let mut child = Command::new("parec")
@@ -593,6 +620,23 @@ impl AudioSession {
         self.running = true;
         Ok(())
     }
+
+    #[cfg(target_os = "windows")]
+    fn spawn(&mut self, device: &str, bars: usize) -> Result<(), String> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let slot = Arc::clone(&self.bands);
+        let join = std::thread::Builder::new()
+            .name("vpaint-visualizer-wasapi".to_owned())
+            .spawn(move || wasapi_capture_loop(&flag, &slot, bars))
+            .map_err(|_| "Could not start the WASAPI audio thread.".to_owned())?;
+        self.stop = Some(stop);
+        self.join = Some(join);
+        self.device = Some(device.to_owned());
+        self.capture_bars = bars;
+        self.running = true;
+        Ok(())
+    }
 }
 
 impl Drop for AudioSession {
@@ -601,6 +645,7 @@ impl Drop for AudioSession {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 fn read_parec(stdout: &mut dyn Read, stop: &AtomicBool, slot: &Mutex<Vec<f32>>, bars: usize) {
     let mut pending = Vec::new();
     let mut buf = [0_u8; 4096];
@@ -621,6 +666,266 @@ fn read_parec(stdout: &mut dyn Read, stop: &AtomicBool, slot: &Mutex<Vec<f32>>, 
                 }
             }
         }
+    }
+}
+
+#[cfg(target_os = "windows")]
+struct ComGuard;
+
+#[cfg(target_os = "windows")]
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        unsafe {
+            windows::Win32::System::Com::CoUninitialize();
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn init_com() -> Result<ComGuard, String> {
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    if hr.is_err() {
+        return Err(format!("WASAPI COM init failed: {hr}"));
+    }
+    Ok(ComGuard)
+}
+
+#[cfg(target_os = "windows")]
+fn wasapi_probe_default_render_device() -> Result<String, String> {
+    use windows::Win32::Media::Audio::{
+        IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender,
+    };
+    use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
+
+    let _com = init_com()?;
+    unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                .map_err(|err| format!("No Windows audio enumerator: {err}"))?;
+        let device = enumerator
+            .GetDefaultAudioEndpoint(eRender, eConsole)
+            .map_err(|err| format!("No default Windows audio output device: {err}"))?;
+        match device.GetId() {
+            Ok(pwstr) => {
+                let id = pwstr
+                    .to_string()
+                    .unwrap_or_else(|_| "wasapi-default".to_owned());
+                CoTaskMemFree(Some(pwstr.0 as *const _));
+                Ok(id)
+            }
+            Err(_) => Ok("wasapi-default".to_owned()),
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy)]
+enum WasapiSampleFormat {
+    Float32,
+    Int16,
+    Int32,
+}
+
+#[cfg(target_os = "windows")]
+struct EventGuard(windows::Win32::Foundation::HANDLE);
+
+#[cfg(target_os = "windows")]
+impl Drop for EventGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn wasapi_capture_loop(stop: &AtomicBool, slot: &Mutex<Vec<f32>>, bars: usize) {
+    use windows::Win32::Media::Audio::{
+        AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+        AUDCLNT_STREAMFLAGS_LOOPBACK, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator,
+        MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eConsole, eRender,
+    };
+    use windows::Win32::Media::KernelStreaming::WAVE_FORMAT_EXTENSIBLE;
+    use windows::Win32::Media::Multimedia::{
+        KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, WAVE_FORMAT_IEEE_FLOAT,
+    };
+    use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+    let Ok(_com) = init_com() else {
+        return;
+    };
+    unsafe {
+        let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return;
+        };
+        let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) else {
+            return;
+        };
+        let Ok(audio_client): Result<IAudioClient, _> = device.Activate(CLSCTX_ALL, None) else {
+            return;
+        };
+        let Ok(mix_ptr) = audio_client.GetMixFormat() else {
+            return;
+        };
+        let mix: WAVEFORMATEX = *mix_ptr;
+        let sample_rate = (mix.nSamplesPerSec as f32).max(8_000.0);
+        let channels = (mix.nChannels as usize).max(1);
+        let format_tag = mix.wFormatTag as u32;
+        let sample_format = if format_tag == WAVE_FORMAT_IEEE_FLOAT {
+            WasapiSampleFormat::Float32
+        } else if format_tag == WAVE_FORMAT_EXTENSIBLE {
+            let ext = &*(mix_ptr as *const WAVEFORMATEXTENSIBLE);
+            let subformat = std::ptr::addr_of!(ext.SubFormat).read_unaligned();
+            if subformat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT && mix.wBitsPerSample == 32 {
+                WasapiSampleFormat::Float32
+            } else if mix.wBitsPerSample == 32 {
+                WasapiSampleFormat::Int32
+            } else {
+                WasapiSampleFormat::Int16
+            }
+        } else if mix.wBitsPerSample == 32 {
+            WasapiSampleFormat::Int32
+        } else {
+            WasapiSampleFormat::Int16
+        };
+
+        // Prefer event-driven WASAPI loopback (exact buffer-ready wakeups, no
+        // 15.6 ms Windows timer quantization). Fall back to standard loopback
+        // if a virtual audio driver rejects EVENTCALLBACK.
+        let mut event_guard: Option<EventGuard> = None;
+        let event_init = CreateEventW(None, false, false, None)
+            .ok()
+            .and_then(|handle| {
+                let guard = EventGuard(handle);
+                let ok = audio_client
+                    .Initialize(
+                        AUDCLNT_SHAREMODE_SHARED,
+                        AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                        1_000_000,
+                        0,
+                        mix_ptr,
+                        None,
+                    )
+                    .is_ok()
+                    && audio_client.SetEventHandle(guard.0).is_ok();
+                ok.then_some(guard)
+            });
+        let init_ok = if let Some(guard) = event_init {
+            event_guard = Some(guard);
+            true
+        } else {
+            audio_client
+                .Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_LOOPBACK,
+                    1_000_000,
+                    0,
+                    mix_ptr,
+                    None,
+                )
+                .is_ok()
+        };
+        CoTaskMemFree(Some(mix_ptr as *const _));
+        if !init_ok {
+            return;
+        }
+        let Ok(capture_client): Result<IAudioCaptureClient, _> = audio_client.GetService() else {
+            return;
+        };
+        if audio_client.Start().is_err() {
+            return;
+        }
+
+        let mut pending: Vec<f32> = Vec::with_capacity(FRAME * 2);
+        while !stop.load(Ordering::Relaxed) {
+            let Ok(mut packet_frames) = capture_client.GetNextPacketSize() else {
+                break;
+            };
+            if packet_frames == 0 {
+                if let Some(guard) = &event_guard {
+                    // 50 ms timeout so stop requests are noticed promptly even in silence.
+                    WaitForSingleObject(guard.0, 50);
+                } else {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                continue;
+            }
+            while packet_frames > 0 && !stop.load(Ordering::Relaxed) {
+                let mut data_ptr = std::ptr::null_mut();
+                let mut num_frames = 0u32;
+                let mut flags = 0u32;
+                if capture_client
+                    .GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
+                    .is_err()
+                {
+                    let _ = audio_client.Stop();
+                    return;
+                }
+                let frames = num_frames as usize;
+                let silent =
+                    (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 || data_ptr.is_null();
+                if silent {
+                    pending.resize(pending.len() + frames, 0.0);
+                } else {
+                    let inv_ch = 1.0 / channels as f32;
+                    match sample_format {
+                        WasapiSampleFormat::Float32 => {
+                            let slice = std::slice::from_raw_parts(
+                                data_ptr as *const f32,
+                                frames * channels,
+                            );
+                            for frame in slice.chunks_exact(channels) {
+                                let sum: f32 = frame.iter().copied().sum();
+                                pending.push((sum * inv_ch).clamp(-1.0, 1.0));
+                            }
+                        }
+                        WasapiSampleFormat::Int16 => {
+                            let slice = std::slice::from_raw_parts(
+                                data_ptr as *const i16,
+                                frames * channels,
+                            );
+                            for frame in slice.chunks_exact(channels) {
+                                let sum: f32 = frame.iter().map(|&s| s as f32 / 32768.0).sum();
+                                pending.push((sum * inv_ch).clamp(-1.0, 1.0));
+                            }
+                        }
+                        WasapiSampleFormat::Int32 => {
+                            let slice = std::slice::from_raw_parts(
+                                data_ptr as *const i32,
+                                frames * channels,
+                            );
+                            for frame in slice.chunks_exact(channels) {
+                                let sum: f32 =
+                                    frame.iter().map(|&s| s as f32 / 2_147_483_648.0).sum();
+                                pending.push((sum * inv_ch).clamp(-1.0, 1.0));
+                            }
+                        }
+                    }
+                }
+                let _ = capture_client.ReleaseBuffer(num_frames);
+
+                while pending.len() >= FRAME {
+                    let samples: Vec<f32> = pending.drain(..FRAME).collect();
+                    let bands = spectrum_bands(&samples, bars, sample_rate);
+                    *slot.lock().unwrap_or_else(|poison| poison.into_inner()) = bands;
+                }
+
+                match capture_client.GetNextPacketSize() {
+                    Ok(next) => packet_frames = next,
+                    Err(_) => {
+                        let _ = audio_client.Stop();
+                        return;
+                    }
+                }
+            }
+        }
+        let _ = audio_client.Stop();
     }
 }
 
