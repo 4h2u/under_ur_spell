@@ -105,9 +105,9 @@ def extract_line_rgba(img: Image.Image) -> np.ndarray:
     else:
         # Opaque canvas (e.g. white background with dark/colored strokes).
         # Treat pixels with any channel significantly below white as strokes.
-        r = arr[:, :, 0].astype(np.int16)
-        g = arr[:, :, 1].astype(np.int16)
-        b = arr[:, :, 2].astype(np.int16)
+        r = arr[:, :, 0].astype(np.int32)
+        g = arr[:, :, 1].astype(np.int32)
+        b = arr[:, :, 2].astype(np.int32)
         luma = (77 * r + 150 * g + 29 * b) >> 8
         line_mask = luma < 220
 
