@@ -1341,3 +1341,154 @@ fn check_same_size(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use vpaint_core::ai_models::{PackManifest, install_bytes};
+
+    #[test]
+    fn parse_and_resolve_new_upscale_and_matte_models() {
+        // 1. Parse AI steps for all three new models.
+        let sr_step = parse_ai_step(
+            0,
+            serde_json::json!({
+                "ai": {"effect": "upscale", "model": "realesrgan-x4-anime"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(sr_step.effect, AiEffectKind::Upscale);
+        assert_eq!(sr_step.model.as_deref(), Some("realesrgan-x4-anime"));
+        assert_eq!(sr_step.params, AiParams::Upscale { scale: None });
+
+        let isnet_step = parse_ai_step(
+            1,
+            serde_json::json!({
+                "ai": {"effect": "matte", "model": "isnet-anime"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(isnet_step.effect, AiEffectKind::Matte);
+        assert_eq!(isnet_step.model.as_deref(), Some("isnet-anime"));
+        assert_eq!(isnet_step.params, AiParams::Matte);
+
+        let biref_step = parse_ai_step(
+            2,
+            serde_json::json!({
+                "ai": {"effect": "matte", "model": "birefnet-lite"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(biref_step.effect, AiEffectKind::Matte);
+        assert_eq!(biref_step.model.as_deref(), Some("birefnet-lite"));
+        assert_eq!(biref_step.params, AiParams::Matte);
+
+        // 2. When not installed, known registry IDs produce actionable "not installed" errors
+        // (and unknown IDs list the new models in the valid IDs hint).
+        let empty_dir = std::env::temp_dir().join(format!(
+            "vpaint-headless-new-models-empty-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&empty_dir);
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        for (effect, id) in [
+            (AiEffectKind::Upscale, "realesrgan-x4-anime"),
+            (AiEffectKind::Matte, "isnet-anime"),
+            (AiEffectKind::Matte, "birefnet-lite"),
+        ] {
+            let err = resolve_model(&empty_dir, &[], effect, Some(id))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(id) && err.contains("not installed"), "{err}");
+        }
+        let unknown_matte = resolve_model(&empty_dir, &[], AiEffectKind::Matte, Some("nope"))
+            .unwrap_err()
+            .to_string();
+        assert!(unknown_matte.contains("isnet-anime"), "{unknown_matte}");
+        assert!(unknown_matte.contains("birefnet-lite"), "{unknown_matte}");
+        let unknown_up = resolve_model(&empty_dir, &[], AiEffectKind::Upscale, Some("nope"))
+            .unwrap_err()
+            .to_string();
+        assert!(unknown_up.contains("realesrgan-x4-anime"), "{unknown_up}");
+
+        // 3. When installed, all three resolve to their files with runtime_id == "ai-sidecar".
+        let registry = builtin_registry();
+        let fixture_pack = |id: &str| {
+            let m = registry.iter().find(|p| p.id == id).unwrap().clone();
+            PackManifest {
+                size: 0,
+                sha256: None,
+                ..m
+            }
+        };
+        let cancel = AtomicBool::new(false);
+        let ai_rt = install_bytes(
+            &empty_dir,
+            &fixture_pack("ai-sidecar"),
+            b"ai-sidecar",
+            true,
+            &cancel,
+        )
+        .unwrap();
+        let _gpu_rt = install_bytes(
+            &empty_dir,
+            &fixture_pack("gpu-sidecar"),
+            b"gpu-sidecar",
+            true,
+            &cancel,
+        )
+        .unwrap();
+        install_bytes(
+            &empty_dir,
+            &fixture_pack("realesrgan-x4-anime"),
+            b"model-bytes",
+            true,
+            &cancel,
+        )
+        .unwrap();
+        install_bytes(
+            &empty_dir,
+            &fixture_pack("isnet-anime"),
+            b"model-bytes",
+            true,
+            &cancel,
+        )
+        .unwrap();
+        install_bytes(
+            &empty_dir,
+            &fixture_pack("birefnet-lite"),
+            b"model-bytes",
+            true,
+            &cancel,
+        )
+        .unwrap();
+
+        let installed = list_installed(&empty_dir).unwrap();
+        let ctx = AiRunContext {
+            device: Device::Auto,
+            timeout: Duration::from_secs(30),
+            ai_dir: empty_dir.clone(),
+            sidecar_override: None,
+        };
+
+        for (effect, id) in [
+            (AiEffectKind::Upscale, "realesrgan-x4-anime"),
+            (AiEffectKind::Matte, "isnet-anime"),
+            (AiEffectKind::Matte, "birefnet-lite"),
+        ] {
+            let resolved = resolve_model(&empty_dir, &installed, effect, Some(id)).unwrap();
+            assert_eq!(resolved.id, id);
+            assert_eq!(resolved.runtime_id, "ai-sidecar");
+            assert!(resolved.path.is_file());
+            let sidecar =
+                resolve_sidecar_program(&ctx, &installed, effect, resolved.runtime_id).unwrap();
+            assert_eq!(sidecar, ai_rt.path);
+            if effect == AiEffectKind::Upscale {
+                assert_eq!(infer_upscale_factor(&resolved.id, &resolved.path), 4);
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(empty_dir);
+    }
+}

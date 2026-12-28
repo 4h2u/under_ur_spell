@@ -280,14 +280,34 @@ impl EditorApp {
     }
 
     pub(crate) fn ai_matte_dialog(&mut self, ctx: &egui::Context) {
-        self.fill_installed_sidecar(vpaint_core::ai_models::AiTask::Matte);
+        let installed_models = vpaint_core::ai_models::resolve_installed_models_for_task(
+            &self.ai_store_root,
+            vpaint_core::ai_models::AiTask::Matte,
+        )
+        .unwrap_or_default();
+        if !installed_models.is_empty() {
+            let selected = self.ai_tool_state.matte_model.trim().to_owned();
+            if let Some((_, runtime, model)) = installed_models
+                .iter()
+                .find(|(_, _, model)| model.display().to_string() == selected)
+            {
+                self.ai_tool_state.program = runtime.display().to_string();
+                self.ai_tool_state.matte_model = model.display().to_string();
+            } else {
+                let (_, runtime, model) = &installed_models[0];
+                self.ai_tool_state.program = runtime.display().to_string();
+                self.ai_tool_state.matte_model = model.display().to_string();
+            }
+        } else {
+            self.fill_installed_sidecar(vpaint_core::ai_models::AiTask::Matte);
+        }
         self.sidecar_dialog(
             ctx,
             "Remove Background",
             "matte",
-            "Remove Background uses the Model Installer sidecar runtime + U²-Net model. Auto picks GPU/Vulkan when available; CPU is the fallback. Nothing is entered manually.",
+            "Remove Background uses the Model Installer sidecar runtime + U²-Net, ISNet-anime, or BiRefNet Lite model. Auto picks GPU/Vulkan when available; CPU is the fallback. Nothing is entered manually.",
             false,
-            &[],
+            &installed_models,
         );
     }
 
@@ -298,7 +318,7 @@ impl EditorApp {
         effect: &'static str,
         note: &str,
         eraser: bool,
-        inpaint_models: &[(String, std::path::PathBuf, std::path::PathBuf)],
+        installed_models: &[(String, std::path::PathBuf, std::path::PathBuf)],
     ) {
         let id = if eraser {
             "vpaint_ai_eraser_dialog"
@@ -326,18 +346,18 @@ impl EditorApp {
             }
             ui.separator();
             ui.label(note);
-            if eraser && inpaint_models.len() > 1 {
+            if installed_models.len() > 1 {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Model:");
-                    for (model_id, runtime_path, model_path) in inpaint_models {
+                    let selected_model = if eraser {
+                        &mut self.ai_tool_state.eraser_model
+                    } else {
+                        &mut self.ai_tool_state.matte_model
+                    };
+                    for (model_id, runtime_path, model_path) in installed_models {
                         let model_str = model_path.display().to_string();
-                        if crate::theme::selectable_value(
-                            ui,
-                            &mut self.ai_tool_state.eraser_model,
-                            model_str,
-                            model_id,
-                        )
-                        .clicked()
+                        if crate::theme::selectable_value(ui, selected_model, model_str, model_id)
+                            .clicked()
                         {
                             self.ai_tool_state.program = runtime_path.display().to_string();
                         }
@@ -351,9 +371,9 @@ impl EditorApp {
                 self.ai_tool_state.matte_model.clone()
             };
             let has_model = if eraser {
-                !inpaint_models.is_empty()
+                !installed_models.is_empty()
             } else {
-                !self.ai_tool_state.matte_model.trim().is_empty()
+                !installed_models.is_empty() || !self.ai_tool_state.matte_model.trim().is_empty()
             };
             if !has_model {
                 self.ai_recommended_install_ui(
@@ -439,23 +459,18 @@ impl EditorApp {
                 vpaint_core::ai_models::AiTask::Matte
             }));
         } else if apply {
-            let (program, model) = if eraser {
-                if let Some((_, runtime, m)) = inpaint_models
-                    .iter()
-                    .find(|(_, _, m)| m.display().to_string() == self.ai_tool_state.eraser_model)
-                {
-                    (runtime.display().to_string(), m.display().to_string())
-                } else {
-                    (
-                        self.ai_tool_state.program.clone(),
-                        self.ai_tool_state.eraser_model.clone(),
-                    )
-                }
+            let selected_model = if eraser {
+                &self.ai_tool_state.eraser_model
             } else {
-                (
-                    self.ai_tool_state.program.clone(),
-                    self.ai_tool_state.matte_model.clone(),
-                )
+                &self.ai_tool_state.matte_model
+            };
+            let (program, model) = if let Some((_, runtime, m)) = installed_models
+                .iter()
+                .find(|(_, _, m)| m.display().to_string() == *selected_model)
+            {
+                (runtime.display().to_string(), m.display().to_string())
+            } else {
+                (self.ai_tool_state.program.clone(), selected_model.clone())
             };
             self.show_ai_eraser_dialog = false;
             self.show_ai_matte_dialog = false;
@@ -1029,6 +1044,30 @@ impl EditorApp {
                                 &mut message,
                                 &mut changed,
                             );
+                            self.ai_models_card(
+                                ui,
+                                &root,
+                                &installed,
+                                &packs,
+                                "Remove Background — ISNet-anime (Anime / Lineart)",
+                                "ai-sidecar",
+                                "isnet-anime",
+                                "ISNet-anime ONNX (MIT) — sharp 1024×1024 anime and illustration background removal.",
+                                &mut message,
+                                &mut changed,
+                            );
+                            self.ai_models_card(
+                                ui,
+                                &root,
+                                &installed,
+                                &packs,
+                                "Remove Background — BiRefNet Lite (Hair / Fine Edges)",
+                                "ai-sidecar",
+                                "birefnet-lite",
+                                "BiRefNet Swin-Tiny ONNX (MIT) — high-resolution 1024×1024 matting for hair and fine edges.",
+                                &mut message,
+                                &mut changed,
+                            );
                         }
                         if filter.is_none()
                             || filter == Some(vpaint_core::ai_models::AiTask::Inpaint)
@@ -1158,6 +1197,18 @@ impl EditorApp {
                                 "ai-sidecar",
                                 "realesrgan-x2plus",
                                 "Real-ESRGAN x2plus ONNX (BSD-3-Clause) for crisp 2× upscaling.",
+                                &mut message,
+                                &mut changed,
+                            );
+                            self.ai_models_card(
+                                ui,
+                                &root,
+                                &installed,
+                                &packs,
+                                "AI Super-Resolution 4× (Real-ESRGAN Anime 6B)",
+                                "ai-sidecar",
+                                "realesrgan-x4-anime",
+                                "Real-ESRGAN Anime 6B ONNX (BSD-3-Clause) — compact, fast 4× upscaling for anime and lineart.",
                                 &mut message,
                                 &mut changed,
                             );

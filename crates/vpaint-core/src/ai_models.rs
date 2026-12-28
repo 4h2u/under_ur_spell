@@ -461,6 +461,54 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             test_only: false,
         },
         PackManifest {
+            id: "isnet-anime",
+            kind: PackKind::Model,
+            task: Some(AiTask::Matte),
+            version: "rembg-v0.0.0",
+            platform: "any",
+            arch: "any",
+            license: PackLicense::Mit,
+            size: 176_069_933,
+            sha256: Some(verified_sha256(
+                "f15622d853e8260172812b657053460e20806f04b9e05147d49af7bed31a6e99",
+            )),
+            https_url: Some(
+                "https://github.com/danielgatis/rembg/releases/download/v0.0.0/isnet-anime.onnx"
+                    .to_owned(),
+            ),
+            runtime_id: Some("ai-sidecar"),
+            min_ram_mb: 2048,
+            min_vram_mb: 0,
+            entry: "model.bin",
+            is_archive: false,
+            note: "ISNet-anime (SkyTNT/anime-segmentation, MIT) for sharp anime/illustration Remove Background. Input 1x3x1024x1024 float. Not stored in git.",
+            test_only: false,
+        },
+        PackManifest {
+            id: "birefnet-lite",
+            kind: PackKind::Model,
+            task: Some(AiTask::Matte),
+            version: "swin-tiny-e232",
+            platform: "any",
+            arch: "any",
+            license: PackLicense::Mit,
+            size: 224_005_088,
+            sha256: Some(verified_sha256(
+                "5600024376f572a557870a5eb0afb1e5961636bef4e1e22132025467d0f03333",
+            )),
+            https_url: Some(
+                "https://github.com/danielgatis/rembg/releases/download/v0.0.0/BiRefNet-general-bb_swin_v1_tiny-epoch_232.onnx"
+                    .to_owned(),
+            ),
+            runtime_id: Some("ai-sidecar"),
+            min_ram_mb: 4096,
+            min_vram_mb: 0,
+            entry: "model.bin",
+            is_archive: false,
+            note: "BiRefNet-general Swin-Tiny Lite (MIT) for high-res hair & fine-edge Remove Background. Input 1x3x1024x1024 float. Not stored in git.",
+            test_only: false,
+        },
+        PackManifest {
             id: "migan-ncnn",
             kind: PackKind::Model,
             task: Some(AiTask::Inpaint),
@@ -722,6 +770,30 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             entry: "model.bin",
             is_archive: false,
             note: "Real-ESRGAN x2plus ONNX (BSD-3-Clause) for 2x AI super-resolution. Not stored in git.",
+            test_only: false,
+        },
+        PackManifest {
+            id: "realesrgan-x4-anime",
+            kind: PackKind::Model,
+            task: Some(AiTask::Upscale),
+            version: "x4plus-anime-6b",
+            platform: "any",
+            arch: "any",
+            license: PackLicense::Bsd3,
+            size: 18_352_469,
+            sha256: Some(verified_sha256(
+                "45bd54934aeabe8df744c8fdacb9e8846c9b55cb4e60c499db77405d1625a667",
+            )),
+            https_url: Some(
+                "https://huggingface.co/RekluzLabs/realesrgan_anime6b.onnx/resolve/main/realesrgan_anime6b.onnx"
+                    .to_owned(),
+            ),
+            runtime_id: Some("ai-sidecar"),
+            min_ram_mb: 2048,
+            min_vram_mb: 0,
+            entry: "model.bin",
+            is_archive: false,
+            note: "Real-ESRGAN Anime 6B x4 ONNX (BSD-3-Clause) for fast 4x anime/lineart super-resolution. Not stored in git.",
             test_only: false,
         },
         PackManifest {
@@ -2137,6 +2209,159 @@ mod tests {
             resolve_runtime_for_id(&root, &cpu_installed, lama.runtime_id.unwrap()),
             Some(expected_cpu)
         );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn new_upscale_and_matte_manifests_and_resolution() {
+        let registry = builtin_registry();
+
+        let anime_sr = registry
+            .iter()
+            .find(|p| p.id == "realesrgan-x4-anime")
+            .expect("realesrgan-x4-anime manifest");
+        assert_eq!(anime_sr.task, Some(AiTask::Upscale));
+        assert_eq!(anime_sr.version, "x4plus-anime-6b");
+        assert_eq!(anime_sr.license, PackLicense::Bsd3);
+        assert_eq!(anime_sr.size, 18_352_469);
+        assert_eq!(
+            anime_sr.sha256,
+            Some(verified_sha256(
+                "45bd54934aeabe8df744c8fdacb9e8846c9b55cb4e60c499db77405d1625a667"
+            ))
+        );
+        assert_eq!(
+            anime_sr.https_url.as_deref(),
+            Some(
+                "https://huggingface.co/RekluzLabs/realesrgan_anime6b.onnx/resolve/main/realesrgan_anime6b.onnx"
+            )
+        );
+        assert_eq!(anime_sr.runtime_id, Some("ai-sidecar"));
+        assert_eq!(anime_sr.min_ram_mb, 2048);
+        assert_eq!(anime_sr.min_vram_mb, 0);
+        assert_eq!(anime_sr.entry, "model.bin");
+        assert!(!anime_sr.is_archive);
+
+        let isnet = registry
+            .iter()
+            .find(|p| p.id == "isnet-anime")
+            .expect("isnet-anime manifest");
+        assert_eq!(isnet.task, Some(AiTask::Matte));
+        assert_eq!(isnet.version, "rembg-v0.0.0");
+        assert_eq!(isnet.license, PackLicense::Mit);
+        assert_eq!(isnet.size, 176_069_933);
+        assert_eq!(
+            isnet.sha256,
+            Some(verified_sha256(
+                "f15622d853e8260172812b657053460e20806f04b9e05147d49af7bed31a6e99"
+            ))
+        );
+        assert_eq!(
+            isnet.https_url.as_deref(),
+            Some("https://github.com/danielgatis/rembg/releases/download/v0.0.0/isnet-anime.onnx")
+        );
+        assert_eq!(isnet.runtime_id, Some("ai-sidecar"));
+        assert_eq!(isnet.min_ram_mb, 2048);
+        assert_eq!(isnet.min_vram_mb, 0);
+        assert_eq!(isnet.entry, "model.bin");
+        assert!(!isnet.is_archive);
+
+        let birefnet = registry
+            .iter()
+            .find(|p| p.id == "birefnet-lite")
+            .expect("birefnet-lite manifest");
+        assert_eq!(birefnet.task, Some(AiTask::Matte));
+        assert_eq!(birefnet.version, "swin-tiny-e232");
+        assert_eq!(birefnet.license, PackLicense::Mit);
+        assert_eq!(birefnet.size, 224_005_088);
+        assert_eq!(
+            birefnet.sha256,
+            Some(verified_sha256(
+                "5600024376f572a557870a5eb0afb1e5961636bef4e1e22132025467d0f03333"
+            ))
+        );
+        assert_eq!(
+            birefnet.https_url.as_deref(),
+            Some(
+                "https://github.com/danielgatis/rembg/releases/download/v0.0.0/BiRefNet-general-bb_swin_v1_tiny-epoch_232.onnx"
+            )
+        );
+        assert_eq!(birefnet.runtime_id, Some("ai-sidecar"));
+        assert_eq!(birefnet.min_ram_mb, 4096);
+        assert_eq!(birefnet.min_vram_mb, 0);
+        assert_eq!(birefnet.entry, "model.bin");
+        assert!(!birefnet.is_archive);
+
+        // Verify resolution with ai-sidecar and gpu-sidecar installed:
+        // u2net-ncnn stays first (default) while isnet-anime & birefnet-lite resolve to ai-sidecar.
+        let root = std::env::temp_dir().join(format!("vpaint-new-models-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let fixture_pack = |m: &PackManifest| PackManifest {
+            size: 0,
+            sha256: None,
+            ..m.clone()
+        };
+        let ai_rt = registry.iter().find(|p| p.id == "ai-sidecar").unwrap();
+        let gpu_rt = registry.iter().find(|p| p.id == "gpu-sidecar").unwrap();
+        let u2net_tar = make_test_tar(&[
+            ("u2net.ncnn.param", b"7767517\n1 1\n"),
+            ("u2net.ncnn.bin", b"weights"),
+        ]);
+        let u2net_ncnn = PackManifest {
+            size: u2net_tar.len() as u64,
+            sha256: Some(sha256(&u2net_tar)),
+            ..registry
+                .iter()
+                .find(|p| p.id == "u2net-ncnn")
+                .unwrap()
+                .clone()
+        };
+        let cancel = AtomicBool::new(false);
+        let ai_rt_inst =
+            install_bytes(&root, &fixture_pack(ai_rt), b"ai-sidecar", true, &cancel).unwrap();
+        let gpu_rt_inst =
+            install_bytes(&root, &fixture_pack(gpu_rt), b"gpu-sidecar", true, &cancel).unwrap();
+        install_bytes(
+            &root,
+            &fixture_pack(anime_sr),
+            test_model_bytes(AiTask::Upscale),
+            true,
+            &cancel,
+        )
+        .unwrap();
+        install_bytes(
+            &root,
+            &fixture_pack(isnet),
+            test_model_bytes(AiTask::Matte),
+            true,
+            &cancel,
+        )
+        .unwrap();
+        install_bytes(
+            &root,
+            &fixture_pack(birefnet),
+            test_model_bytes(AiTask::Matte),
+            true,
+            &cancel,
+        )
+        .unwrap();
+        install_bytes(&root, &u2net_ncnn, &u2net_tar, true, &cancel).unwrap();
+
+        let upscale = resolve_installed_models_for_task(&root, AiTask::Upscale).unwrap();
+        assert_eq!(upscale.len(), 1);
+        assert_eq!(upscale[0].0, "realesrgan-x4-anime");
+        assert_eq!(upscale[0].1, ai_rt_inst.path);
+
+        let matte = resolve_installed_models_for_task(&root, AiTask::Matte).unwrap();
+        let matte_ids: Vec<&str> = matte.iter().map(|(id, _, _)| id.as_str()).collect();
+        assert_eq!(
+            matte_ids,
+            vec!["u2net-ncnn", "birefnet-lite", "isnet-anime"]
+        );
+        assert_eq!(matte[0].1, gpu_rt_inst.path);
+        assert_eq!(matte[1].1, ai_rt_inst.path);
+        assert_eq!(matte[2].1, ai_rt_inst.path);
+
         let _ = fs::remove_dir_all(root);
     }
 }

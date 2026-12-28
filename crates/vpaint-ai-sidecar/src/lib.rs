@@ -296,7 +296,7 @@ fn run_onnx(
                 )),
             }
         }
-        EffectName::Matte => run_u2net(session, &described, input),
+        EffectName::Matte => run_matte_onnx(session, &described, input),
         EffectName::Colorize => run_ddcolor(session, &described, input),
         EffectName::Upscale => effects_onnx::run_upscale(session, &described, input, job),
         EffectName::Segment => effects_onnx::run_segment(session, &described, input, job),
@@ -447,6 +447,117 @@ fn run_migan_ncnn(
         }
     }
     Ok(out)
+}
+
+fn run_matte_onnx(
+    session: &ort_backend::Session,
+    described: &str,
+    input: &RgbaImage,
+) -> Result<RgbaImage, SidecarError> {
+    let info = ort_backend::parse_describe(described)?;
+    if info
+        .iter()
+        .any(|item| item.role == "input" && item.name == "input.1")
+    {
+        return run_u2net(session, described, input);
+    }
+
+    let (image_in, preferred_out, mean, std, apply_sigmoid, label) = if let Some(item) = info
+        .iter()
+        .find(|item| item.role == "input" && item.name == "img")
+    {
+        (
+            item,
+            "mask",
+            [0.485f32, 0.456, 0.406],
+            [1.0f32, 1.0, 1.0],
+            false,
+            "ISNet-anime",
+        )
+    } else if let Some(item) = info
+        .iter()
+        .find(|item| item.role == "input" && item.name == "input_image")
+    {
+        (
+            item,
+            "output_image",
+            [0.485f32, 0.456, 0.406],
+            [0.229f32, 0.224, 0.225],
+            true,
+            "BiRefNet",
+        )
+    } else {
+        return Err(SidecarError::Model(
+            "matte model is not a supported U²-Net (input.1), ISNet (img), or BiRefNet (input_image) float32 pipeline"
+                .into(),
+        ));
+    };
+
+    if image_in.dtype != 1 {
+        return Err(SidecarError::Model(format!(
+            "{label} matte model input `{}` must be float32",
+            image_in.name
+        )));
+    }
+    let output_name = info
+        .iter()
+        .find(|item| item.role == "output" && item.name == preferred_out)
+        .or_else(|| info.iter().find(|item| item.role == "output"))
+        .map(|item| item.name.clone())
+        .ok_or_else(|| SidecarError::Model(format!("{label} matte model has no output")))?;
+
+    let target_h = image_in
+        .dims
+        .get(2)
+        .copied()
+        .filter(|&d| d > 0)
+        .unwrap_or(1024) as u32;
+    let target_w = image_in
+        .dims
+        .get(3)
+        .copied()
+        .filter(|&d| d > 0)
+        .unwrap_or(1024) as u32;
+
+    let tensor = image_ops::matte_input_norm(input, target_w, target_h, mean, std);
+    let shape = [1i64, 3, i64::from(target_h), i64::from(target_w)];
+    let outputs = session.run(
+        &[ort_backend::Input {
+            name: &image_in.name,
+            dtype: 1,
+            shape: &shape,
+            bytes: bytemuck_f32(&tensor),
+        }],
+        &[&output_name],
+    )?;
+    let result = outputs
+        .first()
+        .ok_or_else(|| SidecarError::Runtime(format!("{label} returned no output tensor")))?;
+    let out_h = result
+        .shape
+        .get(2)
+        .copied()
+        .filter(|&d| d > 0)
+        .unwrap_or(i64::from(target_h)) as u32;
+    let out_w = result
+        .shape
+        .get(3)
+        .copied()
+        .filter(|&d| d > 0)
+        .unwrap_or(i64::from(target_w)) as u32;
+    let needed_bytes = (out_w as usize)
+        .saturating_mul(out_h as usize)
+        .saturating_mul(4);
+    if result.dtype != 1 || needed_bytes == 0 || result.bytes.len() < needed_bytes {
+        return Err(SidecarError::Runtime(format!(
+            "{label} output is not a {out_w}x{out_h} float map"
+        )));
+    }
+    let mut pred = vec![0f32; result.bytes.len() / 4];
+    for (slot, chunk) in pred.iter_mut().zip(result.bytes.as_chunks::<4>().0) {
+        *slot = f32::from_le_bytes(*chunk);
+    }
+    image_ops::matte_from_map(&pred, out_w, out_h, apply_sigmoid, input)
 }
 
 fn run_u2net(

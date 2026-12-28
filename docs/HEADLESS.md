@@ -232,10 +232,10 @@ or `--effect` using the dedicated `{"ai": { ... }}` wrapper (distinct from
 | AI `effect` | Aliases | Default / known model IDs | Parameters (`params`) |
 |---|---|---|---|
 | `inpaint` | — | `migan-ncnn`, `migan`, `lama` | `mask` (optional path if CLI `--mask` is given; **one of `params.mask` or `--mask` is required**) |
-| `matte` | — | `u2net-ncnn`, `u2net` | *(none)* |
+| `matte` | — | `u2net-ncnn`, `u2net`, `isnet-anime`, `birefnet-lite` | *(none)* |
 | `colorize` | — | `ddcolor-ncnn`, `ddcolor`, `zhang2016-ncnn`, `deoldify-ncnn` | `color_strength` (0..2, default 1.0), `original_blend` (0..1, default 0.0), `neutralize_cast` (bool, default false) |
 | `reference_colorize` | `reference-colorize`, `dacon` | `dacon-v1.1` | **`reference`** (required path to colored reference image), `color_strength`, `original_blend`, `neutralize_cast` |
-| `upscale` | — | `realesrgan-x4v3`, `realesrgan-x2plus` | `scale` (optional `2` or `4`; inferred from model ID/path when omitted) |
+| `upscale` | — | `realesrgan-x4v3`, `realesrgan-x2plus`, `realesrgan-x4-anime` | `scale` (optional `2` or `4`; inferred from model ID/path when omitted) |
 | `segment` | — | `mobilesam-encoder` + `mobilesam-decoder` | **`points`** (required non-empty array of `{"x": 10, "y": 20, "foreground": true}` / `[10, 20, true]` or string `"10,20,1;30,40,0"`), `decoder` (optional model ID or path) |
 | `lineart` | `line-art` | `lineart-anime` | *(none)* |
 | `depth` | — | `depth-anything-v2` | `bokeh` (bool, default false), `depth_blur` (0..64, default 8.0 when bokeh), `focus` (0..1, default 0.5 when bokeh) |

@@ -606,6 +606,80 @@ pub fn matte_from_u2net(pred: &[f32], original: &RgbaImage) -> Result<RgbaImage,
     Ok(out)
 }
 
+pub fn matte_input_norm(
+    image: &RgbaImage,
+    width: u32,
+    height: u32,
+    mean: [f32; 3],
+    std: [f32; 3],
+) -> Vec<f32> {
+    let rgb = image::DynamicImage::ImageRgba8(image.clone()).to_rgb8();
+    let resized = image::imageops::resize(&rgb, width, height, FilterType::Lanczos3);
+    let pixels = resized.as_raw();
+    let mut lookup = [[0f32; 256]; 3];
+    for channel in 0..3 {
+        for (value, slot) in lookup[channel].iter_mut().enumerate() {
+            let level = value as f32 / 255.0;
+            *slot = (level - mean[channel]) / std[channel];
+        }
+    }
+    let n = (width as usize) * (height as usize);
+    let mut tensor = vec![0f32; 3 * n];
+    for i in 0..n {
+        tensor[i] = lookup[0][pixels[i * 3] as usize];
+        tensor[n + i] = lookup[1][pixels[i * 3 + 1] as usize];
+        tensor[2 * n + i] = lookup[2][pixels[i * 3 + 2] as usize];
+    }
+    tensor
+}
+
+pub fn matte_from_map(
+    pred: &[f32],
+    map_w: u32,
+    map_h: u32,
+    apply_sigmoid: bool,
+    original: &RgbaImage,
+) -> Result<RgbaImage, SidecarError> {
+    let n = (map_w as usize).saturating_mul(map_h as usize);
+    if n == 0 || pred.len() < n {
+        return Err(SidecarError::Runtime(format!(
+            "matte output is smaller than {map_w}x{map_h}"
+        )));
+    }
+    let mut map: Vec<f32> = if apply_sigmoid {
+        pred[..n]
+            .iter()
+            .map(|&x| {
+                if x.is_finite() {
+                    1.0 / (1.0 + (-x).exp())
+                } else if x.is_sign_positive() {
+                    1.0
+                } else {
+                    0.0
+                }
+            })
+            .collect()
+    } else {
+        pred[..n]
+            .iter()
+            .map(|&x| if x.is_finite() { x } else { 0.0 })
+            .collect()
+    };
+    stretch(&mut map);
+    let mut gray = ImageBuffer::<image::Luma<u8>, Vec<u8>>::new(map_w, map_h);
+    for (pixel, value) in gray.pixels_mut().zip(map) {
+        let clipped = value.clamp(0.0, 1.0);
+        pixel.0[0] = (clipped * 255.0).round() as u8;
+    }
+    let (width, height) = original.dimensions();
+    let resized = image::imageops::resize(&gray, width, height, FilterType::Lanczos3);
+    let mut out = original.clone();
+    for (pixel, alpha) in out.pixels_mut().zip(resized.pixels()) {
+        pixel.0[3] = ((u16::from(pixel.0[3]) * u16::from(alpha.0[0]) + 127) / 255) as u8;
+    }
+    Ok(out)
+}
+
 fn stretch(pred: &mut [f32]) {
     if pred.is_empty() {
         return;
@@ -657,5 +731,60 @@ mod tests {
         let tensor = u2net_input(&image);
         assert_eq!(tensor.len(), 3 * 320 * 320);
         assert!(tensor[0].is_finite());
+    }
+
+    #[test]
+    fn matte_input_norm_matches_isnet_and_birefnet_conventions() {
+        let image = RgbaImage::from_pixel(4, 4, Rgba([255, 0, 128, 200]));
+        let isnet = matte_input_norm(&image, 8, 6, [0.485, 0.456, 0.406], [1.0, 1.0, 1.0]);
+        let n = 8 * 6;
+        assert_eq!(isnet.len(), 3 * n);
+        assert!((isnet[0] - (1.0 - 0.485)).abs() < 1e-4, "r={}", isnet[0]);
+        assert!((isnet[n] - (0.0 - 0.456)).abs() < 1e-4, "g={}", isnet[n]);
+        assert!(
+            (isnet[2 * n] - (128.0 / 255.0 - 0.406)).abs() < 1e-4,
+            "b={}",
+            isnet[2 * n]
+        );
+
+        let biref = matte_input_norm(&image, 8, 6, [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]);
+        assert_eq!(biref.len(), 3 * n);
+        assert!(
+            (biref[0] - (1.0 - 0.485) / 0.229).abs() < 1e-4,
+            "r={}",
+            biref[0]
+        );
+        assert!(
+            (biref[n] - (0.0 - 0.456) / 0.224).abs() < 1e-4,
+            "g={}",
+            biref[n]
+        );
+    }
+
+    #[test]
+    fn matte_from_map_stretches_applies_sigmoid_and_multiplies_alpha() {
+        let mut orig = RgbaImage::from_pixel(2, 1, Rgba([10, 20, 30, 255]));
+        orig.put_pixel(1, 0, Rgba([40, 50, 60, 128]));
+
+        // Without sigmoid (ISNet-anime): min-max stretch maps [0.2, 0.8] -> [0.0, 1.0]
+        // and multiplies original alpha (255 -> 0, 128 -> 128).
+        let out_isnet = matte_from_map(&[0.2, 0.8], 2, 1, false, &orig).unwrap();
+        assert_eq!(out_isnet.get_pixel(0, 0).0, [10, 20, 30, 0]);
+        assert_eq!(out_isnet.get_pixel(1, 0).0, [40, 50, 60, 128]);
+
+        // With sigmoid (BiRefNet): logits [-6.0, 6.0] -> sigmoid -> stretch [0.0, 1.0],
+        // multiplying original alpha.
+        let out_biref = matte_from_map(&[-6.0, 6.0], 2, 1, true, &orig).unwrap();
+        assert_eq!(out_biref.get_pixel(0, 0).0, [10, 20, 30, 0]);
+        assert_eq!(out_biref.get_pixel(1, 0).0, [40, 50, 60, 128]);
+
+        // Intermediate sigmoid value check: logits [-2.0, 0.0, 2.0] -> sigmoid is symmetric,
+        // so middle pixel stretches to 0.5 -> alpha ~ 128 on opaque pixel, ~ 64 on half-alpha.
+        let mut orig3 = RgbaImage::from_pixel(3, 1, Rgba([1, 2, 3, 255]));
+        orig3.put_pixel(1, 0, Rgba([4, 5, 6, 128]));
+        let out3 = matte_from_map(&[-2.0, 0.0, 2.0], 3, 1, true, &orig3).unwrap();
+        assert_eq!(out3.get_pixel(0, 0).0[3], 0);
+        assert!((i16::from(out3.get_pixel(1, 0).0[3]) - 64).abs() <= 1);
+        assert_eq!(out3.get_pixel(2, 0).0[3], 255);
     }
 }

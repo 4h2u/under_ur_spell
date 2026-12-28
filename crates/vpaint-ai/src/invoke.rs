@@ -603,6 +603,10 @@ mod tests {
             infer_upscale_factor("realesrgan-x4v3", Path::new("/m/model.bin")),
             4
         );
+        assert_eq!(
+            infer_upscale_factor("realesrgan-x4-anime", Path::new("/m/model.bin")),
+            4
+        );
     }
 
     #[cfg(unix)]
