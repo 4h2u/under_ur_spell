@@ -1,0 +1,648 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Instant;
+
+use vpaint_video_cache::{BudgetLru, CacheKey};
+use vpaint_video_engine::{
+    JobPoolKind, JobPriority, JobScheduler, PlaybackEngine, SessionBridge, SessionUpdate,
+    SessionUpdateStatus, clip_id_to_u64, compile_schedule, media_id_to_u64,
+};
+use vpaint_video_model::{
+    ClipFlags, Ticks, TimeRange, TimelineCommand, TimelineSnapshot, TrackKind, TransitionKind,
+    VpaintClipLink, apply_command, demo_timeline,
+};
+
+fn build_1000_clip_timeline() -> Arc<TimelineSnapshot> {
+    let mut snap = demo_timeline();
+    let v2 = snap.tracks[0].id;
+    let v1 = snap.tracks[1].id;
+    let a1 = snap.tracks[2].id;
+    let a2 = snap.tracks[3].id;
+    let m_video = snap.media[0].id;
+    let m_audio = snap.media[3].id;
+
+    // Remove existing demo clips so we have exact non-overlapping tracks we control.
+    let existing_clips: Vec<_> = snap.clips.clip_id.clone();
+    for clip in existing_clips {
+        snap = apply_command(&snap, &TimelineCommand::RemoveClip { clip }).expect("remove clip");
+    }
+
+    let mut next_start = [Ticks::ZERO; 4];
+    let dur = Ticks::from_seconds(2);
+    let tracks = [(v2, m_video), (v1, m_video), (a1, m_audio), (a2, m_audio)];
+
+    for i in 0..1_000usize {
+        let lane = i % 4;
+        let (track, media) = tracks[lane];
+        let start = next_start[lane];
+        next_start[lane] = start + dur;
+        snap = apply_command(
+            &snap,
+            &TimelineCommand::AddClip {
+                track,
+                media,
+                start,
+                duration: dur,
+                source_in: Ticks::ZERO,
+                name: format!("clip_{i}"),
+                color_rgba: [64, 128, 192, 255],
+                flags: ClipFlags::NONE,
+            },
+        )
+        .expect("add clip");
+    }
+
+    snap
+}
+
+#[test]
+fn compile_1000_clips_is_fast_and_exact() {
+    let snap = build_1000_clip_timeline();
+    assert_eq!(snap.clip_count(), 1_000);
+
+    let t0 = Instant::now();
+    let schedule = compile_schedule(&snap);
+    let elapsed_us = t0.elapsed().as_micros();
+    eprintln!("[vpaint-video-engine] compile_schedule(1000 clips) took {elapsed_us} us");
+
+    assert_eq!(schedule.clip_count(), 1_000);
+    assert_eq!(schedule.track_count(), snap.tracks.len());
+    assert_eq!(schedule.total_duration, Ticks::from_seconds(500));
+    assert!(
+        elapsed_us < 50_000,
+        "compile_schedule(1000 clips) exceeded 50 ms budget: {elapsed_us} us"
+    );
+
+    // Spot-check binary-search lookup at several timestamps across the 500s span.
+    let mid = schedule.evaluate_frame(Ticks::from_seconds(251));
+    assert_eq!(mid.video_layers.len(), 2);
+    // Bottom-to-top: V1 (track_index 1) must appear before V2 (track_index 0).
+    assert_eq!(mid.video_layers[0].track_index, 1);
+    assert_eq!(mid.video_layers[1].track_index, 0);
+    assert_eq!(mid.audio_clips.len(), 2);
+
+    // Exact end boundary is exclusive.
+    let at_end = schedule.evaluate_frame(Ticks::from_seconds(500));
+    assert!(at_end.video_layers.is_empty());
+    assert!(at_end.audio_clips.is_empty());
+}
+
+#[test]
+fn evaluate_frame_boundaries_mute_solo_and_transitions() {
+    let mut snap = demo_timeline();
+    let v2 = snap.tracks[0].id;
+    let a1 = snap.tracks[2].id;
+    let a2 = snap.tracks[3].id;
+    let a3 = snap.tracks[4].id;
+    let m_lake = snap.media[1].id;
+
+    // Add an overlay clip on V2 overlapping V1's intro/lake transition at 44..47s.
+    snap = apply_command(
+        &snap,
+        &TimelineCommand::AddClip {
+            track: v2,
+            media: m_lake,
+            start: Ticks::from_seconds(44),
+            duration: Ticks::from_seconds(3),
+            source_in: Ticks::from_seconds(10),
+            name: "V2_Overlay".to_owned(),
+            color_rgba: [200, 100, 60, 255],
+            flags: ClipFlags::NONE,
+        },
+    )
+    .expect("add v2 overlay");
+
+    // Add a disabled clip on V2 at 10..20s.
+    snap = apply_command(
+        &snap,
+        &TimelineCommand::AddClip {
+            track: v2,
+            media: m_lake,
+            start: Ticks::from_seconds(10),
+            duration: Ticks::from_seconds(10),
+            source_in: Ticks::ZERO,
+            name: "V2_Disabled".to_owned(),
+            color_rgba: [100, 100, 100, 255],
+            flags: ClipFlags::DISABLED,
+        },
+    )
+    .expect("add disabled clip");
+
+    let schedule = compile_schedule(&snap);
+
+    // Negative tick yields empty plan.
+    let neg = schedule.evaluate_frame(Ticks(-100));
+    assert!(neg.video_layers.is_empty());
+    assert!(neg.audio_clips.is_empty());
+    assert!(neg.transitions.is_empty());
+
+    // Disabled clip on V2 is ignored.
+    let at_15 = schedule.evaluate_frame(Ticks::from_seconds(15));
+    assert_eq!(at_15.video_layers.len(), 1);
+    assert_eq!(at_15.video_layers[0].track_index, 1);
+
+    // Demo CrossDissolve between c_intro (0..45s) and c_lake (45..100s) has duration 1s => [44.5s, 45.5s).
+    let at_dissolve_start = schedule.evaluate_frame(Ticks::from_millis(44_500));
+    assert_eq!(at_dissolve_start.transitions.len(), 1);
+    assert_eq!(
+        at_dissolve_start.transitions[0].kind,
+        TransitionKind::CrossDissolve
+    );
+    assert!((at_dissolve_start.transitions[0].progress - 0.0).abs() < 1e-5);
+
+    let at_dissolve_mid = schedule.evaluate_frame(Ticks::from_seconds(45));
+    assert_eq!(at_dissolve_mid.transitions.len(), 1);
+    assert!((at_dissolve_mid.transitions[0].progress - 0.5).abs() < 1e-5);
+    // V1 has from_clip (0.5) and to_clip (0.5); V2 overlay sits on top (1.0).
+    assert_eq!(at_dissolve_mid.video_layers.len(), 3);
+    assert_eq!(at_dissolve_mid.video_layers[0].track_index, 1);
+    assert!((at_dissolve_mid.video_layers[0].mix_factor - 0.5).abs() < 1e-5);
+    assert_eq!(at_dissolve_mid.video_layers[1].track_index, 1);
+    assert!((at_dissolve_mid.video_layers[1].mix_factor - 0.5).abs() < 1e-5);
+    assert_eq!(at_dissolve_mid.video_layers[2].track_index, 0);
+    assert_eq!(
+        at_dissolve_mid.video_layers[2].source_ticks,
+        Ticks::from_seconds(11)
+    );
+
+    // Reuse FramePlan buffer without reallocating.
+    let mut plan = schedule.evaluate_frame(Ticks::from_seconds(45));
+    let v_ptr = plan.video_layers.as_ptr();
+    let a_ptr = plan.audio_clips.as_ptr();
+    let t_ptr = plan.transitions.as_ptr();
+    schedule.evaluate_frame_into(Ticks::from_millis(45_250), &mut plan);
+    assert_eq!(plan.video_layers.as_ptr(), v_ptr);
+    assert_eq!(plan.audio_clips.as_ptr(), a_ptr);
+    assert_eq!(plan.transitions.as_ptr(), t_ptr);
+    assert!((plan.transitions[0].progress - 0.75).abs() < 1e-5);
+
+    // Mute A1 at 60s (A1, A2, A3 are all active at 60s).
+    let snap_muted = apply_command(
+        &snap,
+        &TimelineCommand::SetTrackFlags {
+            track: a1,
+            muted: Some(true),
+            solo: None,
+            locked: None,
+        },
+    )
+    .expect("mute a1");
+    let sched_muted = compile_schedule(&snap_muted);
+    let plan_muted = sched_muted.evaluate_frame(Ticks::from_seconds(60));
+    assert_eq!(plan_muted.audio_clips.len(), 2);
+    assert!(plan_muted.audio_clips.iter().all(|c| c.track_index != 2));
+
+    // Solo A2 isolates A2 only; muting solo track silences all.
+    let snap_solo = apply_command(
+        &snap_muted,
+        &TimelineCommand::SetTrackFlags {
+            track: a2,
+            muted: None,
+            solo: Some(true),
+            locked: None,
+        },
+    )
+    .expect("solo a2");
+    let sched_solo = compile_schedule(&snap_solo);
+    let plan_solo = sched_solo.evaluate_frame(Ticks::from_seconds(60));
+    assert_eq!(plan_solo.audio_clips.len(), 1);
+    assert_eq!(plan_solo.audio_clips[0].track_index, 3);
+
+    // Muting A3 while A2 is solo doesn't affect A2; muting A2 silences everything.
+    let snap_solo_muted = apply_command(
+        &snap_solo,
+        &TimelineCommand::SetTrackFlags {
+            track: a2,
+            muted: Some(true),
+            solo: None,
+            locked: None,
+        },
+    )
+    .expect("mute solo a2");
+    let plan_none = compile_schedule(&snap_solo_muted).evaluate_frame(Ticks::from_seconds(60));
+    assert!(plan_none.audio_clips.is_empty());
+
+    // Sanity check A3 was still referenced.
+    let _ = a3;
+}
+
+#[test]
+fn scheduler_strict_priority_order() {
+    let scheduler = JobScheduler::new(1, 1, 1, 1);
+
+    let started = Arc::new((Mutex::new(false), Condvar::new()));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+    // Hold the single worker slot with a blocker job.
+    {
+        let started_c = Arc::clone(&started);
+        let release_c = Arc::clone(&release);
+        let order_c = Arc::clone(&order);
+        scheduler.submit(JobPriority::Playback, JobPoolKind::Interactive, move |_| {
+            order_c.lock().unwrap().push("blocker");
+            {
+                let (m, cv) = &*started_c;
+                *m.lock().unwrap() = true;
+                cv.notify_all();
+            }
+            let (m, cv) = &*release_c;
+            let mut go = m.lock().unwrap();
+            while !*go {
+                go = cv.wait(go).unwrap();
+            }
+        });
+    }
+
+    // Wait until blocker is running.
+    {
+        let (m, cv) = &*started;
+        let mut s = m.lock().unwrap();
+        while !*s {
+            s = cv.wait(s).unwrap();
+        }
+    }
+
+    // Submit lowest-to-highest while the worker is blocked.
+    for (prio, label) in [
+        (JobPriority::Export, "export"),
+        (JobPriority::BackgroundRender, "background"),
+        (JobPriority::VisiblePreview, "visible"),
+        (JobPriority::Playback, "playback"),
+    ] {
+        let order_c = Arc::clone(&order);
+        scheduler.submit(prio, JobPoolKind::Interactive, move |_| {
+            order_c.lock().unwrap().push(label);
+        });
+    }
+
+    // Release blocker and drain.
+    {
+        let (m, cv) = &*release;
+        *m.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    scheduler.drain();
+
+    assert_eq!(
+        *order.lock().unwrap(),
+        vec!["blocker", "playback", "visible", "background", "export"]
+    );
+    let stats = scheduler.stats();
+    assert_eq!(stats.submitted, 5);
+    assert_eq!(stats.completed, 5);
+    assert_eq!(stats.cancelled, 0);
+    assert_eq!(stats.in_flight, 0);
+    assert_eq!(stats.queued, 0);
+}
+
+#[test]
+fn scheduler_cancellation_and_backpressure() {
+    // Part 1: Cooperative cancellation of lower-priority queued and in-flight jobs.
+    let scheduler = JobScheduler::new(1, 1, 1, 1);
+    let started = Arc::new((Mutex::new(false), Condvar::new()));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+
+    let started_c = Arc::clone(&started);
+    let release_c = Arc::clone(&release);
+    let bg_handle = scheduler.submit(
+        JobPriority::BackgroundRender,
+        JobPoolKind::Background,
+        move |tok| {
+            {
+                let (m, cv) = &*started_c;
+                *m.lock().unwrap() = true;
+                cv.notify_all();
+            }
+            let (m, cv) = &*release_c;
+            let mut go = m.lock().unwrap();
+            while !*go && !tok.is_cancelled() {
+                go = cv.wait(go).unwrap();
+            }
+        },
+    );
+
+    // Wait for background job to hold the single in-flight slot.
+    {
+        let (m, cv) = &*started;
+        let mut s = m.lock().unwrap();
+        while !*s {
+            s = cv.wait(s).unwrap();
+        }
+    }
+
+    let ran_export = Arc::new(AtomicUsize::new(0));
+    let ran_playback = Arc::new(AtomicUsize::new(0));
+    let ran_export_c = Arc::clone(&ran_export);
+    let ran_playback_c = Arc::clone(&ran_playback);
+
+    let export_handle = scheduler.submit(JobPriority::Export, JobPoolKind::Io, move |_| {
+        ran_export_c.fetch_add(1, Ordering::SeqCst);
+    });
+    scheduler.submit(JobPriority::Playback, JobPoolKind::Interactive, move |_| {
+        ran_playback_c.fetch_add(1, Ordering::SeqCst);
+    });
+
+    scheduler.cancel_priority_below(JobPriority::VisiblePreview);
+    assert!(bg_handle.cancel.is_cancelled());
+    assert!(export_handle.cancel.is_cancelled());
+
+    {
+        let (m, cv) = &*release;
+        *m.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    scheduler.drain();
+
+    assert_eq!(ran_export.load(Ordering::SeqCst), 0);
+    assert_eq!(ran_playback.load(Ordering::SeqCst), 1);
+    let stats = scheduler.stats();
+    assert_eq!(stats.submitted, 3);
+    assert_eq!(stats.completed, 1);
+    assert_eq!(stats.cancelled, 2);
+
+    // Part 2: Global max_in_flight bound respected across all three pools.
+    let bounded = JobScheduler::new(2, 2, 2, 2);
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_seen = Arc::new(AtomicUsize::new(0));
+    let pools = [
+        JobPoolKind::Interactive,
+        JobPoolKind::Background,
+        JobPoolKind::Io,
+    ];
+    for i in 0..18usize {
+        let active_c = Arc::clone(&active);
+        let max_c = Arc::clone(&max_seen);
+        bounded.submit(JobPriority::VisiblePreview, pools[i % 3], move |_| {
+            let cur = active_c.fetch_add(1, Ordering::SeqCst) + 1;
+            max_c.fetch_max(cur, Ordering::SeqCst);
+            std::thread::yield_now();
+            active_c.fetch_sub(1, Ordering::SeqCst);
+        });
+    }
+    bounded.drain();
+    assert!(max_seen.load(Ordering::SeqCst) <= 2);
+    assert_eq!(bounded.stats().completed, 18);
+}
+
+#[test]
+fn session_bridge_versioning_and_targeted_invalidation() {
+    let snap = demo_timeline();
+    let clip_id = snap.clips.clip_id[0];
+    let media_id = snap.clips.clip_media[0];
+    let other_media_id = snap.clips.clip_media[1];
+
+    let mut bridge = SessionBridge::new("sess-1");
+    let mut cache: BudgetLru<CacheKey, u32> = BudgetLru::new(1024);
+
+    // Unlinked clip returns ClipNotFound.
+    let missing = bridge.apply_update(
+        &SessionUpdate {
+            session_id: "sess-1".to_owned(),
+            clip_id,
+            document_path: "edit.vpaint".to_owned(),
+            document_version: 2,
+            dirty_range: TimeRange::new(Ticks::from_seconds(10), Ticks::from_seconds(5)),
+        },
+        &mut cache,
+    );
+    assert_eq!(missing, SessionUpdateStatus::ClipNotFound);
+
+    // Link clip at document version 2.
+    bridge.link_clip_with_media(
+        clip_id,
+        media_id,
+        VpaintClipLink {
+            document_path: "edit.vpaint".to_owned(),
+            document_version: 2,
+            source_in: Ticks::ZERO,
+            source_out: Ticks::from_seconds(45),
+        },
+    );
+
+    // Populate cache with targeted + unrelated entries.
+    let k_l0_dirty = CacheKey::l0_composite(1, 0, Ticks::from_seconds(12).0, 320, 180, 0);
+    let k_l0_clean = CacheKey::l0_composite(1, 0, Ticks::from_seconds(30).0, 320, 180, 0);
+    let k_l1_target_dirty = CacheKey::l1_decoded(
+        media_id_to_u64(media_id),
+        1,
+        Ticks::from_seconds(11).0,
+        320,
+        180,
+        0,
+    );
+    let k_l1_target_clean = CacheKey::l1_decoded(
+        media_id_to_u64(media_id),
+        1,
+        Ticks::from_seconds(25).0,
+        320,
+        180,
+        0,
+    );
+    let k_l1_other_media = CacheKey::l1_decoded(
+        media_id_to_u64(other_media_id),
+        2,
+        Ticks::from_seconds(12).0,
+        320,
+        180,
+        0,
+    );
+    for (i, k) in [
+        k_l0_dirty,
+        k_l0_clean,
+        k_l1_target_dirty,
+        k_l1_target_clean,
+        k_l1_other_media,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        cache.insert(k, i as u32, 16);
+    }
+
+    // Stale updates (< and ==) are rejected without touching cache.
+    for stale_ver in [1u64, 2u64] {
+        let status = bridge.apply_update(
+            &SessionUpdate {
+                session_id: "sess-1".to_owned(),
+                clip_id,
+                document_path: "edit.vpaint".to_owned(),
+                document_version: stale_ver,
+                dirty_range: TimeRange::new(Ticks::from_seconds(10), Ticks::from_seconds(5)),
+            },
+            &mut cache,
+        );
+        assert_eq!(
+            status,
+            SessionUpdateStatus::RejectedStale {
+                current_version: 2,
+                received_version: stale_ver,
+            }
+        );
+    }
+    assert_eq!(cache.len(), 5);
+
+    // Strictly newer update invalidates ONLY k_l0_dirty and k_l1_target_dirty.
+    let status = bridge.apply_update(
+        &SessionUpdate {
+            session_id: "sess-1".to_owned(),
+            clip_id,
+            document_path: "edit_v3.vpaint".to_owned(),
+            document_version: 3,
+            dirty_range: TimeRange::new(Ticks::from_seconds(10), Ticks::from_seconds(5)),
+        },
+        &mut cache,
+    );
+    assert_eq!(
+        status,
+        SessionUpdateStatus::Accepted {
+            invalidated_entries: 2
+        }
+    );
+    assert!(cache.peek(&k_l0_dirty).is_none());
+    assert!(cache.peek(&k_l1_target_dirty).is_none());
+    assert!(cache.peek(&k_l0_clean).is_some());
+    assert!(cache.peek(&k_l1_target_clean).is_some());
+    assert!(cache.peek(&k_l1_other_media).is_some());
+    assert_eq!(bridge.link(clip_id).unwrap().document_version, 3);
+    assert_eq!(
+        bridge.link(clip_id).unwrap().document_path,
+        "edit_v3.vpaint"
+    );
+
+    // Verify fallback matching with clip_id_to_u64 when media_id isn't supplied.
+    let clip2 = snap.clips.clip_id[1];
+    bridge.link_clip(
+        clip2,
+        VpaintClipLink {
+            document_path: "b.vpaint".to_owned(),
+            document_version: 1,
+            source_in: Ticks::ZERO,
+            source_out: Ticks::from_seconds(10),
+        },
+    );
+    let k_clip2 = CacheKey::l1_decoded(
+        clip_id_to_u64(clip2),
+        0,
+        Ticks::from_seconds(2).0,
+        10,
+        10,
+        0,
+    );
+    cache.insert(k_clip2, 99, 16);
+    let st2 = bridge.apply_update(
+        &SessionUpdate {
+            session_id: "sess-1".to_owned(),
+            clip_id: clip2,
+            document_path: "b.vpaint".to_owned(),
+            document_version: 2,
+            dirty_range: TimeRange::new(Ticks::ZERO, Ticks::from_seconds(5)),
+        },
+        &mut cache,
+    );
+    assert_eq!(
+        st2,
+        SessionUpdateStatus::Accepted {
+            invalidated_entries: 1
+        }
+    );
+    assert!(cache.peek(&k_clip2).is_none());
+}
+
+#[test]
+fn playback_engine_demo_transport_undo_redo_and_cache() {
+    let mut engine = PlaybackEngine::new_demo();
+    assert_eq!(engine.total_duration(), Ticks::from_seconds(165));
+    assert!(!engine.is_playing());
+    assert!(!engine.is_looped());
+
+    // Precomputed waveform peaks exist for every audio clip in demo_timeline().
+    let snap = engine.snapshot().clone();
+    for i in 0..snap.clips.len() {
+        let track = snap.track(snap.clips.clip_track[i]).unwrap();
+        let peaks = engine.waveform_peaks(snap.clips.clip_id[i]);
+        if track.kind == TrackKind::Audio {
+            assert!(!peaks.is_empty(), "expected waveform peaks for audio clip");
+        } else {
+            assert!(peaks.is_empty());
+        }
+    }
+
+    // Play / pause / toggle / advance.
+    engine.play();
+    assert!(engine.is_playing());
+    engine.advance_by_seconds(1.0);
+    assert_eq!(engine.current_frame(), 30);
+    assert_eq!(engine.current_ticks(), Ticks::from_seconds(1));
+
+    engine.toggle_play();
+    assert!(!engine.is_playing());
+    engine.advance_by_seconds(5.0);
+    assert_eq!(engine.current_ticks(), Ticks::from_seconds(1));
+
+    // Seek and step frames, clamped at boundaries.
+    engine.seek_frame(60);
+    assert_eq!(engine.current_frame(), 60);
+    engine.step_frames(-15);
+    assert_eq!(engine.current_frame(), 45);
+    engine.step_frames(-1_000);
+    assert_eq!(engine.current_ticks(), Ticks::ZERO);
+    engine.seek_ticks(Ticks::from_seconds(999));
+    assert_eq!(engine.current_ticks(), engine.total_duration());
+
+    // Looped playback wraps past end.
+    engine.set_looped(true);
+    engine.seek_ticks(Ticks::from_seconds(164));
+    engine.play();
+    engine.advance_by_seconds(2.0);
+    assert!(engine.is_playing());
+    assert_eq!(engine.current_ticks(), Ticks::from_seconds(1));
+
+    // Non-looped playback clamps and pauses at end.
+    engine.set_looped(false);
+    engine.seek_ticks(Ticks::from_seconds(164));
+    engine.advance_by_seconds(5.0);
+    assert!(!engine.is_playing());
+    assert_eq!(engine.current_ticks(), engine.total_duration());
+
+    // Preview rendering and L0 cache hit rate.
+    let (w, h) = (64u32, 36u32);
+    let f1 = engine.render_preview_rgba8(Ticks::from_seconds(5), w, h);
+    assert_eq!(f1.len(), (w * h * 4) as usize);
+    assert!(f1.iter().any(|&b| b != 0 && b != 255));
+    assert_eq!(engine.cache_hit_rate(), 0.0);
+
+    let f2 = engine.render_preview_rgba8(Ticks::from_seconds(5), w, h);
+    assert_eq!(f1, f2);
+    assert!((engine.cache_hit_rate() - 0.5).abs() < 1e-12);
+
+    // Cross-dissolve midpoint renders cleanly.
+    let dissolve_frame = engine.render_preview_rgba8(Ticks::from_seconds(45), w, h);
+    assert_eq!(dissolve_frame.len(), (w * h * 4) as usize);
+    assert!(
+        dissolve_frame
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|px| px[3] == 255)
+    );
+
+    // Request edit link, execute, undo, redo.
+    let clip0 = engine.snapshot().clips.clip_id[0];
+    let link_cmd = engine
+        .session()
+        .request_edit_link(engine.snapshot(), clip0, "shots/intro.vpaint")
+        .expect("request_edit_link");
+    let v_before = engine.snapshot().version;
+    engine.execute(link_cmd).expect("execute link");
+    assert_eq!(engine.snapshot().version, v_before + 1);
+    assert!(engine.session().link(clip0).is_some());
+    assert!(engine.can_undo());
+
+    assert!(engine.undo());
+    assert_eq!(engine.snapshot().version, v_before);
+    assert!(engine.can_redo());
+
+    assert!(engine.redo());
+    assert_eq!(engine.snapshot().version, v_before + 1);
+}

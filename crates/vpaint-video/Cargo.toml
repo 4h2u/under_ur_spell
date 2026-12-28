@@ -1,0 +1,20 @@
+[package]
+name = "vpaint-video"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "vpaint-video"
+path = "src/main.rs"
+
+[dependencies]
+eframe.workspace = true
+env_logger.workspace = true
+log.workspace = true
+vpaint-video-ui = { path = "../vpaint-video-ui" }
+wgpu.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { workspace = true, features = ["x11", "wayland"] }

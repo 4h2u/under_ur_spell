@@ -1,0 +1,14 @@
+[package]
+name = "vpaint-video-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+vpaint-video-audio = { path = "../vpaint-video-audio" }
+vpaint-video-cache = { path = "../vpaint-video-cache" }
+vpaint-video-gpu = { path = "../vpaint-video-gpu" }
+vpaint-video-media = { path = "../vpaint-video-media" }
+vpaint-video-model = { path = "../vpaint-video-model" }

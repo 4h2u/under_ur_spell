@@ -1,0 +1,21 @@
+[package]
+name = "vpaint-video-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+eframe.workspace = true
+egui.workspace = true
+log.workspace = true
+vpaint-video-audio = { path = "../vpaint-video-audio" }
+vpaint-video-cache = { path = "../vpaint-video-cache" }
+vpaint-video-engine = { path = "../vpaint-video-engine" }
+vpaint-video-gpu = { path = "../vpaint-video-gpu" }
+vpaint-video-media = { path = "../vpaint-video-media" }
+vpaint-video-model = { path = "../vpaint-video-model" }
+wgpu.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { workspace = true, features = ["x11", "wayland"] }

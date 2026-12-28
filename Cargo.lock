@@ -3877,6 +3877,87 @@ dependencies = [
 ]
 
 [[package]]
+name = "vpaint-video"
+version = "0.2.0"
+dependencies = [
+ "eframe",
+ "env_logger",
+ "log",
+ "vpaint-video-ui",
+ "wgpu",
+]
+
+[[package]]
+name = "vpaint-video-audio"
+version = "0.2.0"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "vpaint-video-cache"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "vpaint-video-engine"
+version = "0.2.0"
+dependencies = [
+ "thiserror 2.0.21",
+ "vpaint-video-audio",
+ "vpaint-video-cache",
+ "vpaint-video-gpu",
+ "vpaint-video-media",
+ "vpaint-video-model",
+]
+
+[[package]]
+name = "vpaint-video-gpu"
+version = "0.2.0"
+dependencies = [
+ "bytemuck",
+ "log",
+ "thiserror 2.0.21",
+ "vpaint-video-media",
+ "wgpu",
+]
+
+[[package]]
+name = "vpaint-video-media"
+version = "0.2.0"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "vpaint-video-model"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "vpaint-video-ui"
+version = "0.2.0"
+dependencies = [
+ "eframe",
+ "egui",
+ "log",
+ "vpaint-video-audio",
+ "vpaint-video-cache",
+ "vpaint-video-engine",
+ "vpaint-video-gpu",
+ "vpaint-video-media",
+ "vpaint-video-model",
+ "wgpu",
+]
+
+[[package]]
 name = "walkdir"
 version = "2.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
