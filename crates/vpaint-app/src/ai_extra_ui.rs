@@ -905,6 +905,16 @@ impl EditorApp {
                         egui::Color32::from_rgb(220, 150, 50),
                         "Add at least 2 frames in the Timeline panel first.",
                     );
+                    ui.horizontal(|ui| {
+                        if !self.show_timeline
+                            && crate::theme::button(ui, "Show timeline").clicked()
+                        {
+                            self.show_timeline = true;
+                        }
+                        if crate::theme::button(ui, "+ Add animation frame").clicked() {
+                            self.add_animation_frame();
+                        }
+                    });
                 }
                 ui.checkbox(
                     &mut self.ai_extra_state.interp_all_frames,
