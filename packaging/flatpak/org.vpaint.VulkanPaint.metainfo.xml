@@ -48,6 +48,13 @@
   </categories>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.2.0" date="2026-12-28">
+      <description>
+        <p>AI sidecar improvements: GPU U²-Net, MI-GAN and multiple AI colorizers;
+        Model Installer with task filters and auto-updates; Colorize tuning
+        settings; faster GPU/CPU hot paths; update and usability fixes.</p>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-12-13">
       <description>
         <p>Initial release with layers, GPU compositing, effects, text,
