@@ -637,10 +637,12 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             platform: "linux",
             arch: "x86_64",
             license: PackLicense::Gpl2OrLater,
-            size: 0,
-            sha256: None,
+            size: 36659136,
+            sha256: Some(verified_sha256(
+                "d964785cb8d193ec6b7cbfe631f984e19f5e26130a4180c321f63077e5c3216e",
+            )),
             https_url: Some(
-                "https://github.com/4h2u/vulkan-paint/releases/latest/download/vpaint-ai-sidecar-linux-x86_64"
+                "https://github.com/4h2u/vulkan-paint/releases/download/v0.2.0/vpaint-ai-sidecar-linux-x86_64"
                     .to_owned(),
             ),
             runtime_id: None,
@@ -682,10 +684,12 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             platform: "any",
             arch: "any",
             license: PackLicense::Bsd3,
-            size: 0,
-            sha256: None,
+            size: 4858936,
+            sha256: Some(verified_sha256(
+                "152a44621a7906878d0a580c0347e8bcce78bafeb949af99383fba13e81f253a",
+            )),
             https_url: Some(
-                "https://huggingface.co/techycoder/realesrgan-general-x4v3/resolve/main/realesr-general-x4v3-dn50.onnx"
+                "https://github.com/4h2u/vulkan-paint/releases/download/v0.2.0/vpaint-ai-model-realesrgan-x4v3.onnx"
                     .to_owned(),
             ),
             runtime_id: Some("ai-sidecar"),
@@ -704,10 +708,12 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             platform: "any",
             arch: "any",
             license: PackLicense::Bsd3,
-            size: 0,
-            sha256: None,
+            size: 67156218,
+            sha256: Some(verified_sha256(
+                "35d016524a6eb7e9a99f192cfa81b6cf1f80fdf8f1b51605d77f0763f5ccba7f",
+            )),
             https_url: Some(
-                "https://huggingface.co/fernandotonon/QtMeshEditor-realesrgan-onnx/resolve/main/RealESRGAN_x2plus.onnx"
+                "https://github.com/4h2u/vulkan-paint/releases/download/v0.2.0/vpaint-ai-model-realesrgan-x2plus.onnx"
                     .to_owned(),
             ),
             runtime_id: Some("ai-sidecar"),
@@ -726,10 +732,12 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             platform: "any",
             arch: "any",
             license: PackLicense::Apache2,
-            size: 0,
-            sha256: None,
+            size: 28157093,
+            sha256: Some(verified_sha256(
+                "580f5fb648ea1062c0aabc26217aed56921985f03f0cbbd852bba81d760cc749",
+            )),
             https_url: Some(
-                "https://huggingface.co/Acly/MobileSAM/resolve/main/mobile_sam_image_encoder.onnx"
+                "https://github.com/4h2u/vulkan-paint/releases/download/v0.2.0/vpaint-ai-model-mobilesam-encoder.onnx"
                     .to_owned(),
             ),
             runtime_id: Some("ai-sidecar"),
@@ -748,10 +756,12 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             platform: "any",
             arch: "any",
             license: PackLicense::Apache2,
-            size: 0,
-            sha256: None,
+            size: 16501323,
+            sha256: Some(verified_sha256(
+                "93915fc7c993ab9d59ab8c9ccd3bce37f7509c81ab4150a74abd4d2abbd8570d",
+            )),
             https_url: Some(
-                "https://huggingface.co/Acly/MobileSAM/resolve/main/sam_mask_decoder_single.onnx"
+                "https://github.com/4h2u/vulkan-paint/releases/download/v0.2.0/vpaint-ai-model-mobilesam-decoder.onnx"
                     .to_owned(),
             ),
             runtime_id: Some("ai-sidecar"),
@@ -770,10 +780,12 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             platform: "any",
             arch: "any",
             license: PackLicense::Apache2,
-            size: 0,
-            sha256: None,
+            size: 208044816,
+            sha256: Some(verified_sha256(
+                "1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6",
+            )),
             https_url: Some(
-                "https://huggingface.co/Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx".to_owned(),
+                "https://github.com/4h2u/vulkan-paint/releases/download/v0.2.0/vpaint-ai-model-lama.onnx".to_owned(),
             ),
             runtime_id: Some("ai-sidecar"),
             min_ram_mb: 4096,
@@ -791,10 +803,12 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             platform: "any",
             arch: "any",
             license: PackLicense::Apache2,
-            size: 0,
-            sha256: None,
+            size: 217641651,
+            sha256: Some(verified_sha256(
+                "65566f1462dac7f8d0806880a052491de585615705c8eb804e5c2178bf4ffd4a",
+            )),
             https_url: Some(
-                "https://huggingface.co/Buuta/controlnet_aux_onnx/resolve/main/lineart_anime.onnx"
+                "https://github.com/4h2u/vulkan-paint/releases/download/v0.2.0/vpaint-ai-model-lineart-anime.onnx"
                     .to_owned(),
             ),
             runtime_id: Some("ai-sidecar"),
@@ -813,10 +827,12 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             platform: "any",
             arch: "any",
             license: PackLicense::Apache2,
-            size: 0,
-            sha256: None,
+            size: 99060839,
+            sha256: Some(verified_sha256(
+                "afb6a5c28f3b6bf1618c6e43f02073ef9dfdc70e937502d51603e57b0a1df10c",
+            )),
             https_url: Some(
-                "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model.onnx"
+                "https://github.com/4h2u/vulkan-paint/releases/download/v0.2.0/vpaint-ai-model-depth-anything-v2.onnx"
                     .to_owned(),
             ),
             runtime_id: Some("ai-sidecar"),
@@ -835,10 +851,12 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             platform: "any",
             arch: "any",
             license: PackLicense::Mit,
-            size: 0,
-            sha256: None,
+            size: 275396149,
+            sha256: Some(verified_sha256(
+                "00af5c38c2ed2cbe3412d9783da696db8daecef8e93b950b05489ddcf1b6162a",
+            )),
             https_url: Some(
-                "https://huggingface.co/deepghs/image_restoration/resolve/main/NAFNet-GoPro-width64_v1.onnx"
+                "https://github.com/4h2u/vulkan-paint/releases/download/v0.2.0/vpaint-ai-model-nafnet-deblur.onnx"
                     .to_owned(),
             ),
             runtime_id: Some("ai-sidecar"),
@@ -857,10 +875,12 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             platform: "any",
             arch: "any",
             license: PackLicense::Apache2,
-            size: 0,
-            sha256: None,
+            size: 340256686,
+            sha256: Some(verified_sha256(
+                "cd7311b8d9e13cdb1e208b12363182da58c7bf45e26d1aa67bbeac4751aae92e",
+            )),
             https_url: Some(
-                "https://huggingface.co/Neus/GFPGANv1.4/resolve/main/GFPGANv1.4.onnx".to_owned(),
+                "https://github.com/4h2u/vulkan-paint/releases/download/v0.2.0/vpaint-ai-model-gfpgan-v1.4.onnx".to_owned(),
             ),
             runtime_id: Some("ai-sidecar"),
             min_ram_mb: 4096,
@@ -878,10 +898,12 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             platform: "any",
             arch: "any",
             license: PackLicense::Mit,
-            size: 0,
-            sha256: None,
+            size: 21458882,
+            sha256: Some(verified_sha256(
+                "76e4cef9ab42fa7dd4e8f6e4aba47462051e3faa969e4bca6479784fbab0ac6f",
+            )),
             https_url: Some(
-                "https://huggingface.co/yuvraj108c/rife-onnx/resolve/main/rife49_ensemble_True_scale_1_sim.onnx"
+                "https://github.com/4h2u/vulkan-paint/releases/download/v0.2.0/vpaint-ai-model-rife-v4.9.onnx"
                     .to_owned(),
             ),
             runtime_id: Some("ai-sidecar"),
@@ -1847,6 +1869,14 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    fn fixture_pack(pack: &PackManifest) -> PackManifest {
+        PackManifest {
+            size: 0,
+            sha256: None,
+            ..pack.clone()
+        }
+    }
+
     #[test]
     fn resolve_sam_triple_requires_both_models_and_runtime() {
         let root = std::env::temp_dir().join(format!("vpaint-sam-{}", std::process::id()));
@@ -1862,10 +1892,17 @@ mod tests {
             .find(|p| p.id == "mobilesam-decoder")
             .unwrap();
         let cancel = AtomicBool::new(false);
-        install_bytes(&root, ai_rt, b"ai-sidecar-bin", true, &cancel).unwrap();
+        install_bytes(
+            &root,
+            &fixture_pack(ai_rt),
+            b"ai-sidecar-bin",
+            true,
+            &cancel,
+        )
+        .unwrap();
         let enc_installed = install_bytes(
             &root,
-            encoder,
+            &fixture_pack(encoder),
             test_model_bytes(AiTask::Segment),
             true,
             &cancel,
@@ -1874,7 +1911,7 @@ mod tests {
         assert_eq!(resolve_sam_triple(&root).unwrap(), None);
         let dec_installed = install_bytes(
             &root,
-            decoder,
+            &fixture_pack(decoder),
             test_model_bytes(AiTask::Segment),
             true,
             &cancel,
@@ -1922,13 +1959,34 @@ mod tests {
                 .clone()
         };
         let cancel = AtomicBool::new(false);
-        install_bytes(&root, ai_rt, b"ai-sidecar-bin", true, &cancel).unwrap();
-        install_bytes(&root, &gpu_rt, b"gpu-sidecar-bin", true, &cancel).unwrap();
-        install_bytes(&root, sr4, test_model_bytes(AiTask::Upscale), true, &cancel).unwrap();
-        install_bytes(&root, sr2, test_model_bytes(AiTask::Upscale), true, &cancel).unwrap();
         install_bytes(
             &root,
-            lama,
+            &fixture_pack(ai_rt),
+            b"ai-sidecar-bin",
+            true,
+            &cancel,
+        )
+        .unwrap();
+        install_bytes(&root, &gpu_rt, b"gpu-sidecar-bin", true, &cancel).unwrap();
+        install_bytes(
+            &root,
+            &fixture_pack(sr4),
+            test_model_bytes(AiTask::Upscale),
+            true,
+            &cancel,
+        )
+        .unwrap();
+        install_bytes(
+            &root,
+            &fixture_pack(sr2),
+            test_model_bytes(AiTask::Upscale),
+            true,
+            &cancel,
+        )
+        .unwrap();
+        install_bytes(
+            &root,
+            &fixture_pack(lama),
             test_model_bytes(AiTask::Inpaint),
             true,
             &cancel,
