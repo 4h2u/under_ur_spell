@@ -172,6 +172,19 @@ The updater refuses dirty trees and root, never resets/stashes/force-pulls, and 
 
 Full reference: [`docs/HOTKEYS.md`](docs/HOTKEYS.md).
 
+## Command line
+
+```bash
+vpaint [PATH …]                          # open images/projects in the editor
+vpaint --thumbnail in.png out.png 256    # desktop thumbnailer, no GUI
+# apply editor effects without a window/display (scripts, CI, servers):
+vpaint --headless --input in.png --output out.png \
+  --effect '{"gaussian_blur":{"radius":2.0}}' --effect '"invert"' [--mask mask.png] [--device auto|gpu|cpu]
+vpaint --headless --input in.png --output out.png --recipe chain.json --report json
+```
+
+`--headless` runs the same `EffectSpec` effects as the editor (GPU via a window-less Vulkan engine, or CPU), in order, optionally inside a soft mask, and writes the result atomically. Recipe schema, effect names, mask semantics, devices and exit codes: [`docs/HEADLESS.md`](docs/HEADLESS.md). `vpaint --help` lists all options.
+
 ## Features
 
 - **Paint/retouch:** 33 tools including Brush, Eraser, Pencil, Fill, Gradient, Clone Stamp, Recolor, Healing, Liquify, Smudge, Blur/Sharpen, Dodge/Burn, Eyedropper, shapes, Crop, Zoom/Pan, Move, Text and Paths.
@@ -203,9 +216,9 @@ rustup target add x86_64-pc-windows-gnu
 cargo check -p vpaint-app --target x86_64-pc-windows-gnu
 ```
 
-Project layout: `vpaint-core` (document/tools/effects), `vpaint-gpu` (wgpu/Vulkan compositor and shaders), `vpaint-io` (formats/projects), `vpaint-color` (ICC/color), `vpaint-plugin` (plugin ABI), `vpaint-app` (egui editor). See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+Project layout: `vpaint-core` (document/tools/effects), `vpaint-gpu` (wgpu/Vulkan compositor and shaders), `vpaint-io` (formats/projects), `vpaint-color` (ICC/color), `vpaint-plugin` (plugin ABI), `vpaint-headless` (window-less `--headless` effect chains), `vpaint-app` (egui editor). See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
-Docs: [Formats](docs/FORMATS.md) · [Effects](docs/EFFECTS.md) · [Blend modes](docs/BLEND-MODES.md) · [Hotkeys](docs/HOTKEYS.md) · [Packaging](docs/PACKAGING.md) · [Plugins](docs/PLUGINS.md) · [Color management](docs/COLOR-MANAGEMENT.md) · [Audio visualizer](docs/AUDIO-VISUALIZER.md). Packaging helpers: AppImage, Flatpak, Arch and release tarball in [`scripts/`](scripts/); Windows installer/updater in [`install.ps1`](install.ps1) / [`update.ps1`](update.ps1); Windows sidecar build in [`packaging/ai/`](packaging/ai/).
+Docs: [Formats](docs/FORMATS.md) · [Effects](docs/EFFECTS.md) · [Blend modes](docs/BLEND-MODES.md) · [Hotkeys](docs/HOTKEYS.md) · [Packaging](docs/PACKAGING.md) · [Plugins](docs/PLUGINS.md) · [Color management](docs/COLOR-MANAGEMENT.md) · [Audio visualizer](docs/AUDIO-VISUALIZER.md) · [Headless CLI](docs/HEADLESS.md). Packaging helpers: AppImage, Flatpak, Arch and release tarball in [`scripts/`](scripts/); Windows installer/updater in [`install.ps1`](install.ps1) / [`update.ps1`](update.ps1); Windows sidecar build in [`packaging/ai/`](packaging/ai/).
 
 ## Notes and limitations
 

@@ -103,6 +103,8 @@ enum CliAction {
         output: PathBuf,
         size: u32,
     },
+    /// `--headless`: window-less effect chain (see `docs/HEADLESS.md`).
+    Headless(vpaint_headless::HeadlessCommand),
 }
 
 fn main() -> ExitCode {
@@ -116,6 +118,15 @@ fn main() -> ExitCode {
             eprintln!("Use `vpaint --help` for help.");
             return ExitCode::from(2);
         }
+    };
+    // Headless mode: no window, no display, no single-instance socket, no
+    // detach, no portable/crash setup. Runs before anything GUI-related.
+    let cli = match cli {
+        Cli {
+            action: Some(CliAction::Headless(command)),
+            ..
+        } => return ExitCode::from(vpaint_headless::execute(command)),
+        other => other,
     };
     let portable = portable::current(cli.portable);
     crash::install_hook_in(portable.as_ref().map(|paths| paths.crashes.clone()));
@@ -146,6 +157,7 @@ fn main() -> ExitCode {
                 }
             };
         }
+        Some(CliAction::Headless(_)) => unreachable!("--headless is dispatched before GUI setup"),
         None => Vec::new(),
     };
 
@@ -402,6 +414,21 @@ where
     I: IntoIterator<Item = String>,
 {
     let args: Vec<String> = args.into_iter().collect();
+    // `--headless` anywhere switches to the headless parser for the whole
+    // command line; it rejects GUI paths, --thumbnail and GUI-only options.
+    if let Some(position) = args.iter().position(|arg| arg == "--headless") {
+        let rest = args
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index != position)
+            .map(|(_, arg)| arg.clone());
+        let command = vpaint_headless::parse_args(rest).map_err(|error| error.to_string())?;
+        return Ok(Cli {
+            action: Some(CliAction::Headless(command)),
+            portable: false,
+            no_detach: false,
+        });
+    }
     let mut open: Vec<PathBuf> = Vec::new();
     let mut portable = false;
     let mut no_detach = false;
@@ -483,6 +510,11 @@ fn print_help() {
     println!("  --no-detach           stay attached to the terminal (default: detach from a TTY)");
     println!("  --thumbnail <in> <out.png> <size>");
     println!("                        render preview (max. side length 16..=1024, PNG)");
+    println!("  --headless --input <in> --output <out> (--recipe <file.json> | --effect <json> …)");
+    println!("             [--mask <mask.png>] [--device auto|gpu|cpu] [--overwrite]");
+    println!("             [--report text|json]");
+    println!("                        apply an effect chain without a window or display;");
+    println!("                        `vpaint --headless --help` and docs/HEADLESS.md");
     println!();
     println!("In the editor: File menu, drag & drop, B/E/M/F/I, Ctrl+Z/Ctrl+Shift+Z,");
     println!("Ctrl+S, Del; mouse wheel = pan, Ctrl+mouse wheel = zoom.");
@@ -614,5 +646,92 @@ mod tests {
     fn rejects_unknown_option_only() {
         assert!(parse_args(args(&["--wat"])).is_err());
         assert!(parse_args(args(&["a.png", "b.png"])).is_ok());
+    }
+
+    #[test]
+    fn parses_headless_mode_anywhere_on_the_command_line() {
+        let expected = vpaint_headless::HeadlessCommand::Run(vpaint_headless::HeadlessArgs {
+            input: PathBuf::from("in.png"),
+            output: PathBuf::from("out.png"),
+            effects: vpaint_headless::EffectSource::Inline(vec![
+                "\"invert\"".to_owned(),
+                "\"sepia\"".to_owned(),
+            ]),
+            mask: None,
+            device: vpaint_headless::Device::Cpu,
+            overwrite: false,
+            report: None,
+        });
+        for list in [
+            &[
+                "--headless",
+                "--input",
+                "in.png",
+                "--output",
+                "out.png",
+                "--effect",
+                "\"invert\"",
+                "--effect",
+                "\"sepia\"",
+                "--device",
+                "cpu",
+            ][..],
+            &[
+                "--input",
+                "in.png",
+                "--headless",
+                "--output",
+                "out.png",
+                "--effect",
+                "\"invert\"",
+                "--effect",
+                "\"sepia\"",
+                "--device",
+                "cpu",
+            ][..],
+        ] {
+            assert_eq!(
+                parse_args(args(list)).unwrap().action,
+                Some(CliAction::Headless(expected.clone())),
+                "{list:?}"
+            );
+        }
+        assert_eq!(
+            parse_args(args(&["--headless", "--help"])).unwrap().action,
+            Some(CliAction::Headless(vpaint_headless::HeadlessCommand::Help))
+        );
+    }
+
+    #[test]
+    fn headless_conflicts_with_thumbnail_and_gui_paths() {
+        let base = [
+            "--headless",
+            "--input",
+            "in.png",
+            "--output",
+            "out.png",
+            "--effect",
+            "\"invert\"",
+        ];
+        let with = |extra: &[&str]| {
+            let mut list = base.to_vec();
+            list.extend_from_slice(extra);
+            parse_args(args(&list))
+        };
+        assert!(with(&[]).is_ok());
+        assert!(with(&["--thumbnail", "a.png", "b.png", "64"]).is_err());
+        assert!(with(&["picture.png"]).is_err());
+        assert!(with(&["--portable"]).is_err());
+        assert!(
+            parse_args(args(&[
+                "--thumbnail",
+                "in.png",
+                "out.png",
+                "64",
+                "--headless"
+            ]))
+            .is_err()
+        );
+        assert!(parse_args(args(&["--headless"])).is_err());
     }
 }

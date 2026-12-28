@@ -25,6 +25,7 @@ log = { workspace = true }
 vpaint-core = { path = "../vpaint-core" }
 vpaint-color = { path = "../vpaint-color" }
 vpaint-gpu = { path = "../vpaint-gpu" }
+vpaint-headless = { path = "../vpaint-headless" }
 vpaint-io = { path = "../vpaint-io", default-features = false }
 vpaint-plugin = { path = "../vpaint-plugin" }
 libloading = { workspace = true }

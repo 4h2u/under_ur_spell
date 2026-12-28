@@ -7,69 +7,30 @@
 //! possible. In this environment a RADV adapter is available, so the full
 //! render-and-read-back assertions run.
 
-use std::sync::Arc;
-
 use vpaint_core::{BlendMode, Document, EffectSpec, Layer, Point, Rect, Rgba8, Surface};
 
 use crate::{GpuEngine, GpuError, PartialUpload};
 
-/// Creates a Vulkan instance/adapter/device and a [`GpuEngine`] on top of it.
+/// Creates a headless [`GpuEngine`] through the public
+/// [`crate::new_headless_engine`] constructor.
 ///
 /// Returns `None` (with the precise reason on stderr) when headless Vulkan is
 /// not usable in this environment so the tests can skip instead of failing.
 fn headless_engine() -> Option<GpuEngine> {
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::VULKAN,
-        ..Default::default()
-    });
-    let adapter = match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        force_fallback_adapter: false,
-        compatible_surface: None,
-    })) {
-        Some(adapter) => adapter,
-        None => {
-            eprintln!(
-                "[headless-gpu] SKIP: no Vulkan adapter found \
-                 (wgpu instance backends = VULKAN, no compatible surface)"
-            );
-            return None;
+    match crate::new_headless_engine() {
+        Ok(headless) => {
+            eprintln!("[headless-gpu] adapter: {}", headless.adapter);
+            if headless.adapter.backend != wgpu::Backend::Vulkan.to_str() {
+                eprintln!(
+                    "[headless-gpu] SKIP: expected the Vulkan backend, got {}",
+                    headless.adapter.backend
+                );
+                return None;
+            }
+            Some(headless.engine)
         }
-    };
-
-    let info = adapter.get_info();
-    eprintln!(
-        "[headless-gpu] adapter: {} | backend {:?} | device_type {:?} | driver {} {}",
-        info.name, info.backend, info.device_type, info.driver, info.driver_info
-    );
-    if info.backend != wgpu::Backend::Vulkan {
-        eprintln!(
-            "[headless-gpu] SKIP: expected the Vulkan backend, got {:?}",
-            info.backend
-        );
-        return None;
-    }
-
-    let (device, queue) = match pollster::block_on(adapter.request_device(
-        &wgpu::DeviceDescriptor {
-            label: Some("vpaint-gpu headless"),
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
-            memory_hints: wgpu::MemoryHints::Performance,
-        },
-        None,
-    )) {
-        Ok(device_queue) => device_queue,
         Err(error) => {
-            eprintln!("[headless-gpu] SKIP: request_device failed: {error}");
-            return None;
-        }
-    };
-
-    match GpuEngine::new(Arc::new(device), Arc::new(queue)) {
-        Ok(engine) => Some(engine),
-        Err(error) => {
-            eprintln!("[headless-gpu] SKIP: GpuEngine::new failed: {error}");
+            eprintln!("[headless-gpu] SKIP: {error}");
             None
         }
     }

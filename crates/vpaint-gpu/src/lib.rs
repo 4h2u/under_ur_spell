@@ -10,9 +10,11 @@
 
 mod engine;
 mod error;
+pub mod offscreen;
 
 pub use engine::{GpuEngine, PartialUpload};
 pub use error::GpuError;
+pub use offscreen::{HeadlessAdapterInfo, HeadlessEngine, HeadlessGpuError, new_headless_engine};
 
 #[cfg(test)]
 mod headless;

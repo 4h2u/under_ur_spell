@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/vpaint-core",
     "crates/vpaint-gpu",
+    "crates/vpaint-headless",
     "crates/vpaint-io",
     "crates/vpaint-app",
     "crates/vpaint-color",

@@ -1,0 +1,16 @@
+[package]
+name = "vpaint-headless"
+description = "Window-less effect chains for Vulkan Paint (`vpaint --headless`)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+# No egui/eframe/vpaint-app dependency: headless mode must never need a display.
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+vpaint-core = { path = "../vpaint-core" }
+vpaint-gpu = { path = "../vpaint-gpu" }
+vpaint-io = { path = "../vpaint-io", default-features = false }

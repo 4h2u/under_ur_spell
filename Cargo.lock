@@ -3793,6 +3793,7 @@ dependencies = [
  "vpaint-color",
  "vpaint-core",
  "vpaint-gpu",
+ "vpaint-headless",
  "vpaint-io",
  "vpaint-plugin",
  "wgpu",
@@ -3827,6 +3828,18 @@ dependencies = [
  "thiserror 2.0.21",
  "vpaint-core",
  "wgpu",
+]
+
+[[package]]
+name = "vpaint-headless"
+version = "0.3.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "vpaint-core",
+ "vpaint-gpu",
+ "vpaint-io",
 ]
 
 [[package]]

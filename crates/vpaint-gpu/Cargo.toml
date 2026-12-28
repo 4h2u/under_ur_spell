@@ -7,9 +7,9 @@ rust-version.workspace = true
 
 [dependencies]
 bytemuck = { workspace = true }
+# Drives wgpu's adapter/device futures for the window-less engine
+# (`offscreen::new_headless_engine`, used by `vpaint --headless` and tests).
+pollster = "1.0.1"
 thiserror = { workspace = true }
 vpaint-core = { path = "../vpaint-core" }
 wgpu = { workspace = true }
-
-[dev-dependencies]
-pollster = "1.0.1"
