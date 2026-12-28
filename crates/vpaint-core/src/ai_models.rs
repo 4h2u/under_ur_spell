@@ -7,7 +7,7 @@
 //! U²-Net weights are never embedded.
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -976,7 +976,20 @@ pub fn resolve_pair(root: &Path, task: AiTask) -> Result<Option<(PathBuf, PathBu
 }
 
 fn extract_tar_safely(bytes: &[u8], dest: &Path) -> Result<(), ModelError> {
+    if bytes.starts_with(&[0x1f, 0x8b]) {
+        let mut decoder = flate2::read::GzDecoder::new(bytes);
+        let mut tar = Vec::new();
+        decoder
+            .take(2 * 1024 * 1024 * 1024 + 1)
+            .read_to_end(&mut tar)
+            .map_err(|err| ModelError::Io(err.to_string()))?;
+        if tar.len() > 2 * 1024 * 1024 * 1024 {
+            return Err(ModelError::Io("archive exceeds 2 GiB unpacked".into()));
+        }
+        return extract_tar_safely(&tar, dest);
+    }
     let mut pos = 0usize;
+    let mut long_name: Option<String> = None;
     while pos + 512 <= bytes.len() {
         let header = &bytes[pos..pos + 512];
         pos += 512;
@@ -987,6 +1000,10 @@ fn extract_tar_safely(bytes: &[u8], dest: &Path) -> Result<(), ModelError> {
         let name_end = name_raw.iter().position(|b| *b == 0).unwrap_or(100);
         let name = std::str::from_utf8(&name_raw[..name_end])
             .map_err(|_| ModelError::Io("tar entry name is not utf-8".into()))?;
+        let prefix_raw = &header[345..500];
+        let prefix_end = prefix_raw.iter().position(|b| *b == 0).unwrap_or(155);
+        let prefix = std::str::from_utf8(&prefix_raw[..prefix_end])
+            .map_err(|_| ModelError::Io("tar entry prefix is not utf-8".into()))?;
         let size_raw = &header[124..136];
         let size_str = std::str::from_utf8(size_raw)
             .map_err(|_| ModelError::Io("tar entry size is not utf-8".into()))?
@@ -997,14 +1014,36 @@ fn extract_tar_safely(bytes: &[u8], dest: &Path) -> Result<(), ModelError> {
         if pos + data_blocks > bytes.len() {
             return Err(ModelError::Io("truncated tar archive".into()));
         }
+        if typeflag == b'L' {
+            let data = &bytes[pos..pos + size];
+            let end = data.iter().position(|b| *b == 0).unwrap_or(data.len());
+            let value = std::str::from_utf8(&data[..end])
+                .map_err(|_| ModelError::Io("GNU long name is not utf-8".into()))?;
+            long_name = Some(value.to_owned());
+            pos += data_blocks;
+            continue;
+        }
+        if typeflag == b'K' {
+            pos += data_blocks;
+            continue;
+        }
         if typeflag == b'0' || typeflag == 0 {
-            let clean = name.trim_start_matches("./");
+            let entry_name = if let Some(value) = long_name.take() {
+                value
+            } else if !prefix.is_empty() {
+                format!("{prefix}/{name}")
+            } else {
+                name.to_owned()
+            };
+            let clean = entry_name.trim_start_matches("./");
             if clean.is_empty()
                 || clean.starts_with('/')
                 || clean.contains("..")
                 || clean.contains('\\')
             {
-                return Err(ModelError::Io(format!("unsafe tar entry path: {name}")));
+                return Err(ModelError::Io(format!(
+                    "unsafe tar entry path: {entry_name}"
+                )));
             }
             let out_path = dest.join(clean);
             if let Some(parent) = out_path.parent() {
