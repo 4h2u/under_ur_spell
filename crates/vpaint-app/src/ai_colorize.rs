@@ -211,9 +211,306 @@ fn format_command_error(status: std::process::ExitStatus, stderr: &str) -> Strin
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct AiJobOutcome {
+    pub(crate) output: PathBuf,
+    pub(crate) note: Option<String>,
+}
+
+pub(crate) struct DaconDaemon {
+    program: String,
+    model: String,
+    device_label: String,
+    gpu_used: bool,
+    child: std::process::Child,
+    stdin: Option<std::io::BufWriter<std::process::ChildStdin>>,
+    line_rx: std::sync::mpsc::Receiver<Option<String>>,
+}
+
+pub(crate) type DaconDaemonSlot = Arc<Mutex<Option<DaconDaemon>>>;
+
+pub(crate) fn new_dacon_daemon_slot() -> DaconDaemonSlot {
+    Arc::new(Mutex::new(None))
+}
+
+impl DaconDaemon {
+    fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn spawn(
+        program: &str,
+        model: &str,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<Self, String> {
+        validate_program(program)?;
+        let mut cmd = Command::new(program.trim());
+        cmd.args(["--serve", "--model", model.trim(), "--device", "auto"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|error| format!("Could not start {program}: {error}"))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "DACoN daemon stdin unavailable.".to_owned())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "DACoN daemon stdout unavailable.".to_owned())?;
+        let stderr_log = drain_stderr(child.stderr.take());
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = std::thread::Builder::new()
+            .name("vpaint-dacon-stdout".to_owned())
+            .spawn(move || {
+                use std::io::BufRead;
+                let mut reader = std::io::BufReader::new(stdout);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => {
+                            let _ = tx.send(None);
+                            break;
+                        }
+                        Ok(_) => {
+                            if tx.send(Some(line.trim_end().to_owned())).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+
+        let mut daemon = Self {
+            program: program.trim().to_owned(),
+            model: model.trim().to_owned(),
+            device_label: "cpu".to_owned(),
+            gpu_used: false,
+            child,
+            stdin: Some(std::io::BufWriter::new(stdin)),
+            line_rx: rx,
+        };
+
+        let started = Instant::now();
+        let ready_line = loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Colorization cancelled.".to_owned());
+            }
+            if started.elapsed() > timeout {
+                return Err(format!(
+                    "DACoN daemon startup timed out after {} seconds.",
+                    timeout.as_secs()
+                ));
+            }
+            match daemon.line_rx.recv_timeout(Duration::from_millis(40)) {
+                Ok(Some(line)) => {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) {
+                        if val.get("ready").and_then(|v| v.as_bool()) == Some(true) {
+                            break val;
+                        }
+                    }
+                }
+                Ok(None) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    let err = stderr_log.lock_text();
+                    let err = err.trim();
+                    return Err(if err.is_empty() {
+                        "DACoN daemon exited before ready.".to_owned()
+                    } else {
+                        format!("DACoN daemon exited before ready: {err}")
+                    });
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        };
+
+        if let Some(dev) = ready_line.get("device").and_then(|v| v.as_str()) {
+            daemon.device_label = dev.to_owned();
+        }
+        if let Some(gpu) = ready_line.get("gpu_used").and_then(|v| v.as_bool()) {
+            daemon.gpu_used = gpu;
+        }
+        Ok(daemon)
+    }
+
+    fn run_request(
+        &mut self,
+        input: &Path,
+        reference: &Path,
+        output: &Path,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<String, String> {
+        use std::io::Write;
+        let payload = serde_json::json!({
+            "input": input.display().to_string(),
+            "reference": reference.display().to_string(),
+            "output": output.display().to_string(),
+        });
+        let Some(stdin) = self.stdin.as_mut() else {
+            return Err("DACoN daemon stdin closed.".to_owned());
+        };
+        writeln!(stdin, "{payload}")
+            .and_then(|()| stdin.flush())
+            .map_err(|error| format!("DACoN daemon write failed: {error}"))?;
+
+        let started = Instant::now();
+        let response = loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Colorization cancelled.".to_owned());
+            }
+            if started.elapsed() > timeout {
+                return Err(format!(
+                    "Colorization timed out after {} seconds.",
+                    timeout.as_secs()
+                ));
+            }
+            match self.line_rx.recv_timeout(Duration::from_millis(40)) {
+                Ok(Some(line)) => {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) {
+                        if val.get("ok").is_some() {
+                            break val;
+                        }
+                    }
+                }
+                Ok(None) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("DACoN daemon disconnected mid-inference.".to_owned());
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        };
+
+        parse_dacon_response(&response, &self.device_label, self.gpu_used)
+    }
+}
+
+impl Drop for DaconDaemon {
+    fn drop(&mut self) {
+        self.stdin.take();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+pub(crate) fn parse_dacon_response(
+    response: &serde_json::Value,
+    default_device: &str,
+    default_gpu: bool,
+) -> Result<String, String> {
+    if response.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        let msg = response
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("DACoN inference failed");
+        return Err(msg.to_owned());
+    }
+    let device = response
+        .get("device")
+        .and_then(|v| v.as_str())
+        .unwrap_or(default_device);
+    let gpu_used = response
+        .get("gpu_used")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(default_gpu);
+    let elapsed_ms = response
+        .get("elapsed_ms")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let ref_cached = response
+        .get("ref_cached")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let amp = response.get("amp").and_then(|v| v.as_str()).unwrap_or("");
+    let hw = if gpu_used {
+        format!("GPU ({device})")
+    } else if !amp.is_empty() && amp != "fp32" {
+        format!("CPU ({amp})")
+    } else {
+        "CPU".to_owned()
+    };
+    let time_str = if elapsed_ms >= 1000 {
+        format!("{:.1}s", elapsed_ms as f64 / 1000.0)
+    } else {
+        format!("{elapsed_ms} ms")
+    };
+    if ref_cached {
+        Ok(format!("{hw}, {time_str}, ref cached"))
+    } else {
+        Ok(format!("{hw}, {time_str}"))
+    }
+}
+
+fn run_dacon_with_daemon(
+    daemon_slot: &DaconDaemonSlot,
+    program: &str,
+    model: &str,
+    input: &Path,
+    reference: &Path,
+    output: &Path,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<Option<String>, String> {
+    let mut existing = daemon_slot
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .take();
+    if let Some(ref mut daemon) = existing {
+        if daemon.program != program.trim() || daemon.model != model.trim() || !daemon.is_alive() {
+            existing = None;
+        }
+    }
+
+    let mut daemon = match existing {
+        Some(d) => d,
+        None => match DaconDaemon::spawn(program, model, timeout, cancel) {
+            Ok(d) => d,
+            Err(err) if err.contains("cancelled") => return Err(err),
+            Err(_) => {
+                // Graceful fallback for older single-shot dacon-sidecar packs
+                // that do not support --serve.
+                let oneshot_args = vec![
+                    "--input".to_owned(),
+                    input.display().to_string(),
+                    "--reference".to_owned(),
+                    reference.display().to_string(),
+                    "--output".to_owned(),
+                    output.display().to_string(),
+                    "--model".to_owned(),
+                    model.to_owned(),
+                ];
+                run_command(program, &oneshot_args, timeout, cancel)?;
+                return Ok(None);
+            }
+        },
+    };
+
+    match daemon.run_request(input, reference, output, timeout, cancel) {
+        Ok(summary) => {
+            *daemon_slot
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()) = Some(daemon);
+            Ok(Some(summary))
+        }
+        Err(err) => {
+            // Drop daemon (kills child if stuck/cancelled) so next run respawns cleanly.
+            drop(daemon);
+            Err(err)
+        }
+    }
+}
+
 pub(crate) struct AiJob {
     cancel: Arc<AtomicBool>,
-    result: Arc<Mutex<Option<Result<PathBuf, String>>>>,
+    result: Arc<Mutex<Option<Result<AiJobOutcome, String>>>>,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -231,10 +528,48 @@ impl AiJob {
         let join = std::thread::Builder::new()
             .name("vpaint-ai-colorize".to_owned())
             .spawn(move || {
-                let outcome = run_command(&program, &args, timeout, &flag).map(|()| output);
+                let outcome = run_command(&program, &args, timeout, &flag)
+                    .map(|()| AiJobOutcome { output, note: None });
                 *slot.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(outcome);
             })
             .map_err(|error| format!("Could not start the colorizer thread: {error}"))?;
+        Ok(Self {
+            cancel,
+            result,
+            join: Some(join),
+        })
+    }
+
+    pub(crate) fn spawn_dacon(
+        daemon_slot: DaconDaemonSlot,
+        program: String,
+        model: String,
+        input: PathBuf,
+        reference: PathBuf,
+        output: PathBuf,
+        timeout: Duration,
+    ) -> Result<Self, String> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
+        let result = Arc::new(Mutex::new(None));
+        let slot = Arc::clone(&result);
+        let join = std::thread::Builder::new()
+            .name("vpaint-dacon-colorize".to_owned())
+            .spawn(move || {
+                let outcome = run_dacon_with_daemon(
+                    &daemon_slot,
+                    &program,
+                    &model,
+                    &input,
+                    &reference,
+                    &output,
+                    timeout,
+                    &flag,
+                )
+                .map(|note| AiJobOutcome { output, note });
+                *slot.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(outcome);
+            })
+            .map_err(|error| format!("Could not start the DACoN colorizer thread: {error}"))?;
         Ok(Self {
             cancel,
             result,
@@ -246,7 +581,7 @@ impl AiJob {
         self.cancel.store(true, Ordering::Relaxed);
     }
 
-    pub(crate) fn poll(&self) -> Option<Result<PathBuf, String>> {
+    pub(crate) fn poll(&self) -> Option<Result<AiJobOutcome, String>> {
         self.result
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
@@ -568,7 +903,7 @@ impl crate::app::EditorApp {
             None => {
                 self.ai_job = Some(job);
             }
-            Some(Ok(path)) => self.finish_ai_colorize(&path),
+            Some(Ok(outcome)) => self.finish_ai_colorize(&outcome.output, outcome.note.as_deref()),
             Some(Err(error)) => {
                 self.cleanup_ai_dir();
                 self.error = Some(error);
@@ -580,6 +915,9 @@ impl crate::app::EditorApp {
     pub(crate) fn shutdown_ai_colorize(&mut self) {
         if let Some(job) = self.ai_job.take() {
             job.shutdown();
+        }
+        if let Ok(mut guard) = self.dacon_daemon.lock() {
+            guard.take();
         }
         self.cleanup_ai_dir();
     }
@@ -637,7 +975,7 @@ impl crate::app::EditorApp {
                     "DACoN copies colors from a colored reference image into closed line-art regions. Close line gaps for reliable regions; output is a machine-colored approximation.",
                 );
                 if ready_pack {
-                    ui.label("Ready: DACoN reference colorizer (CPU sidecar).");
+                    ui.label("Ready: DACoN reference colorizer (persistent daemon; auto GPU/CPU).");
                 } else {
                     ui.colored_label(
                         egui::Color32::from_rgb(200, 140, 40),
@@ -754,22 +1092,28 @@ impl crate::app::EditorApp {
             let _ = std::fs::remove_dir_all(&dir);
             return;
         }
-        let args = vec![
-            "--input".to_owned(),
-            input.display().to_string(),
-            "--reference".to_owned(),
-            reference.display().to_string(),
-            "--output".to_owned(),
-            output.display().to_string(),
-            "--model".to_owned(),
-            model,
-        ];
         self.ai_colorize_dir = Some(dir);
         self.ai_target_session = self.active_session;
         self.ai_target_layer = self.doc.active_layer().id;
-        self.ai_colorize_status = "Running DACoN reference colorizer (CPU)…".to_owned();
+        let warm = self
+            .dacon_daemon
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|d| d.device_label.clone()));
+        self.ai_colorize_status = match warm {
+            Some(dev) => format!("Running DACoN reference colorizer ({dev}, warm)…"),
+            None => "Starting DACoN reference colorizer (auto GPU/CPU)…".to_owned(),
+        };
         self.error = None;
-        match AiJob::spawn(program, args, output, std::time::Duration::from_secs(600)) {
+        match AiJob::spawn_dacon(
+            Arc::clone(&self.dacon_daemon),
+            program,
+            model,
+            input,
+            reference,
+            output,
+            std::time::Duration::from_secs(600),
+        ) {
             Ok(job) => self.ai_job = Some(job),
             Err(error) => {
                 self.cleanup_ai_dir();
@@ -863,7 +1207,7 @@ impl crate::app::EditorApp {
         }
     }
 
-    fn finish_ai_colorize(&mut self, path: &std::path::Path) {
+    fn finish_ai_colorize(&mut self, path: &std::path::Path, note: Option<&str>) {
         if !self.ai_target_current() || self.active_is_group() {
             self.cleanup_ai_dir();
             self.ai_colorize_status =
@@ -918,8 +1262,13 @@ impl crate::app::EditorApp {
         self.dirty = true;
         self.gpu_dirty = true;
         self.error = None;
-        self.ai_colorize_status = "External colorize applied.".to_owned();
-        self.status = "External colorize applied".to_owned();
+        if let Some(note) = note {
+            self.ai_colorize_status = format!("Colorize applied ({note}).");
+            self.status = format!("Colorize applied ({note})");
+        } else {
+            self.ai_colorize_status = "External colorize applied.".to_owned();
+            self.status = "External colorize applied".to_owned();
+        }
     }
 }
 
@@ -1180,5 +1529,42 @@ mod tests {
         )
         .expect_err("missing");
         assert!(error.contains("Could not start"));
+    }
+
+    #[test]
+    fn parse_dacon_response_formats_gpu_cpu_and_errors() {
+        let gpu = serde_json::json!({
+            "ok": true,
+            "device": "cuda",
+            "gpu_used": true,
+            "elapsed_ms": 420,
+            "ref_cached": false
+        });
+        assert_eq!(
+            parse_dacon_response(&gpu, "cpu", false).unwrap(),
+            "GPU (cuda), 420 ms"
+        );
+
+        let cpu_cached = serde_json::json!({
+            "ok": true,
+            "device": "cpu",
+            "gpu_used": false,
+            "amp": "bf16",
+            "elapsed_ms": 2350,
+            "ref_cached": true
+        });
+        assert_eq!(
+            parse_dacon_response(&cpu_cached, "cpu", false).unwrap(),
+            "CPU (bf16), 2.4s, ref cached"
+        );
+
+        let failed = serde_json::json!({
+            "ok": false,
+            "error": "no closed regions"
+        });
+        assert_eq!(
+            parse_dacon_response(&failed, "cpu", false).unwrap_err(),
+            "no closed regions"
+        );
     }
 }
