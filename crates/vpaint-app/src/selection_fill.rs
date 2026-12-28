@@ -77,7 +77,7 @@ impl SelectionFillRect {
     }
 }
 
-/// Cached document rectangles of a selection mask.
+/// Cached document rectangles and merged outline segments of a selection mask.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SelectionFillCache {
     ready: bool,
@@ -86,7 +86,9 @@ pub(crate) struct SelectionFillCache {
     threshold: u8,
     mask_len: usize,
     checksum: u64,
+    revision: Option<vpaint_core::SelectionRevision>,
     rects: Vec<SelectionFillRect>,
+    outline_segments: Vec<[vpaint_core::Point; 2]>,
 }
 
 impl SelectionFillCache {
@@ -94,33 +96,53 @@ impl SelectionFillCache {
         self.ready
     }
 
-    /// `true` when the cached rectangles belong to this mask.
+    /// Cached merged boundary segments of the selection in document pixel-corner
+    /// coordinates.
+    pub(crate) fn outline_segments(&self) -> &[[vpaint_core::Point; 2]] {
+        &self.outline_segments
+    }
+
+    /// `true` when the cached rectangles and outline belong to this mask.
     ///
-    /// The checksum reads every mask byte. That is intentional: the
-    /// selection is replaced as a whole, but the allocator can reuse the old
-    /// buffer address immediately.
+    /// Uses O(1) [`SelectionRevision`] matching when populated via
+    /// [`Self::from_selection`], falling back to full checksum comparison for
+    /// raw-slice [`Self::update`] caches.
     pub(crate) fn matches_selection(&self, selection: &Selection) -> bool {
+        if !self.ready || self.threshold != FILL_THRESHOLD {
+            return false;
+        }
+        if let Some(revision) = self.revision {
+            return revision == selection.revision();
+        }
         let mask = selection.mask();
-        self.ready
-            && self.width == selection.width()
+        self.width == selection.width()
             && self.height == selection.height()
-            && self.threshold == FILL_THRESHOLD
             && self.mask_len == mask.len()
             && self.checksum == selection_mask_checksum(mask)
     }
 
     pub(crate) fn from_selection(selection: &Selection) -> Self {
-        let mut cache = Self::default();
-        cache.update(
-            selection.mask(),
-            selection.width(),
-            selection.height(),
-            FILL_THRESHOLD,
-        );
-        cache
+        let mask = selection.mask();
+        Self {
+            ready: true,
+            width: selection.width(),
+            height: selection.height(),
+            threshold: FILL_THRESHOLD,
+            mask_len: mask.len(),
+            checksum: 0,
+            revision: Some(selection.revision()),
+            rects: selection_fill_rects(
+                mask,
+                selection.width(),
+                selection.height(),
+                FILL_THRESHOLD,
+            ),
+            outline_segments: selection.merged_boundary_segments(FILL_THRESHOLD),
+        }
     }
 
     /// Updates the cache and returns the rectangles.
+    #[cfg(test)]
     pub(crate) fn update(
         &mut self,
         mask: &[u8],
@@ -130,6 +152,7 @@ impl SelectionFillCache {
     ) -> &[SelectionFillRect] {
         let checksum = selection_mask_checksum(mask);
         if self.ready
+            && self.revision.is_none()
             && self.width == width
             && self.height == height
             && self.threshold == threshold
@@ -144,7 +167,9 @@ impl SelectionFillCache {
         self.threshold = threshold;
         self.mask_len = mask.len();
         self.checksum = checksum;
+        self.revision = None;
         self.rects = selection_fill_rects(mask, width, height, threshold);
+        self.outline_segments.clear();
         &self.rects
     }
 }

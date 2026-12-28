@@ -74,7 +74,9 @@ impl BrushSettings {
 /// `radius`; the coverage also includes the brush opacity.
 pub(crate) struct DabGeometry {
     radius: f32,
+    radius_sq_bound: f32,
     inner: f32,
+    inner_sq_bound: f32,
     edge_span: f32,
     opacity: f32,
 }
@@ -84,9 +86,14 @@ impl DabGeometry {
         let settings = settings.sanitized();
         let radius = settings.radius.max(MIN_RADIUS);
         let inner = radius * settings.hardness;
+        // Small safety margin avoids any 1-ULP sqrt boundary discrepancy.
+        let r_hi = radius + 1e-4;
+        let inner_lo = (inner - 1e-4).max(0.0);
         Self {
             radius,
+            radius_sq_bound: r_hi * r_hi,
             inner,
+            inner_sq_bound: inner_lo * inner_lo,
             edge_span: (radius - inner).max(0.001),
             opacity: settings.opacity * settings.flow,
         }
@@ -102,13 +109,21 @@ impl DabGeometry {
 
     /// Brush coverage (`falloff * opacity`) for one destination pixel, or
     /// `None` when the pixel lies outside the dab.
+    #[inline]
     pub(crate) fn coverage(&self, center: Point, point: Point) -> Option<f32> {
         if self.opacity <= 0.0 {
             return None;
         }
         let dx = point.x as f32 + 0.5 - (center.x as f32 + 0.5);
         let dy = point.y as f32 + 0.5 - (center.y as f32 + 0.5);
-        let distance = (dx * dx + dy * dy).sqrt();
+        let dist_sq = dx * dx + dy * dy;
+        if dist_sq > self.radius_sq_bound {
+            return None;
+        }
+        if dist_sq <= self.inner_sq_bound {
+            return Some(self.opacity.clamp(0.0, 1.0));
+        }
+        let distance = dist_sq.sqrt();
         if distance > self.radius {
             return None;
         }
@@ -188,7 +203,7 @@ fn stamp_impl(
     kind: BrushKind,
     center: Point,
 ) -> Option<Rect> {
-    if surface.is_empty() {
+    if surface.is_empty() || (kind == BrushKind::Paint && color.a == 0) {
         return None;
     }
     let geometry = DabGeometry::new(settings);
@@ -199,8 +214,12 @@ fn stamp_impl(
 
     let width = surface.width() as usize;
     let pixels = surface.pixels_mut();
-    let mut dirty: Option<Rect> = None;
+    let mut min_x = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut min_y = i32::MAX;
+    let mut max_y = i32::MIN;
     for y in clip.y..clip.bottom() {
+        let row_offset = y as usize * width;
         for x in clip.x..clip.right() {
             let p = Point::new(x, y);
             let Some(brush_coverage) = geometry.coverage(center, p) else {
@@ -211,24 +230,15 @@ fn stamp_impl(
             if coverage <= 0.0 {
                 continue;
             }
+            let index = row_offset + x as usize;
             let touched = match kind {
                 BrushKind::Paint => {
-                    if color.a == 0 {
-                        false
-                    } else {
-                        let index = y as usize * width + x as usize;
-                        pixels[index] = crate::blend::blend_over(
-                            pixels[index],
-                            color,
-                            BlendMode::Normal,
-                            coverage,
-                        );
-                        true
-                    }
+                    pixels[index] =
+                        crate::blend::blend_over(pixels[index], color, BlendMode::Normal, coverage);
+                    true
                 }
                 BrushKind::Erase => {
-                    let i = y as usize * width + x as usize;
-                    let px = &mut pixels[i];
+                    let px = &mut pixels[index];
                     if px.a == 0 {
                         false
                     } else {
@@ -238,15 +248,23 @@ fn stamp_impl(
                 }
             };
             if touched {
-                let dab = Rect::new(x, y, 1, 1);
-                dirty = Some(match dirty {
-                    Some(acc) => acc.union(dab).unwrap_or(acc),
-                    None => dab,
-                });
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
             }
         }
     }
-    dirty
+    if min_x <= max_x && min_y <= max_y {
+        Some(Rect::new(
+            min_x,
+            min_y,
+            (max_x - min_x + 1) as u32,
+            (max_y - min_y + 1) as u32,
+        ))
+    } else {
+        None
+    }
 }
 
 /// Paint a hard 1-pixel Bresenham line in `color`, without brush settings or

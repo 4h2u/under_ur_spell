@@ -154,7 +154,7 @@ pub use recolor_effects::{
 };
 pub use selection::{
     MagicWandOptions, SELECTION_TRANSFORM_DEFAULT_SCALE, SELECTION_TRANSFORM_MAX_SCALE,
-    SELECTION_TRANSFORM_MIN_SCALE, Selection, SelectionCombineMode, magic_wand,
+    SELECTION_TRANSFORM_MIN_SCALE, Selection, SelectionCombineMode, SelectionRevision, magic_wand,
     sanitize_selection_transform_scale,
 };
 pub use shapes::{

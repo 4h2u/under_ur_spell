@@ -385,22 +385,33 @@ impl Surface {
                 }
             }
             ResampleFilter::Bilinear => {
+                let src_width = self.width as usize;
+                let dst_width = width as usize;
+                let x_taps: Vec<(usize, usize, f32)> = (0..width)
+                    .map(|x| {
+                        let (x0, x1, tx) = bilinear_weights(x, scale_x, self.width);
+                        (x0 as usize, x1 as usize, tx)
+                    })
+                    .collect();
+                let destination = Arc::make_mut(&mut out.pixels);
                 for y in 0..height {
                     let (y0, y1, ty) = bilinear_weights(y, scale_y, self.height);
-                    for x in 0..width {
-                        let (x0, x1, tx) = bilinear_weights(x, scale_x, self.width);
-                        let p00 = self.pixel_at(x0, y0).to_premultiplied();
-                        let p10 = self.pixel_at(x1, y0).to_premultiplied();
-                        let p01 = self.pixel_at(x0, y1).to_premultiplied();
-                        let p11 = self.pixel_at(x1, y1).to_premultiplied();
+                    let row0 = &self.pixels[y0 as usize * src_width..(y0 as usize + 1) * src_width];
+                    let row1 = &self.pixels[y1 as usize * src_width..(y1 as usize + 1) * src_width];
+                    let dst_row =
+                        &mut destination[y as usize * dst_width..(y as usize + 1) * dst_width];
+                    for (&(x0, x1, tx), slot) in x_taps.iter().zip(dst_row.iter_mut()) {
+                        let p00 = row0[x0].to_premultiplied();
+                        let p10 = row0[x1].to_premultiplied();
+                        let p01 = row1[x0].to_premultiplied();
+                        let p11 = row1[x1].to_premultiplied();
                         let mut mixed = [0.0f32; 4];
-                        for (channel, slot) in mixed.iter_mut().enumerate() {
+                        for (channel, out_c) in mixed.iter_mut().enumerate() {
                             let top = p00[channel] + (p10[channel] - p00[channel]) * tx;
                             let bottom = p01[channel] + (p11[channel] - p01[channel]) * tx;
-                            *slot = top + (bottom - top) * ty;
+                            *out_c = top + (bottom - top) * ty;
                         }
-                        let di = y as usize * width as usize + x as usize;
-                        Arc::make_mut(&mut out.pixels)[di] = Rgba8::from_premultiplied(mixed);
+                        *slot = Rgba8::from_premultiplied(mixed);
                     }
                 }
             }
@@ -408,20 +419,16 @@ impl Surface {
         out
     }
 
-    /// Raw pixel at in-bounds integer coordinates; caller guarantees bounds.
-    #[inline]
-    fn pixel_at(&self, x: u32, y: u32) -> Rgba8 {
-        self.pixels[y as usize * self.width as usize + x as usize]
-    }
-
     /// Rotate 90 degrees clockwise (dimensions swap).
     pub fn rotated_90_cw(&self) -> Surface {
         let mut out = Surface::transparent(self.height, self.width);
-        for nx in 0..self.height {
-            for ny in 0..self.width {
-                let si = (self.height - 1 - nx) as usize * self.width as usize + ny as usize;
-                Arc::make_mut(&mut out.pixels)[ny as usize * self.height as usize + nx as usize] =
-                    self.pixels[si];
+        let src_w = self.width as usize;
+        let src_h = self.height as usize;
+        let destination = Arc::make_mut(&mut out.pixels);
+        for nx in 0..src_h {
+            let src_row = &self.pixels[(src_h - 1 - nx) * src_w..(src_h - nx) * src_w];
+            for (ny, &pixel) in src_row.iter().enumerate() {
+                destination[ny * src_h + nx] = pixel;
             }
         }
         out
@@ -430,11 +437,13 @@ impl Surface {
     /// Rotate 90 degrees counter-clockwise (dimensions swap).
     pub fn rotated_90_ccw(&self) -> Surface {
         let mut out = Surface::transparent(self.height, self.width);
-        for nx in 0..self.height {
-            for ny in 0..self.width {
-                let si = nx as usize * self.width as usize + (self.width - 1 - ny) as usize;
-                Arc::make_mut(&mut out.pixels)[ny as usize * self.height as usize + nx as usize] =
-                    self.pixels[si];
+        let src_w = self.width as usize;
+        let src_h = self.height as usize;
+        let destination = Arc::make_mut(&mut out.pixels);
+        for nx in 0..src_h {
+            let src_row = &self.pixels[nx * src_w..(nx + 1) * src_w];
+            for (ny, &pixel) in src_row.iter().rev().enumerate() {
+                destination[ny * src_h + nx] = pixel;
             }
         }
         out
@@ -443,12 +452,18 @@ impl Surface {
     /// Mirror left/right (dimensions unchanged).
     pub fn flipped_horizontal(&self) -> Surface {
         let mut out = Surface::transparent(self.width, self.height);
-        for y in 0..self.height {
-            for x in 0..self.width {
-                let si = y as usize * self.width as usize + (self.width - 1 - x) as usize;
-                Arc::make_mut(&mut out.pixels)[y as usize * self.width as usize + x as usize] =
-                    self.pixels[si];
-            }
+        if self.is_empty() {
+            return out;
+        }
+        let width = self.width as usize;
+        let destination = Arc::make_mut(&mut out.pixels);
+        for (src_row, dst_row) in self
+            .pixels
+            .chunks_exact(width)
+            .zip(destination.chunks_exact_mut(width))
+        {
+            dst_row.copy_from_slice(src_row);
+            dst_row.reverse();
         }
         out
     }
@@ -456,12 +471,18 @@ impl Surface {
     /// Mirror top/bottom (dimensions unchanged).
     pub fn flipped_vertical(&self) -> Surface {
         let mut out = Surface::transparent(self.width, self.height);
-        for y in 0..self.height {
-            for x in 0..self.width {
-                let si = (self.height - 1 - y) as usize * self.width as usize + x as usize;
-                Arc::make_mut(&mut out.pixels)[y as usize * self.width as usize + x as usize] =
-                    self.pixels[si];
-            }
+        if self.is_empty() {
+            return out;
+        }
+        let width = self.width as usize;
+        let destination = Arc::make_mut(&mut out.pixels);
+        for (src_row, dst_row) in self
+            .pixels
+            .chunks_exact(width)
+            .rev()
+            .zip(destination.chunks_exact_mut(width))
+        {
+            dst_row.copy_from_slice(src_row);
         }
         out
     }

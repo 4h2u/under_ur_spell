@@ -1865,6 +1865,16 @@ impl Document {
         composite_layers(&self.layers, self.width, self.height)
     }
 
+    /// Composite a single top-level group's children into a fresh surface.
+    /// Returns `None` when `group_index` is out of bounds or not a group.
+    pub fn composite_group(&self, group_index: usize) -> Option<Surface> {
+        let group = self
+            .layers
+            .get(group_index)
+            .filter(|layer| layer.is_group())?;
+        Some(composite_layers(&group.children, self.width, self.height))
+    }
+
     /// Composite only content below an active bitmap path. A top-level bitmap
     /// uses lower top-level layers. A group child uses lower siblings inside
     /// that group; outer layers stay untouched, so group opacity/blend is not

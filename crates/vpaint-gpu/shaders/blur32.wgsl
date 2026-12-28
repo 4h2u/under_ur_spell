@@ -17,13 +17,24 @@ struct BlurParams {
     direction: vec2<i32>,
     // Integer kernel radius; the taps array has radius + 1 entries.
     radius: i32,
-    _padding: i32,
+    // When non-zero, read source alpha as RGB (used by DropShadow to blur the
+    // alpha mask directly on the GPU without a CPU Rgba32Float upload).
+    source_alpha_as_rgb: i32,
 };
 
 @group(0) @binding(0) var<uniform> params: BlurParams;
 @group(0) @binding(1) var<storage, read> taps: array<f32>;
 @group(0) @binding(2) var src_tex: texture_2d<f32>;
 @group(0) @binding(3) var dst_tex: texture_storage_2d<rgba32float, write>;
+
+fn load_tap(coord: vec2<i32>) -> vec3<f32> {
+    let raw = textureLoad(src_tex, coord, 0);
+    if (params.source_alpha_as_rgb != 0) {
+        let a = clamp(round(clamp(raw.a, 0.0, 1.0) * 255.0), 0.0, 255.0) / 255.0;
+        return vec3<f32>(a, a, a);
+    }
+    return raw.rgb;
+}
 
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -41,14 +52,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let weight = taps[k];
         let offset = params.direction * i32(k);
         let left = clamp(center - offset, vec2<i32>(0), max_coord);
-        acc = acc + textureLoad(src_tex, left, 0).rgb * weight;
+        acc = acc + load_tap(left) * weight;
         if (k > 0u) {
             let right = clamp(center + offset, vec2<i32>(0), max_coord);
-            acc = acc + textureLoad(src_tex, right, 0).rgb * weight;
+            acc = acc + load_tap(right) * weight;
         }
     }
 
     // No clamp/rounding: the combine pass quantizes exactly like the CPU.
-    let alpha = textureLoad(src_tex, center, 0).a;
+    let alpha = select(textureLoad(src_tex, center, 0).a, 1.0, params.source_alpha_as_rgb != 0);
     textureStore(dst_tex, center, vec4<f32>(acc, alpha));
 }

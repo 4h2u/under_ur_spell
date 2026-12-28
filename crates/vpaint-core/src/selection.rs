@@ -109,17 +109,68 @@ pub fn sanitize_selection_transform_scale(scale: f32) -> f32 {
     }
 }
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_SELECTION_IDENTITY: AtomicU64 = AtomicU64::new(1);
+
+fn next_selection_identity() -> u64 {
+    NEXT_SELECTION_IDENTITY.fetch_add(1, Ordering::Relaxed)
+}
+
+mod serde_arc_vec {
+    use std::sync::Arc;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<S>(mask: &Arc<Vec<u8>>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        mask.as_slice().serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<Arc<Vec<u8>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Vec::<u8>::deserialize(deserializer).map(Arc::new)
+    }
+}
+
+/// Exact O(1) cache revision for a [`Selection`] mask state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct SelectionRevision {
+    pub identity: u64,
+    pub generation: u64,
+}
+
 /// 8-bit coverage mask selection (0 = unselected, 255 = fully selected).
 ///
 /// The mask is soft: ellipse and polygon edges may carry intermediate coverage,
 /// and every consumer multiplies coverage into its own alpha. All public
 /// operations clip to the mask bounds and tolerate zero-sized selections.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Selection {
     width: u32,
     height: u32,
-    mask: Vec<u8>,
+    #[serde(with = "serde_arc_vec")]
+    mask: Arc<Vec<u8>>,
+    #[serde(skip, default = "next_selection_identity")]
+    identity: u64,
+    #[serde(skip)]
+    generation: u64,
 }
+
+impl PartialEq for Selection {
+    fn eq(&self, other: &Self) -> bool {
+        self.width == other.width
+            && self.height == other.height
+            && (Arc::ptr_eq(&self.mask, &other.mask) || self.mask == other.mask)
+    }
+}
+
+impl Eq for Selection {}
 
 impl Selection {
     pub fn empty(width: u32, height: u32) -> Self {
@@ -127,7 +178,9 @@ impl Selection {
         Self {
             width,
             height,
-            mask: vec![0; len],
+            mask: Arc::new(vec![0; len]),
+            identity: next_selection_identity(),
+            generation: 0,
         }
     }
 
@@ -136,7 +189,9 @@ impl Selection {
         Self {
             width,
             height,
-            mask: vec![255; len],
+            mask: Arc::new(vec![255; len]),
+            identity: next_selection_identity(),
+            generation: 0,
         }
     }
 
@@ -148,7 +203,9 @@ impl Selection {
         Some(Self {
             width,
             height,
-            mask,
+            mask: Arc::new(mask),
+            identity: next_selection_identity(),
+            generation: 0,
         })
     }
 
@@ -180,6 +237,21 @@ impl Selection {
         self.height
     }
 
+    pub fn revision(&self) -> SelectionRevision {
+        SelectionRevision {
+            identity: self.identity,
+            generation: self.generation,
+        }
+    }
+
+    fn mask_for_mutation(&mut self) -> &mut Vec<u8> {
+        if Arc::strong_count(&self.mask) > 1 {
+            self.identity = next_selection_identity();
+        }
+        self.generation = self.generation.wrapping_add(1);
+        Arc::make_mut(&mut self.mask)
+    }
+
     pub fn bounds_rect(&self) -> Rect {
         Rect::new(0, 0, self.width, self.height)
     }
@@ -189,7 +261,7 @@ impl Selection {
     }
 
     pub fn mask_mut(&mut self) -> &mut [u8] {
-        &mut self.mask
+        self.mask_for_mutation().as_mut_slice()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -214,7 +286,7 @@ impl Selection {
             return false;
         }
         let i = p.y as usize * self.width as usize + p.x as usize;
-        self.mask[i] = coverage;
+        self.mask_for_mutation()[i] = coverage;
         true
     }
 
@@ -259,9 +331,11 @@ impl Selection {
         let Some(r) = rect.intersect(self.bounds_rect()) else {
             return;
         };
+        let width = self.width as usize;
+        let mask = self.mask_for_mutation();
         for y in r.y..r.bottom() {
-            let row = y as usize * self.width as usize + r.x as usize;
-            self.mask[row..row + r.width as usize].fill(255);
+            let row = y as usize * width + r.x as usize;
+            mask[row..row + r.width as usize].fill(255);
         }
     }
 
@@ -277,6 +351,8 @@ impl Selection {
         let cy = r.y as f32 + r.height as f32 / 2.0;
         let rx = (r.width as f32 / 2.0).max(0.5);
         let ry = (r.height as f32 / 2.0).max(0.5);
+        let width = self.width as usize;
+        let mask = self.mask_for_mutation();
         for y in r.y..r.bottom() {
             for x in r.x..r.right() {
                 let mut hits = 0u32;
@@ -290,8 +366,8 @@ impl Selection {
                     }
                 }
                 let v = (hits * 255 / 4) as u8;
-                let idx = y as usize * self.width as usize + x as usize;
-                self.mask[idx] = self.mask[idx].max(v);
+                let idx = y as usize * width + x as usize;
+                mask[idx] = mask[idx].max(v);
             }
         }
     }
@@ -325,8 +401,12 @@ impl Selection {
         let max_y = points.iter().map(|p| p.y).max().unwrap_or(0);
         let y_start = min_y.max(0) as u32;
         let y_end = max_y.max(0) as u32;
+        let width_u32 = self.width;
+        let width_usize = self.width as usize;
+        let height_u32 = self.height;
+        let mask = self.mask_for_mutation();
         let mut crossings: Vec<f64> = Vec::with_capacity(edges.len());
-        for y in y_start..=y_end.min(self.height.saturating_sub(1)) {
+        for y in y_start..=y_end.min(height_u32.saturating_sub(1)) {
             let sample_y = f64::from(y) + 0.5;
             crossings.clear();
             for &(ax, ay, bx, by) in &edges {
@@ -344,11 +424,11 @@ impl Selection {
             crossings.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
             for pair in crossings.as_chunks::<2>().0 {
                 // Pixel x is covered when its center x+0.5 lies in [x0, x1).
-                let start = ((pair[0] - 0.5).ceil()).clamp(0.0, f64::from(self.width)) as u32;
-                let end = ((pair[1] - 0.5).ceil()).clamp(0.0, f64::from(self.width)) as u32;
-                let row = y as usize * self.width as usize;
-                for x in start..end {
-                    self.mask[row + x as usize] = 255;
+                let start = ((pair[0] - 0.5).ceil()).clamp(0.0, f64::from(width_u32)) as usize;
+                let end = ((pair[1] - 0.5).ceil()).clamp(0.0, f64::from(width_u32)) as usize;
+                if start < end {
+                    let row = y as usize * width_usize;
+                    mask[row + start..row + end].fill(255);
                 }
             }
         }
@@ -359,11 +439,11 @@ impl Selection {
         let Some(r) = rect.intersect(self.bounds_rect()) else {
             return;
         };
+        let width = self.width as usize;
+        let mask = self.mask_for_mutation();
         for y in r.y..r.bottom() {
-            let row = y as usize * self.width as usize;
-            for x in r.x..r.right() {
-                self.mask[row + x as usize] = 0;
-            }
+            let row = y as usize * width + r.x as usize;
+            mask[row..row + r.width as usize].fill(0);
         }
     }
 
@@ -386,6 +466,7 @@ impl Selection {
         let mut out = Selection::empty(self.width, self.height);
         let width = i64::from(self.width);
         let height = i64::from(self.height);
+        let out_mask = Arc::make_mut(&mut out.mask);
         for y in 0..height {
             let source_y = y - i64::from(dy);
             if source_y < 0 || source_y >= height {
@@ -397,7 +478,7 @@ impl Selection {
                 let count = (last - first) as usize;
                 let source_start = (source_y * width + first - i64::from(dx)) as usize;
                 let destination_start = (y * width + first) as usize;
-                out.mask[destination_start..destination_start + count]
+                out_mask[destination_start..destination_start + count]
                     .copy_from_slice(&self.mask[source_start..source_start + count]);
             }
         }
@@ -432,6 +513,7 @@ impl Selection {
             0.0
         };
         let (sin, cos) = angle.to_radians().sin_cos();
+        let out_mask = Arc::make_mut(&mut out.mask);
         for y in 0..height_usize {
             for x in 0..width_usize {
                 let offset_x = (x as f32 - centre_x) / scale_x;
@@ -444,7 +526,7 @@ impl Selection {
                 }
                 let source_x = source_x as usize;
                 let source_y = source_y as usize;
-                out.mask[y * width_usize + x] = self.mask[source_y * width_usize + source_x];
+                out_mask[y * width_usize + x] = self.mask[source_y * width_usize + source_x];
             }
         }
         out
@@ -472,10 +554,9 @@ impl Selection {
         if width == 0 || height == 0 {
             return Vec::new();
         }
-        let is_selected = |x: i64, y: i64| -> bool {
-            let coverage = self.mask[(y * width + x) as usize];
-            coverage > 0 && coverage >= threshold
-        };
+        let min_cov = threshold.max(1);
+        let is_selected =
+            |x: i64, y: i64| -> bool { self.mask[(y * width + x) as usize] >= min_cov };
         let mut segments = Vec::new();
         for y in 0..height {
             for x in 0..width {
@@ -501,9 +582,94 @@ impl Selection {
         segments
     }
 
+    /// Boundary edges with collinear adjacent horizontal and vertical edges
+    /// merged into maximal runs. Produces the exact same geometric outline as
+    /// [`Self::boundary_segments`] with dramatically fewer segments (e.g. 4
+    /// instead of `2*(w+h)` for a rectangle).
+    pub fn merged_boundary_segments(&self, threshold: u8) -> Vec<[Point; 2]> {
+        let width = self.width as usize;
+        let height = self.height as usize;
+        if width == 0 || height == 0 {
+            return Vec::new();
+        }
+        let min_cov = threshold.max(1);
+        let mask = self.mask.as_slice();
+        let mut segments = Vec::new();
+        // Open vertical runs indexed by column x: left edge sits at x, right at x + 1.
+        let mut open_left: Vec<Option<i32>> = vec![None; width];
+        let mut open_right: Vec<Option<i32>> = vec![None; width];
+
+        for y in 0..height {
+            let row = &mask[y * width..(y + 1) * width];
+            let prev_row = (y > 0).then(|| &mask[(y - 1) * width..y * width]);
+            let next_row = (y + 1 < height).then(|| &mask[(y + 1) * width..(y + 2) * width]);
+            let yi = y as i32;
+
+            let mut top_start: Option<i32> = None;
+            let mut bottom_start: Option<i32> = None;
+
+            for x in 0..width {
+                let selected = row[x] >= min_cov;
+                let has_top = selected && prev_row.is_none_or(|prev| prev[x] < min_cov);
+                let has_bottom = selected && next_row.is_none_or(|next| next[x] < min_cov);
+                let has_left = selected && (x == 0 || row[x - 1] < min_cov);
+                let has_right = selected && (x + 1 == width || row[x + 1] < min_cov);
+                let xi = x as i32;
+
+                if has_top {
+                    top_start.get_or_insert(xi);
+                } else if let Some(x0) = top_start.take() {
+                    segments.push([Point::new(x0, yi), Point::new(xi, yi)]);
+                }
+
+                if has_bottom {
+                    bottom_start.get_or_insert(xi);
+                } else if let Some(x0) = bottom_start.take() {
+                    segments.push([Point::new(x0, yi + 1), Point::new(xi, yi + 1)]);
+                }
+
+                if has_left {
+                    open_left[x].get_or_insert(yi);
+                } else if let Some(y0) = open_left[x].take() {
+                    segments.push([Point::new(xi, y0), Point::new(xi, yi)]);
+                }
+
+                if has_right {
+                    open_right[x].get_or_insert(yi);
+                } else if let Some(y0) = open_right[x].take() {
+                    segments.push([Point::new(xi + 1, y0), Point::new(xi + 1, yi)]);
+                }
+            }
+
+            let wi = width as i32;
+            if let Some(x0) = top_start {
+                segments.push([Point::new(x0, yi), Point::new(wi, yi)]);
+            }
+            if let Some(x0) = bottom_start {
+                segments.push([Point::new(x0, yi + 1), Point::new(wi, yi + 1)]);
+            }
+        }
+
+        let hi = height as i32;
+        for (x, start) in open_left.into_iter().enumerate() {
+            if let Some(y0) = start {
+                let xi = x as i32;
+                segments.push([Point::new(xi, y0), Point::new(xi, hi)]);
+            }
+        }
+        for (x, start) in open_right.into_iter().enumerate() {
+            if let Some(y0) = start {
+                let xi = x as i32 + 1;
+                segments.push([Point::new(xi, y0), Point::new(xi, hi)]);
+            }
+        }
+
+        segments
+    }
+
     /// Invert the mask (preserves anti-aliased edges).
     pub fn invert(&mut self) {
-        for v in &mut self.mask {
+        for v in self.mask_for_mutation() {
             *v = 255 - *v;
         }
     }
@@ -520,7 +686,7 @@ impl Selection {
         if self.width != other.width || self.height != other.height {
             return false;
         }
-        for (a, b) in self.mask.iter_mut().zip(other.mask.iter()) {
+        for (a, b) in self.mask_for_mutation().iter_mut().zip(other.mask.iter()) {
             *a = match mode {
                 SelectionCombineMode::Replace => *b,
                 SelectionCombineMode::Add => (*a).max(*b),
@@ -579,7 +745,8 @@ impl Selection {
         }
 
         // Vertical pass, then quantize back to 8-bit coverage.
-        let mut out = self.clone();
+        let mut out = Selection::empty(self.width, self.height);
+        let out_mask = Arc::make_mut(&mut out.mask);
         for y in 0..height {
             for x in 0..width {
                 let mut acc = 0.0f32;
@@ -592,14 +759,14 @@ impl Selection {
                     }
                 }
                 let coverage = (acc.clamp(0.0, 1.0) * 255.0).round() as u8;
-                out.mask[y * width + x] = coverage;
+                out_mask[y * width + x] = coverage;
             }
         }
         out
     }
 
     pub fn clear(&mut self) {
-        self.mask.fill(0);
+        self.mask_for_mutation().fill(0);
     }
 }
 
@@ -1766,5 +1933,75 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn selection_revision_tracks_cow_mutations_and_serde() {
+        let mut sel = Selection::rectangle(8, 8, Rect::new(1, 1, 4, 4));
+        let rev0 = sel.revision();
+        let mut cloned = sel.clone();
+        assert_eq!(cloned.revision(), rev0);
+        // Mutating both independent clones yields distinct identities.
+        sel.invert();
+        cloned.add_rect(Rect::new(0, 0, 2, 2));
+        assert_ne!(sel.revision(), rev0);
+        assert_ne!(cloned.revision(), rev0);
+        assert_ne!(sel.revision(), cloned.revision());
+        // Serde round-trip preserves mask and assigns a fresh identity.
+        let json = serde_json::to_string(&sel).expect("serialize selection");
+        let restored: Selection = serde_json::from_str(&json).expect("deserialize selection");
+        assert_eq!(restored, sel);
+        assert_ne!(restored.revision().identity, sel.revision().identity);
+    }
+
+    #[test]
+    fn merged_boundary_segments_matches_unit_boundary_segments() {
+        fn expand_to_unit_edges(segments: &[[Point; 2]]) -> std::collections::HashSet<[Point; 2]> {
+            let mut edges = std::collections::HashSet::new();
+            for &[a, b] in segments {
+                if a.y == b.y {
+                    let (x0, x1) = (a.x.min(b.x), a.x.max(b.x));
+                    for x in x0..x1 {
+                        assert!(edges.insert([Point::new(x, a.y), Point::new(x + 1, a.y)]));
+                    }
+                } else {
+                    assert_eq!(a.x, b.x);
+                    let (y0, y1) = (a.y.min(b.y), a.y.max(b.y));
+                    for y in y0..y1 {
+                        assert!(edges.insert([Point::new(a.x, y), Point::new(a.x, y + 1)]));
+                    }
+                }
+            }
+            edges
+        }
+
+        // Rectangle collapses to exactly 4 merged segments.
+        let rect_sel = Selection::rectangle(32, 24, Rect::new(4, 3, 20, 15));
+        let merged = rect_sel.merged_boundary_segments(128);
+        assert_eq!(merged.len(), 4);
+        assert_eq!(
+            expand_to_unit_edges(&merged),
+            expand_to_unit_edges(&rect_sel.boundary_segments(128))
+        );
+
+        // Complex union + hole shape matches unit edges identically with far fewer segments.
+        let mut complex = Selection::ellipse(40, 32, Rect::new(2, 2, 30, 24));
+        complex.subtract_rect(Rect::new(10, 8, 12, 10));
+        complex.add_rect(Rect::new(28, 18, 10, 10));
+        let unit = complex.boundary_segments(128);
+        let merged = complex.merged_boundary_segments(128);
+        assert!(merged.len() < unit.len());
+        assert_eq!(expand_to_unit_edges(&merged), expand_to_unit_edges(&unit));
+
+        // Empty and full selections.
+        assert!(
+            Selection::empty(8, 8)
+                .merged_boundary_segments(128)
+                .is_empty()
+        );
+        assert_eq!(
+            Selection::full(16, 12).merged_boundary_segments(128).len(),
+            4
+        );
     }
 }

@@ -6,20 +6,35 @@
 use std::collections::{HashMap, HashSet};
 
 use eframe::egui;
-use vpaint_core::{Document, Layer, LayerId, Surface, surface::ResampleFilter};
+use vpaint_core::{
+    BlendMode, Document, Layer, LayerId, Surface, SurfaceRevision, surface::ResampleFilter,
+};
 
 /// Maximum edge length of a thumbnail in pixels.
 pub(crate) const MAX_THUMBNAIL_SIZE: u32 = 48;
 
-/// Cache: Layer-ID → Thumbnail-Textur.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ThumbnailRevision {
+    Bitmap(SurfaceRevision),
+    Group(Vec<(LayerId, SurfaceRevision, bool, u32, BlendMode)>),
+}
+
+struct CachedThumbnail {
+    revision: ThumbnailRevision,
+    texture: egui::TextureHandle,
+}
+
+/// Cache: Layer-ID → Thumbnail-Textur + Revision.
 #[derive(Default)]
 pub(crate) struct ThumbnailCache {
-    textures: HashMap<LayerId, egui::TextureHandle>,
+    textures: HashMap<LayerId, CachedThumbnail>,
+    #[cfg(test)]
+    rebuilds: u64,
 }
 
 impl ThumbnailCache {
     pub(crate) fn get(&self, id: LayerId) -> Option<&egui::TextureHandle> {
-        self.textures.get(&id)
+        self.textures.get(&id).map(|entry| &entry.texture)
     }
 
     #[cfg(test)]
@@ -30,6 +45,12 @@ impl ThumbnailCache {
     #[cfg(test)]
     pub(crate) fn clear(&mut self) {
         self.textures.clear();
+        self.rebuilds = 0;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rebuilds(&self) -> u64 {
+        self.rebuilds
     }
 }
 
@@ -66,63 +87,112 @@ pub(crate) fn thumbnail_image(surface: &Surface) -> Option<egui::ColorImage> {
     ))
 }
 
-/// Collects (layer id, surface) for every visible tree row: top-level,
-/// the group composite from `render_layers()`, and group children.
-fn thumbnail_sources<'a>(doc: &'a Document, rendered: &'a [Layer]) -> Vec<(LayerId, &'a Surface)> {
-    let mut sources = Vec::with_capacity(doc.layers().len());
-    for (top, layer) in doc.layers().iter().enumerate() {
-        if layer.is_group() {
-            // Group thumbnail = composite of the children (from render_layers()).
-            if let Some(synthetic) = rendered.get(top) {
-                sources.push((layer.id, &synthetic.surface));
-            }
-            for child in layer.children() {
-                sources.push((child.id, &child.surface));
-            }
-        } else {
-            sources.push((layer.id, &layer.surface));
+fn group_thumbnail_revision(layer: &Layer) -> ThumbnailRevision {
+    ThumbnailRevision::Group(
+        layer
+            .children()
+            .iter()
+            .map(|child| {
+                (
+                    child.id,
+                    child.surface.revision(),
+                    child.visible,
+                    child.opacity.to_bits(),
+                    child.blend_mode,
+                )
+            })
+            .collect(),
+    )
+}
+
+fn upsert_thumbnail(
+    ctx: &egui::Context,
+    cache: &mut ThumbnailCache,
+    id: LayerId,
+    revision: ThumbnailRevision,
+    surface: &Surface,
+) -> bool {
+    let Some(image) = thumbnail_image(surface) else {
+        return false;
+    };
+    let size = [image.size[0], image.size[1]];
+    match cache.textures.get_mut(&id) {
+        Some(entry) if entry.texture.size() == size => {
+            entry.texture.set(image, egui::TextureOptions::LINEAR);
+            entry.revision = revision;
+        }
+        Some(entry) => {
+            entry.texture = ctx.load_texture(
+                format!("vpaint-layer-thumb-{id}"),
+                image,
+                egui::TextureOptions::LINEAR,
+            );
+            entry.revision = revision;
+        }
+        None => {
+            cache.textures.insert(
+                id,
+                CachedThumbnail {
+                    revision,
+                    texture: ctx.load_texture(
+                        format!("vpaint-layer-thumb-{id}"),
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    ),
+                },
+            );
         }
     }
-    sources
+    #[cfg(test)]
+    {
+        cache.rebuilds += 1;
+    }
+    true
 }
 
 /// Updates the cache from the document and drops stale ids.
 ///
-/// Call only when the document changed (GPU dirty, load, new).
+/// Unchanged layers and groups are skipped in O(1) via revision checks without
+/// resampling or CPU group compositing.
 pub(crate) fn refresh_thumbnail_cache(
     ctx: &egui::Context,
     doc: &Document,
     cache: &mut ThumbnailCache,
 ) {
-    let rendered = doc.render_layers();
-    let sources = thumbnail_sources(doc, &rendered);
-    let mut keep: HashSet<LayerId> = HashSet::with_capacity(sources.len());
-    for (id, surface) in sources {
-        let Some(image) = thumbnail_image(surface) else {
-            continue;
-        };
-        keep.insert(id);
-        let size = [image.size[0], image.size[1]];
-        match cache.textures.get_mut(&id) {
-            Some(texture) if texture.size() == size => {
-                texture.set(image, egui::TextureOptions::LINEAR);
+    let mut keep: HashSet<LayerId> = HashSet::with_capacity(doc.layers().len());
+    for (top, layer) in doc.layers().iter().enumerate() {
+        if layer.is_group() {
+            let group_rev = group_thumbnail_revision(layer);
+            let group_cached = cache
+                .textures
+                .get(&layer.id)
+                .is_some_and(|entry| entry.revision == group_rev);
+            if group_cached {
+                keep.insert(layer.id);
+            } else if let Some(composite) = doc.composite_group(top)
+                && upsert_thumbnail(ctx, cache, layer.id, group_rev, &composite)
+            {
+                keep.insert(layer.id);
             }
-            Some(texture) => {
-                *texture = ctx.load_texture(
-                    format!("vpaint-layer-thumb-{id}"),
-                    image,
-                    egui::TextureOptions::LINEAR,
-                );
+            for child in layer.children() {
+                let child_rev = ThumbnailRevision::Bitmap(child.surface.revision());
+                let child_cached = cache
+                    .textures
+                    .get(&child.id)
+                    .is_some_and(|entry| entry.revision == child_rev);
+                if child_cached || upsert_thumbnail(ctx, cache, child.id, child_rev, &child.surface)
+                {
+                    keep.insert(child.id);
+                }
             }
-            None => {
-                cache.textures.insert(
-                    id,
-                    ctx.load_texture(
-                        format!("vpaint-layer-thumb-{id}"),
-                        image,
-                        egui::TextureOptions::LINEAR,
-                    ),
-                );
+        } else {
+            let rev = ThumbnailRevision::Bitmap(layer.surface.revision());
+            let cached = cache
+                .textures
+                .get(&layer.id)
+                .is_some_and(|entry| entry.revision == rev);
+            if cached || upsert_thumbnail(ctx, cache, layer.id, rev, &layer.surface) {
+                keep.insert(layer.id);
             }
         }
     }
@@ -236,5 +306,34 @@ mod tests {
         refresh_thumbnail_cache(&ctx, &doc, &mut cache);
         let second = cache.get(id).map(|t| t.id());
         assert_eq!(first, second, "same id/texture is reused");
+    }
+
+    #[test]
+    fn unchanged_layers_and_groups_are_not_rebuilt() {
+        let ctx = egui::Context::default();
+        let mut doc = Document::new(16, 16);
+        let extra = doc.add_layer("Extra");
+        let group = doc.add_group("Group");
+        let child = doc.add_layer_to_group(group, "Child").expect("child");
+        let mut cache = ThumbnailCache::default();
+
+        refresh_thumbnail_cache(&ctx, &doc, &mut cache);
+        assert_eq!(cache.rebuilds(), 4, "initial fill builds all 4 entries");
+
+        // Unchanged document -> 0 rebuilds.
+        refresh_thumbnail_cache(&ctx, &doc, &mut cache);
+        assert_eq!(cache.rebuilds(), 4, "unchanged document does 0 rebuilds");
+
+        // Mutating one top-level layer -> exactly 1 rebuild.
+        doc.layers_mut()[extra]
+            .surface
+            .set(Point::new(1, 1), Rgba8::RED);
+        refresh_thumbnail_cache(&ctx, &doc, &mut cache);
+        assert_eq!(cache.rebuilds(), 5, "only mutated layer is rebuilt");
+
+        // Toggling child visibility -> rebuilds group composite only, not child bitmap.
+        doc.layers_mut()[group].children_mut()[child].visible = false;
+        refresh_thumbnail_cache(&ctx, &doc, &mut cache);
+        assert_eq!(cache.rebuilds(), 6, "only group composite is rebuilt");
     }
 }

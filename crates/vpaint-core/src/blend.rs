@@ -297,6 +297,7 @@ fn blend_hsl(mode: BlendMode, base: [f32; 3], src: [f32; 3]) -> [f32; 3] {
 /// `opacity` scales the source alpha only (it is *not* applied to the blend
 /// function result of an opaque source), which matches Paint.NET layer opacity
 /// and brush opacity semantics.
+#[inline]
 pub fn blend_over_f32(base: [f32; 4], src: [f32; 4], mode: BlendMode, opacity: f32) -> [f32; 4] {
     let opacity = unit(opacity);
     let sa = unit(src[3]) * opacity;
@@ -309,26 +310,34 @@ pub fn blend_over_f32(base: [f32; 4], src: [f32; 4], mode: BlendMode, opacity: f
         return [0.0; 4];
     }
     let mut out = [0.0f32; 4];
-    let hsl = blend_hsl(mode, [base[0], base[1], base[2]], [src[0], src[1], src[2]]);
+    let is_hsl = matches!(
+        mode,
+        BlendMode::Hue | BlendMode::Saturation | BlendMode::Color | BlendMode::Luminosity
+    );
+    let hsl = if is_hsl {
+        blend_hsl(mode, [base[0], base[1], base[2]], [src[0], src[1], src[2]])
+    } else {
+        [0.0; 3]
+    };
+    let inv_ba = 1.0 - ba;
+    let inv_sa_ba = (1.0 - sa) * ba;
     for (i, slot) in out.iter_mut().take(3).enumerate() {
         let cb = unit(base[i]);
         let cs = unit(src[i]);
-        let blended = if matches!(
-            mode,
-            BlendMode::Hue | BlendMode::Saturation | BlendMode::Color | BlendMode::Luminosity
-        ) {
+        let blended = if is_hsl {
             hsl[i]
         } else {
             blend_channel(mode, cb, cs)
         };
-        let effective = (1.0 - ba) * cs + ba * blended;
-        *slot = (sa * effective + (1.0 - sa) * ba * cb) / out_a;
+        let effective = inv_ba * cs + ba * blended;
+        *slot = (sa * effective + inv_sa_ba * cb) / out_a;
     }
     out[3] = out_a;
     out
 }
 
 /// Source-over compositing for 8-bit straight-alpha sRGB colors.
+#[inline]
 pub fn blend_over(base: Rgba8, src: Rgba8, mode: BlendMode, opacity: f32) -> Rgba8 {
     if opacity.is_finite() && opacity <= 0.0 {
         return base;

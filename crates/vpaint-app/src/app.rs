@@ -1548,11 +1548,13 @@ pub(crate) fn curve_preview_points(from: Point, to: Point, bend: f32) -> Vec<Poi
 }
 
 /// Threshold of the selection outline (at least half coverage).
+#[cfg(test)]
 pub(crate) const SELECTION_OUTLINE_THRESHOLD: u8 = 128;
 
 /// Outline of a selection as screen segments (marching-ants basis).
 ///
 /// `to_screen` maps pixel-corner coordinates to screen positions.
+#[cfg(test)]
 pub(crate) fn selection_outline_screen(
     selection: &vpaint_core::selection::Selection,
     to_screen: impl Fn(Point) -> egui::Pos2,
@@ -2306,6 +2308,10 @@ pub(crate) struct EditorApp {
     pub(crate) checker_texture: egui::TextureHandle,
     /// Thumbnail cache per layer id (refresh only on document changes).
     pub(crate) layer_thumbnails: crate::thumbs::ThumbnailCache,
+    /// Deferred thumbnail refresh flag when throttled during interactive drags.
+    pub(crate) thumbnails_dirty: bool,
+    /// Timestamp of the last layer thumbnail refresh.
+    pub(crate) last_thumbnail_refresh: Option<Instant>,
     /// PDF export: page size, margin (pt), chosen target path and dialog.
     pub(crate) show_pdf_dialog: bool,
     /// Scanner-Dialog (Acquire → Scanner…).
@@ -2954,6 +2960,8 @@ impl EditorApp {
             undo_memory_mb: settings.undo_memory_mb,
             checker_texture: checkerboard_texture(ctx),
             layer_thumbnails: crate::thumbs::ThumbnailCache::default(),
+            thumbnails_dirty: false,
+            last_thumbnail_refresh: None,
             show_pdf_dialog: false,
             show_scanner_dialog: false,
             scan_dpi: crate::acquire::DEFAULT_SCAN_DPI,
@@ -5793,7 +5801,23 @@ impl eframe::App for EditorApp {
             self.vector_zoom,
         );
         if dirty {
-            self.refresh_layer_thumbnails(ctx);
+            self.thumbnails_dirty = true;
+        }
+        if self.thumbnails_dirty {
+            let interactive_drag = self.stroke.is_some()
+                || self.clone_stroke.is_some()
+                || self.recolor_stroke.is_some()
+                || matches!(self.drag, Some(DragState::Move { .. }));
+            let now = Instant::now();
+            let due = !interactive_drag
+                || self
+                    .last_thumbnail_refresh
+                    .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(120));
+            if due {
+                self.refresh_layer_thumbnails(ctx);
+                self.thumbnails_dirty = false;
+                self.last_thumbnail_refresh = Some(now);
+            }
         }
 
         self.tab_bar(ctx);

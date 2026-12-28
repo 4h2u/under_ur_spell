@@ -110,6 +110,7 @@ impl GpuBridge {
     ) -> Option<egui::TextureId> {
         let filter_changed = self.smooth != smooth;
         self.smooth = smooth;
+        let doc_dirty = dirty;
         let dirty = dirty || filter_changed;
         self.cpu_texture_options = texture_options(smooth);
         if display.is_some() {
@@ -152,12 +153,15 @@ impl GpuBridge {
                 } else {
                     wgpu::FilterMode::Nearest
                 };
-                // Composite first (may update the texture size),
-                // then query size and view separately.
-                engine.composite_with_partial(doc, partial);
+                if doc_dirty || !cached {
+                    // Composite first (may update the texture size),
+                    // then query size and view separately.
+                    engine.composite_with_partial(doc, partial);
+                }
                 let size = engine.size();
                 let view = engine.display_view();
                 let id = match self.texture {
+                    Some(existing) if self.texture_size == size && !filter_changed => existing,
                     Some(existing) => {
                         state
                             .renderer
@@ -208,7 +212,11 @@ impl GpuBridge {
             engine.invalidate_layer_cache();
         }
         self.cpu_texture = None;
-        self.texture = None;
+        if let Some(id) = self.texture.take()
+            && let Some(state) = &self.state
+        {
+            state.renderer.write().free_texture(&id);
+        }
         self.texture_size = (0, 0);
     }
 

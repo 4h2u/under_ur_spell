@@ -78,10 +78,50 @@ pub struct LayerMaskRevision {
     pub enabled: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct AdjustmentRevision {
-    pub encoded: Vec<u8>,
+    pub fingerprint: [u64; 2],
     pub enabled: bool,
+}
+
+/// Zero-allocation streaming dual-FNV-1a hasher for deterministic `EffectSpec`
+/// revision fingerprints without allocating a JSON `Vec<u8>`.
+struct SpecFingerprintWriter {
+    h1: u64,
+    h2: u64,
+    len: u64,
+}
+
+impl SpecFingerprintWriter {
+    fn new(mode_id: u32) -> Self {
+        Self {
+            h1: 0xcbf2_9ce4_8422_2325u64 ^ u64::from(mode_id),
+            h2: 0xaf63_dc4c_8601_ec8cu64 ^ (u64::from(mode_id).rotate_left(32)),
+            len: 0,
+        }
+    }
+
+    fn finish(self) -> [u64; 2] {
+        [self.h1 ^ self.len, self.h2 ^ self.len.rotate_left(17)]
+    }
+}
+
+impl std::io::Write for SpecFingerprintWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        for &byte in buf {
+            let b = u64::from(byte);
+            self.h1 ^= b;
+            self.h1 = self.h1.wrapping_mul(0x0000_0100_0000_01b3);
+            self.h2 ^= b.wrapping_add(0x9e);
+            self.h2 = self.h2.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        self.len = self.len.wrapping_add(buf.len() as u64);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// One layer: either a bitmap (pixels with `opacity`/`blend_mode` applied by the
@@ -125,9 +165,13 @@ impl Layer {
                 invert: mask.invert,
                 enabled: mask.enabled,
             }),
-            adjustment: self.adjustment.as_ref().map(|spec| AdjustmentRevision {
-                encoded: serde_json::to_vec(spec).unwrap_or_default(),
-                enabled: self.adjustment_enabled,
+            adjustment: self.adjustment.as_ref().map(|spec| {
+                let mut writer = SpecFingerprintWriter::new(spec.mode_id());
+                let _ = serde_json::to_writer(&mut writer, spec);
+                AdjustmentRevision {
+                    fingerprint: writer.finish(),
+                    enabled: self.adjustment_enabled,
+                }
             }),
         }
     }

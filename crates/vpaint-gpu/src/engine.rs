@@ -527,7 +527,7 @@ fn effect_lut(spec: &EffectSpec) -> Option<[u8; EFFECT_LUT_ENTRIES]> {
     }
 }
 
-/// `std140`-compatible uniform block; must match `BlurParams` in blur.wgsl.
+/// `std140`-compatible uniform block; must match `BlurParams` in blur.wgsl/blur32.wgsl.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 struct BlurParams {
@@ -535,7 +535,9 @@ struct BlurParams {
     direction: [i32; 2],
     /// Integer kernel radius; the taps buffer holds `radius + 1` weights.
     radius: i32,
-    _padding: i32,
+    /// When non-zero (`blur32.wgsl` only), samples source alpha into RGB
+    /// directly so DropShadow avoids building/uploading a CPU Rgba32Float mask.
+    source_alpha_as_rgb: i32,
 }
 
 /// `std140`-compatible uniform block; must match `NeighborhoodParams` in
@@ -739,6 +741,9 @@ pub struct GpuEngine {
     ping: Option<[GpuTexture; 2]>,
     effect_source: Option<GpuTexture>,
     effect_output: Option<GpuTexture>,
+    blur_ping: Option<[GpuTexture; 2]>,
+    blur32_temp: Option<[GpuTexture; 2]>,
+    outline_mask: Option<GpuTexture>,
     effect_readback: Option<wgpu::Buffer>,
     adjustment_scratch: Option<GpuTexture>,
     last_adjustment_passes: usize,
@@ -748,6 +753,10 @@ pub struct GpuEngine {
     /// Ids are per document. A tab switch must clear this cache; otherwise a
     /// new document that reuses layer id 1 can display the previous image.
     layer_cache: HashMap<u64, CachedLayerTexture>,
+    /// Separate texture cache for group children so editing one child does not
+    /// re-upload unchanged sibling bitmaps, while `cached_layer_count()` keeps
+    /// reporting top-level layers and synthetic group textures.
+    child_layer_cache: HashMap<u64, CachedLayerTexture>,
     /// Number of layer textures uploaded during the last `composite` call.
     last_layer_uploads: usize,
     /// Number of bytes uploaded during the last `composite` call.
@@ -1451,10 +1460,14 @@ impl GpuEngine {
             ping: None,
             effect_source: None,
             effect_output: None,
+            blur_ping: None,
+            blur32_temp: None,
+            outline_mask: None,
             effect_readback: None,
             adjustment_scratch: None,
             last_adjustment_passes: 0,
             layer_cache: HashMap::new(),
+            child_layer_cache: HashMap::new(),
             last_layer_uploads: 0,
             last_upload_bytes: 0,
             display,
@@ -1490,6 +1503,7 @@ impl GpuEngine {
     /// reused layer id cannot keep another image's pixels.
     pub fn invalidate_layer_cache(&mut self) {
         self.layer_cache.clear();
+        self.child_layer_cache.clear();
     }
 
     pub fn composite_with_partial(
@@ -2008,6 +2022,7 @@ impl GpuEngine {
         // Pointwise pass: raw RGBA8 in -> raw RGBA8 out (no sRGB conversion,
         // exactly like the CPU reference which works on encoded channels).
         self.ensure_pointwise_resources(width, height);
+        self.ensure_effect_readback(readback_size);
         let source = self.effect_source.take().expect("effect source");
         self.queue.write_texture(
             source.texture.as_image_copy(),
@@ -2240,15 +2255,8 @@ impl GpuEngine {
                 1,
             );
         }
-        self.queue.submit(Some(encoder.finish()));
-
-        let result = self.read_texture_into_surface(
-            &output.texture,
-            width,
-            height,
-            padded_row,
-            readback_size,
-        );
+        let result =
+            self.submit_and_read_surface(encoder, &output.texture, width, height, padded_row);
         self.effect_source = Some(source);
         self.effect_output = Some(output);
         result
@@ -2282,25 +2290,10 @@ impl GpuEngine {
         let integer_radius = kernel.len().saturating_sub(1);
         debug_assert!(integer_radius <= MAX_GAUSSIAN_RADIUS as usize);
 
-        // Ping-pong textures: upload into texture 0, H writes 1, V writes 0.
-        let ping = [
-            GpuTexture::new(
-                &self.device,
-                "vpaint blur ping 0",
-                width,
-                height,
-                wgpu::TextureFormat::Rgba8Unorm,
-                EFFECT_PING_USAGE,
-            ),
-            GpuTexture::new(
-                &self.device,
-                "vpaint blur ping 1",
-                width,
-                height,
-                wgpu::TextureFormat::Rgba8Unorm,
-                EFFECT_PING_USAGE,
-            ),
-        ];
+        // Reusable ping-pong textures: upload into texture 0, H writes 1, V writes 0.
+        self.ensure_blur_ping(width, height);
+        self.ensure_effect_readback(readback_size);
+        let ping = self.blur_ping.as_ref().expect("blur ping");
         self.queue.write_texture(
             ping[0].texture.as_image_copy(),
             input.as_bytes(),
@@ -2313,12 +2306,8 @@ impl GpuEngine {
         );
 
         // Upload the normalized CPU kernel taps as f32 little-endian.
-        let mut tap_bytes = vec![0u8; (MAX_GAUSSIAN_RADIUS as usize + 1) * 4];
-        for (slot, weight) in kernel.iter().enumerate() {
-            tap_bytes[slot * 4..slot * 4 + 4].copy_from_slice(&weight.to_le_bytes());
-        }
         self.queue
-            .write_buffer(&self.blur_weights_buffer, 0, &tap_bytes[..kernel.len() * 4]);
+            .write_buffer(&self.blur_weights_buffer, 0, bytemuck::cast_slice(&kernel));
 
         // Horizontal/vertical parameters in one uniform buffer, addressed by
         // dynamic offset so both passes can live in one command buffer.
@@ -2326,12 +2315,12 @@ impl GpuEngine {
         let horizontal = BlurParams {
             direction: [1, 0],
             radius: integer_radius as i32,
-            _padding: 0,
+            source_alpha_as_rgb: 0,
         };
         let vertical = BlurParams {
             direction: [0, 1],
             radius: integer_radius as i32,
-            _padding: 0,
+            source_alpha_as_rgb: 0,
         };
         let mut uniform_bytes = vec![0u8; stride * 2];
         uniform_bytes[..BLUR_PARAMS_SIZE as usize].copy_from_slice(bytemuck::bytes_of(&horizontal));
@@ -2367,9 +2356,8 @@ impl GpuEngine {
                 1,
             );
         }
-        self.queue.submit(Some(encoder.finish()));
 
-        self.read_texture_into_surface(&ping[0].texture, width, height, padded_row, readback_size)
+        self.submit_and_read_surface(encoder, &ping[0].texture, width, height, padded_row)
     }
 
     /// One-shot neighborhood pass for `Pixelate` (mode 7) and `EdgeDetect`
@@ -2418,38 +2406,6 @@ impl GpuEngine {
             height,
             depth_or_array_layers: 1,
         };
-        let source = GpuTexture::new(
-            &self.device,
-            "vpaint neighborhood source",
-            width,
-            height,
-            wgpu::TextureFormat::Rgba8Unorm,
-            EFFECT_SOURCE_USAGE,
-        );
-        self.queue.write_texture(
-            source.texture.as_image_copy(),
-            input.as_bytes(),
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 4),
-                rows_per_image: None,
-            },
-            extent,
-        );
-        let output = GpuTexture::new(
-            &self.device,
-            "vpaint neighborhood output",
-            width,
-            height,
-            wgpu::TextureFormat::Rgba8Unorm,
-            EFFECT_OUTPUT_USAGE,
-        );
-
-        self.queue.write_buffer(
-            &self.neighborhood_uniform_buffer,
-            0,
-            bytemuck::bytes_of(&params),
-        );
         // Auxiliary f32 data: RadialBlur/ZoomBlur tables or the SurfaceBlur
         // luma plane. The storage buffer grows on demand.
         let aux_bytes = (aux.len() as u64) * 4;
@@ -2463,6 +2419,26 @@ impl GpuEngine {
                 });
             self.neighborhood_rotation_capacity = aux_bytes;
         }
+        self.ensure_pointwise_resources(width, height);
+        self.ensure_effect_readback(readback_size);
+        let source = self.effect_source.as_ref().expect("effect source");
+        let output = self.effect_output.as_ref().expect("effect output");
+
+        self.queue.write_texture(
+            source.texture.as_image_copy(),
+            input.as_bytes(),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: None,
+            },
+            extent,
+        );
+        self.queue.write_buffer(
+            &self.neighborhood_uniform_buffer,
+            0,
+            bytemuck::bytes_of(&params),
+        );
         self.queue.write_buffer(
             &self.neighborhood_rotation_buffer,
             0,
@@ -2518,9 +2494,8 @@ impl GpuEngine {
                 1,
             );
         }
-        self.queue.submit(Some(encoder.finish()));
 
-        self.read_texture_into_surface(&output.texture, width, height, padded_row, readback_size)
+        self.submit_and_read_surface(encoder, &output.texture, width, height, padded_row)
     }
 
     /// Glow effect: Gaussian blur of the RGB channels (existing blur pipeline)
@@ -2552,16 +2527,13 @@ impl GpuEngine {
         let kernel = gaussian_kernel(radius);
         let integer_radius = kernel.len().saturating_sub(1);
 
-        // The base texture holds the original pixels; it is both the blur
-        // source and the base of the screen combine.
-        let base = GpuTexture::new(
-            &self.device,
-            "vpaint glow base",
-            width,
-            height,
-            wgpu::TextureFormat::Rgba8Unorm,
-            EFFECT_SOURCE_USAGE,
-        );
+        self.ensure_pointwise_resources(width, height);
+        self.ensure_blur32_temp(width, height);
+        self.ensure_effect_readback(readback_size);
+        let base = self.effect_source.as_ref().expect("effect source");
+        let output = self.effect_output.as_ref().expect("effect output");
+        let temp = self.blur32_temp.as_ref().expect("blur32 temp");
+
         self.queue.write_texture(
             base.texture.as_image_copy(),
             input.as_bytes(),
@@ -2572,46 +2544,21 @@ impl GpuEngine {
             },
             extent,
         );
-        // f32 blur accumulators: horizontal into temp 0, vertical into temp 1.
-        // Both stay unquantized, so the combine pass can apply the exact CPU
-        // rounding to the blur result before the intensity-scaled screen blend.
-        let temp = [
-            GpuTexture::new(
-                &self.device,
-                "vpaint glow blur temp 0",
-                width,
-                height,
-                wgpu::TextureFormat::Rgba32Float,
-                GLOW_BLUR_USAGE,
-            ),
-            GpuTexture::new(
-                &self.device,
-                "vpaint glow blur temp 1",
-                width,
-                height,
-                wgpu::TextureFormat::Rgba32Float,
-                GLOW_BLUR_USAGE,
-            ),
-        ];
 
         // Upload the same normalized CPU Gaussian taps the blur path uses.
-        let mut tap_bytes = vec![0u8; (MAX_GAUSSIAN_RADIUS as usize + 1) * 4];
-        for (slot, weight) in kernel.iter().enumerate() {
-            tap_bytes[slot * 4..slot * 4 + 4].copy_from_slice(&weight.to_le_bytes());
-        }
         self.queue
-            .write_buffer(&self.blur_weights_buffer, 0, &tap_bytes[..kernel.len() * 4]);
+            .write_buffer(&self.blur_weights_buffer, 0, bytemuck::cast_slice(&kernel));
 
         let stride = self.uniform_stride as usize;
         let horizontal = BlurParams {
             direction: [1, 0],
             radius: integer_radius as i32,
-            _padding: 0,
+            source_alpha_as_rgb: 0,
         };
         let vertical = BlurParams {
             direction: [0, 1],
             radius: integer_radius as i32,
-            _padding: 0,
+            source_alpha_as_rgb: 0,
         };
         let mut uniform_bytes = vec![0u8; stride * 2];
         uniform_bytes[..BLUR_PARAMS_SIZE as usize].copy_from_slice(bytemuck::bytes_of(&horizontal));
@@ -2626,14 +2573,6 @@ impl GpuEngine {
         let bind_group_vertical =
             self.create_blur32_bind_group(&temp[0].view, &temp[1].view, weights_size);
 
-        let output = GpuTexture::new(
-            &self.device,
-            "vpaint glow output",
-            width,
-            height,
-            wgpu::TextureFormat::Rgba8Unorm,
-            EFFECT_OUTPUT_USAGE,
-        );
         let glow_params = GlowParams {
             intensity,
             _padding: [0; 3],
@@ -2704,9 +2643,8 @@ impl GpuEngine {
                 1,
             );
         }
-        self.queue.submit(Some(encoder.finish()));
 
-        self.read_texture_into_surface(&output.texture, width, height, padded_row, readback_size)
+        self.submit_and_read_surface(encoder, &output.texture, width, height, padded_row)
     }
 
     /// Drop shadow: Gaussian blur of the source alpha mask (`blur32.wgsl`, f32
@@ -2745,15 +2683,16 @@ impl GpuEngine {
             depth_or_array_layers: 1,
         };
 
-        // Original pixels for the source-over combine.
-        let source = GpuTexture::new(
-            &self.device,
-            "vpaint drop shadow source",
-            width,
-            height,
-            wgpu::TextureFormat::Rgba8Unorm,
-            EFFECT_SOURCE_USAGE,
-        );
+        self.ensure_pointwise_resources(width, height);
+        self.ensure_blur32_temp(width, height);
+        self.ensure_effect_readback(readback_size);
+        let source = self.effect_source.as_ref().expect("effect source");
+        let output = self.effect_output.as_ref().expect("effect output");
+        let temp = self.blur32_temp.as_ref().expect("blur32 temp");
+
+        // Upload RGBA8 source once; the horizontal blur pass reads `source.a`
+        // directly on the GPU (`source_alpha_as_rgb = 1`), avoiding a 16 B/px
+        // CPU f32 mask allocation and upload.
         self.queue.write_texture(
             source.texture.as_image_copy(),
             input.as_bytes(),
@@ -2765,73 +2704,22 @@ impl GpuEngine {
             extent,
         );
 
-        // Alpha mask as Rgba32Float: RGB = alpha, like the CPU mask surface.
-        let mut mask_values = vec![0.0f32; width as usize * height as usize * 4];
-        for (index, pixel) in input.pixels().iter().enumerate() {
-            let value = f32::from(pixel.a) / 255.0;
-            mask_values[index * 4] = value;
-            mask_values[index * 4 + 1] = value;
-            mask_values[index * 4 + 2] = value;
-            mask_values[index * 4 + 3] = 1.0;
-        }
-        let mask = GpuTexture::new(
-            &self.device,
-            "vpaint drop shadow mask",
-            width,
-            height,
-            wgpu::TextureFormat::Rgba32Float,
-            wgpu::TextureUsages::TEXTURE_BINDING.union(wgpu::TextureUsages::COPY_DST),
-        );
-        self.queue.write_texture(
-            mask.texture.as_image_copy(),
-            bytemuck::cast_slice(&mask_values),
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 16),
-                rows_per_image: None,
-            },
-            extent,
-        );
-
-        let temp = [
-            GpuTexture::new(
-                &self.device,
-                "vpaint drop shadow blur temp 0",
-                width,
-                height,
-                wgpu::TextureFormat::Rgba32Float,
-                GLOW_BLUR_USAGE,
-            ),
-            GpuTexture::new(
-                &self.device,
-                "vpaint drop shadow blur temp 1",
-                width,
-                height,
-                wgpu::TextureFormat::Rgba32Float,
-                GLOW_BLUR_USAGE,
-            ),
-        ];
-
         // Same normalized CPU Gaussian taps the CPU `gaussian_blur` uses.
         let kernel = gaussian_kernel(radius);
         let integer_radius = kernel.len().saturating_sub(1);
-        let mut tap_bytes = vec![0u8; (MAX_GAUSSIAN_RADIUS as usize + 1) * 4];
-        for (slot, weight) in kernel.iter().enumerate() {
-            tap_bytes[slot * 4..slot * 4 + 4].copy_from_slice(&weight.to_le_bytes());
-        }
         self.queue
-            .write_buffer(&self.blur_weights_buffer, 0, &tap_bytes[..kernel.len() * 4]);
+            .write_buffer(&self.blur_weights_buffer, 0, bytemuck::cast_slice(&kernel));
 
         let stride = self.uniform_stride as usize;
         let horizontal = BlurParams {
             direction: [1, 0],
             radius: integer_radius as i32,
-            _padding: 0,
+            source_alpha_as_rgb: 1,
         };
         let vertical = BlurParams {
             direction: [0, 1],
             radius: integer_radius as i32,
-            _padding: 0,
+            source_alpha_as_rgb: 0,
         };
         let mut uniform_bytes = vec![0u8; stride * 2];
         uniform_bytes[..BLUR_PARAMS_SIZE as usize].copy_from_slice(bytemuck::bytes_of(&horizontal));
@@ -2842,18 +2730,10 @@ impl GpuEngine {
 
         let weights_size = (kernel.len() * 4) as u64;
         let bind_group_horizontal =
-            self.create_blur32_bind_group(&mask.view, &temp[0].view, weights_size);
+            self.create_blur32_bind_group(&source.view, &temp[0].view, weights_size);
         let bind_group_vertical =
             self.create_blur32_bind_group(&temp[0].view, &temp[1].view, weights_size);
 
-        let output = GpuTexture::new(
-            &self.device,
-            "vpaint drop shadow output",
-            width,
-            height,
-            wgpu::TextureFormat::Rgba8Unorm,
-            EFFECT_OUTPUT_USAGE,
-        );
         let params = DropShadowParams {
             offset: [offset_x, offset_y],
             opacity,
@@ -2931,9 +2811,8 @@ impl GpuEngine {
                 1,
             );
         }
-        self.queue.submit(Some(encoder.finish()));
 
-        self.read_texture_into_surface(&output.texture, width, height, padded_row, readback_size)
+        self.submit_and_read_surface(encoder, &output.texture, width, height, padded_row)
     }
 
     /// Outline: dilate the source alpha mask with a circular maximum filter
@@ -2964,15 +2843,13 @@ impl GpuEngine {
             depth_or_array_layers: 1,
         };
 
-        // Original pixels for the source-over combine.
-        let source = GpuTexture::new(
-            &self.device,
-            "vpaint outline source",
-            canvas_width,
-            height,
-            wgpu::TextureFormat::Rgba8Unorm,
-            EFFECT_SOURCE_USAGE,
-        );
+        self.ensure_pointwise_resources(canvas_width, height);
+        self.ensure_outline_mask(canvas_width, height);
+        self.ensure_effect_readback(readback_size);
+        let source = self.effect_source.as_ref().expect("effect source");
+        let output = self.effect_output.as_ref().expect("effect output");
+        let mask = self.outline_mask.as_ref().expect("outline mask");
+
         self.queue.write_texture(
             source.texture.as_image_copy(),
             input.as_bytes(),
@@ -2982,15 +2859,6 @@ impl GpuEngine {
                 rows_per_image: None,
             },
             extent,
-        );
-        // Dilated alpha mask written by the neighborhood pass.
-        let mask = GpuTexture::new(
-            &self.device,
-            "vpaint outline mask",
-            canvas_width,
-            height,
-            wgpu::TextureFormat::Rgba8Unorm,
-            OUTLINE_MASK_USAGE,
         );
 
         let params = NeighborhoodParams {
@@ -3037,14 +2905,6 @@ impl GpuEngine {
             ],
         });
 
-        let output = GpuTexture::new(
-            &self.device,
-            "vpaint outline output",
-            canvas_width,
-            height,
-            wgpu::TextureFormat::Rgba8Unorm,
-            EFFECT_OUTPUT_USAGE,
-        );
         // Reuse the drop-shadow combine with offset (0,0) and opacity 1: its
         // shadow alpha is exactly `dilated * color.a`.
         let combine_params = DropShadowParams {
@@ -3121,15 +2981,8 @@ impl GpuEngine {
                 1,
             );
         }
-        self.queue.submit(Some(encoder.finish()));
 
-        self.read_texture_into_surface(
-            &output.texture,
-            canvas_width,
-            height,
-            padded_row,
-            readback_size,
-        )
+        self.submit_and_read_surface(encoder, &output.texture, canvas_width, height, padded_row)
     }
 
     /// Uploads the pointwise shader's auxiliary f32 data (fractal axis maps),
@@ -3227,8 +3080,6 @@ impl GpuEngine {
         })
     }
 
-    /// Copies `texture` into a 256-byte-row-padded readback buffer, maps it and
-    /// builds the resulting CPU [`Surface`] (shared by both effect paths).
     fn ensure_pointwise_resources(&mut self, width: u32, height: u32) {
         if self
             .effect_source
@@ -3260,14 +3111,78 @@ impl GpuEngine {
         }
     }
 
-    fn read_texture_into_surface(
-        &mut self,
-        texture: &wgpu::Texture,
-        width: u32,
-        height: u32,
-        padded_row: u64,
-        readback_size: u64,
-    ) -> Result<Surface, GpuError> {
+    fn ensure_blur_ping(&mut self, width: u32, height: u32) {
+        if self
+            .blur_ping
+            .as_ref()
+            .is_none_or(|pair| pair[0].size() != (width, height))
+        {
+            self.blur_ping = Some([
+                GpuTexture::new(
+                    &self.device,
+                    "vpaint blur ping 0",
+                    width,
+                    height,
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    EFFECT_PING_USAGE,
+                ),
+                GpuTexture::new(
+                    &self.device,
+                    "vpaint blur ping 1",
+                    width,
+                    height,
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    EFFECT_PING_USAGE,
+                ),
+            ]);
+        }
+    }
+
+    fn ensure_blur32_temp(&mut self, width: u32, height: u32) {
+        if self
+            .blur32_temp
+            .as_ref()
+            .is_none_or(|pair| pair[0].size() != (width, height))
+        {
+            self.blur32_temp = Some([
+                GpuTexture::new(
+                    &self.device,
+                    "vpaint blur f32 temp 0",
+                    width,
+                    height,
+                    wgpu::TextureFormat::Rgba32Float,
+                    GLOW_BLUR_USAGE,
+                ),
+                GpuTexture::new(
+                    &self.device,
+                    "vpaint blur f32 temp 1",
+                    width,
+                    height,
+                    wgpu::TextureFormat::Rgba32Float,
+                    GLOW_BLUR_USAGE,
+                ),
+            ]);
+        }
+    }
+
+    fn ensure_outline_mask(&mut self, width: u32, height: u32) {
+        if self
+            .outline_mask
+            .as_ref()
+            .is_none_or(|texture| texture.size() != (width, height))
+        {
+            self.outline_mask = Some(GpuTexture::new(
+                &self.device,
+                "vpaint outline mask",
+                width,
+                height,
+                wgpu::TextureFormat::Rgba8Unorm,
+                OUTLINE_MASK_USAGE,
+            ));
+        }
+    }
+
+    fn ensure_effect_readback(&mut self, readback_size: u64) {
         if self
             .effect_readback
             .as_ref()
@@ -3280,12 +3195,19 @@ impl GpuEngine {
                 mapped_at_creation: false,
             }));
         }
+    }
+
+    /// Appends the texture-to-buffer copy onto `encoder`, submits once, maps
+    /// the readback buffer and returns the resulting CPU [`Surface`].
+    fn submit_and_read_surface(
+        &self,
+        mut encoder: wgpu::CommandEncoder,
+        texture: &wgpu::Texture,
+        width: u32,
+        height: u32,
+        padded_row: u64,
+    ) -> Result<Surface, GpuError> {
         let readback = self.effect_readback.as_ref().expect("readback buffer");
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("vpaint effect readback"),
-            });
         encoder.copy_texture_to_buffer(
             texture.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
@@ -3304,21 +3226,18 @@ impl GpuEngine {
         );
         self.queue.submit(Some(encoder.finish()));
 
-        let pixels = self.readback_pixels(readback, width, height, padded_row)?;
-        Surface::from_pixels(width, height, pixels).ok_or_else(|| {
-            GpuError::Resource("effect readback returned the wrong pixel count".into())
-        })
+        self.readback_surface(readback, width, height, padded_row)
     }
 
     /// Maps a texture readback buffer, waits for completion and strips the
-    /// 256-byte row padding into a tightly packed RGBA8 pixel vector.
-    fn readback_pixels(
+    /// 256-byte row padding directly into a tightly packed RGBA8 [`Surface`].
+    fn readback_surface(
         &self,
         buffer: &wgpu::Buffer,
         width: u32,
         height: u32,
         padded_row: u64,
-    ) -> Result<Vec<Rgba8>, GpuError> {
+    ) -> Result<Surface, GpuError> {
         let slice = buffer.slice(..);
         let (sender, receiver) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |result| {
@@ -3331,23 +3250,21 @@ impl GpuEngine {
         map_result.map_err(|error| GpuError::Readback(error.to_string()))?;
 
         let row_bytes = width as usize * 4;
+        let padded = padded_row as usize;
         let data = slice.get_mapped_range();
-        let mut pixels = Vec::with_capacity(width as usize * height as usize);
-        for row in 0..height as usize {
-            let start = row * padded_row as usize;
-            let row_data = &data[start..start + row_bytes];
-            pixels.extend(
-                row_data
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .copied()
-                    .map(Rgba8::from_array),
-            );
+        let mut surface = Surface::transparent(width, height);
+        let dst = surface.as_bytes_mut();
+        if padded == row_bytes {
+            dst.copy_from_slice(&data[..row_bytes * height as usize]);
+        } else {
+            for (row, dst_row) in dst.chunks_exact_mut(row_bytes).enumerate() {
+                let start = row * padded;
+                dst_row.copy_from_slice(&data[start..start + row_bytes]);
+            }
         }
         drop(data);
         buffer.unmap();
-        Ok(pixels)
+        Ok(surface)
     }
 
     fn composite_inner(
@@ -3376,25 +3293,20 @@ impl GpuEngine {
 
         self.last_adjustment_passes = 0;
         if doc.has_adjustments() || doc.has_groups() {
-            return self.composite_adjustment_layers(doc);
+            return self.composite_adjustment_layers(doc, partial);
         }
 
-        // `render_layers()` returns the flat render list: layer groups are
-        // already composited on the CPU into a synthetic bitmap layer that
-        // carries the group's visible/opacity/blend_mode metadata. Using
-        // `doc.layers()` here would upload the empty group placeholder surface
-        // and drop group contents.
-        //
-        // Layers that are not visible, are fully transparent or do not match
-        // the document size are skipped (the CPU reference skips invisible and
-        // zero-opacity layers as well).
-        let render_layers = doc.render_layers_ref();
-        let visible: Vec<_> = render_layers
+        // Fast path: no groups and no adjustment layers, so every entry in
+        // `doc.layers()` is a top-level bitmap layer. Evaluating masks lazily
+        // (only on cache misses) avoids re-running CPU mask application/feather
+        // on unchanged layers.
+        let layers = doc.layers();
+        let visible: Vec<_> = layers
             .iter()
             .filter(|layer| {
-                layer.visible()
-                    && layer.opacity().is_finite()
-                    && layer.opacity() > 0.0
+                layer.visible
+                    && layer.opacity.is_finite()
+                    && layer.opacity > 0.0
                     && layer.surface.width() == width
                     && layer.surface.height() == height
             })
@@ -3405,32 +3317,36 @@ impl GpuEngine {
         let size_changed = self.size != (width, height) || self.display.size() != (width, height);
         if size_changed {
             self.layer_cache.clear();
+            self.child_layer_cache.clear();
         }
         self.ensure_resources(width, height, visible.len());
 
-        // A partial upload is only meaningful for an existing top-level bitmap
-        // layer; groups and unknown ids fall back to a full upload.
+        // A partial upload is only valid for an existing unmasked top-level
+        // bitmap layer; masked layers need mask re-application so they take
+        // the full upload path.
         let partial = partial.filter(|upload| {
-            doc.layers()
-                .iter()
-                .any(|layer| layer.id == upload.layer_id && !layer.is_group())
+            layers.iter().any(|layer| {
+                layer.id == upload.layer_id
+                    && !layer.is_group()
+                    && !layer.mask.as_ref().is_some_and(|mask| mask.enabled)
+            })
         });
 
         // Upload only changed layer surfaces as raw RGBA8 bytes: the layer
         // textures use `Rgba8Unorm` (not `*Srgb`) so the shader receives the
-        // stored encoded values exactly like the CPU reference does. The FNV-1a
+        // stored encoded values exactly like the CPU reference does.
         // Structural revisions skip unchanged layers without reading pixels.
         self.last_layer_uploads = 0;
         self.last_upload_bytes = 0;
         for layer in &visible {
-            let revision = layer.revision();
+            let revision = layer.render_revision();
             let cached_matches_size = self
                 .layer_cache
-                .get(&layer.id())
+                .get(&layer.id)
                 .is_some_and(|cached| cached.width == width && cached.height == height);
 
             if let Some(upload) = partial
-                && upload.layer_id == layer.id()
+                && upload.layer_id == layer.id
                 && cached_matches_size
                 && let Some(rect) = clip_rect_to_surface(upload.rect, width, height)
             {
@@ -3440,8 +3356,8 @@ impl GpuEngine {
                 let row_bytes = width * 4;
                 let offset = (rect.y as usize * width as usize + rect.x as usize) * 4;
                 let data = &layer.surface.as_bytes()[offset..];
-                let cached = self.layer_cache.get(&layer.id()).ok_or_else(|| {
-                    GpuError::Resource(format!("Layer-Textur {} fehlt im Cache", layer.id()))
+                let cached = self.layer_cache.get_mut(&layer.id).ok_or_else(|| {
+                    GpuError::Resource(format!("Layer-Textur {} fehlt im Cache", layer.id))
                 })?;
                 self.queue.write_texture(
                     wgpu::TexelCopyTextureInfo {
@@ -3466,16 +3382,14 @@ impl GpuEngine {
                         depth_or_array_layers: 1,
                     },
                 );
-                if let Some(cached) = self.layer_cache.get_mut(&layer.id()) {
-                    cached.revision = revision;
-                }
+                cached.revision = revision;
                 self.last_layer_uploads += 1;
                 self.last_upload_bytes += (rect.width as usize) * (rect.height as usize) * 4;
                 continue;
             }
             // Empty/clipped-away rect falls through to a full upload.
 
-            let needs_upload = match self.layer_cache.get(&layer.id()) {
+            let needs_upload = match self.layer_cache.get(&layer.id) {
                 Some(cached) => {
                     cached.revision != revision || cached.width != width || cached.height != height
                 }
@@ -3484,45 +3398,82 @@ impl GpuEngine {
             if !needs_upload {
                 continue;
             }
-            let texture = GpuTexture::new(
-                &self.device,
-                "vpaint layer",
-                width,
-                height,
-                wgpu::TextureFormat::Rgba8Unorm,
-                LAYER_USAGE,
-            );
-            self.queue.write_texture(
-                texture.texture.as_image_copy(),
-                layer.surface.as_bytes(),
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(width * 4),
-                    rows_per_image: None,
-                },
-                wgpu::Extent3d {
+            let masked_surface = layer
+                .mask
+                .as_ref()
+                .is_some_and(|mask| mask.enabled)
+                .then(|| layer.masked_surface());
+            let bytes = masked_surface
+                .as_ref()
+                .map_or_else(|| layer.surface.as_bytes(), Surface::as_bytes);
+            if let Some(cached) = self
+                .layer_cache
+                .get_mut(&layer.id)
+                .filter(|cached| cached.width == width && cached.height == height)
+            {
+                // Reuse the existing GPU texture allocation in-place.
+                self.queue.write_texture(
+                    cached.texture.texture.as_image_copy(),
+                    bytes,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(width * 4),
+                        rows_per_image: None,
+                    },
+                    wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                cached.revision = revision;
+            } else {
+                let texture = GpuTexture::new(
+                    &self.device,
+                    "vpaint layer",
                     width,
                     height,
-                    depth_or_array_layers: 1,
-                },
-            );
-            self.layer_cache.insert(
-                layer.id(),
-                CachedLayerTexture {
-                    revision,
-                    width,
-                    height,
-                    texture,
-                },
-            );
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    LAYER_USAGE,
+                );
+                self.queue.write_texture(
+                    texture.texture.as_image_copy(),
+                    bytes,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(width * 4),
+                        rows_per_image: None,
+                    },
+                    wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                self.layer_cache.insert(
+                    layer.id,
+                    CachedLayerTexture {
+                        revision,
+                        width,
+                        height,
+                        texture,
+                    },
+                );
+            }
             self.last_layer_uploads += 1;
             self.last_upload_bytes += (width as usize) * (height as usize) * 4;
         }
 
         // Prune layers that no longer exist in the document. Hidden layers stay
         // cached so toggling visibility does not force a re-upload.
-        let current_ids: HashSet<u64> = render_layers.iter().map(|layer| layer.id()).collect();
-        self.layer_cache.retain(|id, _| current_ids.contains(id));
+        if layers.len() <= 32 {
+            self.layer_cache
+                .retain(|id, _| layers.iter().any(|layer| layer.id == *id));
+        } else {
+            let current_ids: HashSet<u64> = layers.iter().map(|layer| layer.id).collect();
+            self.layer_cache.retain(|id, _| current_ids.contains(id));
+        }
+        self.child_layer_cache.clear();
 
         let ping = self
             .ping
@@ -3535,10 +3486,10 @@ impl GpuEngine {
         let mut uniform_bytes = vec![0u8; pass_count * stride];
         for (slot, layer) in visible.iter().enumerate() {
             let params = LayerParams {
-                mode: layer.blend_mode().shader_id(),
+                mode: layer.blend_mode.shader_id(),
                 first: u32::from(slot == 0),
                 has_layer: 1,
-                opacity: layer.opacity().clamp(0.0, 1.0),
+                opacity: layer.opacity.clamp(0.0, 1.0),
             };
             let start = slot * stride;
             uniform_bytes[start..start + PARAMS_SIZE as usize]
@@ -3565,11 +3516,8 @@ impl GpuEngine {
         let mut dst = 1usize;
         for slot in 0..pass_count {
             let layer_view = if slot < visible.len() {
-                let cached = self.layer_cache.get(&visible[slot].id()).ok_or_else(|| {
-                    GpuError::Resource(format!(
-                        "Layer-Textur {} fehlt im Cache",
-                        visible[slot].id()
-                    ))
+                let cached = self.layer_cache.get(&visible[slot].id).ok_or_else(|| {
+                    GpuError::Resource(format!("Layer-Textur {} fehlt im Cache", visible[slot].id))
                 })?;
                 &cached.texture.view
             } else {

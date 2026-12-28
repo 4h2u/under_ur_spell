@@ -274,12 +274,18 @@ impl EditorApp {
                 }
                 let stroke = egui::Stroke::new(1.5_f32, accent);
                 let outline_painter = painter.with_clip_rect(clip);
-                if let Some(selection) = self.doc.selection() {
-                    for segment in crate::app::selection_outline_screen(selection, |point| {
-                        self.doc_to_screen(point)
-                    }) {
-                        outline_painter.line_segment(segment, stroke);
+                let pad = 2.0_f32;
+                for &[start, end] in self.selection_fill_cache.outline_segments() {
+                    let p0 = self.doc_to_screen(start);
+                    let p1 = self.doc_to_screen(end);
+                    if p0.x.max(p1.x) < clip.left() - pad
+                        || p0.x.min(p1.x) > clip.right() + pad
+                        || p0.y.max(p1.y) < clip.top() - pad
+                        || p0.y.min(p1.y) > clip.bottom() + pad
+                    {
+                        continue;
                     }
+                    outline_painter.line_segment([p0, p1], stroke);
                 }
             }
         } else if self.selection_fill_cache.is_ready() {
