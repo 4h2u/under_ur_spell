@@ -337,6 +337,7 @@ impl crate::app::EditorApp {
         let mut cancel_job = false;
         let mut reset = false;
         let mut open_models = false;
+        let mut open_reference = false;
         let has_installed_pack = !self.ai_tool_state.program.trim().is_empty()
             && !self.ai_tool_state.colorize_model.trim().is_empty();
         let (apply, close) = crate::effects::effect_dialog_frame(
@@ -425,6 +426,9 @@ impl crate::app::EditorApp {
                 {
                     self.settings_dirty = true;
                 }
+                if crate::theme::button(ui, "Reference Colorize (DACoN)…").clicked() {
+                    open_reference = true;
+                }
                 ui.add_space(4.0);
                 egui::CollapsingHeader::new("Advanced: Custom External Command")
                     .default_open(false)
@@ -506,6 +510,10 @@ impl crate::app::EditorApp {
             self.show_ai_colorize_dialog = false;
             self.open_ai_models_dialog_for(Some(vpaint_core::ai_models::AiTask::Colorize));
         }
+        if open_reference {
+            self.show_ai_colorize_dialog = false;
+            self.show_reference_colorize_dialog = true;
+        }
         if reset {
             self.ai_colorize_preset = AiPreset::Custom;
             self.ai_colorize_program.clear();
@@ -567,6 +575,174 @@ impl crate::app::EditorApp {
             self.active_session,
             self.doc.active_layer().id,
         )
+    }
+
+    pub(crate) fn show_reference_colorize_dialog(&mut self, ctx: &egui::Context) {
+        if !self.show_reference_colorize_dialog {
+            return;
+        }
+        self.fill_installed_sidecar(vpaint_core::ai_models::AiTask::ReferenceColorize);
+        let mut open_models = false;
+        let mut cancel_job = false;
+        let mut reset = false;
+        let ready_pack = !self.ai_tool_state.program.trim().is_empty()
+            && !self
+                .ai_tool_state
+                .reference_colorize_model
+                .trim()
+                .is_empty();
+        let has_reference = self.reference_image.is_some();
+        let (apply, close) = crate::effects::effect_dialog_frame(
+            ctx,
+            "Reference Colorize (DACoN)",
+            "vpaint_ai_reference_colorize_dialog",
+            |ui| {
+                ui.set_min_width(460.0);
+                self.effect_layer_caption(ui);
+                ui.separator();
+                ui.label(
+                    "DACoN copies colors from a colored reference image into closed line-art regions. Close line gaps for reliable regions; output is a machine-colored approximation.",
+                );
+                if ready_pack {
+                    ui.label("Ready: DACoN reference colorizer (CPU sidecar).");
+                } else {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(200, 140, 40),
+                        "Reference Colorize pack is not installed.",
+                    );
+                    if crate::theme::button(ui, "Model Installer…").clicked() {
+                        open_models = true;
+                    }
+                }
+                ui.horizontal(|ui| {
+                    if crate::theme::button(ui, "Choose reference image…").clicked() {
+                        self.open_dialog(crate::app::FileDialog::ReferenceImage);
+                    }
+                });
+                match &self.reference_image {
+                    Some(path) => ui.label(format!("Reference: {}", path.display())),
+                    None => ui.colored_label(
+                        egui::Color32::from_rgb(220, 150, 50),
+                        "No reference image selected — choose one above.",
+                    ),
+                };
+                ui.label("Target: active line-art layer.");
+                if let Some(job) = &self.ai_job {
+                    ui.label(format!("Running: {}", self.ai_colorize_status));
+                    if crate::theme::button(ui, "Cancel job").clicked() {
+                        job.cancel();
+                        cancel_job = true;
+                    }
+                } else {
+                    ui.label(&self.ai_colorize_status);
+                }
+                let busy = self.ai_job.is_some();
+                match crate::effects::effect_dialog_buttons_with_apply(
+                    ui,
+                    ready_pack && has_reference && !busy,
+                ) {
+                    crate::effects::EffectDialogClick::Reset => {
+                        reset = true;
+                        (false, false)
+                    }
+                    crate::effects::EffectDialogClick::Apply => (true, false),
+                    crate::effects::EffectDialogClick::Cancel => (false, true),
+                    crate::effects::EffectDialogClick::None => (false, false),
+                }
+            },
+        );
+        if cancel_job {
+            self.ai_colorize_status = "Cancelling reference colorizer…".to_owned();
+        }
+        if open_models {
+            self.show_reference_colorize_dialog = false;
+            self.open_ai_models_dialog_for(Some(vpaint_core::ai_models::AiTask::Colorize));
+        } else if apply {
+            self.start_reference_colorize();
+        } else if reset {
+            self.reference_image = None;
+            self.ai_colorize_status = "Reference cleared.".to_owned();
+        } else if close {
+            self.show_reference_colorize_dialog = false;
+        }
+    }
+
+    fn start_reference_colorize(&mut self) {
+        if self.ai_job.is_some() {
+            return;
+        }
+        if self.active_is_group() {
+            self.error = Some("Reference colorize needs a bitmap layer.".into());
+            return;
+        }
+        let Some(reference) = self.reference_image.clone() else {
+            self.error = Some("Choose a reference image first.".into());
+            return;
+        };
+        if !reference.is_file() {
+            self.error = Some(format!(
+                "Reference image not found: {}",
+                reference.display()
+            ));
+            return;
+        }
+        let program = self.ai_tool_state.program.trim().to_owned();
+        let model = self
+            .ai_tool_state
+            .reference_colorize_model
+            .trim()
+            .to_owned();
+        if program.is_empty() || model.is_empty() {
+            self.error =
+                Some("Install Reference Colorize (DACoN) in Model Installer first.".into());
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "vpaint-dacon-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        if let Err(error) = std::fs::create_dir_all(&dir) {
+            self.error = Some(format!("Reference colorize temp folder: {error}"));
+            return;
+        }
+        let input = dir.join("input.png");
+        let output = dir.join("output.png");
+        let source = vpaint_core::Document::from_surface(
+            self.doc.active_layer().surface.clone(),
+            "DACoN input",
+        );
+        if let Err(error) = vpaint_io::save_image(&source, &input) {
+            self.error = Some(format!("Reference colorize input: {error:#}"));
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let args = vec![
+            "--input".to_owned(),
+            input.display().to_string(),
+            "--reference".to_owned(),
+            reference.display().to_string(),
+            "--output".to_owned(),
+            output.display().to_string(),
+            "--model".to_owned(),
+            model,
+        ];
+        self.ai_colorize_dir = Some(dir);
+        self.ai_target_session = self.active_session;
+        self.ai_target_layer = self.doc.active_layer().id;
+        self.ai_colorize_status = "Running DACoN reference colorizer (CPU)…".to_owned();
+        self.error = None;
+        match AiJob::spawn(program, args, output, std::time::Duration::from_secs(600)) {
+            Ok(job) => self.ai_job = Some(job),
+            Err(error) => {
+                self.cleanup_ai_dir();
+                self.error = Some(error);
+                self.ai_colorize_status = "Reference colorizer failed to start.".to_owned();
+            }
+        }
     }
 
     fn start_ai_colorize(&mut self) {

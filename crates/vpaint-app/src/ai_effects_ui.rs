@@ -28,6 +28,7 @@ pub(crate) struct AiToolState {
     pub(crate) eraser_model: String,
     pub(crate) matte_model: String,
     pub(crate) colorize_model: String,
+    pub(crate) reference_colorize_model: String,
     pub(crate) import_path: String,
     pub(crate) device: String,
 }
@@ -41,6 +42,7 @@ impl Default for AiToolState {
             eraser_model: String::new(),
             matte_model: String::new(),
             colorize_model: String::new(),
+            reference_colorize_model: String::new(),
             import_path: String::new(),
             device: "auto".to_owned(),
         }
@@ -780,6 +782,18 @@ impl EditorApp {
                         &mut message,
                         &mut changed,
                     );
+                    self.ai_models_card(
+                        ui,
+                        &root,
+                        &installed,
+                        &packs,
+                        "Reference Colorize (DACoN) — CPU",
+                        "dacon-sidecar",
+                        "dacon-v1.1",
+                        "DACoN ICCV 2025 (MIT) — copies colors from a reference image into closed anime line-art regions. Requires host python3.",
+                        &mut message,
+                        &mut changed,
+                    );
                 }
                 if !message.is_empty() {
                     ui.separator();
@@ -952,6 +966,11 @@ impl EditorApp {
             vpaint_core::ai_models::AiTask::Colorize => {
                 self.ai_tool_state.colorize_model.trim().is_empty()
             }
+            vpaint_core::ai_models::AiTask::ReferenceColorize => self
+                .ai_tool_state
+                .reference_colorize_model
+                .trim()
+                .is_empty(),
         };
         if !self.ai_tool_state.program.trim().is_empty() && !task_model_empty {
             return;
@@ -999,6 +1018,9 @@ impl EditorApp {
             }
             vpaint_core::ai_models::AiTask::Colorize => {
                 self.ai_tool_state.colorize_model = model.display().to_string();
+            }
+            vpaint_core::ai_models::AiTask::ReferenceColorize => {
+                self.ai_tool_state.reference_colorize_model = model.display().to_string();
             }
         }
     }

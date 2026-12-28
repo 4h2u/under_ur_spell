@@ -3805,6 +3805,11 @@ impl EditorApp {
             FileDialog::ExportPdf => self.default_pdf_path(),
             FileDialog::SavePdn => default_pdn_path(self.path.as_deref(), &self.doc.name),
             FileDialog::ImportFont => String::new(),
+            FileDialog::ReferenceImage => self
+                .reference_image
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
         };
         self.dialog = Some(kind);
         self.open_browser_for(kind);
@@ -3832,7 +3837,7 @@ impl EditorApp {
                 FileDialog::Export => format!("{}.png", sanitize_stem(&self.doc.name)),
                 FileDialog::ExportPdf => format!("{}.pdf", sanitize_stem(&self.doc.name)),
                 FileDialog::SavePdn => format!("{}.pdn", sanitize_stem(&self.doc.name)),
-                FileDialog::ImportFont => String::new(),
+                FileDialog::ImportFont | FileDialog::ReferenceImage => String::new(),
             };
         }
         self.browser_query.clear();
@@ -4928,6 +4933,10 @@ impl EditorApp {
                 self.status = "PDF export: choose page size and margin.".to_owned();
             }
             FileDialog::ImportFont => self.add_custom_font(&path),
+            FileDialog::ReferenceImage => {
+                self.reference_image = Some(path);
+                self.ai_colorize_status = "Reference image selected.".to_owned();
+            }
         }
     }
 

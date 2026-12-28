@@ -5026,6 +5026,7 @@ impl super::app::EditorApp {
         }
         self.show_scribble_dialog(ctx);
         self.show_ai_colorize_dialog(ctx);
+        self.show_reference_colorize_dialog(ctx);
         if self.show_visualizer_dialog {
             self.visualizer_dialog(ctx);
         }

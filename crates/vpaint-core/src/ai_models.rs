@@ -24,6 +24,7 @@ pub enum AiTask {
     Inpaint,
     Matte,
     Colorize,
+    ReferenceColorize,
 }
 
 impl AiTask {
@@ -32,6 +33,7 @@ impl AiTask {
             Self::Inpaint => "inpaint",
             Self::Matte => "matte",
             Self::Colorize => "colorize",
+            Self::ReferenceColorize => "reference-colorize",
         }
     }
 }
@@ -133,6 +135,7 @@ pub fn test_model_bytes(task: AiTask) -> &'static [u8] {
         AiTask::Inpaint => b"vpaint-test-migan-fixture\nnot MI-GAN weights\n",
         AiTask::Matte => b"vpaint-test-u2net-fixture\nnot U2-Net weights\n",
         AiTask::Colorize => b"vpaint-ai-fixture\nkind=colorize-tint\n",
+        AiTask::ReferenceColorize => b"vpaint-ai-fixture\nkind=dacon-reference\n",
     }
 }
 
@@ -528,6 +531,54 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             test_only: false,
         },
         PackManifest {
+            id: "dacon-v1.1",
+            kind: PackKind::Model,
+            task: Some(AiTask::ReferenceColorize),
+            version: "1.1",
+            platform: "any",
+            arch: "any",
+            license: PackLicense::Mit,
+            size: 140_472_320,
+            sha256: Some(verified_sha256(
+                "e4ecc2e8382be453de073b76912f2b381c3530a619b9415aec1f7534b69c9ad8",
+            )),
+            https_url: Some(
+                "https://github.com/4h2u/vulkan-paint/releases/download/v0.1.0/vpaint-ai-model-dacon-v1.1.tar"
+                    .to_owned(),
+            ),
+            runtime_id: Some("dacon-sidecar"),
+            min_ram_mb: 4096,
+            min_vram_mb: 0,
+            entry: "dacon_v1_1.pth",
+            is_archive: true,
+            note: "DACoN v1.1 (MIT) for Reference-Based Anime Paint Bucket Colorization on CPU. Not stored in git.",
+            test_only: false,
+        },
+        PackManifest {
+            id: "dacon-sidecar",
+            kind: PackKind::Runtime,
+            task: None,
+            version: "1.1",
+            platform: "linux",
+            arch: "x86_64",
+            license: PackLicense::Mit,
+            size: 367_733_711,
+            sha256: Some(verified_sha256(
+                "278da64728a665d8f94d04e8981cd63bfa4350b71e6bc689698644e72ae5907c",
+            )),
+            https_url: Some(
+                "https://github.com/4h2u/vulkan-paint/releases/download/v0.1.0/vpaint-ai-runtime-dacon-linux-x86_64.tar.gz"
+                    .to_owned(),
+            ),
+            runtime_id: None,
+            min_ram_mb: 4096,
+            min_vram_mb: 0,
+            entry: "dacon-sidecar",
+            is_archive: true,
+            note: "DACoN CPU PyTorch/DINOv2 runtime tar.gz (MIT). Requires host python3.",
+            test_only: false,
+        },
+        PackManifest {
             id: "ddcolor",
             kind: PackKind::Model,
             task: Some(AiTask::Colorize),
@@ -869,6 +920,7 @@ pub fn list_installed(root: &Path) -> Result<Vec<InstalledPack>, ModelError> {
             Some("inpaint") => Some(AiTask::Inpaint),
             Some("matte") => Some(AiTask::Matte),
             Some("colorize") => Some(AiTask::Colorize),
+            Some("reference-colorize") => Some(AiTask::ReferenceColorize),
             _ => None,
         };
         let path = PathBuf::from(parts.next().unwrap_or(""));

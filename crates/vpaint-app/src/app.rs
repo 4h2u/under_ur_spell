@@ -127,6 +127,7 @@ pub(crate) enum FileDialog {
     ExportPdf,
     SavePdn,
     ImportFont,
+    ReferenceImage,
 }
 
 impl FileDialog {
@@ -139,6 +140,7 @@ impl FileDialog {
             Self::ExportPdf => "Export as PDF",
             Self::SavePdn => "Save as Paint.NET (.pdn)",
             Self::ImportFont => "Add custom font",
+            Self::ReferenceImage => "Choose reference image",
         }
     }
 
@@ -159,6 +161,9 @@ impl FileDialog {
                 "Target path for a Paint.NET container, default extension .pdn (Enter = save)"
             }
             Self::ImportFont => "Path to a .ttf/.otf font file to add to the font selector",
+            Self::ReferenceImage => {
+                "Path to a colored reference image (.png/.jpg/.jpeg/.webp) for DACoN (Enter = use)"
+            }
         }
     }
 
@@ -174,12 +179,13 @@ impl FileDialog {
             Self::ExportPdf => &["pdf"],
             Self::SavePdn => &["pdn"],
             Self::ImportFont => &["ttf", "otf"],
+            Self::ReferenceImage => &["png", "jpg", "jpeg", "webp", "bmp", "gif"],
         }
     }
 
     /// Tiles, places and preview. Save/export stay as a list.
     pub(crate) fn shows_image_wizard(self) -> bool {
-        matches!(self, Self::Open | Self::ImportLayer)
+        matches!(self, Self::Open | Self::ImportLayer | Self::ReferenceImage)
     }
 
     pub(crate) fn confirm_label(self) -> &'static str {
@@ -191,6 +197,7 @@ impl FileDialog {
             Self::ExportPdf => "PDF",
             Self::SavePdn => "Save",
             Self::ImportFont => "Add",
+            Self::ReferenceImage => "Use reference",
         }
     }
 }
@@ -2476,6 +2483,8 @@ pub(crate) struct EditorApp {
     pub(crate) scribble_session: usize,
     pub(crate) scribble_layer: u64,
     pub(crate) show_ai_colorize_dialog: bool,
+    pub(crate) show_reference_colorize_dialog: bool,
+    pub(crate) reference_image: Option<std::path::PathBuf>,
     pub(crate) ai_colorize_program: String,
     pub(crate) ai_colorize_args: String,
     pub(crate) ai_colorize_model: String,
@@ -3086,6 +3095,8 @@ impl EditorApp {
             scribble_session: 0,
             scribble_layer: 0,
             show_ai_colorize_dialog: false,
+            show_reference_colorize_dialog: false,
+            reference_image: None,
             ai_colorize_program: settings.ai_colorize_program.clone(),
             ai_colorize_args: settings.ai_colorize_args.clone(),
             ai_colorize_model: settings.ai_colorize_model.clone(),
@@ -4375,6 +4386,7 @@ impl EditorApp {
             || self.show_ai_eraser_dialog
             || self.show_ai_matte_dialog
             || self.show_ai_models_dialog
+            || self.show_reference_colorize_dialog
             || self.show_levels_dialog
             || self.show_posterize_dialog
             || self.show_pixelate_dialog
