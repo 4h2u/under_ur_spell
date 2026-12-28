@@ -8,25 +8,20 @@
 //! - AI Frame Interpolation (RIFE v4.9)
 //!
 //! All effects execute the external `ai-sidecar` binary installed via the Model
-//! Installer dialog; `vpaint-ai-sidecar` is never linked into the editor.
+//! Installer dialog; `vpaint-ai-sidecar` is never linked into the editor. The
+//! argv building and process handling live in `vpaint_ai::invoke`, shared with
+//! `vpaint --headless`.
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use vpaint_core::ai_models::{
     AiTask, resolve_installed_models_for_task, resolve_pair, resolve_sam_triple,
 };
 use vpaint_core::surface::ResampleFilter;
-use vpaint_core::{
-    AiUpscaleError, AiUpscaleScope, AiUpscaleSpec, Document, Point, Rgba8, Selection, Surface,
-};
+use vpaint_core::{AiUpscaleError, AiUpscaleScope, AiUpscaleSpec, Document, Point, Rgba8, Surface};
 
 use crate::app::{AnimationFrame, EditorApp};
-
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone)]
 pub(crate) struct AiExtraState {
@@ -81,133 +76,14 @@ impl Default for AiExtraState {
     }
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct ExtraSidecarArgs<'a> {
-    pub(crate) effect: &'a str,
-    pub(crate) input: &'a Path,
-    pub(crate) output: &'a Path,
-    pub(crate) model: &'a Path,
-    pub(crate) device: &'a str,
-    pub(crate) scale: Option<u32>,
-    pub(crate) decoder: Option<&'a Path>,
-    pub(crate) points: Option<&'a str>,
-    pub(crate) depth_blur: Option<f32>,
-    pub(crate) focus: Option<f32>,
-    pub(crate) input2: Option<&'a Path>,
-    pub(crate) timestep: Option<f32>,
-}
+#[cfg(test)]
+pub(crate) use vpaint_ai::invoke::{ExtraSidecarArgs, sidecar_args_extra};
+pub(crate) use vpaint_ai::invoke::{
+    blend_surfaces, format_sam_points, infer_upscale_factor,
+    mask_surface_to_selection as sam_mask_to_selection,
+};
 
-impl<'a> ExtraSidecarArgs<'a> {
-    pub(crate) fn new(
-        effect: &'a str,
-        input: &'a Path,
-        output: &'a Path,
-        model: &'a Path,
-        device: &'a str,
-    ) -> Self {
-        Self {
-            effect,
-            input,
-            output,
-            model,
-            device,
-            scale: None,
-            decoder: None,
-            points: None,
-            depth_blur: None,
-            focus: None,
-            input2: None,
-            timestep: None,
-        }
-    }
-}
-
-pub(crate) fn format_sam_points(points: &[(i32, i32, bool)]) -> String {
-    points
-        .iter()
-        .map(|(x, y, fg)| format!("{x},{y},{}", if *fg { 1 } else { 0 }))
-        .collect::<Vec<_>>()
-        .join(";")
-}
-
-pub(crate) fn sidecar_args_extra(params: &ExtraSidecarArgs<'_>) -> Vec<String> {
-    let mut args = vec![
-        "--effect".into(),
-        params.effect.into(),
-        "--input".into(),
-        params.input.display().to_string(),
-        "--output".into(),
-        params.output.display().to_string(),
-        "--model".into(),
-        params.model.display().to_string(),
-        "--device".into(),
-        match params.device {
-            "gpu" | "cpu" => params.device,
-            _ => "auto",
-        }
-        .into(),
-    ];
-    match params.effect {
-        "upscale" => {
-            if let Some(scale @ (2 | 4)) = params.scale {
-                args.push("--scale".into());
-                args.push(scale.to_string());
-            }
-        }
-        "segment" => {
-            if let Some(decoder) = params.decoder {
-                args.push("--decoder".into());
-                args.push(decoder.display().to_string());
-            }
-            if let Some(points) = params.points
-                && !points.is_empty()
-            {
-                args.push("--points".into());
-                args.push(points.to_owned());
-            }
-        }
-        "depth" => {
-            if let Some(blur) = params.depth_blur {
-                args.push("--depth-blur".into());
-                args.push(format!("{:.2}", blur.clamp(0.0, 64.0)));
-            }
-            if let Some(focus) = params.focus {
-                args.push("--focus".into());
-                args.push(format!("{:.3}", focus.clamp(0.0, 1.0)));
-            }
-        }
-        "interpolate" => {
-            if let Some(input2) = params.input2 {
-                args.push("--input2".into());
-                args.push(input2.display().to_string());
-            }
-            if let Some(timestep) = params.timestep {
-                args.push("--timestep".into());
-                args.push(format!("{:.3}", timestep.clamp(0.0, 1.0)));
-            }
-        }
-        _ => {}
-    }
-    args
-}
-
-fn ensure_executable(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(metadata) = std::fs::metadata(path) {
-            let mut perms = metadata.permissions();
-            let mode = perms.mode();
-            if mode & 0o111 == 0 {
-                perms.set_mode(mode | 0o755);
-                let _ = std::fs::set_permissions(path, perms);
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = path;
-}
-
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_extra_sidecar(
     program: &str,
     effect: &str,
@@ -223,127 +99,16 @@ pub(crate) fn run_extra_sidecar(
     timestep: Option<f32>,
     timeout: Duration,
 ) -> Result<Surface, String> {
-    let program = program.trim();
-    crate::ai_effects_ui::validate_sidecar(program, model)?;
-    if let Some(dec) = decoder {
-        let dec_str = dec.display().to_string();
-        if dec_str.trim().is_empty() {
-            return Err("Smart Select requires a local MobileSAM decoder path.".into());
-        }
-    }
-    let prog_path = Path::new(program);
-    ensure_executable(prog_path);
-
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("vpaint-ai-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
-    let input = dir.join(format!("{effect}-{seq}-in.png"));
-    let input2 = dir.join(format!("{effect}-{seq}-in2.png"));
-    let output = dir.join(format!("{effect}-{seq}-out.png"));
-    let _ = std::fs::remove_file(&output);
-
-    let cleanup = |has_in2: bool| {
-        let _ = std::fs::remove_file(&input);
-        let _ = std::fs::remove_file(&output);
-        if has_in2 {
-            let _ = std::fs::remove_file(&input2);
-        }
-    };
-
-    if let Err(err) = crate::ai_effects_ui::write_png(&input, source) {
-        cleanup(false);
-        return Err(err);
-    }
-    let input2_path = if let Some(s2) = source2 {
-        if let Err(err) = crate::ai_effects_ui::write_png(&input2, s2) {
-            cleanup(true);
-            return Err(err);
-        }
-        Some(input2.as_path())
-    } else {
-        None
-    };
-
-    let params = ExtraSidecarArgs {
-        effect,
-        input: &input,
-        output: &output,
-        model: Path::new(model.trim()),
-        device,
-        scale,
-        decoder,
-        points,
-        depth_blur,
-        focus,
-        input2: input2_path,
-        timestep,
-    };
-    let args = sidecar_args_extra(&params);
-
-    let mut cmd = Command::new(program);
-    cmd.args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
-        Err(err) => {
-            cleanup(input2_path.is_some());
-            return Err(format!("Could not start sidecar: {err}"));
-        }
-    };
-    let started = Instant::now();
-    let status = loop {
-        if started.elapsed() > timeout {
-            let _ = child.kill();
-            let _ = child.wait();
-            cleanup(input2_path.is_some());
-            return Err("Sidecar timed out.".into());
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-            Err(err) => {
-                cleanup(input2_path.is_some());
-                return Err(err.to_string());
-            }
-        }
-    };
-    if !status.success() {
-        let mut stderr_text = String::new();
-        if let Some(mut stderr) = child.stderr.take() {
-            let _ = stderr.read_to_string(&mut stderr_text);
-        }
-        cleanup(input2_path.is_some());
-        let detail = stderr_text.trim();
-        return Err(if detail.is_empty() {
-            format!("Sidecar failed ({status}). No AI result was invented.")
-        } else {
-            format!("Sidecar failed ({status}): {detail}")
-        });
-    }
-
-    let loaded = vpaint_io::load_image(&output)
-        .map_err(|err| format!("Sidecar output: {err}"))
-        .map(|doc| doc.active_layer().surface.clone());
-    cleanup(input2_path.is_some());
-    loaded
-}
-
-fn infer_upscale_factor(model_id: &str, model_path: &Path) -> u32 {
-    let id_lower = model_id.to_ascii_lowercase();
-    let path_lower = model_path.display().to_string().to_ascii_lowercase();
-    if id_lower.contains("x2") || path_lower.contains("x2") {
-        2
-    } else {
-        4
-    }
+    let mut job =
+        vpaint_ai::invoke::SidecarJob::new(program, effect, model, device, source, timeout);
+    job.source2 = source2;
+    job.scale = scale;
+    job.decoder = decoder;
+    job.points = points;
+    job.depth_blur = depth_blur;
+    job.focus = focus;
+    job.timestep = timestep;
+    vpaint_ai::invoke::run_sidecar_job(&job)
 }
 
 fn layer_preview_key(surface: &Surface) -> u64 {
@@ -394,44 +159,6 @@ fn surface_to_color_image(surface: &Surface, max_edge: u32) -> (egui::ColorImage
     }
     let image = egui::ColorImage::from_rgba_unmultiplied([dst_w as usize, dst_h as usize], &rgba);
     (image, [dst_w as f32, dst_h as f32])
-}
-
-pub(crate) fn sam_mask_to_selection(surface: &Surface) -> Option<Selection> {
-    let w = surface.width();
-    let h = surface.height();
-    let has_varying_alpha = surface.pixels().iter().any(|p| p.a < 255);
-    let mask: Vec<u8> = surface
-        .pixels()
-        .iter()
-        .map(|p| {
-            if has_varying_alpha {
-                p.a
-            } else {
-                ((p.r as u32 * 299 + p.g as u32 * 587 + p.b as u32 * 114) / 1000) as u8
-            }
-        })
-        .collect();
-    Selection::from_mask(w, h, mask)
-}
-
-fn blend_surfaces(original: &Surface, restored: &Surface, strength: f32) -> Option<Surface> {
-    if original.width() != restored.width() || original.height() != restored.height() {
-        return None;
-    }
-    let t = strength.clamp(0.0, 1.0);
-    let mut out = original.clone();
-    for (dst, src) in out.pixels_mut().iter_mut().zip(restored.pixels().iter()) {
-        dst.r = (dst.r as f32 * (1.0 - t) + src.r as f32 * t)
-            .round()
-            .clamp(0.0, 255.0) as u8;
-        dst.g = (dst.g as f32 * (1.0 - t) + src.g as f32 * t)
-            .round()
-            .clamp(0.0, 255.0) as u8;
-        dst.b = (dst.b as f32 * (1.0 - t) + src.b as f32 * t)
-            .round()
-            .clamp(0.0, 255.0) as u8;
-    }
-    Some(out)
 }
 
 fn device_selector(ui: &mut egui::Ui, device: &mut String) {

@@ -363,3 +363,225 @@ fn headless_exit_codes_and_no_partial_output() {
     assert_eq!(dir.entries(), ["in.png", "runtime"], "no output/temp files");
     assert!(fs::read_dir(&runtime).unwrap().next().is_none());
 }
+
+#[test]
+fn headless_success_log_prints_total_elapsed_time_in_all_modes() {
+    let dir = TestDir::new("success-log");
+    save(&test_image(), &dir.file("in.png"));
+    let runtime = dir.file("runtime");
+    fs::create_dir_all(&runtime).unwrap();
+    let input = dir.file("in.png");
+
+    // 1. Default mode (no --report): concise success log on stderr with total time, stdout empty.
+    let out_default = dir.file("out-default.png");
+    let res = vpaint(
+        &[
+            "--headless",
+            "--input",
+            input.to_str().unwrap(),
+            "--output",
+            out_default.to_str().unwrap(),
+            "--effect",
+            "\"invert\"",
+            "--device",
+            "cpu",
+        ],
+        &runtime,
+    );
+    assert_eq!(res.status.code(), Some(0), "stderr: {}", stderr(&res));
+    assert!(res.stdout.is_empty(), "default mode stdout should be empty");
+    let err_text = stderr(&res);
+    assert!(err_text.contains("vpaint: ok:"), "{err_text}");
+    assert!(err_text.contains("total:"), "{err_text}");
+    assert!(
+        err_text.contains(" ms") || err_text.contains(" s"),
+        "{err_text}"
+    );
+
+    // 2. --report text: per-step timings and total elapsed time on stderr, stdout empty.
+    let out_text = dir.file("out-text.png");
+    let res = vpaint(
+        &[
+            "--headless",
+            "--input",
+            input.to_str().unwrap(),
+            "--output",
+            out_text.to_str().unwrap(),
+            "--effect",
+            "\"invert\"",
+            "--device",
+            "cpu",
+            "--report",
+            "text",
+        ],
+        &runtime,
+    );
+    assert_eq!(res.status.code(), Some(0), "stderr: {}", stderr(&res));
+    assert!(
+        res.stdout.is_empty(),
+        "--report text stdout should be empty"
+    );
+    let err_text = stderr(&res);
+    assert!(err_text.contains("invert"), "{err_text}");
+    assert!(err_text.contains("total :"), "{err_text}");
+
+    // 3. --report json: stdout is strictly valid JSON with total_millis; stderr has summary + total.
+    let out_json = dir.file("out-json.png");
+    let res = vpaint(
+        &[
+            "--headless",
+            "--input",
+            input.to_str().unwrap(),
+            "--output",
+            out_json.to_str().unwrap(),
+            "--effect",
+            "\"invert\"",
+            "--device",
+            "cpu",
+            "--report",
+            "json",
+        ],
+        &runtime,
+    );
+    assert_eq!(res.status.code(), Some(0), "stderr: {}", stderr(&res));
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&res.stdout).expect("--report json stdout must be valid JSON");
+    assert!(parsed["total_millis"].as_f64().is_some());
+    assert_eq!(parsed["effect_count"], 1);
+    let err_text = stderr(&res);
+    assert!(err_text.contains("vpaint: ok:"), "{err_text}");
+    assert!(err_text.contains("total:"), "{err_text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn headless_cli_ai_missing_model_timeout_and_nonzero_exit() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TestDir::new("ai-cli");
+    save(&test_image(), &dir.file("in.png"));
+    let runtime = dir.file("runtime");
+    let ai_dir = dir.file("ai-store");
+    fs::create_dir_all(&runtime).unwrap();
+    fs::create_dir_all(&ai_dir).unwrap();
+    let input = dir.file("in.png");
+    let output = dir.file("out.png");
+    let fake_model = dir.file("model.onnx");
+    fs::write(&fake_model, b"dummy").unwrap();
+
+    // 1. Missing model -> exit 1 with model ID, searched path, and Model Installer hint.
+    let res = Command::new(VPAINT)
+        .args([
+            "--headless",
+            "--input",
+            input.to_str().unwrap(),
+            "--output",
+            output.to_str().unwrap(),
+            "--effect",
+            r#"{"ai":{"effect":"upscale","model":"realesrgan-x4v3"}}"#,
+            "--device",
+            "cpu",
+        ])
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("VPAINT_AI_DIR", &ai_dir)
+        .output()
+        .expect("spawn vpaint");
+    assert_eq!(res.status.code(), Some(1), "stderr: {}", stderr(&res));
+    let err_text = stderr(&res);
+    assert!(err_text.contains("realesrgan-x4v3"), "{err_text}");
+    assert!(err_text.contains("Model Installer"), "{err_text}");
+    assert!(!output.exists());
+
+    // 2. Non-zero sidecar exit -> exit 1 with exit code and sidecar stderr excerpt.
+    let fail_script = dir.file("fail-sidecar");
+    fs::write(
+        &fail_script,
+        "#!/bin/sh\necho 'mock sidecar boom' >&2\nexit 17\n",
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&fail_script).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fail_script, perms).unwrap();
+
+    let eff = serde_json::json!({
+        "ai": {"effect": "deblur", "model": fake_model.display().to_string()}
+    })
+    .to_string();
+    let res = Command::new(VPAINT)
+        .args([
+            "--headless",
+            "--input",
+            input.to_str().unwrap(),
+            "--output",
+            output.to_str().unwrap(),
+            "--effect",
+            &eff,
+            "--device",
+            "cpu",
+        ])
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("VPAINT_AI_DIR", &ai_dir)
+        .env("VPAINT_AI_SIDECAR", &fail_script)
+        .output()
+        .expect("spawn vpaint");
+    assert_eq!(res.status.code(), Some(1), "stderr: {}", stderr(&res));
+    let err_text = stderr(&res);
+    assert!(err_text.contains("17"), "{err_text}");
+    assert!(err_text.contains("mock sidecar boom"), "{err_text}");
+    assert!(!output.exists());
+
+    // 3. Timeout via --ai-timeout 1 -> kills child, exits 1, mentions --ai-timeout.
+    let sleep_script = dir.file("sleep-sidecar");
+    let pid_file = dir.file("sleep.pid");
+    fs::write(
+        &sleep_script,
+        format!(
+            "#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n",
+            pid_file.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&sleep_script).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&sleep_script, perms).unwrap();
+
+    let res = Command::new(VPAINT)
+        .args([
+            "--headless",
+            "--input",
+            input.to_str().unwrap(),
+            "--output",
+            output.to_str().unwrap(),
+            "--effect",
+            &eff,
+            "--device",
+            "cpu",
+            "--ai-timeout",
+            "1",
+        ])
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("VPAINT_AI_DIR", &ai_dir)
+        .env("VPAINT_AI_SIDECAR", &sleep_script)
+        .output()
+        .expect("spawn vpaint");
+    assert_eq!(res.status.code(), Some(1), "stderr: {}", stderr(&res));
+    let err_text = stderr(&res);
+    assert!(err_text.contains("timed out"), "{err_text}");
+    assert!(err_text.contains("--ai-timeout"), "{err_text}");
+    assert!(!output.exists());
+    let pid = fs::read_to_string(&pid_file).unwrap();
+    let pid = pid.trim();
+    assert!(
+        !Path::new(&format!("/proc/{pid}")).exists()
+            || fs::read_to_string(format!("/proc/{pid}/stat"))
+                .map(|stat| stat.contains(") Z"))
+                .unwrap_or(true),
+        "timed-out sidecar child {pid} is still alive"
+    );
+}

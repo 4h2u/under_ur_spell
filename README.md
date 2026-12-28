@@ -177,13 +177,13 @@ Full reference: [`docs/HOTKEYS.md`](docs/HOTKEYS.md).
 ```bash
 vpaint [PATH …]                          # open images/projects in the editor
 vpaint --thumbnail in.png out.png 256    # desktop thumbnailer, no GUI
-# apply editor effects without a window/display (scripts, CI, servers):
+# apply editor & installed AI effects without a window/display (scripts, CI, servers):
 vpaint --headless --input in.png --output out.png \
-  --effect '{"gaussian_blur":{"radius":2.0}}' --effect '"invert"' [--mask mask.png] [--device auto|gpu|cpu]
+  --effect '{"gaussian_blur":{"radius":2.0}}' --effect '"invert"' [--mask mask.png] [--device auto|gpu|cpu] [--ai-timeout 300]
 vpaint --headless --input in.png --output out.png --recipe chain.json --report json
 ```
 
-`--headless` runs the same `EffectSpec` effects as the editor (GPU via a window-less Vulkan engine, or CPU), in order, optionally inside a soft mask, and writes the result atomically. Recipe schema, effect names, mask semantics, devices and exit codes: [`docs/HEADLESS.md`](docs/HEADLESS.md). `vpaint --help` lists all options.
+`--headless` runs the same classical `EffectSpec` effects (GPU via a window-less Vulkan engine, or CPU) and installed AI sidecar effects as the editor, in order, optionally inside a soft mask, logs a concise summary with total elapsed time to stderr, and writes the result atomically. Recipe schema, classical & AI effects, mask semantics, devices and exit codes: [`docs/HEADLESS.md`](docs/HEADLESS.md). `vpaint --help` lists all options.
 
 ## Features
 

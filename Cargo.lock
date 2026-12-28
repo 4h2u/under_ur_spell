@@ -3748,7 +3748,10 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 name = "vpaint-ai"
 version = "0.3.0"
 dependencies = [
+ "serde_json",
  "thiserror 2.0.21",
+ "vpaint-core",
+ "vpaint-io",
 ]
 
 [[package]]
@@ -3790,6 +3793,7 @@ dependencies = [
  "serde",
  "serde_json",
  "ureq",
+ "vpaint-ai",
  "vpaint-color",
  "vpaint-core",
  "vpaint-gpu",
@@ -3837,6 +3841,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "vpaint-ai",
  "vpaint-core",
  "vpaint-gpu",
  "vpaint-io",

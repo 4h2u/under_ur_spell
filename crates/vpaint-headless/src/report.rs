@@ -9,8 +9,10 @@ use serde::Serialize;
 pub struct StepReport {
     pub index: usize,
     pub effect: String,
-    /// `gpu`, `cpu` or `cpu-fallback`.
+    /// `gpu`, `cpu`, `cpu-fallback`, or `ai-sidecar`.
     pub backend: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     pub millis: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu_error: Option<String>,
@@ -27,7 +29,7 @@ pub struct Report {
     pub output_height: u32,
     /// `--device` as requested (`auto`, `gpu`, `cpu`).
     pub device_requested: String,
-    /// `gpu` when a headless GPU engine was used for the chain, else `cpu`.
+    /// `gpu` when a headless GPU engine was used for the chain, else `cpu` (or `ai-sidecar`).
     pub device_used: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu_adapter: Option<String>,
@@ -44,9 +46,47 @@ pub struct Report {
     pub total_millis: f64,
 }
 
+/// Formats an elapsed duration in milliseconds cleanly (`142 ms`, `12.4 ms`, or `1.23 s`).
+pub fn format_duration(millis: f64) -> String {
+    if millis >= 1000.0 {
+        format!("{:.2} s", millis / 1000.0)
+    } else if millis >= 100.0 {
+        format!("{:.0} ms", millis)
+    } else {
+        format!("{:.1} ms", millis)
+    }
+}
+
 impl Report {
     pub fn to_json(&self) -> String {
         serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".to_owned())
+    }
+
+    /// Concise one-line success summary printed to stderr on every successful
+    /// run (both default mode and `--report json`).
+    pub fn to_summary_line(&self) -> String {
+        let dims =
+            if self.input_width == self.output_width && self.input_height == self.output_height {
+                format!("{}x{}", self.output_width, self.output_height)
+            } else {
+                format!(
+                    "{}x{} -> {}x{}",
+                    self.input_width, self.input_height, self.output_width, self.output_height
+                )
+            };
+        let effect_word = if self.effect_count == 1 {
+            "effect"
+        } else {
+            "effects"
+        };
+        format!(
+            "vpaint: ok: {} -> {} ({dims}) | device: {} | {} {effect_word} | total: {}",
+            self.input,
+            self.output,
+            self.device_used,
+            self.effect_count,
+            format_duration(self.total_millis),
+        )
     }
 
     pub fn to_text(&self) -> String {
@@ -82,13 +122,17 @@ impl Report {
         }
         let _ = writeln!(out, "effects: {}", self.effect_count);
         for step in &self.steps {
+            let model_suffix = match &step.model {
+                Some(model) => format!(" [{model}]"),
+                None => String::new(),
+            };
             let _ = writeln!(
                 out,
-                "  [{}] {:<24} {:<12} {:>9.2} ms",
+                "  [{}] {:<24} {:<12} {:>9.2} ms{model_suffix}",
                 step.index, step.effect, step.backend, step.millis
             );
         }
-        let _ = writeln!(out, "total : {:.2} ms", self.total_millis);
+        let _ = writeln!(out, "total : {}", format_duration(self.total_millis));
         out
     }
 }

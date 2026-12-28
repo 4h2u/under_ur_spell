@@ -715,41 +715,7 @@ pub(crate) fn dynamic_brush_settings(
     result
 }
 
-pub(crate) fn split_external_command(input: &str) -> Vec<String> {
-    let mut result = Vec::new();
-    let mut current = String::new();
-    let mut quote = None;
-    let mut escape = false;
-    for ch in input.chars() {
-        if escape {
-            current.push(ch);
-            escape = false;
-        } else if ch == '\\' {
-            escape = true;
-        } else if let Some(delimiter) = quote {
-            if ch == delimiter {
-                quote = None;
-            } else {
-                current.push(ch);
-            }
-        } else if ch == '\'' || ch == '"' {
-            quote = Some(ch);
-        } else if ch.is_whitespace() {
-            if !current.is_empty() {
-                result.push(std::mem::take(&mut current));
-            }
-        } else {
-            current.push(ch);
-        }
-    }
-    if escape {
-        current.push('\\');
-    }
-    if !current.is_empty() {
-        result.push(current);
-    }
-    result
-}
+pub(crate) use vpaint_ai::colorize::split_external_command;
 
 #[cfg(test)]
 mod tests {

@@ -1,8 +1,11 @@
 //! Neural-effect backends for object erase, matting, denoise and colorize.
 //!
-//! This crate is not a dependency of `vpaint-app`. The editor binary therefore
-//! does not link it, and nothing here runs unless a caller constructs a
-//! [`SidecarBackend`]. No weights are bundled or downloaded.
+//! [`invoke`] and [`colorize`] hold the one implementation of the installed
+//! AI sidecar contract (argument vectors, temporary PNGs, spawning with a
+//! timeout) shared by the editor (`vpaint-app`) and `vpaint --headless`.
+//! They have no UI dependency. The rest of this crate (the
+//! [`SidecarBackend`] experiment below) runs nothing unless a caller
+//! constructs it. No weights are bundled or downloaded.
 //!
 //! # Why this is not an in-process GPU runtime
 //!
@@ -29,7 +32,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod colorize;
 mod fixture;
+pub mod invoke;
 mod sidecar;
 
 pub use fixture::{IdentityFixture, identity_onnx_fixture, parse_identity_fixture};

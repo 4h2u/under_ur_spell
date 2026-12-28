@@ -49,6 +49,9 @@ pub enum EffectSource {
     Inline(Vec<String>),
 }
 
+/// Default timeout for each AI sidecar step, in seconds.
+pub const DEFAULT_AI_TIMEOUT_SECS: u64 = 300;
+
 /// Fully parsed headless invocation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeadlessArgs {
@@ -59,6 +62,7 @@ pub struct HeadlessArgs {
     pub device: Device,
     pub overwrite: bool,
     pub report: Option<ReportFormat>,
+    pub ai_timeout_secs: u64,
 }
 
 /// Result of parsing: either a run request or a help request.
@@ -72,26 +76,30 @@ pub enum HeadlessCommand {
 pub const USAGE: &str = "\
 Usage: vpaint --headless --input <image> --output <image>
               (--recipe <file.json> | --effect <json> [--effect <json> ...])
-              [--mask <mask.png>] [--device auto|gpu|cpu] [--overwrite]
-              [--report text|json]
+              [--mask <mask.png>] [--device auto|gpu|cpu] [--ai-timeout <secs>]
+              [--overwrite] [--report text|json]
 
-Applies classical vpaint effects (EffectSpec) to one image without a window,
-display server or running editor instance.
+Applies classical vpaint effects (EffectSpec) and installed AI sidecar effects
+to one image without a window, display server or running editor instance.
 
-  --input <image>      source image (PNG/JPEG/WebP/BMP/TGA/TIFF/QOI/DDS/...)
-  --output <image>     destination; format from the extension; written atomically
-  --recipe <file>      JSON recipe: {\"version\": 1, \"effects\": [ ... ]}
-  --effect <json>      one EffectSpec as JSON, repeatable, applied in order,
-                       e.g. --effect '\"invert\"' --effect '{\"gaussian_blur\":{\"radius\":2.0}}'
-  --mask <image>       soft selection mask (alpha, or luma if fully opaque)
-  --device <dev>       auto (default), gpu (fail if unavailable), cpu
-  --overwrite          allow --output to be the same file as --input
-  --report <fmt>       text (stderr) or json (stdout)
-  -h, --help           show this help
+  --input <image>       source image (PNG/JPEG/WebP/BMP/TGA/TIFF/QOI/DDS/...)
+  --output <image>      destination; format from the extension; written atomically
+  --recipe <file>       JSON recipe: {\"version\": 1, \"effects\": [ ... ]}
+  --effect <json>       one EffectSpec or AI step as JSON, repeatable, in order:
+                        e.g. --effect '\"invert\"'
+                             --effect '{\"gaussian_blur\":{\"radius\":2.0}}'
+                             --effect '{\"ai\":{\"effect\":\"upscale\",\"model\":\"realesrgan-x4v3\"}}'
+  --mask <image>        soft selection mask (alpha, or luma if fully opaque)
+  --device <dev>        auto (default), gpu (fail if unavailable), cpu
+  --ai-timeout <secs>   per-step timeout for AI sidecar effects (default: 300)
+  --overwrite           allow --output to be the same file as --input
+  --report <fmt>        text (detailed report on stderr) or json (JSON on stdout)
+  -h, --help            show this help
 
-Exit codes: 0 success, 1 input/output/effect failure,
+A concise success summary with total elapsed time is always printed to stderr.
+Exit codes: 0 success, 1 input/output/effect/AI failure,
             2 usage/recipe/effect argument error, 3 GPU required but unavailable.
-See docs/HEADLESS.md for the recipe schema and effect names.";
+See docs/HEADLESS.md for the recipe schema, classical effects, and AI effects.";
 
 fn usage(message: impl Into<String>) -> HeadlessError {
     HeadlessError::Usage(message.into())
@@ -115,6 +123,7 @@ where
     let mut device: Option<Device> = None;
     let mut overwrite = false;
     let mut report: Option<ReportFormat> = None;
+    let mut ai_timeout_secs: Option<u64> = None;
 
     let mut index = 0usize;
     while index < args.len() {
@@ -170,6 +179,18 @@ where
                 };
                 set_once(&mut device, "--device", parsed)?;
             }
+            "--ai-timeout" => {
+                let value = take_value("--ai-timeout")?;
+                let parsed: u64 = value.parse().map_err(|_| {
+                    usage(format!(
+                        "--ai-timeout must be a positive integer number of seconds (got `{value}`)"
+                    ))
+                })?;
+                if parsed == 0 {
+                    return Err(usage("--ai-timeout must be at least 1 second (got `0`)"));
+                }
+                set_once(&mut ai_timeout_secs, "--ai-timeout", parsed)?;
+            }
             "--report" => {
                 let value = take_value("--report")?;
                 let parsed = match value.as_str() {
@@ -193,13 +214,15 @@ where
             "--thumbnail" => {
                 return Err(usage("--headless cannot be combined with --thumbnail"));
             }
-            "--portable" | "--no-detach" => {
+            "--portable" | "--no-detach" | "--session-socket" | "--session-id" | "--clip-id" => {
                 return Err(usage(format!(
                     "{flag} is a GUI option and cannot be combined with --headless"
                 )));
             }
             other if other.starts_with('-') && other != "-" => {
-                return Err(usage(format!("unknown headless option `{other}`")));
+                return Err(usage(format!(
+                    "unknown headless option `{other}`; run `vpaint --headless --help` for valid options"
+                )));
             }
             path => {
                 return Err(usage(format!(
@@ -215,7 +238,9 @@ where
     let output = output.ok_or_else(|| usage("--output <image> is required"))?;
     let effects = match (recipe, effects.is_empty()) {
         (Some(_), false) => {
-            return Err(usage("--recipe and --effect are mutually exclusive"));
+            return Err(usage(
+                "--recipe and --effect are mutually exclusive; pass only one",
+            ));
         }
         (Some(path), true) => EffectSource::Recipe(path),
         (None, false) => EffectSource::Inline(effects),
@@ -233,6 +258,7 @@ where
         device: device.unwrap_or_default(),
         overwrite,
         report,
+        ai_timeout_secs: ai_timeout_secs.unwrap_or(DEFAULT_AI_TIMEOUT_SECS),
     }))
 }
 
@@ -412,6 +438,9 @@ mod tests {
         assert!(with(&["picture.png"]).contains("GUI paths"));
         assert!(with(&["--portable"]).contains("GUI option"));
         assert!(with(&["--no-detach"]).contains("GUI option"));
+        assert!(with(&["--session-socket", "/tmp/s"]).contains("GUI option"));
+        assert!(with(&["--session-id", "1"]).contains("GUI option"));
+        assert!(with(&["--clip-id", "2"]).contains("GUI option"));
         assert!(with(&["--headless"]).contains("more than once"));
         assert!(with(&["--wat"]).contains("unknown"));
     }
@@ -437,5 +466,20 @@ mod tests {
         assert!(with(&["--device", "tpu"]).contains("auto, gpu or cpu"));
         assert!(with(&["--report", "xml"]).contains("text or json"));
         assert!(with(&["--overwrite", "--overwrite"]).contains("more than once"));
+        assert!(with(&["--ai-timeout", "0"]).contains("at least 1"));
+        assert!(with(&["--ai-timeout", "abc"]).contains("--ai-timeout"));
+        assert!(with(&["--ai-timeout", "10", "--ai-timeout", "20"]).contains("more than once"));
+        let parsed = run(&[
+            "--input",
+            "i.png",
+            "--output",
+            "o.png",
+            "--effect",
+            "\"invert\"",
+            "--ai-timeout",
+            "45",
+        ])
+        .unwrap();
+        assert_eq!(parsed.ai_timeout_secs, 45);
     }
 }

@@ -11,6 +11,7 @@ rust-version.workspace = true
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+vpaint-ai = { path = "../vpaint-ai" }
 vpaint-core = { path = "../vpaint-core" }
 vpaint-gpu = { path = "../vpaint-gpu" }
 vpaint-io = { path = "../vpaint-io", default-features = false }

@@ -82,7 +82,7 @@ pub fn validate_program(program: &str) -> Result<(), SidecarError> {
         .unwrap_or(program);
     let lower_name = file_name.to_ascii_lowercase();
     let stem = lower_name.strip_suffix(".exe").unwrap_or(&lower_name);
-    if DOWNLOADERS.iter().any(|denied| *denied == stem) {
+    if DOWNLOADERS.contains(&stem) {
         return Err(SidecarError::Rejected(format!(
             "{file_name} is not a sidecar; weights are never downloaded"
         )));
@@ -160,7 +160,7 @@ pub fn realesrgan_ncnn_argv(
     reject_remote(&input.display().to_string())?;
     reject_remote(&output.display().to_string())?;
     reject_remote(model_name)?;
-    if !matches!(scale, 2 | 3 | 4) {
+    if !matches!(scale, 2..=4) {
         return Err(SidecarError::Rejected(
             "ncnn upscale scale must be 2, 3 or 4".to_owned(),
         ));

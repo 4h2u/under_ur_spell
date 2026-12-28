@@ -91,6 +91,7 @@ fn args_for(input: &Path, output: &Path, effects: &[&str]) -> HeadlessArgs {
         device: Device::Cpu,
         overwrite: false,
         report: None,
+        ai_timeout_secs: DEFAULT_AI_TIMEOUT_SECS,
     }
 }
 
@@ -492,4 +493,406 @@ fn device_gpu_run_uses_the_gpu_engine() {
     args.device = Device::Auto;
     let report = run(&args).unwrap();
     assert_eq!(report.device_used, "gpu");
+}
+
+#[cfg(unix)]
+fn write_executable_script(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, body).unwrap();
+    let mut perms = fs::metadata(path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(path, perms).unwrap();
+}
+
+#[test]
+fn ai_missing_model_gives_actionable_error() {
+    let dir = TestDir::new("ai-missing-model");
+    let input = dir.file("in.png");
+    let output = dir.file("out.png");
+    let ai_dir = dir.file("ai-store");
+    fs::create_dir_all(&ai_dir).unwrap();
+    save(&rgba_image(), &input);
+
+    let args = args_for(
+        &input,
+        &output,
+        &[r#"{"ai":{"effect":"upscale","model":"realesrgan-x4v3"}}"#],
+    );
+    let ctx = AiRunContext {
+        device: Device::Cpu,
+        timeout: std::time::Duration::from_secs(30),
+        ai_dir: ai_dir.clone(),
+        sidecar_override: None,
+    };
+    let err = run_with_ai_context(&args, &ctx).unwrap_err();
+    assert_eq!(err.exit_code(), EXIT_FAILURE);
+    let msg = err.to_string();
+    assert!(msg.contains("realesrgan-x4v3"), "{msg}");
+    assert!(msg.contains(&ai_dir.display().to_string()), "{msg}");
+    assert!(msg.contains("Model Installer"), "{msg}");
+    assert!(!output.exists(), "no output left on missing model");
+}
+
+#[test]
+fn ai_missing_sidecar_gives_actionable_error() {
+    let dir = TestDir::new("ai-missing-sidecar");
+    let input = dir.file("in.png");
+    let output = dir.file("out.png");
+    let ai_dir = dir.file("ai-store");
+    fs::create_dir_all(&ai_dir).unwrap();
+    save(&rgba_image(), &input);
+    let fake_model = dir.file("local-model.onnx");
+    fs::write(&fake_model, b"dummy").unwrap();
+
+    let effect_json = serde_json::json!({
+        "ai": {
+            "effect": "deblur",
+            "model": fake_model.display().to_string()
+        }
+    })
+    .to_string();
+    let args = args_for(&input, &output, &[&effect_json]);
+    let ctx = AiRunContext {
+        device: Device::Cpu,
+        timeout: std::time::Duration::from_secs(30),
+        ai_dir,
+        sidecar_override: None,
+    };
+    // Only assert missing-sidecar when no bundled/PATH sidecar exists on this host.
+    if vpaint_core::ai_models::bundled_sidecar_path().is_none() {
+        let err = run_with_ai_context(&args, &ctx).unwrap_err();
+        assert_eq!(err.exit_code(), EXIT_FAILURE);
+        let msg = err.to_string();
+        assert!(msg.contains("VPAINT_AI_SIDECAR"), "{msg}");
+        assert!(msg.contains("Model Installer"), "{msg}");
+        assert!(!output.exists());
+    }
+}
+
+#[test]
+fn ai_inpaint_without_mask_fails_with_exit_code_2() {
+    let dir = TestDir::new("ai-inpaint-no-mask");
+    let input = dir.file("in.png");
+    let output = dir.file("out.png");
+    save(&rgba_image(), &input);
+
+    let args = args_for(&input, &output, &[r#"{"ai":{"effect":"inpaint"}}"#]);
+    let err = run(&args).unwrap_err();
+    assert_eq!(err.exit_code(), EXIT_USAGE);
+    let msg = err.to_string();
+    assert!(msg.contains("inpaint") && msg.contains("mask"), "{msg}");
+    assert!(!output.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn ai_arg_building_matches_gui_sidecar_contract() {
+    let dir = TestDir::new("ai-arg-parity");
+    let input = dir.file("in.png");
+    let input2 = dir.file("in2.png");
+    let mask_path = dir.file("mask.png");
+    let ref_path = dir.file("ref.png");
+    let model = dir.file("model.onnx");
+    let decoder = dir.file("decoder.onnx");
+    let arg_log = dir.file("captured-args.txt");
+    let script = dir.file("fake-sidecar");
+
+    save(&rgba_image(), &input);
+    save(&rgba_image(), &input2);
+    save(
+        &Surface::new(9, 6, Rgba8::opaque(255, 255, 255)),
+        &mask_path,
+    );
+    save(&rgba_image(), &ref_path);
+    fs::write(&model, b"dummy-model").unwrap();
+    fs::write(&decoder, b"dummy-decoder").unwrap();
+
+    write_executable_script(
+        &script,
+        &format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$@\" > '{}'\n\
+             input=\noutput=\n\
+             while [ $# -gt 0 ]; do\n\
+               case \"$1\" in\n\
+                 --input) input=$2; shift 2;;\n\
+                 --output) output=$2; shift 2;;\n\
+                 *) shift;;\n\
+               esac\n\
+             done\n\
+             cp \"$input\" \"$output\"\n",
+            arg_log.display()
+        ),
+    );
+
+    let ctx = AiRunContext {
+        device: Device::Gpu,
+        timeout: std::time::Duration::from_secs(30),
+        ai_dir: dir.file("ai-store"),
+        sidecar_override: Some(script.clone()),
+    };
+
+    let has_pair = |lines: &[String], flag: &str, value: &str| {
+        lines.windows(2).any(|w| w[0] == flag && w[1] == value)
+    };
+
+    // 1. upscale
+    let out1 = dir.file("out-upscale.png");
+    let eff = serde_json::json!({
+        "ai": {"effect": "upscale", "model": model.display().to_string(), "params": {"scale": 4}}
+    })
+    .to_string();
+    let mut args = args_for(&input, &out1, &[&eff]);
+    args.device = Device::Gpu;
+    let report = run_with_ai_context(&args, &ctx).unwrap();
+    assert_eq!(report.steps[0].backend, "ai-sidecar");
+    assert_eq!(report.steps[0].effect, "ai:upscale");
+    let logged: Vec<String> = fs::read_to_string(&arg_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert!(has_pair(&logged, "--effect", "upscale"), "{logged:?}");
+    assert!(has_pair(&logged, "--device", "gpu"), "{logged:?}");
+    assert!(has_pair(&logged, "--scale", "4"), "{logged:?}");
+
+    // 2. segment
+    let out2 = dir.file("out-segment.png");
+    let eff = serde_json::json!({
+        "ai": {
+            "effect": "segment",
+            "model": model.display().to_string(),
+            "params": {
+                "decoder": decoder.display().to_string(),
+                "points": [{"x": 2, "y": 3, "foreground": true}, [4, 5, false]]
+            }
+        }
+    })
+    .to_string();
+    let args = args_for(&input, &out2, &[&eff]);
+    run_with_ai_context(&args, &ctx).unwrap();
+    let logged: Vec<String> = fs::read_to_string(&arg_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert!(has_pair(&logged, "--effect", "segment"), "{logged:?}");
+    assert!(
+        has_pair(&logged, "--decoder", &decoder.display().to_string()),
+        "{logged:?}"
+    );
+    assert!(has_pair(&logged, "--points", "2,3,1;4,5,0"), "{logged:?}");
+
+    // 3. inpaint (using CLI --mask)
+    let out3 = dir.file("out-inpaint.png");
+    let eff = serde_json::json!({
+        "ai": {"effect": "inpaint", "model": model.display().to_string()}
+    })
+    .to_string();
+    let mut args = args_for(&input, &out3, &[&eff]);
+    args.mask = Some(mask_path.clone());
+    run_with_ai_context(&args, &ctx).unwrap();
+    let logged: Vec<String> = fs::read_to_string(&arg_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert!(has_pair(&logged, "--effect", "inpaint"), "{logged:?}");
+    assert!(has_pair(&logged, "--mask-polarity", "erase"), "{logged:?}");
+    assert!(has_pair(&logged, "--mask-channel", "luma"), "{logged:?}");
+
+    // 4. depth bokeh
+    let out4 = dir.file("out-depth.png");
+    let eff = serde_json::json!({
+        "ai": {
+            "effect": "depth",
+            "model": model.display().to_string(),
+            "params": {"bokeh": true, "depth_blur": 12.5, "focus": 0.35}
+        }
+    })
+    .to_string();
+    run_with_ai_context(&args_for(&input, &out4, &[&eff]), &ctx).unwrap();
+    let logged: Vec<String> = fs::read_to_string(&arg_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert!(has_pair(&logged, "--effect", "depth"), "{logged:?}");
+    assert!(has_pair(&logged, "--depth-blur", "12.50"), "{logged:?}");
+    assert!(has_pair(&logged, "--focus", "0.350"), "{logged:?}");
+
+    // 5. interpolate
+    let out5 = dir.file("out-interp.png");
+    let eff = serde_json::json!({
+        "ai": {
+            "effect": "interpolate",
+            "model": model.display().to_string(),
+            "params": {"input2": input2.display().to_string(), "timestep": 0.25}
+        }
+    })
+    .to_string();
+    run_with_ai_context(&args_for(&input, &out5, &[&eff]), &ctx).unwrap();
+    let logged: Vec<String> = fs::read_to_string(&arg_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert!(has_pair(&logged, "--effect", "interpolate"), "{logged:?}");
+    assert!(logged.iter().any(|a| a == "--input2"), "{logged:?}");
+    assert!(has_pair(&logged, "--timestep", "0.250"), "{logged:?}");
+
+    // 6. reference_colorize (DACoN)
+    let out6 = dir.file("out-dacon.png");
+    let eff = serde_json::json!({
+        "ai": {
+            "effect": "reference_colorize",
+            "model": model.display().to_string(),
+            "params": {"reference": ref_path.display().to_string()}
+        }
+    })
+    .to_string();
+    run_with_ai_context(&args_for(&input, &out6, &[&eff]), &ctx).unwrap();
+    let logged: Vec<String> = fs::read_to_string(&arg_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert!(
+        has_pair(&logged, "--reference", &ref_path.display().to_string()),
+        "{logged:?}"
+    );
+    assert!(has_pair(&logged, "--device", "gpu"), "{logged:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn ai_timeout_kills_child_and_leaves_no_partial_output() {
+    let dir = TestDir::new("ai-timeout");
+    let input = dir.file("in.png");
+    let output = dir.file("out.png");
+    let model = dir.file("model.onnx");
+    let pid_file = dir.file("child.pid");
+    let script = dir.file("sleepy-sidecar");
+
+    save(&rgba_image(), &input);
+    fs::write(&model, b"dummy").unwrap();
+    write_executable_script(
+        &script,
+        &format!(
+            "#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n",
+            pid_file.display()
+        ),
+    );
+
+    let eff = serde_json::json!({
+        "ai": {"effect": "deblur", "model": model.display().to_string()}
+    })
+    .to_string();
+    let mut args = args_for(&input, &output, &[&eff]);
+    args.ai_timeout_secs = 1;
+    let ctx = AiRunContext {
+        device: Device::Cpu,
+        timeout: std::time::Duration::from_millis(350),
+        ai_dir: dir.file("ai-store"),
+        sidecar_override: Some(script),
+    };
+
+    let started = std::time::Instant::now();
+    let err = run_with_ai_context(&args, &ctx).unwrap_err();
+    assert_eq!(err.exit_code(), EXIT_FAILURE);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    let msg = err.to_string();
+    assert!(msg.contains("timed out"), "{msg}");
+    assert!(msg.contains("--ai-timeout"), "{msg}");
+    assert!(msg.contains("deblur"), "{msg}");
+    assert!(!output.exists(), "no partial output file may remain");
+
+    let pid = fs::read_to_string(&pid_file).unwrap();
+    let pid = pid.trim();
+    assert!(
+        !Path::new(&format!("/proc/{pid}")).exists()
+            || fs::read_to_string(format!("/proc/{pid}/stat"))
+                .map(|stat| stat.contains(") Z"))
+                .unwrap_or(true),
+        "timed-out child {pid} is still running"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn ai_nonzero_exit_reports_exit_code_effect_and_stderr() {
+    let dir = TestDir::new("ai-exit-fail");
+    let input = dir.file("in.png");
+    let output = dir.file("out.png");
+    let model = dir.file("model.onnx");
+    let script = dir.file("failing-sidecar");
+
+    save(&rgba_image(), &input);
+    fs::write(&model, b"dummy").unwrap();
+    write_executable_script(
+        &script,
+        "#!/bin/sh\necho 'CUDA out of memory in test sidecar' >&2\nexit 42\n",
+    );
+
+    let eff = serde_json::json!({
+        "ai": {"effect": "lineart", "model": model.display().to_string()}
+    })
+    .to_string();
+    let args = args_for(&input, &output, &[&eff]);
+    let ctx = AiRunContext {
+        device: Device::Cpu,
+        timeout: std::time::Duration::from_secs(10),
+        ai_dir: dir.file("ai-store"),
+        sidecar_override: Some(script),
+    };
+    let err = run_with_ai_context(&args, &ctx).unwrap_err();
+    assert_eq!(err.exit_code(), EXIT_FAILURE);
+    let msg = err.to_string();
+    assert!(msg.contains("42"), "should include exit code: {msg}");
+    assert!(msg.contains("lineart"), "should include effect name: {msg}");
+    assert!(
+        msg.contains("CUDA out of memory"),
+        "should include sidecar stderr excerpt: {msg}"
+    );
+    assert!(!output.exists(), "no partial output file may remain");
+}
+
+#[test]
+fn report_summary_and_text_include_total_elapsed_time() {
+    let report = Report {
+        input: "in.png".to_owned(),
+        output: "out.png".to_owned(),
+        input_width: 100,
+        input_height: 80,
+        output_width: 400,
+        output_height: 320,
+        device_requested: "auto".to_owned(),
+        device_used: "ai-sidecar".to_owned(),
+        gpu_adapter: None,
+        gpu_fallback_reason: None,
+        effect_count: 1,
+        steps: vec![StepReport {
+            index: 0,
+            effect: "ai:upscale".to_owned(),
+            backend: "ai-sidecar".to_owned(),
+            model: Some("realesrgan-x4v3".to_owned()),
+            millis: 1234.5,
+            gpu_error: None,
+        }],
+        mask: None,
+        mask_source: None,
+        total_millis: 1234.5,
+    };
+    let summary = report.to_summary_line();
+    assert!(summary.contains("in.png -> out.png"), "{summary}");
+    assert!(summary.contains("100x80 -> 400x320"), "{summary}");
+    assert!(summary.contains("total: 1.23 s"), "{summary}");
+
+    let text = report.to_text();
+    assert!(text.contains("realesrgan-x4v3"), "{text}");
+    assert!(text.contains("total : 1.23 s"), "{text}");
+
+    let parsed: serde_json::Value = serde_json::from_str(&report.to_json()).unwrap();
+    assert_eq!(parsed["total_millis"], 1234.5);
+    assert_eq!(parsed["steps"][0]["model"], "realesrgan-x4v3");
 }

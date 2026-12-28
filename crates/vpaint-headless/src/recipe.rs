@@ -10,9 +10,35 @@ use serde_json::Value;
 use vpaint_core::EffectSpec;
 
 use crate::HeadlessError;
+use crate::ai::{AiStep, parse_ai_step};
 
 /// The only recipe schema version understood by this build.
 pub const RECIPE_VERSION: u32 = 1;
+
+/// One step in a headless chain: either a classical `EffectSpec` or an AI
+/// sidecar step (`{"ai": {...}}`).
+#[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
+pub enum ChainStep {
+    Classical(EffectSpec),
+    Ai(AiStep),
+}
+
+impl ChainStep {
+    pub fn as_classical(&self) -> Option<&EffectSpec> {
+        match self {
+            Self::Classical(spec) => Some(spec),
+            Self::Ai(_) => None,
+        }
+    }
+
+    pub fn as_ai(&self) -> Option<&AiStep> {
+        match self {
+            Self::Ai(step) => Some(step),
+            Self::Classical(_) => None,
+        }
+    }
+}
 
 /// A recipe file: `{"version": 1, "effects": [ ... ]}`.
 #[derive(Debug, Deserialize)]
@@ -23,7 +49,7 @@ struct RecipeFile {
 }
 
 /// Parses a recipe document into an ordered effect chain.
-pub fn parse_recipe(text: &str) -> Result<Vec<EffectSpec>, HeadlessError> {
+pub fn parse_recipe(text: &str) -> Result<Vec<ChainStep>, HeadlessError> {
     let value: Value = serde_json::from_str(text)
         .map_err(|error| HeadlessError::Recipe(format!("malformed JSON: {error}")))?;
     // Check the version before the strict schema so a future recipe reports
@@ -58,12 +84,12 @@ pub fn parse_recipe(text: &str) -> Result<Vec<EffectSpec>, HeadlessError> {
         .effects
         .into_iter()
         .enumerate()
-        .map(|(index, value)| parse_effect_value(index, value))
+        .map(|(index, value)| parse_step_value(index, value))
         .collect()
 }
 
-/// Parses the `--effect` values (each one JSON-encoded `EffectSpec`).
-pub fn parse_inline_effects(values: &[String]) -> Result<Vec<EffectSpec>, HeadlessError> {
+/// Parses the `--effect` values (each one JSON-encoded `EffectSpec` or `{"ai": ...}`).
+pub fn parse_inline_effects(values: &[String]) -> Result<Vec<ChainStep>, HeadlessError> {
     values
         .iter()
         .enumerate()
@@ -84,14 +110,19 @@ pub fn parse_inline_effects(values: &[String]) -> Result<Vec<EffectSpec>, Headle
                     message: format!("`{text}` is not valid JSON: {error}{hint}"),
                 }
             })?;
-            parse_effect_value(index, value)
+            parse_step_value(index, value)
         })
         .collect()
 }
 
-/// Deserializes one effect via `EffectSpec` serde and rejects parameter keys
-/// that serde would otherwise silently ignore (typos such as `radios`).
-fn parse_effect_value(index: usize, value: Value) -> Result<EffectSpec, HeadlessError> {
+/// Deserializes one chain step: tries the `{"ai": {...}}` wrapper first, then
+/// falls back to `EffectSpec` serde (rejecting unknown parameter keys).
+fn parse_step_value(index: usize, value: Value) -> Result<ChainStep, HeadlessError> {
+    if let Value::Object(map) = &value
+        && map.contains_key("ai")
+    {
+        return parse_ai_step(index, value).map(ChainStep::Ai);
+    }
     let spec: EffectSpec =
         serde_json::from_value(value.clone()).map_err(|error| HeadlessError::InvalidEffect {
             index,
@@ -120,7 +151,7 @@ fn parse_effect_value(index: usize, value: Value) -> Result<EffectSpec, Headless
             }
         }
     }
-    Ok(spec)
+    Ok(ChainStep::Classical(spec))
 }
 
 /// The serde name of an effect (`"invert"`, `"gaussian_blur"`, ...), taken
@@ -171,12 +202,12 @@ mod tests {
         assert_eq!(
             chain,
             vec![
-                EffectSpec::Invert,
-                EffectSpec::GaussianBlur { radius: 2.0 },
-                EffectSpec::BrightnessContrast {
+                ChainStep::Classical(EffectSpec::Invert),
+                ChainStep::Classical(EffectSpec::GaussianBlur { radius: 2.0 }),
+                ChainStep::Classical(EffectSpec::BrightnessContrast {
                     brightness: 0.05,
                     contrast: 0.1
-                },
+                }),
             ]
         );
     }
@@ -193,6 +224,7 @@ mod tests {
         let chain = parse_recipe(&text).unwrap();
         assert_eq!(chain.len(), EffectSpec::ALL.len());
         for (parsed, original) in chain.iter().zip(EffectSpec::ALL.iter()) {
+            let parsed = parsed.as_classical().expect("classical effect");
             assert_eq!(
                 serde_json::to_value(parsed).unwrap(),
                 serde_json::to_value(original).unwrap()
@@ -259,15 +291,16 @@ mod tests {
             r#"{"version": 1, "effects": [{"brightness_contrast": {"brightness": 1e39, "contrast": -1e39}}]}"#,
         )
         .unwrap();
+        let spec = *chain[0].as_classical().unwrap();
         assert_eq!(
-            chain[0],
+            spec,
             EffectSpec::BrightnessContrast {
                 brightness: f32::INFINITY,
                 contrast: f32::NEG_INFINITY
             }
         );
         assert_eq!(
-            chain[0].sanitized(),
+            spec.sanitized(),
             EffectSpec::BrightnessContrast {
                 brightness: f32::INFINITY,
                 contrast: f32::NEG_INFINITY
@@ -275,7 +308,7 @@ mod tests {
             .sanitized()
         );
         assert_eq!(
-            chain[0].sanitized(),
+            spec.sanitized(),
             EffectSpec::BrightnessContrast {
                 brightness: 1.0,
                 contrast: -1.0
@@ -292,7 +325,10 @@ mod tests {
         .unwrap();
         assert_eq!(
             chain,
-            vec![EffectSpec::Invert, EffectSpec::GaussianBlur { radius: 2.0 }]
+            vec![
+                ChainStep::Classical(EffectSpec::Invert),
+                ChainStep::Classical(EffectSpec::GaussianBlur { radius: 2.0 }),
+            ]
         );
         match parse_inline_effects(&["\"invert\"".to_owned(), "invert".to_owned()]) {
             Err(HeadlessError::InvalidEffect { index, message }) => {
@@ -305,6 +341,107 @@ mod tests {
             parse_inline_effects(&["{\"gaussian_blur\":{}}".to_owned()]),
             Err(HeadlessError::InvalidEffect { index: 0, .. })
         ));
+    }
+
+    #[test]
+    fn parses_all_ai_effects_and_mixed_chains() {
+        let chain = parse_recipe(
+            r#"{
+                "version": 1,
+                "effects": [
+                    "invert",
+                    {"ai": {"effect": "upscale", "model": "realesrgan-x4v3", "params": {"scale": 4}}},
+                    {"ai": {"effect": "inpaint", "model": "lama", "params": {"mask": "erase.png"}}},
+                    {"ai": {"effect": "matte"}},
+                    {"ai": {"effect": "colorize", "params": {"color_strength": 1.2, "original_blend": 0.1, "neutralize_cast": true}}},
+                    {"ai": {"effect": "reference_colorize", "params": {"reference": "ref.png"}}},
+                    {"ai": {"effect": "segment", "params": {"points": [{"x": 10, "y": 20, "foreground": true}, [30, 40, false]]}}},
+                    {"ai": {"effect": "lineart"}},
+                    {"ai": {"effect": "depth", "params": {"bokeh": true, "depth_blur": 12.0, "focus": 0.4}}},
+                    {"ai": {"effect": "deblur"}},
+                    {"ai": {"effect": "face_restore", "params": {"blend": 0.75}}},
+                    {"ai": {"effect": "interpolate", "params": {"input2": "frame2.png", "timestep": 0.25}}}
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(chain.len(), 12);
+        assert!(chain[0].as_classical().is_some());
+        for step in &chain[1..] {
+            assert!(step.as_ai().is_some());
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_ai_effect_and_lists_valid_names() {
+        let (index, msg) =
+            effect_error(r#"{"version": 1, "effects": [{"ai": {"effect": "magic_wand"}}]}"#);
+        assert_eq!(index, 0);
+        assert!(msg.contains("unknown AI effect `magic_wand`"), "{msg}");
+        for valid in crate::ai::ALL_AI_EFFECT_NAMES {
+            assert!(msg.contains(valid), "error should list `{valid}`: {msg}");
+        }
+    }
+
+    #[test]
+    fn rejects_missing_required_ai_params_and_unknown_fields() {
+        // segment missing points
+        let (_, msg) =
+            effect_error(r#"{"version": 1, "effects": [{"ai": {"effect": "segment"}}]}"#);
+        assert!(msg.contains("segment") && msg.contains("points"), "{msg}");
+
+        // segment empty points
+        let (_, msg) = effect_error(
+            r#"{"version": 1, "effects": [{"ai": {"effect": "segment", "params": {"points": []}}}]}"#,
+        );
+        assert!(msg.contains("segment") && msg.contains("points"), "{msg}");
+
+        // interpolate missing input2
+        let (_, msg) =
+            effect_error(r#"{"version": 1, "effects": [{"ai": {"effect": "interpolate"}}]}"#);
+        assert!(
+            msg.contains("interpolate") && msg.contains("input2"),
+            "{msg}"
+        );
+
+        // reference_colorize missing reference
+        let (_, msg) = effect_error(
+            r#"{"version": 1, "effects": [{"ai": {"effect": "reference_colorize"}}]}"#,
+        );
+        assert!(
+            msg.contains("reference_colorize") && msg.contains("reference"),
+            "{msg}"
+        );
+
+        // upscale invalid scale
+        let (_, msg) = effect_error(
+            r#"{"version": 1, "effects": [{"ai": {"effect": "upscale", "params": {"scale": 3}}}]}"#,
+        );
+        assert!(msg.contains("upscale") && msg.contains("2 or 4"), "{msg}");
+
+        // unknown field inside ai wrapper
+        let (_, msg) = effect_error(
+            r#"{"version": 1, "effects": [{"ai": {"effect": "deblur", "extra": 1}}]}"#,
+        );
+        assert!(msg.contains("unknown field"), "{msg}");
+
+        // unknown field alongside ai key
+        let (_, msg) = effect_error(
+            r#"{"version": 1, "effects": [{"ai": {"effect": "deblur"}, "extra": 1}]}"#,
+        );
+        assert!(msg.contains("unknown field"), "{msg}");
+
+        // unknown field inside params
+        let (_, msg) = effect_error(
+            r#"{"version": 1, "effects": [{"ai": {"effect": "deblur", "params": {"foo": 1}}}]}"#,
+        );
+        assert!(msg.contains("unknown field"), "{msg}");
+
+        // URL rejected in model
+        let (_, msg) = effect_error(
+            r#"{"version": 1, "effects": [{"ai": {"effect": "deblur", "model": "https://example.com/m.onnx"}}]}"#,
+        );
+        assert!(msg.contains("not a URL"), "{msg}");
     }
 
     #[test]

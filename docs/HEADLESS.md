@@ -12,6 +12,7 @@ vpaint --headless --input <image> --output <image>
        (--recipe <file.json> | --effect <json> [--effect <json> ...])
        [--mask <mask.png>]
        [--device auto|gpu|cpu]
+       [--ai-timeout <secs>]
        [--overwrite]
        [--report text|json]
 ```
@@ -29,6 +30,13 @@ vpaint --headless --input photo.jpg --output photo-soft.webp \
   --effect '{"brightness_contrast":{"brightness":0.05,"contrast":0.1}}' \
   --effect '{"gaussian_blur":{"radius":2.0}}' \
   --effect '"sepia"'
+
+# Mix classical effects and installed AI sidecar effects:
+vpaint --headless --input photo.png --output restored.png \
+  --effect '{"ai":{"effect":"deblur"}}' \
+  --effect '{"ai":{"effect":"upscale","model":"realesrgan-x4v3","params":{"scale":4}}}' \
+  --effect '{"brightness_contrast":{"brightness":0.02,"contrast":0.05}}' \
+  --ai-timeout 600
 
 # A recipe file, only inside a soft mask, forced onto the GPU, JSON report:
 vpaint --headless --input in.png --output out.png --recipe chain.json \
@@ -59,17 +67,18 @@ vpaint --headless --input in.png --output in.png --effect '"grayscale"' --overwr
 | `--input <image>` | Required. Loaded with `vpaint_io::load_image` (the import formats of `vpaint-io`: PNG, JPEG, WebP, BMP, TGA, TIFF, QOI, DDS, AVIF, JXL via `djxl`). Must be a single-layer image; `.vpaint` projects and multi-layer files (e.g. Paint.NET `.pdn`, which `load_image` loads with all layers) are rejected. |
 | `--output <image>` | Required. Format from the extension, written with `vpaint_io::save_image` (PNG, JPEG, WebP, BMP, TGA, TIFF, QOI, DDS, AVIF via `avifenc`, JXL via `cjxl`). An existing file other than the input is replaced. |
 | `--recipe <file>` | JSON recipe (below). Mutually exclusive with `--effect`. |
-| `--effect <json>` | One `EffectSpec` in JSON. Repeatable; order is argument order. |
+| `--effect <json>` | One `EffectSpec` or AI step (`{"ai": {...}}`) in JSON. Repeatable; order is argument order. |
 | `--mask <image>` | Optional soft selection mask (below). |
-| `--device auto\|gpu\|cpu` | Compute device, default `auto` (below). |
+| `--device auto\|gpu\|cpu` | Compute device, default `auto` (below). Passed through to AI sidecars as `--device`. |
+| `--ai-timeout <secs>` | Per-step timeout in seconds for AI sidecar processes (default `300`). On timeout, the child process is killed, all temp files are cleaned up, and no partial output is written. |
 | `--overwrite` | Allow `--output` to be the same file as `--input`. |
-| `--report text\|json` | `text`: human-readable summary on **stderr**. `json`: machine-readable report on **stdout**. Without it, a successful run prints nothing. |
+| `--report text\|json` | `text`: detailed report with per-step timings and total elapsed time on **stderr**. `json`: strictly valid JSON report on **stdout**, plus the concise success summary with total elapsed time on **stderr**. Without `--report`, a concise success summary with total elapsed time is printed to **stderr**. |
 | `-h`, `--help` | Headless help. |
 
 `--headless` cannot be combined with `--thumbnail`, with GUI paths
 (`vpaint --headless picture.png` is an error — use `--input`) or with the GUI
-options `--portable` / `--no-detach`. Every option may be given once, except
-`--effect`.
+options `--portable`, `--no-detach`, `--session-socket`, `--session-id`, or
+`--clip-id`. Every option may be given once, except `--effect`.
 
 ## Recipe schema
 
@@ -190,9 +199,94 @@ Nothing is written until the whole chain has succeeded.
   and the JPEG is opaque. PNG/WebP/TIFF/QOI/TGA/DDS keep alpha. PNG export
   writes fully transparent pixels with RGB 0 (as the editor's export does).
 
-## Report
+## AI effects (sidecar)
 
-`--report json` prints on stdout, e.g.:
+AI effects can be mixed freely with classical `EffectSpec` steps in `--recipe`
+or `--effect` using the dedicated `{"ai": { ... }}` wrapper (distinct from
+`EffectSpec`, with strict `deny_unknown_fields` validation):
+
+```json
+{
+  "version": 1,
+  "effects": [
+    {"ai": {"effect": "deblur", "model": "nafnet-deblur"}},
+    {"ai": {"effect": "upscale", "model": "realesrgan-x4v3", "params": {"scale": 4}}},
+    {"brightness_contrast": {"brightness": 0.05, "contrast": 0.1}}
+  ]
+}
+```
+
+- `effect` (required): one of the 11 AI effects below. Unknown names fail with
+  exit code 2 and list every valid AI effect name.
+- `model` (optional): an installed model pack ID (e.g. `"realesrgan-x4v3"`) or
+  a local file path. When omitted, headless resolves the default installed model
+  for that task from the editor's model store (`$XDG_DATA_HOME/vpaint/ai` or
+  `~/.local/share/vpaint/ai`, overridable via `VPAINT_AI_DIR`), preferring
+  `-ncnn` GPU packs when installed — the exact same lookup as the GUI.
+  URLs are rejected; weights are **never** auto-downloaded.
+- `params` (optional unless required by the effect): effect-specific object.
+  Missing required fields or unknown parameter names fail with exit code 2.
+
+### Supported AI effects
+
+| AI `effect` | Aliases | Default / known model IDs | Parameters (`params`) |
+|---|---|---|---|
+| `inpaint` | — | `migan-ncnn`, `migan`, `lama` | `mask` (optional path if CLI `--mask` is given; **one of `params.mask` or `--mask` is required**) |
+| `matte` | — | `u2net-ncnn`, `u2net` | *(none)* |
+| `colorize` | — | `ddcolor-ncnn`, `ddcolor`, `zhang2016-ncnn`, `deoldify-ncnn` | `color_strength` (0..2, default 1.0), `original_blend` (0..1, default 0.0), `neutralize_cast` (bool, default false) |
+| `reference_colorize` | `reference-colorize`, `dacon` | `dacon-v1.1` | **`reference`** (required path to colored reference image), `color_strength`, `original_blend`, `neutralize_cast` |
+| `upscale` | — | `realesrgan-x4v3`, `realesrgan-x2plus` | `scale` (optional `2` or `4`; inferred from model ID/path when omitted) |
+| `segment` | — | `mobilesam-encoder` + `mobilesam-decoder` | **`points`** (required non-empty array of `{"x": 10, "y": 20, "foreground": true}` / `[10, 20, true]` or string `"10,20,1;30,40,0"`), `decoder` (optional model ID or path) |
+| `lineart` | `line-art` | `lineart-anime` | *(none)* |
+| `depth` | — | `depth-anything-v2` | `bokeh` (bool, default false), `depth_blur` (0..64, default 8.0 when bokeh), `focus` (0..1, default 0.5 when bokeh) |
+| `deblur` | — | `nafnet-deblur` | *(none)* |
+| `face_restore` | `face-restore` | `gfpgan-v1.4` | `blend` (0..1, default 1.0) |
+| `interpolate` | — | `rife-v4.9` | **`input2`** (required path to second frame image), `timestep` (0..1, default 0.5) |
+
+### Sidecar & model resolution
+
+Headless uses the same installed runtime/model paths as the editor:
+
+1. **Models:** resolved from `VPAINT_AI_DIR` (if set) or
+   `vpaint_core::ai_models::default_ai_dir()` (`~/.local/share/vpaint/ai` on
+   Linux, `%LOCALAPPDATA%\vpaint\ai` on Windows). If a model is missing,
+   `vpaint` exits with code 1 and prints the model ID, searched path(s), and
+   instructions to install it via Vulkan Paint's **Model Installer** dialog.
+2. **Sidecar binary:** resolved in order:
+   1. `VPAINT_AI_SIDECAR` (or `VPAINT_DACON_SIDECAR` for `reference_colorize`)
+   2. Installed runtime pack (`ai-sidecar`, `gpu-sidecar`, `cpu-sidecar`,
+      `colorize-sidecar`, or `dacon-sidecar`) in the AI store
+   3. Bundled `vpaint-ai-sidecar` next to the `vpaint` executable
+   4. `vpaint-ai-sidecar` (or `dacon-sidecar`) on `PATH`
+3. **Device mapping:** `--device auto|gpu|cpu` is passed verbatim to the sidecar
+   as `--device <value>` (GPU uses ncnn-vulkan / GPU provider when supported by
+   the installed runtime; CPU forces CPU inference; auto uses the GUI default).
+4. **Timeout:** `--ai-timeout <secs>` (default `300`) caps each AI step. If a
+   sidecar exceeds the limit, the child process is killed, all temporary files
+   are removed, no partial output is left behind, and `vpaint` exits with code 1
+   suggesting `--ai-timeout`.
+5. **Mask interaction:**
+   - `--mask` is applied to AI steps via `apply_masked` (just like classical
+     steps), with two documented exceptions:
+   - `inpaint` consumes a mask as its erase region: if `params.mask` is omitted
+     and `--mask` is passed, `--mask` is used as the erase mask (and pixels
+     outside the erase mask are kept untouched). If both `params.mask` and
+     `--mask` are passed, `params.mask` is the erase region and `--mask`
+     further masks the composited result.
+   - `upscale` changes the image dimensions, so `--mask` is not applied to the
+     upscale step.
+
+## Report and logging
+
+- **Default (no `--report`):** prints a concise one-line success summary with
+  dimensions, device, effect count, and **total elapsed time** to **stderr**:
+  ```text
+  vpaint: ok: in.png -> out.png (1920x1080) | device: gpu | 2 effects | total: 140 ms
+  ```
+- **`--report text`:** prints the multi-line breakdown with per-step timings
+  (and model IDs for AI steps) plus the total elapsed time to **stderr**.
+- **`--report json`:** prints strictly valid JSON on **stdout** AND the concise
+  success summary with total elapsed time on **stderr**. Example stdout:
 
 ```json
 {
@@ -208,39 +302,41 @@ Nothing is written until the whole chain has succeeded.
   "effect_count": 2,
   "steps": [
     {"index": 0, "effect": "gaussian_blur", "backend": "gpu", "millis": 12.4},
-    {"index": 1, "effect": "pixel_sort", "backend": "cpu", "millis": 81.0}
+    {"index": 1, "effect": "ai:deblur", "backend": "ai-sidecar", "model": "nafnet-deblur", "millis": 810.0}
   ],
   "mask": "mask.png",
   "mask_source": "luma",
-  "total_millis": 140.2
+  "total_millis": 840.2
 }
 ```
 
-Optional keys (`gpu_adapter`, `gpu_fallback_reason`, `gpu_error`, `mask`,
-`mask_source`) are omitted when they do not apply. Diagnostics and warnings
-always go to stderr.
+Optional keys (`gpu_adapter`, `gpu_fallback_reason`, `gpu_error`, `model`,
+`mask`, `mask_source`) are omitted when they do not apply. All errors and
+diagnostics go to **stderr** with actionable details (exact file path,
+JSON line/column, missing flag/parameter, mask vs input dimensions, missing
+model/sidecar paths, sidecar exit code + stderr excerpt, or timeout hint).
 
 ## Exit codes
 
 | Code | Meaning |
 |---|---|
 | 0 | Success. |
-| 1 | Input/output/effect/runtime failure: unreadable or unsupported input, `.vpaint` or multi-layer input, unreadable recipe file, missing/mis-sized mask, GPU step failure with `--device gpu`, encode/write failure. |
-| 2 | Command-line syntax, recipe schema or invalid effect argument: missing/duplicate/unknown options, `--recipe` with `--effect`, no effect, conflicting `--thumbnail`/GUI paths, malformed JSON, wrong recipe version, unknown effect or parameter, output equals input without `--overwrite`. |
-| 3 | `--device gpu` but no headless GPU engine could be created. |
+| 1 | Input/output/effect/AI runtime failure: unreadable or unsupported input, `.vpaint` or multi-layer input, unreadable recipe file, missing/mis-sized mask, GPU step failure with `--device gpu`, missing AI model or sidecar binary, AI sidecar non-zero exit or timeout, encode/write/rename failure. |
+| 2 | Command-line syntax, recipe schema or invalid effect argument: missing/duplicate/unknown options, invalid `--ai-timeout`, `--recipe` with `--effect`, no effect, conflicting `--thumbnail`/GUI/session flags, malformed JSON, wrong recipe version, unknown classical/AI effect or parameter, missing required AI parameter, output equals input without `--overwrite`. |
+| 3 | `--device gpu` with classical GPU effects, but no headless GPU engine could be created. |
 
-## Limitations (phase 1)
+## Limitations
 
 - One flat image in, one image out. No `.vpaint` projects, layers,
   multi-layer formats or animation timelines.
 - Only selections from a mask image; no rectangle/ellipse/magic-wand
   selections on the command line.
-- No `--list-effects`; use the table below or `EffectSpec` in the source.
+- No `--list-effects`; use the tables in this document or `EffectSpec` in the source.
 - Plugin effects are not available headless.
 - The editor skips "no-op" parameter sets (e.g. blur radius < 0.5) without
   touching the layer; headless simply runs them (the result is the same
   image).
-- GPU chains read back after every step (correct, not maximally fast).
+- Classical GPU chains read back after every step (correct, not maximally fast).
 
 ## Effect reference
 

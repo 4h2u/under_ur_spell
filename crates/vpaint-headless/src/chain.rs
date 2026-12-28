@@ -11,7 +11,8 @@ use vpaint_core::{EffectSpec, Selection, Surface, apply_effect, apply_masked};
 use vpaint_gpu::GpuEngine;
 
 use crate::HeadlessError;
-use crate::recipe::effect_name;
+use crate::ai::{AiRunContext, run_ai_step};
+use crate::recipe::{ChainStep, effect_name};
 
 /// Backend that actually executed a step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,6 +23,8 @@ pub enum StepBackend {
     Cpu,
     /// The GPU attempt failed in `--device auto`; the CPU reference was used.
     CpuFallback,
+    /// The step ran through an external AI sidecar process.
+    AiSidecar,
 }
 
 impl StepBackend {
@@ -30,6 +33,7 @@ impl StepBackend {
             Self::Gpu => "gpu",
             Self::Cpu => "cpu",
             Self::CpuFallback => "cpu-fallback",
+            Self::AiSidecar => "ai-sidecar",
         }
     }
 }
@@ -39,6 +43,7 @@ impl StepBackend {
 pub struct StepRecord {
     pub name: String,
     pub backend: StepBackend,
+    pub model: Option<String>,
     pub millis: f64,
     /// GPU error that triggered a CPU fallback, if any.
     pub gpu_error: Option<String>,
@@ -56,61 +61,108 @@ pub enum Executor<'a> {
     },
 }
 
-/// Runs `chain` on a copy of `input`, applying `mask` to every step.
+/// Runs a classical `EffectSpec` chain on a copy of `input`, applying `mask` to every step.
 pub fn run_chain(
     input: &Surface,
     chain: &[EffectSpec],
     mask: Option<&Selection>,
     executor: &mut Executor<'_>,
 ) -> Result<(Surface, Vec<StepRecord>), HeadlessError> {
+    let steps: Vec<ChainStep> = chain.iter().copied().map(ChainStep::Classical).collect();
+    let ai_ctx = AiRunContext::from_cli(
+        crate::args::Device::Auto,
+        crate::args::DEFAULT_AI_TIMEOUT_SECS,
+    );
+    run_steps(input, &steps, mask, executor, &ai_ctx)
+}
+
+/// Runs a mixed chain of classical and AI steps on a copy of `input`.
+pub fn run_steps(
+    input: &Surface,
+    chain: &[ChainStep],
+    mask: Option<&Selection>,
+    executor: &mut Executor<'_>,
+    ai_ctx: &AiRunContext,
+) -> Result<(Surface, Vec<StepRecord>), HeadlessError> {
     let mut current = input.clone();
     let mut records = Vec::with_capacity(chain.len());
-    for (index, spec) in chain.iter().enumerate() {
-        let spec = spec.sanitized();
-        let name = effect_name(&spec);
+    for (index, step) in chain.iter().enumerate() {
         let started = Instant::now();
-        let mut gpu_error = None;
-        let (effected, backend) = match executor {
-            Executor::Gpu { engine, strict } if !spec.runs_on_cpu_only() => {
-                match engine.apply_effect(&current, &spec) {
-                    Ok(surface) => (surface, StepBackend::Gpu),
-                    Err(error) if *strict => {
-                        return Err(HeadlessError::Effect(format!(
-                            "step {index} ({name}) failed on the GPU: {error}"
+        match step {
+            ChainStep::Classical(spec) => {
+                let spec = spec.sanitized();
+                let name = effect_name(&spec);
+                let mut gpu_error = None;
+                let (effected, backend) = match executor {
+                    Executor::Gpu { engine, strict } if !spec.runs_on_cpu_only() => {
+                        match engine.apply_effect(&current, &spec) {
+                            Ok(surface) => (surface, StepBackend::Gpu),
+                            Err(error) if *strict => {
+                                return Err(HeadlessError::Effect(format!(
+                                    "step {index} ({name}) failed on the GPU: {error}"
+                                )));
+                            }
+                            Err(error) => {
+                                let message = error.to_string();
+                                eprintln!(
+                                    "vpaint: warning: step {index} ({name}) failed on the GPU \
+                                     ({message}); using the CPU reference"
+                                );
+                                gpu_error = Some(message);
+                                (apply_effect(&current, &spec), StepBackend::CpuFallback)
+                            }
+                        }
+                    }
+                    _ => (apply_effect(&current, &spec), StepBackend::Cpu),
+                };
+                if effected.width() != current.width() || effected.height() != current.height() {
+                    return Err(HeadlessError::Effect(format!(
+                        "step {index} ({name}) changed the image size from {}x{} to {}x{}",
+                        current.width(),
+                        current.height(),
+                        effected.width(),
+                        effected.height()
+                    )));
+                }
+                current = match mask {
+                    Some(selection)
+                        if selection.width() == current.width()
+                            && selection.height() == current.height() =>
+                    {
+                        apply_masked(&current, &effected, Some(selection))
+                    }
+                    Some(selection) => {
+                        return Err(HeadlessError::Mask(format!(
+                            "step {index} ({name}): mask is {}x{} but the image is now {}x{} \
+                             (an earlier step resized the image)",
+                            selection.width(),
+                            selection.height(),
+                            current.width(),
+                            current.height(),
                         )));
                     }
-                    Err(error) => {
-                        let message = error.to_string();
-                        eprintln!(
-                            "vpaint: warning: step {index} ({name}) failed on the GPU \
-                             ({message}); using the CPU reference"
-                        );
-                        gpu_error = Some(message);
-                        (apply_effect(&current, &spec), StepBackend::CpuFallback)
-                    }
-                }
+                    None => effected,
+                };
+                records.push(StepRecord {
+                    name,
+                    backend,
+                    model: None,
+                    millis: started.elapsed().as_secs_f64() * 1000.0,
+                    gpu_error,
+                });
             }
-            _ => (apply_effect(&current, &spec), StepBackend::Cpu),
-        };
-        if effected.width() != current.width() || effected.height() != current.height() {
-            return Err(HeadlessError::Effect(format!(
-                "step {index} ({name}) changed the image size from {}x{} to {}x{}",
-                current.width(),
-                current.height(),
-                effected.width(),
-                effected.height()
-            )));
+            ChainStep::Ai(ai_step) => {
+                let (next_surface, model_id) = run_ai_step(index, ai_step, &current, mask, ai_ctx)?;
+                current = next_surface;
+                records.push(StepRecord {
+                    name: ai_step.report_name(),
+                    backend: StepBackend::AiSidecar,
+                    model: Some(model_id),
+                    millis: started.elapsed().as_secs_f64() * 1000.0,
+                    gpu_error: None,
+                });
+            }
         }
-        current = match mask {
-            Some(selection) => apply_masked(&current, &effected, Some(selection)),
-            None => effected,
-        };
-        records.push(StepRecord {
-            name,
-            backend,
-            millis: started.elapsed().as_secs_f64() * 1000.0,
-            gpu_error,
-        });
     }
     Ok((current, records))
 }

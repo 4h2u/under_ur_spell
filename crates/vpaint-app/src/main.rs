@@ -111,11 +111,17 @@ fn main() -> ExitCode {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,vpaint=info"))
         .init();
 
-    let cli = match parse_args(std::env::args().skip(1)) {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let is_headless = raw_args.iter().any(|arg| arg == "--headless");
+    let cli = match parse_args(raw_args) {
         Ok(cli) => cli,
         Err(message) => {
-            eprintln!("vpaint: {message}");
-            eprintln!("Use `vpaint --help` for help.");
+            eprintln!("vpaint: error: {message}");
+            if is_headless {
+                eprintln!("Use `vpaint --headless --help` for help.");
+            } else {
+                eprintln!("Use `vpaint --help` for help.");
+            }
             return ExitCode::from(2);
         }
     };
@@ -511,9 +517,11 @@ fn print_help() {
     println!("  --thumbnail <in> <out.png> <size>");
     println!("                        render preview (max. side length 16..=1024, PNG)");
     println!("  --headless --input <in> --output <out> (--recipe <file.json> | --effect <json> …)");
-    println!("             [--mask <mask.png>] [--device auto|gpu|cpu] [--overwrite]");
-    println!("             [--report text|json]");
-    println!("                        apply an effect chain without a window or display;");
+    println!("             [--mask <mask.png>] [--device auto|gpu|cpu] [--ai-timeout <secs>]");
+    println!("             [--overwrite] [--report text|json]");
+    println!(
+        "                        apply classical or AI effect chains without a window or display;"
+    );
     println!("                        `vpaint --headless --help` and docs/HEADLESS.md");
     println!();
     println!("In the editor: File menu, drag & drop, B/E/M/F/I, Ctrl+Z/Ctrl+Shift+Z,");
@@ -661,6 +669,7 @@ mod tests {
             device: vpaint_headless::Device::Cpu,
             overwrite: false,
             report: None,
+            ai_timeout_secs: vpaint_headless::DEFAULT_AI_TIMEOUT_SECS,
         });
         for list in [
             &[

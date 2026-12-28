@@ -11,6 +11,7 @@
 //! window, needs no display server and does not touch the editor's
 //! single-instance socket. See `docs/HEADLESS.md` for the user documentation.
 
+pub mod ai;
 pub mod args;
 pub mod chain;
 pub mod mask;
@@ -25,15 +26,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use thiserror::Error;
-use vpaint_core::{Document, EffectSpec, Surface};
+use vpaint_core::{Document, Surface};
 
-pub use args::{
-    Device, EffectSource, HeadlessArgs, HeadlessCommand, ReportFormat, USAGE, parse_args,
+pub use ai::{
+    ALL_AI_EFFECT_NAMES, AiEffectKind, AiParams, AiRunContext, AiStep, ENV_AI_DIR, ENV_AI_SIDECAR,
+    ENV_DACON_SIDECAR,
 };
-pub use chain::{Executor, StepBackend, StepRecord, run_chain};
+pub use args::{
+    DEFAULT_AI_TIMEOUT_SECS, Device, EffectSource, HeadlessArgs, HeadlessCommand, ReportFormat,
+    USAGE, parse_args,
+};
+pub use chain::{Executor, StepBackend, StepRecord, run_chain, run_steps};
 pub use mask::{MaskSource, load_mask, mask_coverage, selection_from_mask_surface};
-pub use recipe::{RECIPE_VERSION, effect_name, parse_inline_effects, parse_recipe};
-pub use report::{Report, StepReport};
+pub use recipe::{ChainStep, RECIPE_VERSION, effect_name, parse_inline_effects, parse_recipe};
+pub use report::{Report, StepReport, format_duration};
 
 /// Exit code: success.
 pub const EXIT_OK: u8 = 0;
@@ -54,7 +60,7 @@ pub enum HeadlessError {
     /// Recipe file schema/JSON error (exit 2).
     #[error("recipe: {0}")]
     Recipe(String),
-    /// An effect value is not a valid `EffectSpec` (exit 2).
+    /// An effect value is not a valid `EffectSpec` or AI step (exit 2).
     #[error("effect #{index}: {message}")]
     InvalidEffect { index: usize, message: String },
     /// Input image or recipe file could not be read/used (exit 1).
@@ -66,11 +72,13 @@ pub enum HeadlessError {
     /// Output could not be written (exit 1).
     #[error("output: {0}")]
     Output(String),
-    /// Effect execution failed (exit 1).
+    /// Effect or AI sidecar execution failed (exit 1).
     #[error("effect failed: {0}")]
     Effect(String),
     /// `--device gpu` and no GPU engine is available (exit 3).
-    #[error("GPU required (--device gpu) but unavailable: {0}")]
+    #[error(
+        "GPU required (--device gpu) but unavailable: {0}. Try `--device auto` (CPU fallback) or `--device cpu`."
+    )]
     GpuUnavailable(String),
 }
 
@@ -85,7 +93,8 @@ impl HeadlessError {
 }
 
 /// Executes a parsed command: prints help or runs the chain, prints the
-/// report/diagnostics and returns the process exit code.
+/// report/diagnostics (including total elapsed time on stderr) and returns the
+/// process exit code.
 pub fn execute(command: HeadlessCommand) -> u8 {
     let args = match command {
         HeadlessCommand::Help => {
@@ -97,14 +106,20 @@ pub fn execute(command: HeadlessCommand) -> u8 {
     match run(&args) {
         Ok(report) => {
             match args.report {
-                Some(ReportFormat::Json) => println!("{}", report.to_json()),
+                Some(ReportFormat::Json) => {
+                    println!("{}", report.to_json());
+                    eprintln!("{}", report.to_summary_line());
+                }
                 Some(ReportFormat::Text) => eprint!("{}", report.to_text()),
-                None => {}
+                None => eprintln!("{}", report.to_summary_line()),
             }
             EXIT_OK
         }
         Err(error) => {
             eprintln!("vpaint: error: {error}");
+            if error.exit_code() == EXIT_USAGE {
+                eprintln!("Use `vpaint --headless --help` for usage.");
+            }
             error.exit_code()
         }
     }
@@ -129,14 +144,30 @@ where
 /// Runs a headless chain end to end. Nothing is written unless every step
 /// succeeded; the output is replaced atomically.
 pub fn run(args: &HeadlessArgs) -> Result<Report, HeadlessError> {
+    let ai_ctx = AiRunContext::from_cli(args.device, args.ai_timeout_secs);
+    run_with_ai_context(args, &ai_ctx)
+}
+
+/// Runs a headless chain with an explicit [`AiRunContext`] (used by tests to
+/// point at isolated AI directories / mock sidecars without mutating env vars).
+pub fn run_with_ai_context(
+    args: &HeadlessArgs,
+    ai_ctx: &AiRunContext,
+) -> Result<Report, HeadlessError> {
     let started = Instant::now();
 
     // 1. Everything that is a usage/schema error (exit 2) first.
     let chain = load_chain(&args.effects)?;
+    for (index, step) in chain.iter().enumerate() {
+        if let ChainStep::Ai(ai_step) = step {
+            ai::validate_ai_step_with_cli(index, ai_step, args.mask.is_some())?;
+        }
+    }
     reject_project_path(&args.input).map_err(HeadlessError::Input)?;
     if !args.overwrite && same_file(&args.input, &args.output) {
         return Err(HeadlessError::Usage(format!(
-            "--output `{}` is the same file as --input; pass --overwrite to replace the input",
+            "--output `{}` is the same file as --input; pass `--overwrite` to replace it in place \
+             or choose a different --output path",
             args.output.display()
         )));
     }
@@ -151,19 +182,26 @@ pub fn run(args: &HeadlessArgs) -> Result<Report, HeadlessError> {
         None => None,
     };
 
-    // 3. Device selection.
-    let needs_gpu = chain
+    // 3. Device selection (only classical non-CPU-only steps need a wgpu engine;
+    //    AI sidecar steps manage their own device via `--device`).
+    let has_classical = chain.iter().any(|s| matches!(s, ChainStep::Classical(_)));
+    let needs_wgpu = chain
         .iter()
+        .filter_map(ChainStep::as_classical)
         .any(|spec| !spec.sanitized().runs_on_cpu_only());
     let mut gpu_fallback_reason = None;
     let mut headless_gpu = match args.device {
         Device::Cpu => None,
-        Device::Gpu => Some(
+        Device::Gpu if has_classical => Some(
             vpaint_gpu::new_headless_engine()
                 .map_err(|error| HeadlessError::GpuUnavailable(error.to_string()))?,
         ),
-        Device::Auto if !needs_gpu => {
-            gpu_fallback_reason = Some("every effect in the chain is CPU-only".to_owned());
+        Device::Gpu => None,
+        Device::Auto if !needs_wgpu => {
+            if has_classical {
+                gpu_fallback_reason =
+                    Some("every classical effect in the chain is CPU-only".to_owned());
+            }
             None
         }
         Device::Auto => match vpaint_gpu::new_headless_engine() {
@@ -188,17 +226,26 @@ pub fn run(args: &HeadlessArgs) -> Result<Report, HeadlessError> {
             },
             None => Executor::Cpu,
         };
-        run_chain(
+        run_steps(
             &input,
             &chain,
             mask.as_ref().map(|(selection, _)| selection),
             &mut executor,
+            ai_ctx,
         )?
     };
 
     // 5. Atomic output.
     let doc = Document::from_surface(result, document_name(&args.output));
     write_atomic_image(&doc, &args.output)?;
+
+    let device_used = if headless_gpu.is_some() {
+        "gpu"
+    } else if !has_classical {
+        "ai-sidecar"
+    } else {
+        "cpu"
+    };
 
     Ok(Report {
         input: args.input.display().to_string(),
@@ -208,7 +255,7 @@ pub fn run(args: &HeadlessArgs) -> Result<Report, HeadlessError> {
         output_width: doc.width(),
         output_height: doc.height(),
         device_requested: args.device.as_str().to_owned(),
-        device_used: if headless_gpu.is_some() { "gpu" } else { "cpu" }.to_owned(),
+        device_used: device_used.to_owned(),
         gpu_adapter,
         gpu_fallback_reason,
         effect_count: chain.len(),
@@ -219,6 +266,7 @@ pub fn run(args: &HeadlessArgs) -> Result<Report, HeadlessError> {
                 index,
                 effect: record.name,
                 backend: record.backend.as_str().to_owned(),
+                model: record.model,
                 millis: record.millis,
                 gpu_error: record.gpu_error,
             })
@@ -230,14 +278,22 @@ pub fn run(args: &HeadlessArgs) -> Result<Report, HeadlessError> {
 }
 
 /// Reads and validates the effect chain from `--recipe` or `--effect`.
-pub fn load_chain(source: &EffectSource) -> Result<Vec<EffectSpec>, HeadlessError> {
+pub fn load_chain(source: &EffectSource) -> Result<Vec<ChainStep>, HeadlessError> {
     match source {
         EffectSource::Inline(values) => parse_inline_effects(values),
         EffectSource::Recipe(path) => {
             let text = fs::read_to_string(path).map_err(|error| {
-                HeadlessError::Input(format!("cannot read recipe {}: {error}", path.display()))
+                HeadlessError::Input(format!(
+                    "cannot read recipe `{}`: {error} (check that the file exists and is readable)",
+                    path.display()
+                ))
             })?;
-            parse_recipe(&text)
+            parse_recipe(&text).map_err(|error| match error {
+                HeadlessError::Recipe(msg) => {
+                    HeadlessError::Recipe(format!("{}: {msg}", path.display()))
+                }
+                other => other,
+            })
         }
     }
 }
@@ -250,8 +306,8 @@ fn is_project_path(path: &Path) -> bool {
 fn reject_project_path(path: &Path) -> Result<(), String> {
     if is_project_path(path) {
         return Err(format!(
-            "{}: .vpaint projects are not supported by --headless yet; \
-             export a flat image first",
+            "{}: .vpaint project files are not supported by --headless; \
+             export a flat image (e.g. PNG, JPEG, WebP) first",
             path.display()
         ));
     }

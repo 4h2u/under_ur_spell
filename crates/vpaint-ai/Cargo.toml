@@ -4,11 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Feature-gated neural-effect backends. Off unless a caller opts in. Does not link ONNX Runtime or a second GPU stack."
+description = "Shared AI sidecar invocation (editor + headless) and feature-gated neural-effect backends. Does not link ONNX Runtime or a second GPU stack."
 publish = false
 
 [dependencies]
+serde_json = { workspace = true }
 thiserror = { workspace = true }
+vpaint-core = { path = "../vpaint-core" }
+vpaint-io = { path = "../vpaint-io", default-features = false }
 
 [features]
 # Intentionally empty. Enabling this does not download or link ONNX Runtime.

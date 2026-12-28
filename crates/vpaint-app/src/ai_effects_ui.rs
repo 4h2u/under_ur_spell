@@ -3,12 +3,12 @@
 //! Denoise and Sharpen are shader filters on the existing wgpu device, with a
 //! CPU reference. They are not neural models. Erase and background removal
 //! call an external sidecar runtime installed by the Model Installer dialog. Pack
-//! downloads are explicit HTTPS installs with checksums; `vpaint-ai` is not
-//! linked into the editor.
+//! downloads are explicit HTTPS installs with checksums. The sidecar argv,
+//! temporary files and process handling live in `vpaint_ai::invoke`, shared
+//! with `vpaint --headless`.
 
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use vpaint_core::{AiRestoreKind, AiUpscaleScope, Layer, Surface};
 
@@ -1585,37 +1585,7 @@ fn apply_to_layers(
     Ok(())
 }
 
-pub(crate) fn validate_sidecar(program: &str, model: &str) -> Result<(), String> {
-    if program.is_empty() {
-        return Err("Set a local sidecar program. Nothing is downloaded.".into());
-    }
-    let has_shell_meta = program.contains([';', '|', '&', '\n', '\r', '\0']);
-    let has_path_sep = program.contains('/') || program.contains('\\');
-    let has_invalid_space =
-        program.chars().any(char::is_whitespace) && (!has_path_sep || program.contains('\t'));
-    if has_shell_meta || has_invalid_space {
-        return Err("Sidecar program must be a path, not a shell command.".into());
-    }
-    let name = Path::new(program)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(program);
-    let lower_name = name.to_ascii_lowercase();
-    let stem = lower_name.strip_suffix(".exe").unwrap_or(&lower_name);
-    if matches!(stem, "curl" | "wget" | "cargo" | "pip" | "pip3") {
-        return Err(format!(
-            "{name} is not a sidecar. Weights are never downloaded."
-        ));
-    }
-    if model.trim().is_empty() {
-        return Err("Set a local model path. Nothing is downloaded.".into());
-    }
-    let lower = model.trim().to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") {
-        return Err("Model path must be a local file, not a URL.".into());
-    }
-    Ok(())
-}
+pub(crate) use vpaint_ai::invoke::{sidecar_args_with_device, validate_sidecar};
 
 fn run_sidecar(
     program: &str,
@@ -1627,92 +1597,19 @@ fn run_sidecar(
     timeout: Duration,
 ) -> Result<Surface, String> {
     validate_sidecar(program, model)?;
-    let dir = std::env::temp_dir().join(format!("vpaint-ai-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
-    let input = dir.join(format!("{effect}-in.png"));
-    let output = dir.join(format!("{effect}-out.png"));
     if effect == "inpaint" && selection.is_none() {
         return Err("Object Eraser needs a selection. Nothing was erased.".into());
     }
-    let mask_file = dir.join(format!("{effect}-mask.png"));
-    let _ = std::fs::remove_file(&output);
-    write_png(&input, source)?;
-    let mask_path = if effect == "inpaint" {
-        write_mask(&mask_file, source.width(), source.height(), selection)?;
-        Some(mask_file.as_path())
-    } else {
-        None
-    };
-    let args = sidecar_args_with_device(
-        effect,
-        &input,
-        &output,
-        Path::new(model.trim()),
-        mask_path,
-        device,
-    );
-    let mut cmd = Command::new(program);
-    cmd.args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
+    let mut job =
+        vpaint_ai::invoke::SidecarJob::new(program, effect, model, device, source, timeout);
+    if effect == "inpaint" {
+        job.erase = selection;
     }
-    let mut child = cmd
-        .spawn()
-        .map_err(|err| format!("Could not start sidecar: {err}"))?;
-    let started = Instant::now();
-    loop {
-        if started.elapsed() > timeout {
-            let _ = child.kill();
-            return Err("Sidecar timed out.".into());
-        }
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => break,
-            Ok(Some(status)) => {
-                return Err(format!(
-                    "Sidecar failed ({status}). No AI result was invented."
-                ));
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-            Err(err) => return Err(err.to_string()),
-        }
-    }
-    let loaded = vpaint_io::load_image(&output).map_err(|err| format!("Sidecar output: {err}"))?;
+    let loaded = vpaint_ai::invoke::run_sidecar_job(&job)?;
     if loaded.width() != source.width() || loaded.height() != source.height() {
         return Err("Sidecar output size does not match the layer.".into());
     }
-    Ok(loaded.active_layer().surface.clone())
-}
-
-fn write_mask(
-    path: &Path,
-    width: u32,
-    height: u32,
-    selection: Option<&vpaint_core::Selection>,
-) -> Result<(), String> {
-    let mut mask = Surface::transparent(width, height);
-    for y in 0..height {
-        for x in 0..width {
-            let coverage = selection
-                .map(|selection| selection.coverage(vpaint_core::Point::new(x as i32, y as i32)))
-                .unwrap_or(0);
-            mask.set(
-                vpaint_core::Point::new(x as i32, y as i32),
-                vpaint_core::Rgba8::new(coverage, coverage, coverage, 255),
-            );
-        }
-    }
-    write_png(path, &mask)
-}
-
-pub(crate) fn write_png(path: &Path, source: &Surface) -> Result<(), String> {
-    let mut doc = vpaint_core::Document::new(source.width(), source.height());
-    doc.active_layer_mut().surface = source.clone();
-    vpaint_io::save_image(&doc, path).map_err(|err| err.to_string())
+    Ok(loaded)
 }
 
 pub(crate) fn sidecar_args(
@@ -1723,44 +1620,6 @@ pub(crate) fn sidecar_args(
     mask: Option<&Path>,
 ) -> Vec<String> {
     sidecar_args_with_device(effect, input, output, model, mask, "auto")
-}
-
-pub(crate) fn sidecar_args_with_device(
-    effect: &str,
-    input: &Path,
-    output: &Path,
-    model: &Path,
-    mask: Option<&Path>,
-    device: &str,
-) -> Vec<String> {
-    let mut args = vec![
-        "--effect".into(),
-        effect.into(),
-        "--input".into(),
-        input.display().to_string(),
-        "--output".into(),
-        output.display().to_string(),
-        "--model".into(),
-        model.display().to_string(),
-        "--device".into(),
-        match device {
-            "gpu" | "cpu" => device,
-            _ => "auto",
-        }
-        .into(),
-    ];
-    if effect == "inpaint" {
-        let Some(mask) = mask else {
-            return Vec::new();
-        };
-        args.push("--mask".into());
-        args.push(mask.display().to_string());
-        args.push("--mask-polarity".into());
-        args.push("erase".into());
-        args.push("--mask-channel".into());
-        args.push("luma".into());
-    }
-    args
 }
 
 #[cfg(test)]
