@@ -386,7 +386,7 @@ impl crate::app::EditorApp {
             },
         );
         if open_models {
-            self.open_ai_models_dialog();
+            self.open_ai_models_dialog_for(Some(vpaint_core::ai_models::AiTask::Colorize));
         }
         if reset {
             self.ai_colorize_preset = AiPreset::Custom;

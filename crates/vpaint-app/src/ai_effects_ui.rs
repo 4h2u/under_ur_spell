@@ -332,7 +332,11 @@ impl EditorApp {
         if open_models {
             self.show_ai_eraser_dialog = false;
             self.show_ai_matte_dialog = false;
-            self.open_ai_models_dialog();
+            self.open_ai_models_dialog_for(Some(if eraser {
+                vpaint_core::ai_models::AiTask::Inpaint
+            } else {
+                vpaint_core::ai_models::AiTask::Matte
+            }));
         } else if apply {
             let model = if eraser {
                 self.ai_tool_state.eraser_model.clone()
@@ -566,6 +570,28 @@ impl EditorApp {
                     "I accept the pack licenses (MIT / Apache-2.0 / GPL-2.0-or-later).",
                 );
                 ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Show:");
+                    crate::theme::selectable_value(ui, &mut self.ai_models_filter, None, "All");
+                    crate::theme::selectable_value(
+                        ui,
+                        &mut self.ai_models_filter,
+                        Some(vpaint_core::ai_models::AiTask::Matte),
+                        "Remove Background",
+                    );
+                    crate::theme::selectable_value(
+                        ui,
+                        &mut self.ai_models_filter,
+                        Some(vpaint_core::ai_models::AiTask::Inpaint),
+                        "Object Eraser",
+                    );
+                    crate::theme::selectable_value(
+                        ui,
+                        &mut self.ai_models_filter,
+                        Some(vpaint_core::ai_models::AiTask::Colorize),
+                        "AI Colorize",
+                    );
+                });
                 if self.ai_scan_dirty && self.ai_scan_rx.is_none() {
                     self.trigger_ai_scan();
                 }
@@ -580,79 +606,85 @@ impl EditorApp {
                     vpaint_core::ai_models::apply_registry_lines(&mut packs, &text);
                 }
                 packs.retain(|pack| !pack.test_only);
-                self.ai_models_card(
-                    ui,
-                    &root,
-                    &installed,
-                    &packs,
-                    "Remove Background (GPU) — Recommended",
-                    "gpu-sidecar",
-                    "u2net-ncnn",
-                    "U²-Net on Vulkan (ncnn) — fastest; falls back to CPU if needed.",
-                    &mut message,
-                    &mut changed,
-                );
-                self.ai_models_card(
-                    ui,
-                    &root,
-                    &installed,
-                    &packs,
-                    "Remove Background (CPU)",
-                    "cpu-sidecar",
-                    "u2net",
-                    "U²-Net on CPU (ONNX Runtime) — works without a Vulkan GPU.",
-                    &mut message,
-                    &mut changed,
-                );
-                self.ai_models_card(
-                    ui,
-                    &root,
-                    &installed,
-                    &packs,
-                    "Object Eraser (GPU) — Recommended",
-                    "gpu-sidecar",
-                    "migan-ncnn",
-                    "MI-GAN 512x512 on Vulkan (ncnn) — fastest; falls back to CPU if needed.",
-                    &mut message,
-                    &mut changed,
-                );
-                self.ai_models_card(
-                    ui,
-                    &root,
-                    &installed,
-                    &packs,
-                    "Object Eraser (CPU)",
-                    "cpu-sidecar",
-                    "migan",
-                    "MI-GAN inpainting on CPU (ONNX Runtime) — works without a Vulkan GPU.",
-                    &mut message,
-                    &mut changed,
-                );
-                ui.add_space(6.0);
-                self.ai_models_card(
-                    ui,
-                    &root,
-                    &installed,
-                    &packs,
-                    "AI Colorize (GPU) — Recommended",
-                    "gpu-sidecar",
-                    "ddcolor-ncnn",
-                    "DDColor on Vulkan (ncnn, Apache-2.0) — GPU accelerated; falls back to CPU if needed.",
-                    &mut message,
-                    &mut changed,
-                );
-                self.ai_models_card(
-                    ui,
-                    &root,
-                    &installed,
-                    &packs,
-                    "AI Colorize (CPU)",
-                    "colorize-sidecar",
-                    "ddcolor",
-                    "DDColor FP16 ONNX (Apache-2.0) on CPU via ONNX Runtime.",
-                    &mut message,
-                    &mut changed,
-                );
+                let filter = self.ai_models_filter;
+                if filter.is_none() || filter == Some(vpaint_core::ai_models::AiTask::Matte) {
+                    self.ai_models_card(
+                        ui,
+                        &root,
+                        &installed,
+                        &packs,
+                        "Remove Background (GPU) — Recommended",
+                        "gpu-sidecar",
+                        "u2net-ncnn",
+                        "U²-Net on Vulkan (ncnn) — fastest; falls back to CPU if needed.",
+                        &mut message,
+                        &mut changed,
+                    );
+                    self.ai_models_card(
+                        ui,
+                        &root,
+                        &installed,
+                        &packs,
+                        "Remove Background (CPU)",
+                        "cpu-sidecar",
+                        "u2net",
+                        "U²-Net on CPU (ONNX Runtime) — works without a Vulkan GPU.",
+                        &mut message,
+                        &mut changed,
+                    );
+                }
+                if filter.is_none() || filter == Some(vpaint_core::ai_models::AiTask::Inpaint) {
+                    self.ai_models_card(
+                        ui,
+                        &root,
+                        &installed,
+                        &packs,
+                        "Object Eraser (GPU) — Recommended",
+                        "gpu-sidecar",
+                        "migan-ncnn",
+                        "MI-GAN 512x512 on Vulkan (ncnn) — fastest; falls back to CPU if needed.",
+                        &mut message,
+                        &mut changed,
+                    );
+                    self.ai_models_card(
+                        ui,
+                        &root,
+                        &installed,
+                        &packs,
+                        "Object Eraser (CPU)",
+                        "cpu-sidecar",
+                        "migan",
+                        "MI-GAN inpainting on CPU (ONNX Runtime) — works without a Vulkan GPU.",
+                        &mut message,
+                        &mut changed,
+                    );
+                }
+                if filter.is_none() || filter == Some(vpaint_core::ai_models::AiTask::Colorize) {
+                    self.ai_models_card(
+                        ui,
+                        &root,
+                        &installed,
+                        &packs,
+                        "AI Colorize (GPU) — Recommended",
+                        "gpu-sidecar",
+                        "ddcolor-ncnn",
+                        "DDColor on Vulkan (ncnn, Apache-2.0) — GPU accelerated; falls back to CPU if needed.",
+                        &mut message,
+                        &mut changed,
+                    );
+                    self.ai_models_card(
+                        ui,
+                        &root,
+                        &installed,
+                        &packs,
+                        "AI Colorize (CPU)",
+                        "colorize-sidecar",
+                        "ddcolor",
+                        "DDColor FP16 ONNX (Apache-2.0) on CPU via ONNX Runtime.",
+                        &mut message,
+                        &mut changed,
+                    );
+                }
                 if !message.is_empty() {
                     ui.separator();
                     ui.label(&message);
@@ -723,6 +755,15 @@ impl EditorApp {
     }
 
     pub(crate) fn open_ai_models_dialog(&mut self) {
+        self.ai_models_filter = None;
+        self.open_ai_models_dialog_for(None);
+    }
+
+    pub(crate) fn open_ai_models_dialog_for(
+        &mut self,
+        task: Option<vpaint_core::ai_models::AiTask>,
+    ) {
+        self.ai_models_filter = task;
         self.show_ai_models_dialog = true;
         self.ai_scan_dirty = true;
         self.trigger_ai_scan();

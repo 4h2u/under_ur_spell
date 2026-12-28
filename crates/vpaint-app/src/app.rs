@@ -2500,6 +2500,7 @@ pub(crate) struct EditorApp {
     pub(crate) ai_license_accepted: bool,
     pub(crate) ai_auto_update: bool,
     pub(crate) ai_auto_update_attempted: bool,
+    pub(crate) ai_models_filter: Option<vpaint_core::ai_models::AiTask>,
     pub(crate) ai_tool_state: crate::ai_effects_ui::AiToolState,
     /// Levels dialog open (Effects menu).
     pub(crate) show_levels_dialog: bool,
@@ -3096,6 +3097,7 @@ impl EditorApp {
             ai_license_accepted: false,
             ai_auto_update: settings.ai_auto_update,
             ai_auto_update_attempted: false,
+            ai_models_filter: None,
             ai_tool_state: crate::ai_effects_ui::AiToolState::default(),
             show_levels_dialog: false,
             levels_params: LevelsParams::default(),
