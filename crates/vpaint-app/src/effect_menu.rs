@@ -481,7 +481,7 @@ impl EffectMenuId {
             Self::AiColorize => "External AI Colorize…",
             Self::ObjectEraser => "Object Eraser…",
             Self::RemoveBackground => "Remove Background…",
-            Self::AiModels => "AI Models…",
+            Self::AiModels => "Model Installer…",
             Self::XdogInk => "XDoG Ink…",
             Self::SobelLines => "Sobel Lines…",
             Self::Hatching => "Hatching…",

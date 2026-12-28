@@ -1574,7 +1574,7 @@ impl super::app::EditorApp {
     fn ai_settings_section(&mut self, ui: &mut egui::Ui) {
         crate::theme::heading(ui, "AI Effects");
         ui.label("Runtime and model packs are installed separately; nothing is downloaded automatically.");
-        if crate::theme::button(ui, "AI Models…").clicked() {
+        if crate::theme::button(ui, "Model Installer…").clicked() {
             self.open_ai_models_dialog();
         }
         ui.horizontal(|ui| {
@@ -1608,7 +1608,7 @@ impl super::app::EditorApp {
             .filter(|item| item.state == vpaint_core::ai_models::InstallState::Verified)
             .count();
         ui.label(format!(
-            "Installed packs: {} ({} verified) — AI Models… to install, verify or remove.",
+            "Installed packs: {} ({} verified) — Model Installer… to install, verify or remove.",
             installed.len(),
             verified
         ));
@@ -4660,7 +4660,7 @@ impl super::app::EditorApp {
         }
         let message = match &running {
             Some(label) => format!(
-                "AI Models: downloading {label} in the background. You can close this window; you will be notified when it is finished."
+                "Model Installer: downloading {label} in the background. You can close this window; you will be notified when it is finished."
             ),
             None => self.ai_install_notice.clone().unwrap_or_default(),
         };
@@ -4693,7 +4693,7 @@ impl super::app::EditorApp {
             if let Some(job) = &self.ai_install_job {
                 job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
             }
-            self.status = "Cancelling AI Models download…".to_owned();
+            self.status = "Cancelling Model Installer download…".to_owned();
         }
         if dismiss {
             self.ai_install_notice = None;

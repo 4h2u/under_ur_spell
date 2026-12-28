@@ -2,7 +2,7 @@
 //!
 //! Denoise and Sharpen are shader filters on the existing wgpu device, with a
 //! CPU reference. They are not neural models. Erase and background removal
-//! call an external sidecar runtime installed by the AI Models dialog. Pack
+//! call an external sidecar runtime installed by the Model Installer dialog. Pack
 //! downloads are explicit HTTPS installs with checksums; `vpaint-ai` is not
 //! linked into the editor.
 
@@ -232,7 +232,7 @@ impl EditorApp {
             ctx,
             "Object Eraser",
             "inpaint",
-            "Object Eraser uses the AI Models sidecar runtime + MI-GAN model (currently CPU). Nothing is entered manually.",
+            "Object Eraser uses the Model Installer sidecar runtime + MI-GAN model (currently CPU). Nothing is entered manually.",
             true,
         );
     }
@@ -243,7 +243,7 @@ impl EditorApp {
             ctx,
             "Remove Background",
             "matte",
-            "Remove Background uses the AI Models sidecar runtime + U²-Net model. Auto picks GPU/Vulkan when available; CPU is the fallback. Nothing is entered manually.",
+            "Remove Background uses the Model Installer sidecar runtime + U²-Net model. Auto picks GPU/Vulkan when available; CPU is the fallback. Nothing is entered manually.",
             false,
         );
     }
@@ -276,14 +276,14 @@ impl EditorApp {
             if ready {
                 ui.label(format!("Runtime: {program}"));
                 ui.label(format!("Model: {}", model.trim()));
-                ui.label("Installed from AI Models. Apply runs the local command once.");
+                ui.label("Installed from Model Installer. Apply runs the local command once.");
             } else {
                 ui.colored_label(
                     egui::Color32::from_rgb(200, 140, 40),
                     "No sidecar runtime + model installed yet.",
                 );
                 ui.label(
-                    "Open AI Models and install the runtime + model pack; then come back here.",
+                    "Open Model Installer and install the runtime + model pack; then come back here.",
                 );
             }
             ui.horizontal(|ui| {
@@ -317,7 +317,7 @@ impl EditorApp {
                 return (true, false);
             }
             ui.horizontal(|ui| {
-                if crate::theme::button(ui, "AI Models…").clicked() {
+                if crate::theme::button(ui, "Model Installer…").clicked() {
                     open_models = true;
                 }
                 if crate::theme::button(ui, "Cancel").clicked() {
@@ -352,7 +352,8 @@ impl EditorApp {
         packs: Vec<vpaint_core::ai_models::PackManifest>,
     ) {
         if self.ai_install_job.is_some() {
-            self.status = "An AI Models install is already running in the background.".to_owned();
+            self.status =
+                "An Model Installer install is already running in the background.".to_owned();
             return;
         }
         let root = self.ai_store_root.clone();
@@ -380,7 +381,7 @@ impl EditorApp {
         });
         self.ai_install_job = Some(AiInstallJob { label, rx, cancel });
         self.ai_install_notice = None;
-        self.status = "AI Models download started in the background.".to_owned();
+        self.status = "Model Installer download started in the background.".to_owned();
     }
 
     pub(crate) fn poll_ai_install(&mut self, ctx: &egui::Context) {
@@ -396,13 +397,14 @@ impl EditorApp {
                     Ok(last) => {
                         self.refresh_ai_installs();
                         self.ai_install_notice =
-                            Some(format!("AI Models installed: {label} ({last})."));
+                            Some(format!("Model Installer installed: {label} ({last})."));
                         self.error = None;
-                        self.status = "AI Models installed in the background.".to_owned();
+                        self.status = "Model Installer installed in the background.".to_owned();
                     }
                     Err(err) => {
                         self.refresh_ai_installs();
-                        self.ai_install_notice = Some(format!("AI Models install failed: {err}"));
+                        self.ai_install_notice =
+                            Some(format!("Model Installer install failed: {err}"));
                         self.error = Some(err);
                     }
                 }
@@ -413,7 +415,7 @@ impl EditorApp {
                 self.ai_install_job = None;
                 self.refresh_ai_installs();
                 self.ai_install_notice = Some(format!(
-                    "AI Models install worker ended unexpectedly: {label}"
+                    "Model Installer install worker ended unexpectedly: {label}"
                 ));
             }
         }
@@ -534,7 +536,7 @@ impl EditorApp {
         let mut changed = false;
         let (_, close) = crate::effects::effect_dialog_frame(
             ctx,
-            "AI Models",
+            "Model Installer",
             "vpaint_ai_models_dialog",
             |ui| {
                 ui.set_min_width(460.0);
