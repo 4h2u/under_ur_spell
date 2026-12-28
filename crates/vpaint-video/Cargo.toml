@@ -13,6 +13,11 @@ path = "src/main.rs"
 eframe.workspace = true
 env_logger.workspace = true
 log.workspace = true
+vpaint-video-audio = { path = "../vpaint-video-audio" }
+vpaint-video-engine = { path = "../vpaint-video-engine" }
+vpaint-video-gpu = { path = "../vpaint-video-gpu" }
+vpaint-video-math = { path = "../vpaint-video-math" }
+vpaint-video-media = { path = "../vpaint-video-media" }
 vpaint-video-ui = { path = "../vpaint-video-ui" }
 wgpu.workspace = true
 

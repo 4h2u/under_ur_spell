@@ -1,11 +1,16 @@
 //! Top-level `eframe::App` shell assembling tab strip, menu bar, tool rail, viewport, timeline, inspector, and status bar.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use egui::{Color32, Pos2, Stroke, TextureHandle, vec2};
+use vpaint_video_audio::{
+    AudioBackendKind, AudioOutputBackend, DEFAULT_SAMPLE_RATE, open_best_audio_backend,
+    spsc_channel,
+};
 use vpaint_video_engine::{IpcSessionServer, PlaybackEngine, SessionUpdateStatus};
-use vpaint_video_model::{ClipId, Ticks, TimelineCommand, TrackKind};
+use vpaint_video_model::{ClipId, Ticks, TimelineCommand, TrackKind, ticks_to_samples};
 
 use crate::inspector::{InspectorAction, render_inspector, request_and_apply_vpaint_link};
 use crate::theme::{
@@ -25,6 +30,11 @@ pub struct VideoEditorApp {
     pub interop_label: String,
     pub status_message: String,
     pub(crate) ipc_server: Option<IpcSessionServer>,
+    audio_backend: Option<Box<dyn AudioOutputBackend>>,
+    audio_backend_label: String,
+    audio_scratch: Vec<f32>,
+    show_import_dialog: bool,
+    import_path_input: String,
     filmstrips: HashMap<ClipId, TextureHandle>,
     last_frame_time: Option<Instant>,
     last_prefetch_ticks: Option<Ticks>,
@@ -34,6 +44,12 @@ impl VideoEditorApp {
     /// Creates the app from an `eframe::CreationContext`, applying the dark sakura-pink theme
     /// and probing GPU interop capabilities when a `wgpu` render state is present.
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        Self::new_with_files(cc, Vec::new())
+    }
+
+    /// Creates the app from an `eframe::CreationContext`, wires the best available audio backend,
+    /// binds the live IPC session socket, and imports any initial media files passed on the CLI.
+    pub fn new_with_files(cc: &eframe::CreationContext<'_>, files: Vec<PathBuf>) -> Self {
         apply_theme(&cc.egui_ctx);
         let interop_label = if let Some(rs) = &cc.wgpu_render_state {
             let caps = vpaint_video_gpu::query_interop_capabilities(&rs.adapter);
@@ -51,7 +67,18 @@ impl VideoEditorApp {
         };
         #[cfg(not(unix))]
         let ipc_server = None;
-        Self::build(interop_label, ipc_server)
+
+        let mut app = Self::build(interop_label, ipc_server);
+        let (producer, _consumer) = spsc_channel::<f32>(DEFAULT_SAMPLE_RATE as usize * 2);
+        app.engine.attach_audio_producer(producer);
+        let backend = open_best_audio_backend(DEFAULT_SAMPLE_RATE, app.engine.clock());
+        app.audio_backend_label = format!("{} ({:?})", backend.name(), backend.kind());
+        app.audio_backend = Some(backend);
+
+        for file in files {
+            app.import_media_path(&file);
+        }
+        app
     }
 
     /// Creates a headless instance seeded with `demo_timeline()` for automated tests.
@@ -84,9 +111,68 @@ impl VideoEditorApp {
             interop_label,
             status_message,
             ipc_server,
+            audio_backend: None,
+            audio_backend_label: "headless".to_owned(),
+            audio_scratch: Vec::new(),
+            show_import_dialog: false,
+            import_path_input: String::new(),
             filmstrips: HashMap::new(),
             last_frame_time: None,
             last_prefetch_ticks: Some(initial_ticks),
+        }
+    }
+
+    /// Opens `path` via the playback engine, appends a clip on `V1`, and updates selection/status.
+    ///
+    /// Never panics on missing, unsupported, or unreadable media files.
+    pub fn import_media_path(&mut self, path: &Path) {
+        let display_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        match self.engine.import_media_file(path) {
+            Ok(clip_id) => {
+                self.timeline.selected_clip = Some(clip_id);
+                self.viewport.cached_key = (0, -1, 0, 0);
+                self.status_message = format!("Imported {display_name}");
+            }
+            Err(err) => {
+                self.status_message = format!("Import failed: {err}");
+            }
+        }
+    }
+
+    /// Opens the Import Media dialog (used by the File menu and automated tests).
+    pub fn open_import_dialog(&mut self) {
+        self.show_import_dialog = true;
+    }
+
+    /// Returns whether the Import Media dialog is currently open.
+    pub fn is_import_dialog_open(&self) -> bool {
+        self.show_import_dialog
+    }
+
+    fn enforce_playback_bounds(&mut self) {
+        let total = self.engine.total_duration();
+        if total.0 <= 0 {
+            self.engine.clock().seek_samples(0);
+            if !self.engine.is_looped() {
+                self.engine.pause();
+            }
+            return;
+        }
+        let sr = self.engine.clock().sample_rate();
+        let total_samples = ticks_to_samples(total, sr).max(1);
+        let pos = self.engine.clock().current_samples();
+        if pos >= total_samples {
+            if self.engine.is_looped() {
+                self.engine
+                    .clock()
+                    .seek_samples(pos.rem_euclid(total_samples));
+            } else {
+                self.engine.clock().seek_samples(total_samples);
+                self.engine.pause();
+            }
         }
     }
 
@@ -217,6 +303,7 @@ impl VideoEditorApp {
     /// Renders a single frame of the editor UI. Safe to call inside headless `egui::Context::run`.
     pub fn render_ui(&mut self, ctx: &egui::Context) {
         self.handle_shortcuts(ctx);
+        self.handle_dropped_files(ctx);
 
         // 1. Project tab strip.
         egui::TopBottomPanel::top("project_tabs")
@@ -298,6 +385,10 @@ impl VideoEditorApp {
             .show(ctx, |ui| {
                 egui::menu::bar(ui, |ui| {
                     ui.menu_button("File", |ui| {
+                        if ui.button("Import Media…").clicked() {
+                            self.show_import_dialog = true;
+                            ui.close_menu();
+                        }
                         if ui.button("Reset Demo Project").clicked() {
                             self.engine = PlaybackEngine::new_demo();
                             self.filmstrips.clear();
@@ -445,7 +536,7 @@ impl VideoEditorApp {
                 let cache_pct = (self.engine.cache_hit_rate() * 100.0).round();
                 let p95_ms = self.engine.frame_metrics().p95_us() as f64 / 1000.0;
                 let summary = format!(
-                    "{}×{}  |  {}  |  Zoom {}  |  ({})  |  {} Video / {} Audio Tracks  |  {}  |  {}  |  Cache {:.0}%  |  p95 {:.1} ms",
+                    "{}×{}  |  {}  |  Zoom {}  |  ({})  |  {} Video / {} Audio Tracks  |  {}  |  {}  |  Audio: {}  |  Cache {:.0}%  |  p95 {:.1} ms",
                     snap.width,
                     snap.height,
                     fps_label,
@@ -455,6 +546,7 @@ impl VideoEditorApp {
                     snap.audio_track_count(),
                     snap.name,
                     self.interop_label,
+                    self.audio_backend_label,
                     cache_pct,
                     p95_ms,
                 );
@@ -554,6 +646,10 @@ impl VideoEditorApp {
                 render_viewport(ui, ctx, &mut self.engine, &mut self.viewport);
             });
 
+        if self.show_import_dialog {
+            self.render_import_dialog(ctx);
+        }
+
         let cur_ticks = self.engine.current_ticks();
         if self.last_prefetch_ticks != Some(cur_ticks) {
             self.engine.prefetch_around_playhead(4);
@@ -642,6 +738,121 @@ impl VideoEditorApp {
             let _ = self.ripple_delete_selected();
         }
     }
+
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        for file in dropped {
+            if let Some(path) = file.path {
+                if is_supported_media_extension(&path) {
+                    self.import_media_path(&path);
+                } else {
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.display().to_string());
+                    self.status_message = format!("Unsupported media extension: {name}");
+                }
+            }
+        }
+    }
+
+    fn render_import_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_import_dialog;
+        let mut do_import = false;
+        let mut do_cancel = false;
+        let mut do_browse = false;
+
+        egui::Window::new("Import Media")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new(
+                        "Enter a media file path (.mp4, .mkv, .mov, .webm, .avi, .m4v):",
+                    )
+                    .size(11.5)
+                    .color(TEXT_MUTED),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let edit = egui::TextEdit::singleline(&mut self.import_path_input)
+                        .hint_text("/path/to/video.mp4")
+                        .desired_width(320.0);
+                    let resp = ui.add(edit);
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        do_import = true;
+                    }
+                    if ui.button("Browse…").clicked() {
+                        do_browse = true;
+                    }
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Import").clicked() {
+                        do_import = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        do_cancel = true;
+                    }
+                });
+            });
+
+        if do_browse {
+            if let Some(path) = browse_media_file_dialog() {
+                self.import_path_input = path.to_string_lossy().into_owned();
+            } else {
+                self.status_message =
+                    "File chooser unavailable — enter path manually or drag-and-drop".to_owned();
+            }
+        }
+        if do_import {
+            let trimmed = self.import_path_input.trim().to_owned();
+            if trimmed.is_empty() {
+                self.status_message = "Enter a media file path to import".to_owned();
+            } else {
+                self.import_media_path(Path::new(&trimmed));
+                open = false;
+            }
+        }
+        if do_cancel {
+            open = false;
+        }
+        self.show_import_dialog = open;
+    }
+}
+
+fn is_supported_media_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "mp4" | "mkv" | "mov" | "webm" | "avi" | "m4v"
+            )
+        })
+}
+
+fn browse_media_file_dialog() -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        let candidates: [(&str, &[&str]); 2] = [
+            ("zenity", &["--file-selection", "--title=Import Video"]),
+            ("kdialog", &["--getopenfilename", "."]),
+        ];
+        for (cmd, args) in candidates {
+            if let Ok(output) = std::process::Command::new(cmd).args(args).output()
+                && output.status.success()
+            {
+                let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+                if !path.is_empty() {
+                    return Some(PathBuf::from(path));
+                }
+            }
+        }
+    }
+    None
 }
 
 impl eframe::App for VideoEditorApp {
@@ -672,8 +883,44 @@ impl eframe::App for VideoEditorApp {
         if let Some(prev) = self.last_frame_time {
             let dt = now.duration_since(prev).as_secs_f64().clamp(0.0, 0.1);
             if self.engine.is_playing() {
-                self.engine.advance_by_seconds(dt);
+                if let Some(backend) = self.audio_backend.as_mut() {
+                    if !backend.is_running() {
+                        let _ = backend.start();
+                    }
+                    let frames = ((dt * f64::from(DEFAULT_SAMPLE_RATE)).round() as usize).max(1);
+                    self.audio_scratch.resize(frames * 2, 0.0);
+                    let start_samples = self.engine.clock().current_samples();
+                    let written = self.engine.fill_audio_buffer(&mut self.audio_scratch);
+                    let gain = if self.viewport.muted {
+                        0.0
+                    } else {
+                        self.viewport.volume
+                    };
+                    if (gain - 1.0).abs() > f32::EPSILON {
+                        for sample in &mut self.audio_scratch {
+                            *sample *= gain;
+                        }
+                    }
+                    let push_result = backend.push_samples(&self.audio_scratch);
+                    if backend.kind() != AudioBackendKind::Null
+                        && let Ok(wrote) = push_result
+                    {
+                        // Both fill_audio_buffer and LinuxAlsaPipewireBackend::push_samples
+                        // advance the shared AudioMasterClock; reconcile to 1.0x real-time.
+                        let advance = if wrote > 0 { wrote } else { written };
+                        self.engine
+                            .clock()
+                            .seek_samples(start_samples + advance as i64);
+                    }
+                    self.enforce_playback_bounds();
+                } else {
+                    self.engine.advance_by_seconds(dt);
+                }
                 ctx.request_repaint();
+            } else if let Some(backend) = self.audio_backend.as_mut()
+                && backend.is_running()
+            {
+                let _ = backend.stop();
             }
         }
         self.last_frame_time = Some(now);

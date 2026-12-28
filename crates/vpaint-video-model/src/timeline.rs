@@ -445,6 +445,19 @@ impl TimelineSnapshot {
         self.next_gen
     }
 
+    /// Returns a fresh [`MediaId`] that does not collide with any existing media entry.
+    #[inline]
+    pub fn next_media_id(&self) -> MediaId {
+        let next_index = self
+            .media
+            .iter()
+            .map(|m| m.id.index())
+            .max()
+            .map_or(0, |i| i.saturating_add(1))
+            .max(self.media.len() as u32);
+        MediaId::new(next_index, self.next_gen)
+    }
+
     /// Allocates and advances the snapshot's monotonic generation counter.
     #[inline]
     pub(crate) fn alloc_generation(&mut self) -> u32 {

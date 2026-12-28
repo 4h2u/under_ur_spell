@@ -3883,6 +3883,11 @@ dependencies = [
  "eframe",
  "env_logger",
  "log",
+ "vpaint-video-audio",
+ "vpaint-video-engine",
+ "vpaint-video-gpu",
+ "vpaint-video-math",
+ "vpaint-video-media",
  "vpaint-video-ui",
  "wgpu",
 ]

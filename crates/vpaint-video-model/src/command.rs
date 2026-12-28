@@ -8,13 +8,15 @@ use serde::{Deserialize, Serialize};
 use crate::ids::{ClipFlags, ClipId, MediaId, TrackId, TransitionId};
 use crate::time::{Ticks, TimeRange};
 use crate::timeline::{
-    ClipMeta, ModelError, TimelineSnapshot, Track, TrackKind, Transition, TransitionKind,
+    ClipMeta, MediaRef, ModelError, TimelineSnapshot, Track, TrackKind, Transition, TransitionKind,
     VpaintClipLink,
 };
 
 /// Atomic editing command applied to an immutable [`TimelineSnapshot`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum TimelineCommand {
+    /// Registers a new media asset reference on the timeline, rejecting duplicate [`MediaId`]s.
+    AddMedia(MediaRef),
     /// Adds a new track.
     AddTrack { kind: TrackKind, name: String },
     /// Removes a track and all clips/transitions belonging to it.
@@ -89,6 +91,13 @@ pub fn apply_command(
     let mut dirty = Vec::new();
 
     match cmd {
+        TimelineCommand::AddMedia(media_ref) => {
+            if next.media(media_ref.id).is_some() {
+                return Err(ModelError::DuplicateMediaId(media_ref.id));
+            }
+            let _ = next.alloc_generation();
+            next.media.push(media_ref.clone());
+        }
         TimelineCommand::AddTrack { kind, name } => {
             let id = TrackId::new(next.tracks.len() as u32, next.alloc_generation());
             next.tracks.push(Track {

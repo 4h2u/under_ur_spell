@@ -2,6 +2,7 @@
 //! media decoders, session bridge, and background scheduler.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -15,12 +16,13 @@ use vpaint_video_cache::{
 };
 use vpaint_video_math::FrameTimeHistogram;
 use vpaint_video_media::{
-    FramePayload, GopRingBuffer, MediaDecoder, MediaError, PixelFormat, SyntheticMediaDecoder,
-    SyntheticScene,
+    DEFAULT_TIMEBASE_TICKS_PER_SEC, FfmpegVaapiDecoder, FramePayload, GopRingBuffer, MediaDecoder,
+    MediaError, PixelFormat, SyntheticMediaDecoder, SyntheticScene, nv12_or_yuv420p_to_rgba8,
 };
 use vpaint_video_model::{
-    ClipId, CommandHistory, MediaId, ModelError, TIMEBASE_HZ, Ticks, TimeRange, TimelineCommand,
-    TimelineSnapshot, TrackKind, TransitionKind, demo_timeline, ticks_to_samples,
+    ClipFlags, ClipId, CommandHistory, MediaId, MediaRef, ModelError, TIMEBASE_HZ, Ticks,
+    TimeRange, TimelineCommand, TimelineSnapshot, TrackKind, TransitionKind, demo_timeline,
+    ticks_to_samples,
 };
 
 use crate::ipc::IpcSessionServer;
@@ -181,10 +183,105 @@ impl PlaybackEngine {
         &self.active_prefetch_tokens
     }
 
+    /// Returns a cloned handle sharing the engine's exact atomic [`AudioMasterClock`].
+    #[inline]
+    pub fn clock(&self) -> AudioMasterClock {
+        self.clock.clone()
+    }
+
     /// Registers or replaces a decoder for `media_id`.
     pub fn register_decoder(&mut self, media_id: MediaId, decoder: Box<dyn MediaDecoder>) {
         self.gop_rings.remove(&media_id);
         self.decoders.insert(media_id, decoder);
+    }
+
+    /// Opens `path` via [`FfmpegVaapiDecoder`], probes its stream metadata, registers a new
+    /// [`MediaRef`] and appends a clip on the bottom-most unlocked video track (preferring `V1`).
+    ///
+    /// On error, the timeline snapshot and decoder table remain unmodified.
+    pub fn import_media_file(&mut self, path: &Path) -> Result<ClipId, EngineError> {
+        let decoder = FfmpegVaapiDecoder::open(path)?;
+        let probe = decoder.probe()?;
+
+        let (track_id, start, media_id, one_frame_ticks) = {
+            let snap = self.snapshot();
+            let track_id = snap
+                .tracks
+                .iter()
+                .rev()
+                .find(|t| t.kind == TrackKind::Video && !t.locked)
+                .map(|t| t.id)
+                .ok_or_else(|| {
+                    EngineError::Media(MediaError::Backend(
+                        "no unlocked video track available".to_string(),
+                    ))
+                })?;
+
+            let mut max_end = Ticks::ZERO;
+            for i in 0..snap.clips.len() {
+                if snap.clips.clip_track[i] == track_id {
+                    max_end = max_end.max(snap.clips.clip_range(i).end());
+                }
+            }
+
+            let media_id = snap.next_media_id();
+            let one_frame_ticks = snap.fps.frame_to_ticks(1).max(Ticks(1));
+            (track_id, max_end, media_id, one_frame_ticks)
+        };
+
+        let probed_ticks = if probe.duration_ticks > 0 {
+            ((i128::from(probe.duration_ticks) * i128::from(TIMEBASE_HZ))
+                / i128::from(DEFAULT_TIMEBASE_TICKS_PER_SEC))
+            .clamp(1, i128::from(i64::MAX)) as i64
+        } else {
+            0
+        };
+        let duration = Ticks(probed_ticks).max(one_frame_ticks);
+
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        let media_ref = MediaRef {
+            id: media_id,
+            name: name.clone(),
+            path: path.to_string_lossy().into_owned(),
+            duration,
+            has_video: true,
+            has_audio: probe.sample_rate > 0 && probe.channels > 0,
+            width: probe.width,
+            height: probe.height,
+        };
+
+        self.execute(TimelineCommand::AddMedia(media_ref))?;
+
+        let add_clip = TimelineCommand::AddClip {
+            track: track_id,
+            media: media_id,
+            start,
+            duration,
+            source_in: Ticks::ZERO,
+            name,
+            color_rgba: [66, 133, 214, 255],
+            flags: ClipFlags::NONE,
+        };
+        let next = match self.execute(add_clip) {
+            Ok(snap) => snap,
+            Err(err) => {
+                let _ = self.undo();
+                return Err(err);
+            }
+        };
+
+        let clip_id = *next.clips.clip_id.last().ok_or_else(|| {
+            EngineError::Media(MediaError::Backend(
+                "AddClip did not append a clip".to_string(),
+            ))
+        })?;
+
+        self.gop_rings.remove(&media_id);
+        self.decoders.insert(media_id, Box::new(decoder));
+        Ok(clip_id)
     }
 
     /// Executes an editing command, updates the compiled schedule, and invalidates
@@ -1008,20 +1105,31 @@ fn synthesize_looped_stereo(clip_id: ClipId, sample_rate: u32, frames: usize) ->
 fn extract_rgba8_from_frame(
     frame: &vpaint_video_media::DecodedFrame,
 ) -> Option<(u32, u32, Vec<u8>)> {
-    if frame.meta.format != PixelFormat::Rgba8 {
-        return None;
-    }
     let FramePayload::CpuPlanes(planes) = &frame.payload else {
         return None;
     };
-    let plane = planes.first()?;
-    if plane.width == 0 || plane.height == 0 {
-        return None;
+    match frame.meta.format {
+        PixelFormat::Rgba8 => {
+            let plane = planes.first()?;
+            if plane.width == 0 || plane.height == 0 {
+                return None;
+            }
+            if plane.data.len() < (plane.width as usize) * (plane.height as usize) * 4 {
+                return None;
+            }
+            Some((plane.width, plane.height, plane.data.clone()))
+        }
+        PixelFormat::Nv12 | PixelFormat::Yuv420p => {
+            let rgba = nv12_or_yuv420p_to_rgba8(
+                planes,
+                frame.meta.format,
+                frame.meta.width,
+                frame.meta.height,
+            )?;
+            Some((frame.meta.width, frame.meta.height, rgba))
+        }
+        _ => None,
     }
-    if plane.data.len() < (plane.width as usize) * (plane.height as usize) * 4 {
-        return None;
-    }
-    Some((plane.width, plane.height, plane.data.clone()))
 }
 
 fn decode_layer_rgba8(

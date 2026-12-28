@@ -165,4 +165,34 @@ mod tests {
             .expect("clip index");
         assert!(app.engine.snapshot().clips.clip_flags[idx].has_vpaint_edit());
     }
+
+    #[test]
+    fn import_dialog_and_missing_media_error_path() {
+        let mut app = VideoEditorApp::new_headless();
+        let initial_clips = app.engine.snapshot().clip_count();
+        assert!(!app.is_import_dialog_open());
+
+        app.open_import_dialog();
+        assert!(app.is_import_dialog_open());
+
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| app.render_ui(ctx));
+        assert!(app.is_import_dialog_open());
+
+        app.import_media_path(std::path::Path::new("/nonexistent.mp4"));
+        assert!(
+            app.status_message.starts_with("Import failed:"),
+            "unexpected status message: {}",
+            app.status_message
+        );
+        assert_eq!(app.engine.snapshot().clip_count(), initial_clips);
+    }
 }

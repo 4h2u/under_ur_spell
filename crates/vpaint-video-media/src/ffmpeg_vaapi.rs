@@ -289,6 +289,125 @@ pub fn decode_sw_planes_from_nv12_yuv420p(
     Ok(out)
 }
 
+/// Converts tightly packed or strided `NV12` / `YUV420P` CPU planes into packed `RGBA8`
+/// using ITU-R BT.709 limited-range coefficients (`Y in [16, 235]`, `Cb/Cr in [16, 240]`).
+///
+/// Returns `None` for unsupported formats, zero dimensions, insufficient plane counts,
+/// invalid strides, or truncated plane buffers.
+#[must_use]
+pub fn nv12_or_yuv420p_to_rgba8(
+    planes: &[CpuPlane],
+    format: PixelFormat,
+    width: u32,
+    height: u32,
+) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+
+    let w = width as usize;
+    let h = height as usize;
+    let uv_w = width.div_ceil(2) as usize;
+    let uv_h = height.div_ceil(2) as usize;
+
+    let min_bytes = |rows: usize, row_bytes: usize, stride: usize| -> Option<usize> {
+        if rows == 0 || stride < row_bytes {
+            return None;
+        }
+        (rows - 1).checked_mul(stride)?.checked_add(row_bytes)
+    };
+
+    let y_plane = planes.first()?;
+    let y_stride = y_plane.stride as usize;
+    if y_plane.data.len() < min_bytes(h, w, y_stride)? {
+        return None;
+    }
+
+    match format {
+        PixelFormat::Nv12 => {
+            if planes.len() < 2 {
+                return None;
+            }
+            let uv_plane = &planes[1];
+            let uv_stride = uv_plane.stride as usize;
+            let uv_row_bytes = uv_w.checked_mul(2)?;
+            if uv_plane.data.len() < min_bytes(uv_h, uv_row_bytes, uv_stride)? {
+                return None;
+            }
+        }
+        PixelFormat::Yuv420p => {
+            if planes.len() < 3 {
+                return None;
+            }
+            let u_plane = &planes[1];
+            let v_plane = &planes[2];
+            let u_stride = u_plane.stride as usize;
+            let v_stride = v_plane.stride as usize;
+            if u_plane.data.len() < min_bytes(uv_h, uv_w, u_stride)? {
+                return None;
+            }
+            if v_plane.data.len() < min_bytes(uv_h, uv_w, v_stride)? {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+
+    let out_len = w.checked_mul(h)?.checked_mul(4)?;
+    let mut out = vec![0u8; out_len];
+
+    const KR: f64 = 0.2126;
+    const KG: f64 = 0.7152;
+    const KB: f64 = 0.0722;
+    const CR_TO_R: f64 = 2.0 * (1.0 - KR);
+    const CB_TO_B: f64 = 2.0 * (1.0 - KB);
+    const CB_TO_G: f64 = -(KB * CB_TO_B) / KG;
+    const CR_TO_G: f64 = -(KR * CR_TO_R) / KG;
+
+    let y_data = &y_plane.data;
+
+    for py in 0..h {
+        let cy = (py / 2).min(uv_h - 1);
+        let y_row = py * y_stride;
+        for px in 0..w {
+            let cx = (px / 2).min(uv_w - 1);
+            let y_val = y_data[y_row + px];
+            let (cb_val, cr_val) = match format {
+                PixelFormat::Nv12 => {
+                    let uv_plane = &planes[1];
+                    let uv_idx = cy * (uv_plane.stride as usize) + cx * 2;
+                    (uv_plane.data[uv_idx], uv_plane.data[uv_idx + 1])
+                }
+                PixelFormat::Yuv420p => {
+                    let u_plane = &planes[1];
+                    let v_plane = &planes[2];
+                    (
+                        u_plane.data[cy * (u_plane.stride as usize) + cx],
+                        v_plane.data[cy * (v_plane.stride as usize) + cx],
+                    )
+                }
+                _ => unreachable!("validated above"),
+            };
+
+            let y_norm = (f64::from(y_val) - 16.0) / 219.0;
+            let cb_norm = (f64::from(cb_val) - 128.0) / 224.0;
+            let cr_norm = (f64::from(cr_val) - 128.0) / 224.0;
+
+            let r = y_norm + CR_TO_R * cr_norm;
+            let g = y_norm + CB_TO_G * cb_norm + CR_TO_G * cr_norm;
+            let b = y_norm + CB_TO_B * cb_norm;
+
+            let dst = (py * w + px) * 4;
+            out[dst] = (r.clamp(0.0, 1.0) * 255.0).round() as u8;
+            out[dst + 1] = (g.clamp(0.0, 1.0) * 255.0).round() as u8;
+            out[dst + 2] = (b.clamp(0.0, 1.0) * 255.0).round() as u8;
+            out[dst + 3] = 255;
+        }
+    }
+
+    Some(out)
+}
+
 /// Runtime-loaded FFmpeg/VA-API decoder handle.
 ///
 /// Opens container inputs via dynamically loaded `libavformat`, `libavcodec`, and
@@ -347,9 +466,16 @@ impl FfmpegVaapiDecoder {
 
 impl MediaDecoder for FfmpegVaapiDecoder {
     fn probe(&self) -> Result<MediaProbeInfo, MediaError> {
-        Err(MediaError::BackendUnavailable(
-            "FFmpeg stream probing metadata extraction is not yet implemented".to_string(),
-        ))
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.probe()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(MediaError::BackendUnavailable(
+                "FFmpeg/VA-API runtime decoder is only supported on Linux".to_string(),
+            ))
+        }
     }
 
     fn seek(&mut self, pts_ticks: i64) -> Result<(), MediaError> {
@@ -400,7 +526,7 @@ impl MediaDecoder for FfmpegVaapiDecoder {
 
 #[cfg(target_os = "linux")]
 mod linux_ffi {
-    use std::ffi::{CString, c_char, c_int, c_uint, c_void};
+    use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
     use std::ptr;
@@ -409,10 +535,10 @@ mod linux_ffi {
 
     use super::{
         ColorRange, ColorSpace, DecodedFrame, FfmpegVaapiSupport, FramePayload, HwFrameHandle,
-        PixelFormat, VaDrmPrimeSurfaceDescriptor, VideoFrameMeta,
+        HwInteropKind, PixelFormat, VaDrmPrimeSurfaceDescriptor, VideoFrameMeta,
         decode_sw_planes_from_nv12_yuv420p, drm_prime_to_dmabuf_descriptor,
     };
-    use crate::decoder::MediaError;
+    use crate::decoder::{MediaError, MediaProbeInfo};
     use crate::synthetic::DEFAULT_TIMEBASE_TICKS_PER_SEC;
 
     const AVFORMAT_SONAMES: &[&str] = &[
@@ -441,6 +567,8 @@ mod linux_ffi {
 
     /// `enum AVMediaType::AVMEDIA_TYPE_VIDEO` from `<libavutil/avutil.h>`.
     const AVMEDIA_TYPE_VIDEO: c_int = 0;
+    /// `enum AVMediaType::AVMEDIA_TYPE_AUDIO` from `<libavutil/avutil.h>`.
+    const AVMEDIA_TYPE_AUDIO: c_int = 1;
     /// `enum AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI` from `<libavutil/hwcontext.h>`.
     const AV_HWDEVICE_TYPE_VAAPI: c_int = 3;
     /// `enum AVPixelFormat` values from `<libavutil/pixfmt.h>`.
@@ -482,13 +610,24 @@ mod linux_ffi {
         // AVFormatContext
         pub const AVFMT_NB_STREAMS: usize = 0x2c; // u32
         pub const AVFMT_STREAMS: usize = 0x30; // *mut *mut AVStream
+        pub const AVFMT_DURATION: usize = 0x48; // i64 (in AV_TIME_BASE = 1_000_000)
 
         // AVStream
         pub const AVSTREAM_CODECPAR: usize = 0x10; // *mut AVCodecParameters
         pub const AVSTREAM_TIME_BASE: usize = 0x20; // AVRational { num: i32, den: i32 }
+        pub const AVSTREAM_DURATION: usize = 0x30; // i64 (in stream time_base)
+        pub const AVSTREAM_AVG_FRAME_RATE: usize = 0x58; // AVRational { num: i32, den: i32 }
+        pub const AVSTREAM_R_FRAME_RATE: usize = 0xd8; // AVRational { num: i32, den: i32 }
 
         // AVCodecParameters
+        pub const AVCPAR_CODEC_TYPE: usize = 0x00; // i32 (enum AVMediaType)
         pub const AVCPAR_CODEC_ID: usize = 0x04; // i32 (enum AVCodecID)
+        pub const AVCPAR_FORMAT: usize = 0x1c; // i32 (AVPixelFormat / AVSampleFormat)
+        pub const AVCPAR_WIDTH: usize = 0x38; // i32
+        pub const AVCPAR_HEIGHT: usize = 0x3c; // i32
+        pub const AVCPAR_COLOR_SPACE: usize = 0x58; // i32 (enum AVColorSpace)
+        pub const AVCPAR_SAMPLE_RATE: usize = 0x74; // i32
+        pub const AVCPAR_CH_LAYOUT_NB_CHANNELS: usize = 0x94; // i32
 
         // AVPacket
         pub const AVPKT_STREAM_INDEX: usize = 0x24; // i32
@@ -527,6 +666,7 @@ mod linux_ffi {
     type AvReadFrameFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
     type AvSeekFrameFn = unsafe extern "C" fn(*mut c_void, c_int, i64, c_int) -> c_int;
 
+    type AvCodecGetNameFn = unsafe extern "C" fn(c_int) -> *const c_char;
     type AvCodecFindDecoderFn = unsafe extern "C" fn(c_int) -> *const c_void;
     type AvCodecAllocContext3Fn = unsafe extern "C" fn(*const c_void) -> *mut c_void;
     type AvCodecParametersToContextFn = unsafe extern "C" fn(*mut c_void, *const c_void) -> c_int;
@@ -596,6 +736,7 @@ mod linux_ffi {
         av_read_frame: Option<AvReadFrameFn>,
         av_seek_frame: Option<AvSeekFrameFn>,
 
+        avcodec_get_name: Option<AvCodecGetNameFn>,
         avcodec_find_decoder: Option<AvCodecFindDecoderFn>,
         avcodec_alloc_context3: Option<AvCodecAllocContext3Fn>,
         avcodec_parameters_to_context: Option<AvCodecParametersToContextFn>,
@@ -680,6 +821,7 @@ mod linux_ffi {
             let av_read_frame = unsafe { get_opt_sym(&libavformat, b"av_read_frame\0") };
             let av_seek_frame = unsafe { get_opt_sym(&libavformat, b"av_seek_frame\0") };
 
+            let avcodec_get_name = unsafe { get_opt_sym(&libavcodec, b"avcodec_get_name\0") };
             let avcodec_find_decoder =
                 unsafe { get_opt_sym(&libavcodec, b"avcodec_find_decoder\0") };
             let avcodec_alloc_context3 =
@@ -718,6 +860,7 @@ mod linux_ffi {
                 av_find_best_stream,
                 av_read_frame,
                 av_seek_frame,
+                avcodec_get_name,
                 avcodec_find_decoder,
                 avcodec_alloc_context3,
                 avcodec_parameters_to_context,
@@ -1132,6 +1275,177 @@ mod linux_ffi {
 
         pub fn is_hw_device_active(&self) -> bool {
             !self.hw_device_ctx.is_null()
+        }
+
+        pub fn probe(&self) -> Result<MediaProbeInfo, MediaError> {
+            self.check_abi_compatible()?;
+            if self.format_ctx.is_null() {
+                return Err(MediaError::BackendUnavailable(
+                    "FFmpeg format context is null".to_string(),
+                ));
+            }
+
+            // SAFETY: ABI version verified in `check_abi_compatible`; every pointer is
+            // null-checked and every stream index is bounds-checked against `nb_streams`.
+            let (nb_streams, streams, fmt_duration) = unsafe {
+                let nb_streams: u32 = read_field(self.format_ctx, abi_ffmpeg6::AVFMT_NB_STREAMS);
+                let streams: *const *mut c_void =
+                    read_field(self.format_ctx, abi_ffmpeg6::AVFMT_STREAMS);
+                let fmt_duration: i64 = read_field(self.format_ctx, abi_ffmpeg6::AVFMT_DURATION);
+                (nb_streams, streams, fmt_duration)
+            };
+
+            if streams.is_null() || nb_streams == 0 {
+                return Err(MediaError::Backend(
+                    "AVFormatContext contains no streams".to_string(),
+                ));
+            }
+
+            let mut video_stream: Option<(usize, *const c_void, *const c_void)> = None;
+            let mut audio_stream: Option<(usize, *const c_void, *const c_void)> = None;
+            let preferred_video = usize::try_from(self.video_stream_index).ok();
+
+            for idx in 0..nb_streams as usize {
+                // SAFETY: `idx < nb_streams` and `streams` is non-null.
+                let stream_ptr = unsafe { *streams.add(idx) };
+                if stream_ptr.is_null() {
+                    continue;
+                }
+                let codecpar: *const c_void =
+                    unsafe { read_field(stream_ptr, abi_ffmpeg6::AVSTREAM_CODECPAR) };
+                if codecpar.is_null() {
+                    continue;
+                }
+                let codec_type: c_int =
+                    unsafe { read_field(codecpar, abi_ffmpeg6::AVCPAR_CODEC_TYPE) };
+                if codec_type == AVMEDIA_TYPE_VIDEO {
+                    if preferred_video == Some(idx) || video_stream.is_none() {
+                        video_stream = Some((idx, stream_ptr, codecpar));
+                    }
+                } else if codec_type == AVMEDIA_TYPE_AUDIO && audio_stream.is_none() {
+                    audio_stream = Some((idx, stream_ptr, codecpar));
+                }
+            }
+
+            if video_stream.is_none() && audio_stream.is_none() {
+                return Err(MediaError::Backend(
+                    "no video or audio streams found in container".to_string(),
+                ));
+            }
+
+            let mut duration_ticks = if fmt_duration != AV_NOPTS_VALUE && fmt_duration > 0 {
+                // `AVFormatContext.duration` is in `AV_TIME_BASE` (1_000_000 ticks/sec).
+                fmt_duration
+            } else {
+                0
+            };
+
+            let mut width = 0u32;
+            let mut height = 0u32;
+            let mut fps_num = 30u32;
+            let mut fps_den = 1u32;
+            let mut pixel_format = PixelFormat::Yuv420p;
+            let mut color_space = ColorSpace::Rec709;
+            let mut codec_name = String::from("unknown");
+
+            if let Some((_, stream_ptr, codecpar)) = video_stream {
+                // SAFETY: `stream_ptr` and `codecpar` are non-null and ABI-verified.
+                let (w_i, h_i, av_fmt, av_csp, codec_id, avg_fps, r_fps, tb, st_dur) = unsafe {
+                    (
+                        read_field::<c_int>(codecpar, abi_ffmpeg6::AVCPAR_WIDTH),
+                        read_field::<c_int>(codecpar, abi_ffmpeg6::AVCPAR_HEIGHT),
+                        read_field::<c_int>(codecpar, abi_ffmpeg6::AVCPAR_FORMAT),
+                        read_field::<c_int>(codecpar, abi_ffmpeg6::AVCPAR_COLOR_SPACE),
+                        read_field::<c_int>(codecpar, abi_ffmpeg6::AVCPAR_CODEC_ID),
+                        read_field::<[i32; 2]>(stream_ptr, abi_ffmpeg6::AVSTREAM_AVG_FRAME_RATE),
+                        read_field::<[i32; 2]>(stream_ptr, abi_ffmpeg6::AVSTREAM_R_FRAME_RATE),
+                        read_field::<[i32; 2]>(stream_ptr, abi_ffmpeg6::AVSTREAM_TIME_BASE),
+                        read_field::<i64>(stream_ptr, abi_ffmpeg6::AVSTREAM_DURATION),
+                    )
+                };
+
+                width = w_i.max(0) as u32;
+                height = h_i.max(0) as u32;
+
+                let chosen_fps = if avg_fps[0] > 0 && avg_fps[1] > 0 {
+                    avg_fps
+                } else if r_fps[0] > 0 && r_fps[1] > 0 {
+                    r_fps
+                } else {
+                    [30, 1]
+                };
+                fps_num = chosen_fps[0] as u32;
+                fps_den = chosen_fps[1] as u32;
+
+                pixel_format = match av_fmt {
+                    AV_PIX_FMT_NV12 | AV_PIX_FMT_VAAPI => PixelFormat::Nv12,
+                    AV_PIX_FMT_YUV420P => PixelFormat::Yuv420p,
+                    _ => PixelFormat::Yuv420p,
+                };
+                color_space = map_color_space(av_csp);
+
+                if duration_ticks <= 0 && st_dur != AV_NOPTS_VALUE && st_dur > 0 {
+                    duration_ticks = rescale_to_ticks(st_dur, tb[0], tb[1]).max(0);
+                }
+
+                codec_name = self.lookup_codec_name(codec_id);
+            }
+
+            let mut sample_rate = 0u32;
+            let mut channels = 0u16;
+            if let Some((_, stream_ptr, codecpar)) = audio_stream {
+                // SAFETY: `stream_ptr` and `codecpar` are non-null and ABI-verified.
+                let (sr_i, nb_ch_i, codec_id, tb, st_dur) = unsafe {
+                    (
+                        read_field::<c_int>(codecpar, abi_ffmpeg6::AVCPAR_SAMPLE_RATE),
+                        read_field::<c_int>(codecpar, abi_ffmpeg6::AVCPAR_CH_LAYOUT_NB_CHANNELS),
+                        read_field::<c_int>(codecpar, abi_ffmpeg6::AVCPAR_CODEC_ID),
+                        read_field::<[i32; 2]>(stream_ptr, abi_ffmpeg6::AVSTREAM_TIME_BASE),
+                        read_field::<i64>(stream_ptr, abi_ffmpeg6::AVSTREAM_DURATION),
+                    )
+                };
+                sample_rate = sr_i.max(0) as u32;
+                channels = u16::try_from(nb_ch_i.max(0)).unwrap_or(0);
+                if duration_ticks <= 0 && st_dur != AV_NOPTS_VALUE && st_dur > 0 {
+                    duration_ticks = rescale_to_ticks(st_dur, tb[0], tb[1]).max(0);
+                }
+                if video_stream.is_none() {
+                    codec_name = self.lookup_codec_name(codec_id);
+                }
+            }
+
+            let hw_accel = if self.is_hw_device_active() {
+                HwInteropKind::LinuxVulkanDmaBuf
+            } else {
+                HwInteropKind::CpuFallback
+            };
+
+            Ok(MediaProbeInfo {
+                width,
+                height,
+                duration_ticks,
+                fps_num,
+                fps_den,
+                sample_rate,
+                channels,
+                pixel_format,
+                color_space,
+                codec_name,
+                hw_accel,
+            })
+        }
+
+        fn lookup_codec_name(&self, codec_id: c_int) -> String {
+            if let Some(get_name) = self.symbols.avcodec_get_name {
+                // SAFETY: `avcodec_get_name` returns a static NUL-terminated string.
+                let ptr = unsafe { get_name(codec_id) };
+                if !ptr.is_null() {
+                    return unsafe { CStr::from_ptr(ptr) }
+                        .to_string_lossy()
+                        .into_owned();
+                }
+            }
+            format!("codec-{codec_id}")
         }
 
         fn ensure_decode_ready(&self) -> Result<(), MediaError> {
@@ -1781,5 +2095,239 @@ mod tests {
             drm_prime_to_dmabuf_descriptor(&multi_fd),
             Err(MediaError::InvalidDmaBuf(_))
         ));
+    }
+
+    #[test]
+    fn yuv_to_rgba8_roundtrip_nv12_and_yuv420p() {
+        use crate::synthetic::rgba_to_nv12_bt709;
+
+        // 4x4 grid of uniform 2x2 color blocks so 4:2:0 subsampling is lossless apart from rounding.
+        let blocks: [[u8; 4]; 4] = [
+            [255, 0, 0, 255],     // red
+            [0, 255, 0, 255],     // green
+            [0, 0, 255, 255],     // blue
+            [235, 235, 235, 255], // light gray
+        ];
+        let mut rgba = Vec::with_capacity(4 * 4 * 4);
+        for y in 0..4 {
+            for x in 0..4 {
+                let b = (y / 2) * 2 + (x / 2);
+                rgba.extend_from_slice(&blocks[b]);
+            }
+        }
+
+        let nv12_planes = rgba_to_nv12_bt709(&rgba, 4, 4);
+        let from_nv12 =
+            nv12_or_yuv420p_to_rgba8(&nv12_planes, PixelFormat::Nv12, 4, 4).expect("nv12 decode");
+        assert_eq!(from_nv12.len(), rgba.len());
+        for (i, (&got, &want)) in from_nv12.iter().zip(rgba.iter()).enumerate() {
+            assert!(
+                (i32::from(got) - i32::from(want)).abs() <= 2,
+                "NV12 roundtrip mismatch at byte {i}: got {got}, want {want}"
+            );
+        }
+
+        // De-interleave UV into separate U and V planes to test YUV420P.
+        let uv = &nv12_planes[1].data;
+        let mut u_data = Vec::with_capacity(uv.len() / 2);
+        let mut v_data = Vec::with_capacity(uv.len() / 2);
+        for pair in uv.as_chunks::<2>().0 {
+            u_data.push(pair[0]);
+            v_data.push(pair[1]);
+        }
+        let yuv420p_planes = vec![
+            nv12_planes[0].clone(),
+            CpuPlane {
+                data: u_data,
+                stride: 2,
+                width: 2,
+                height: 2,
+            },
+            CpuPlane {
+                data: v_data,
+                stride: 2,
+                width: 2,
+                height: 2,
+            },
+        ];
+        let from_yuv420p = nv12_or_yuv420p_to_rgba8(&yuv420p_planes, PixelFormat::Yuv420p, 4, 4)
+            .expect("yuv420p decode");
+        assert_eq!(from_yuv420p, from_nv12);
+    }
+
+    #[test]
+    fn yuv_to_rgba8_rejects_invalid_inputs() {
+        let y = CpuPlane {
+            data: vec![16u8; 4 * 4],
+            stride: 4,
+            width: 4,
+            height: 4,
+        };
+        let uv = CpuPlane {
+            data: vec![128u8; 4 * 2],
+            stride: 4,
+            width: 2,
+            height: 2,
+        };
+        let u = CpuPlane {
+            data: vec![128u8; 2 * 2],
+            stride: 2,
+            width: 2,
+            height: 2,
+        };
+
+        assert!(
+            nv12_or_yuv420p_to_rgba8(&[y.clone(), uv.clone()], PixelFormat::Nv12, 0, 4).is_none()
+        );
+        assert!(
+            nv12_or_yuv420p_to_rgba8(&[y.clone(), uv.clone()], PixelFormat::Rgba8, 4, 4).is_none()
+        );
+        assert!(
+            nv12_or_yuv420p_to_rgba8(std::slice::from_ref(&y), PixelFormat::Nv12, 4, 4).is_none()
+        );
+        assert!(
+            nv12_or_yuv420p_to_rgba8(&[y.clone(), u.clone()], PixelFormat::Yuv420p, 4, 4).is_none()
+        );
+
+        let short_y = CpuPlane {
+            data: vec![16u8; 8],
+            stride: 4,
+            width: 4,
+            height: 4,
+        };
+        assert!(nv12_or_yuv420p_to_rgba8(&[short_y, uv], PixelFormat::Nv12, 4, 4).is_none());
+
+        let bad_stride = CpuPlane {
+            data: vec![128u8; 16],
+            stride: 1,
+            width: 2,
+            height: 2,
+        };
+        assert!(
+            nv12_or_yuv420p_to_rgba8(&[y, u.clone(), bad_stride], PixelFormat::Yuv420p, 4, 4)
+                .is_none()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ffmpeg_probe_reads_synthetic_avi_metadata() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let Ok((_, symbols)) = linux_ffi::try_load_system_symbols() else {
+            return;
+        };
+        if symbols.abi_major_versions() != Some((60, 60, 58)) {
+            return;
+        }
+
+        fn chunk(tag: &[u8; 4], data: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + data.len() + 1);
+            out.extend_from_slice(tag);
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(data);
+            if !data.len().is_multiple_of(2) {
+                out.push(0);
+            }
+            out
+        }
+        fn list(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(12 + body.len());
+            out.extend_from_slice(b"LIST");
+            out.extend_from_slice(&((4 + body.len()) as u32).to_le_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(body);
+            out
+        }
+
+        let (w, h, fps_num, fps_den, nframes): (u32, u32, u32, u32, u32) = (32, 24, 25, 1, 5);
+        let frame_size = w * h * 3 / 2;
+
+        let mut avih = Vec::with_capacity(56);
+        for v in [
+            1_000_000 * fps_den / fps_num,
+            frame_size * fps_num / fps_den,
+            0,
+            0x10,
+            nframes,
+            0,
+            1,
+            frame_size,
+            w,
+            h,
+            0,
+            0,
+            0,
+            0,
+        ] {
+            avih.extend_from_slice(&v.to_le_bytes());
+        }
+
+        let mut strh = Vec::with_capacity(56);
+        strh.extend_from_slice(b"vids");
+        strh.extend_from_slice(b"I420");
+        strh.extend_from_slice(&0u32.to_le_bytes());
+        strh.extend_from_slice(&0u16.to_le_bytes());
+        strh.extend_from_slice(&0u16.to_le_bytes());
+        for v in [0u32, fps_den, fps_num, 0, nframes, frame_size, 0, 0] {
+            strh.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [0i16, 0, w as i16, h as i16] {
+            strh.extend_from_slice(&v.to_le_bytes());
+        }
+
+        let mut strf = Vec::with_capacity(40);
+        strf.extend_from_slice(&40u32.to_le_bytes());
+        strf.extend_from_slice(&(w as i32).to_le_bytes());
+        strf.extend_from_slice(&(h as i32).to_le_bytes());
+        strf.extend_from_slice(&1u16.to_le_bytes());
+        strf.extend_from_slice(&12u16.to_le_bytes());
+        strf.extend_from_slice(b"I420");
+        strf.extend_from_slice(&frame_size.to_le_bytes());
+        for _ in 0..4 {
+            strf.extend_from_slice(&0i32.to_le_bytes());
+        }
+
+        let mut strl_body = chunk(b"strh", &strh);
+        strl_body.extend_from_slice(&chunk(b"strf", &strf));
+        let mut hdrl_body = chunk(b"avih", &avih);
+        hdrl_body.extend_from_slice(&list(b"strl", &strl_body));
+        let hdrl = list(b"hdrl", &hdrl_body);
+
+        let mut movi_body = Vec::new();
+        let frame_bytes = vec![16u8; frame_size as usize];
+        for _ in 0..nframes {
+            movi_body.extend_from_slice(&chunk(b"00dc", &frame_bytes));
+        }
+        let movi = list(b"movi", &movi_body);
+
+        let mut avi = Vec::with_capacity(12 + hdrl.len() + movi.len());
+        avi.extend_from_slice(b"RIFF");
+        avi.extend_from_slice(&((4 + hdrl.len() + movi.len()) as u32).to_le_bytes());
+        avi.extend_from_slice(b"AVI ");
+        avi.extend_from_slice(&hdrl);
+        avi.extend_from_slice(&movi);
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "vpaint-media-probe-{}-{unique}.avi",
+            std::process::id()
+        ));
+        std::fs::write(&path, &avi).expect("write temp avi");
+
+        let decoder = FfmpegVaapiDecoder::open(&path).expect("open temp avi");
+        let info = decoder.probe().expect("probe temp avi");
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(info.width, 32);
+        assert_eq!(info.height, 24);
+        assert_eq!(info.fps_num, 25);
+        assert_eq!(info.fps_den, 1);
+        assert_eq!(info.duration_ticks, 200_000);
+        assert_eq!(info.pixel_format, PixelFormat::Yuv420p);
+        assert_eq!(info.codec_name, "rawvideo");
     }
 }

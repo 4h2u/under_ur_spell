@@ -931,3 +931,32 @@ fn l2_tile_pool_disk_cache_and_frame_metrics() {
     assert!(engine.has_disk_cache());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn clock_shares_atomic_position_and_import_missing_file_is_clean() {
+    use std::path::Path;
+    use vpaint_video_model::{TIMEBASE_HZ, ticks_to_samples};
+
+    let mut engine = PlaybackEngine::new_demo();
+    let shared_clock = engine.clock();
+
+    let target = Ticks::from_seconds(12);
+    engine.seek_ticks(target);
+    let expected_samples = ticks_to_samples(target, shared_clock.sample_rate());
+    assert_eq!(shared_clock.current_samples(), expected_samples);
+    assert_eq!(shared_clock.current_ticks(TIMEBASE_HZ), target.0);
+
+    // Mutating via the cloned clock updates the engine's playhead immediately.
+    shared_clock.advance_samples(shared_clock.sample_rate() as i64);
+    assert_eq!(engine.current_ticks(), Ticks::from_seconds(13));
+
+    // Importing a nonexistent media file fails cleanly without mutating the timeline.
+    let v_before = engine.snapshot().version;
+    let media_before = engine.snapshot().media.len();
+    let clips_before = engine.snapshot().clip_count();
+    let err = engine.import_media_file(Path::new("/nonexistent.mp4"));
+    assert!(err.is_err());
+    assert_eq!(engine.snapshot().version, v_before);
+    assert_eq!(engine.snapshot().media.len(), media_before);
+    assert_eq!(engine.snapshot().clip_count(), clips_before);
+}

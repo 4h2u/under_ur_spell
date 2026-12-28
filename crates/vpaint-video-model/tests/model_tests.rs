@@ -835,3 +835,48 @@ fn project_file_json_roundtrip() {
         Err(ModelError::Serialization(_))
     ));
 }
+
+#[test]
+fn add_media_command_and_undo_redo() {
+    use vpaint_video_model::MediaRef;
+
+    let initial = demo_timeline();
+    let initial_len = initial.media.len();
+    let new_id = initial.next_media_id();
+    assert!(initial.media(new_id).is_none());
+
+    let media_ref = MediaRef {
+        id: new_id,
+        name: "Imported.mp4".to_owned(),
+        path: "/tmp/Imported.mp4".to_owned(),
+        duration: Ticks::from_seconds(12),
+        has_video: true,
+        has_audio: true,
+        width: 1280,
+        height: 720,
+    };
+
+    let mut history = CommandHistory::new(Arc::clone(&initial), 16);
+    let after_add = history
+        .execute(&TimelineCommand::AddMedia(media_ref.clone()))
+        .expect("AddMedia should succeed");
+    assert_eq!(after_add.media.len(), initial_len + 1);
+    assert_eq!(after_add.media(new_id), Some(&media_ref));
+    assert_ne!(after_add.next_media_id(), new_id);
+
+    // Duplicate MediaId must be rejected without mutating history.
+    assert!(matches!(
+        history.execute(&TimelineCommand::AddMedia(media_ref.clone())),
+        Err(ModelError::DuplicateMediaId(id)) if id == new_id
+    ));
+    assert_eq!(history.current().media.len(), initial_len + 1);
+
+    // Undo removes the media ref; redo restores it.
+    let undone = history.undo().expect("undo AddMedia");
+    assert_eq!(undone.media.len(), initial_len);
+    assert!(undone.media(new_id).is_none());
+
+    let redone = history.redo().expect("redo AddMedia");
+    assert_eq!(redone.media.len(), initial_len + 1);
+    assert_eq!(redone.media(new_id), Some(&media_ref));
+}
