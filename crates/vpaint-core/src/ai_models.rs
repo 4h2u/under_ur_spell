@@ -394,6 +394,18 @@ pub fn install_bytes(
         }
         digest
     };
+    if manifest.kind == PackKind::Runtime {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = fs::metadata(&entry)
+                .map_err(|err| ModelError::Io(err.to_string()))?
+                .permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(&entry, permissions)
+                .map_err(|err| ModelError::Io(err.to_string()))?;
+        }
+    }
     if cancel.load(Ordering::Relaxed) {
         let _ = fs::remove_dir_all(&temp);
         return Err(ModelError::Cancelled);
@@ -991,6 +1003,12 @@ mod tests {
         assert!(verify(&root, "test-migan").is_ok());
         let pair = resolve_pair(&root, AiTask::Inpaint).unwrap().unwrap();
         assert_eq!(pair.1, installed.path);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&pair.0).unwrap().permissions().mode();
+            assert_ne!(mode & 0o111, 0, "runtime entry must be executable");
+        }
         uninstall(&root, "test-migan").unwrap();
         assert!(resolve_pair(&root, AiTask::Inpaint).unwrap().is_none());
         let _ = fs::remove_dir_all(root);

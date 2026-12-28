@@ -664,6 +664,18 @@ impl EditorApp {
         }
         let runtime_text = runtime.display().to_string();
         if !runtime_text.ends_with(".tgz") && !runtime_text.ends_with(".onnx") {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(metadata) = std::fs::metadata(&runtime) {
+                    let mut permissions = metadata.permissions();
+                    let mode = permissions.mode();
+                    if mode & 0o111 == 0 {
+                        permissions.set_mode(mode | 0o755);
+                        let _ = std::fs::set_permissions(&runtime, permissions);
+                    }
+                }
+            }
             self.ai_tool_state.program = runtime_text;
         } else {
             self.ai_install_note = format!(
