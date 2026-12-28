@@ -62,8 +62,10 @@ fn main() {
         if !std::path::Path::new(&include).join("ncnn/net.h").is_file() {
             panic!("NCNN_ROOT={root} has no include/ncnn/net.h");
         }
-        if !std::path::Path::new(&libdir).join("libncnn.so").is_file() {
-            panic!("NCNN_ROOT={root} has no lib/libncnn.so");
+        let static_lib = std::path::Path::new(&libdir).join("libncnn.a").is_file();
+        let shared_lib = std::path::Path::new(&libdir).join("libncnn.so").is_file();
+        if !static_lib && !shared_lib {
+            panic!("NCNN_ROOT={root} has neither lib/libncnn.a nor lib/libncnn.so");
         }
         cc::Build::new()
             .cpp(true)
@@ -74,8 +76,15 @@ fn main() {
             .warnings(true)
             .compile("vpaint_ncnn_runner");
         println!("cargo:rustc-link-search=native={libdir}");
-        println!("cargo:rustc-link-lib=dylib=ncnn");
-        println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN");
-        println!("cargo:rustc-link-arg=-Wl,-rpath,{libdir}");
+        if static_lib {
+            println!("cargo:rustc-link-lib=static=ncnn");
+            println!("cargo:rustc-link-lib=dylib=stdc++");
+            println!("cargo:rustc-link-lib=dylib=gomp");
+            println!("cargo:rustc-link-lib=dylib=vulkan");
+            println!("cargo:rustc-link-lib=dylib=glslang");
+        } else {
+            println!("cargo:rustc-link-lib=dylib=ncnn");
+            println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN");
+        }
     }
 }

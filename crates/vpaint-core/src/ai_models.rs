@@ -67,6 +67,7 @@ pub struct PackManifest {
     pub min_ram_mb: u32,
     pub min_vram_mb: u32,
     pub entry: &'static str,
+    pub is_archive: bool,
     pub note: &'static str,
     pub test_only: bool,
 }
@@ -150,6 +151,7 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             min_ram_mb: 64,
             min_vram_mb: 0,
             entry: "runtime.bin",
+            is_archive: false,
             note: "Test runtime fixture. Not a neural runtime and not a GPU sidecar.",
             test_only: true,
         },
@@ -168,6 +170,7 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             min_ram_mb: 64,
             min_vram_mb: 0,
             entry: "model.bin",
+            is_archive: false,
             note: "Test Object Eraser fixture. Not MI-GAN weights.",
             test_only: true,
         },
@@ -186,6 +189,7 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             min_ram_mb: 64,
             min_vram_mb: 0,
             entry: "model.bin",
+            is_archive: false,
             note: "Test Remove Background fixture. Not U²-Net weights.",
             test_only: true,
         },
@@ -209,7 +213,27 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             min_ram_mb: 2048,
             min_vram_mb: 0,
             entry: "sidecar",
+            is_archive: false,
             note: "External CPU sidecar executable with embedded ONNX Runtime 1.32. Handles inpaint/matte; no GPU path. Not linked into the editor.",
+            test_only: false,
+        },
+        PackManifest {
+            id: "gpu-sidecar",
+            kind: PackKind::Runtime,
+            task: None,
+            version: "0.1.0",
+            platform: "linux",
+            arch: "x86_64",
+            license: PackLicense::Gpl2OrLater,
+            size: 0,
+            sha256: None,
+            https_url: None,
+            runtime_id: None,
+            min_ram_mb: 2048,
+            min_vram_mb: 512,
+            entry: "sidecar",
+            is_archive: false,
+            note: "External GPU+CPU sidecar executable (ncnn-vulkan + ONNX Runtime 1.32 CPU). Import local dist/vpaint-ai-gpu-runtime-linux-x86_64/sidecar or set VPAINT_AI_REGISTRY.",
             test_only: false,
         },
         PackManifest {
@@ -232,6 +256,7 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             min_ram_mb: 2048,
             min_vram_mb: 0,
             entry: "model.bin",
+            is_archive: false,
             note: "MI-GAN pipeline v2 (MIT) for Object Eraser. uint8 NCHW image and mask. Not stored in git.",
             test_only: false,
         },
@@ -255,7 +280,27 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             min_ram_mb: 2048,
             min_vram_mb: 0,
             entry: "model.bin",
+            is_archive: false,
             note: "U²-Net (Apache-2.0) for Remove Background. Input 1x3x320x320 float. Not stored in git.",
+            test_only: false,
+        },
+        PackManifest {
+            id: "u2net-ncnn",
+            kind: PackKind::Model,
+            task: Some(AiTask::Matte),
+            version: "20261020",
+            platform: "any",
+            arch: "any",
+            license: PackLicense::Apache2,
+            size: 0,
+            sha256: None,
+            https_url: None,
+            runtime_id: Some("gpu-sidecar"),
+            min_ram_mb: 2048,
+            min_vram_mb: 512,
+            entry: "u2net.ncnn.param",
+            is_archive: true,
+            note: "U²-Net ncnn-vulkan tar pack (.param + .bin, Apache-2.0) for GPU Remove Background. Import local dist/vpaint-ai-model-u2net-ncnn.tar or set VPAINT_AI_REGISTRY.",
             test_only: false,
         },
     ]
@@ -318,13 +363,27 @@ pub fn install_bytes(
     let _ = fs::remove_dir_all(&temp);
     fs::create_dir_all(&temp).map_err(|err| ModelError::Io(err.to_string()))?;
     let entry = temp.join(manifest.entry);
-    {
-        let mut file = fs::File::create(&entry).map_err(|err| ModelError::Io(err.to_string()))?;
-        file.write_all(bytes)
-            .map_err(|err| ModelError::Io(err.to_string()))?;
-        file.sync_all()
-            .map_err(|err| ModelError::Io(err.to_string()))?;
-    }
+    let recorded_digest = if manifest.is_archive {
+        extract_tar_safely(bytes, &temp)?;
+        let entry_bytes = fs::read(&entry).map_err(|_| {
+            let _ = fs::remove_dir_all(&temp);
+            ModelError::Io(format!(
+                "archive pack did not contain entry {}",
+                manifest.entry
+            ))
+        })?;
+        sha256(&entry_bytes)
+    } else {
+        {
+            let mut file =
+                fs::File::create(&entry).map_err(|err| ModelError::Io(err.to_string()))?;
+            file.write_all(bytes)
+                .map_err(|err| ModelError::Io(err.to_string()))?;
+            file.sync_all()
+                .map_err(|err| ModelError::Io(err.to_string()))?;
+        }
+        digest
+    };
     if cancel.load(Ordering::Relaxed) {
         let _ = fs::remove_dir_all(&temp);
         return Err(ModelError::Cancelled);
@@ -342,7 +401,7 @@ pub fn install_bytes(
         kind: manifest.kind,
         task: manifest.task,
         path: final_dir.join(manifest.entry),
-        sha256: digest,
+        sha256: recorded_digest,
         source: manifest
             .https_url
             .clone()
@@ -537,23 +596,72 @@ pub fn list_installed(root: &Path) -> Result<Vec<InstalledPack>, ModelError> {
 
 pub fn resolve_pair(root: &Path, task: AiTask) -> Result<Option<(PathBuf, PathBuf)>, ModelError> {
     let installed = list_installed(root)?;
-    let Some(model) = installed
+    let registry = builtin_registry();
+    let mut candidates: Vec<&InstalledPack> = installed
         .iter()
-        .find(|pack| pack.kind == PackKind::Model && pack.task == Some(task))
-    else {
-        return Ok(None);
-    };
-    let manifest = builtin_registry()
-        .into_iter()
-        .find(|pack| pack.id == model.id);
-    let runtime_id = manifest.and_then(|pack| pack.runtime_id);
-    let Some(runtime_id) = runtime_id else {
-        return Ok(None);
-    };
-    let Some(runtime) = installed.iter().find(|pack| pack.id == runtime_id) else {
-        return Ok(None);
-    };
-    Ok(Some((runtime.path.clone(), model.path.clone())))
+        .filter(|pack| pack.kind == PackKind::Model && pack.task == Some(task))
+        .collect();
+    // Prefer GPU ncnn model when available for Matte.
+    candidates.sort_by_key(|pack| if pack.id == "u2net-ncnn" { 0 } else { 1 });
+    for model in candidates {
+        let manifest = registry.iter().find(|pack| pack.id == model.id);
+        let Some(runtime_id) = manifest.and_then(|pack| pack.runtime_id) else {
+            continue;
+        };
+        if let Some(runtime) = installed.iter().find(|pack| pack.id == runtime_id) {
+            return Ok(Some((runtime.path.clone(), model.path.clone())));
+        }
+        // gpu-sidecar embeds both ncnn-vulkan and ONNX Runtime CPU, so it can also run cpu-sidecar models.
+        if runtime_id == "cpu-sidecar" {
+            if let Some(runtime) = installed.iter().find(|pack| pack.id == "gpu-sidecar") {
+                return Ok(Some((runtime.path.clone(), model.path.clone())));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn extract_tar_safely(bytes: &[u8], dest: &Path) -> Result<(), ModelError> {
+    let mut pos = 0usize;
+    while pos + 512 <= bytes.len() {
+        let header = &bytes[pos..pos + 512];
+        pos += 512;
+        if header.iter().all(|b| *b == 0) {
+            break;
+        }
+        let name_raw = &header[0..100];
+        let name_end = name_raw.iter().position(|b| *b == 0).unwrap_or(100);
+        let name = std::str::from_utf8(&name_raw[..name_end])
+            .map_err(|_| ModelError::Io("tar entry name is not utf-8".into()))?;
+        let size_raw = &header[124..136];
+        let size_str = std::str::from_utf8(size_raw)
+            .map_err(|_| ModelError::Io("tar entry size is not utf-8".into()))?
+            .trim_matches(|c: char| c == '\0' || c == ' ');
+        let size = usize::from_str_radix(size_str, 8).unwrap_or(0);
+        let typeflag = header[156];
+        let data_blocks = size.div_ceil(512) * 512;
+        if pos + data_blocks > bytes.len() {
+            return Err(ModelError::Io("truncated tar archive".into()));
+        }
+        if typeflag == b'0' || typeflag == 0 {
+            let clean = name.trim_start_matches("./");
+            if clean.is_empty()
+                || clean.starts_with('/')
+                || clean.contains("..")
+                || clean.contains('\\')
+            {
+                return Err(ModelError::Io(format!("unsafe tar entry path: {name}")));
+            }
+            let out_path = dest.join(clean);
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent).map_err(|err| ModelError::Io(err.to_string()))?;
+            }
+            fs::write(&out_path, &bytes[pos..pos + size])
+                .map_err(|err| ModelError::Io(err.to_string()))?;
+        }
+        pos += data_blocks;
+    }
+    Ok(())
 }
 
 fn pack_dir(root: &Path, manifest: &PackManifest) -> PathBuf {
@@ -761,7 +869,79 @@ mod tests {
                 .iter()
                 .all(|pack| pack.id != "rmbg" && pack.id != "flux")
         );
-        assert!(packs.iter().all(|pack| pack.min_vram_mb == 0));
+        assert!(
+            packs
+                .iter()
+                .any(|pack| pack.id == "gpu-sidecar" && pack.min_vram_mb == 512)
+        );
+        assert!(
+            packs
+                .iter()
+                .any(|pack| pack.id == "u2net-ncnn" && pack.is_archive)
+        );
+    }
+
+    fn make_test_tar(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (name, data) in entries {
+            let mut hdr = [0u8; 512];
+            let nb = name.as_bytes();
+            hdr[..nb.len()].copy_from_slice(nb);
+            let mode = b"0000644\0";
+            hdr[100..108].copy_from_slice(mode);
+            let size_oct = format!("{:011o}\0", data.len());
+            hdr[124..136].copy_from_slice(size_oct.as_bytes());
+            hdr[156] = b'0';
+            hdr[257..263].copy_from_slice(b"ustar\0");
+            hdr[148..156].copy_from_slice(b"        ");
+            let cksum: u32 = hdr.iter().map(|b| u32::from(*b)).sum();
+            let ck_oct = format!("{cksum:06o}\0 ");
+            hdr[148..156].copy_from_slice(ck_oct.as_bytes());
+            out.extend_from_slice(&hdr);
+            out.extend_from_slice(data);
+            let pad = (512 - (data.len() % 512)) % 512;
+            out.resize(out.len() + pad, 0);
+        }
+        out.resize(out.len() + 1024, 0);
+        out
+    }
+
+    #[test]
+    fn archive_pack_installs_multiple_files_and_prefers_gpu_u2net() {
+        let root = std::env::temp_dir().join(format!("vpaint-tar-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let tar = make_test_tar(&[
+            ("u2net.ncnn.param", b"7767517\n1 1\n"),
+            ("u2net.ncnn.bin", b"ncnn-weights"),
+        ]);
+        let registry = builtin_registry();
+        let gpu_rt = PackManifest {
+            size: 0,
+            sha256: None,
+            ..registry
+                .iter()
+                .find(|p| p.id == "gpu-sidecar")
+                .unwrap()
+                .clone()
+        };
+        let u2_ncnn = PackManifest {
+            size: tar.len() as u64,
+            sha256: Some(sha256(&tar)),
+            ..registry
+                .iter()
+                .find(|p| p.id == "u2net-ncnn")
+                .unwrap()
+                .clone()
+        };
+        let cancel = AtomicBool::new(false);
+        install_bytes(&root, &gpu_rt, b"sidecar-bin", true, &cancel).unwrap();
+        let installed = install_bytes(&root, &u2_ncnn, &tar, true, &cancel).unwrap();
+        assert!(installed.path.ends_with("u2net.ncnn.param"));
+        assert!(installed.path.with_file_name("u2net.ncnn.bin").is_file());
+        assert!(verify(&root, "u2net-ncnn").is_ok());
+        let pair = resolve_pair(&root, AiTask::Matte).unwrap().unwrap();
+        assert_eq!(pair.1, installed.path);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
