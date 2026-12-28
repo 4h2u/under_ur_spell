@@ -238,6 +238,7 @@ fn run_onnx(
             run_migan(session, &described, input, mask, job)
         }
         EffectName::Matte => run_u2net(session, &described, input),
+        EffectName::Colorize => run_ddcolor(session, &described, input),
     }
 }
 
@@ -344,6 +345,166 @@ fn run_u2net(
         *slot = f32::from_le_bytes(chunk.try_into().expect("4 bytes"));
     }
     image_ops::matte_from_u2net(&pred, input)
+}
+
+fn srgb_to_lab(rgb: [u8; 3]) -> (f32, f32, f32) {
+    fn linear(channel: u8) -> f32 {
+        let c = f32::from(channel) / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    let r = linear(rgb[0]);
+    let g = linear(rgb[1]);
+    let b = linear(rgb[2]);
+    let x = (0.4124564 * r + 0.3575761 * g + 0.1804375 * b) / 0.95047;
+    let y = 0.2126729 * r + 0.7151522 * g + 0.0721750 * b;
+    let z = (0.0193339 * r + 0.1191920 * g + 0.9503041 * b) / 1.08883;
+    fn f(t: f32) -> f32 {
+        if t > 0.008856 {
+            t.cbrt()
+        } else {
+            7.787 * t + 16.0 / 116.0
+        }
+    }
+    let (fx, fy, fz) = (f(x), f(y), f(z));
+    (116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz))
+}
+
+fn lab_to_srgb(l: f32, a: f32, b: f32) -> [u8; 3] {
+    let fy = (l + 16.0) / 116.0;
+    let fx = fy + a / 500.0;
+    let fz = fy - b / 200.0;
+    fn finv(t: f32) -> f32 {
+        if t > 0.206893 {
+            t * t * t
+        } else {
+            (t - 16.0 / 116.0) / 7.787
+        }
+    }
+    let x = 0.95047 * finv(fx);
+    let y = finv(fy);
+    let z = 1.08883 * finv(fz);
+    let r = 3.2404542 * x - 1.5371385 * y - 0.4985314 * z;
+    let g = -0.9692660 * x + 1.8760108 * y + 0.0415560 * z;
+    let bb = 0.0556434 * x - 0.2040259 * y + 1.0572252 * z;
+    fn encode(c: f32) -> u8 {
+        let c = c.clamp(0.0, 1.0);
+        let s = if c <= 0.0031308 {
+            12.92 * c
+        } else {
+            1.055 * c.powf(1.0 / 2.4) - 0.055
+        };
+        (s * 255.0).round().clamp(0.0, 255.0) as u8
+    }
+    [encode(r), encode(g), encode(bb)]
+}
+
+fn run_ddcolor(
+    session: &ort_backend::Session,
+    described: &str,
+    input: &RgbaImage,
+) -> Result<RgbaImage, SidecarError> {
+    let info = ort_backend::parse_describe(described)?;
+    let image_in = info
+        .iter()
+        .find(|item| item.role == "input")
+        .ok_or_else(|| SidecarError::Model("colorize model has no input tensor".into()))?;
+    if image_in.dtype != 1 {
+        return Err(SidecarError::Model(
+            "colorize model input must be float32".into(),
+        ));
+    }
+    let output_name = info
+        .iter()
+        .find(|item| item.role == "output")
+        .map(|item| item.name.clone())
+        .ok_or_else(|| SidecarError::Model("colorize model has no output tensor".into()))?;
+
+    let target_h = image_in
+        .dims
+        .get(2)
+        .copied()
+        .filter(|&d| d > 0)
+        .unwrap_or(256) as u32;
+    let target_w = image_in
+        .dims
+        .get(3)
+        .copied()
+        .filter(|&d| d > 0)
+        .unwrap_or(256) as u32;
+
+    let resized = image::imageops::resize(
+        input,
+        target_w,
+        target_h,
+        image::imageops::FilterType::Triangle,
+    );
+    let plane = (target_w * target_h) as usize;
+    let mut tensor = vec![0f32; 3 * plane];
+    for (idx, pixel) in resized.pixels().enumerate() {
+        let (l, _, _) = srgb_to_lab([pixel.0[0], pixel.0[1], pixel.0[2]]);
+        let gray = lab_to_srgb(l, 0.0, 0.0);
+        tensor[idx] = f32::from(gray[0]) / 255.0;
+        tensor[plane + idx] = f32::from(gray[1]) / 255.0;
+        tensor[2 * plane + idx] = f32::from(gray[2]) / 255.0;
+    }
+
+    let shape = [1i64, 3, i64::from(target_h), i64::from(target_w)];
+    let outputs = session.run(
+        &[ort_backend::Input {
+            name: &image_in.name,
+            dtype: 1,
+            shape: &shape,
+            bytes: bytemuck_f32(&tensor),
+        }],
+        &[&output_name],
+    )?;
+    let result = outputs
+        .first()
+        .ok_or_else(|| SidecarError::Runtime("DDColor returned no output tensor".into()))?;
+    if result.dtype != 1 || result.bytes.len() < 2 * plane * 4 {
+        return Err(SidecarError::Runtime(
+            "DDColor output is not a 2-channel float ab tensor".into(),
+        ));
+    }
+    let mut pred = vec![0f32; result.bytes.len() / 4];
+    for (slot, chunk) in pred.iter_mut().zip(result.bytes.chunks_exact(4)) {
+        *slot = f32::from_le_bytes(chunk.try_into().expect("4 bytes"));
+    }
+
+    let ab_plane = pred.len() / 2;
+    let (out_h, out_w) = if ab_plane == plane {
+        (target_h, target_w)
+    } else {
+        return Err(SidecarError::Runtime(
+            "DDColor output size differs from the model input size".into(),
+        ));
+    };
+    let mut ab_image: image::ImageBuffer<image::Rgb<f32>, Vec<f32>> =
+        image::ImageBuffer::new(out_w, out_h);
+    for y in 0..out_h {
+        for x in 0..out_w {
+            let idx = (y * out_w + x) as usize;
+            ab_image.put_pixel(x, y, image::Rgb([pred[idx], pred[plane + idx], 0.0]));
+        }
+    }
+    let ab_full = image::imageops::resize(
+        &ab_image,
+        input.width(),
+        input.height(),
+        image::imageops::FilterType::Triangle,
+    );
+    let mut out = RgbaImage::new(input.width(), input.height());
+    for (x, y, src) in input.enumerate_pixels() {
+        let (l, _, _) = srgb_to_lab([src.0[0], src.0[1], src.0[2]]);
+        let ab = ab_full.get_pixel(x, y).0;
+        let rgb = lab_to_srgb(l, ab[0], ab[1]);
+        out.put_pixel(x, y, image::Rgba([rgb[0], rgb[1], rgb[2], src.0[3]]));
+    }
+    Ok(out)
 }
 
 fn bytemuck_f32(values: &[f32]) -> &[u8] {
@@ -660,6 +821,44 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.to_string().contains("GPU"), "{err}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn fixture_colorize_colorizes_grayscale_and_preserves_alpha_and_dimensions() {
+        let dir = temp();
+        let input_path = dir.join("in.png");
+        let output_path = dir.join("out.png");
+        let model_path = dir.join("model.txt");
+        let mut img = RgbaImage::new(8, 6);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            let g = ((x * 20 + y * 15) % 200 + 20) as u8;
+            let a = if x < 4 { 255 } else { 128 };
+            *px = Rgba([g, g, g, a]);
+        }
+        img.save(&input_path).unwrap();
+        fs::write(&model_path, "vpaint-ai-fixture\nkind=colorize-tint\n").unwrap();
+
+        let report = execute(&Job {
+            effect: EffectName::Colorize,
+            input: input_path,
+            output: output_path.clone(),
+            model: model_path,
+            mask: None,
+            polarity: MaskPolarity::Erase,
+            channel: MaskChannel::Luma,
+            device: DevicePreference::Cpu,
+            threads: 1,
+            metrics: None,
+        })
+        .unwrap();
+        assert_eq!(report.width, 8);
+        assert_eq!(report.height, 6);
+        let out = image::open(&output_path).unwrap().to_rgba8();
+        assert_eq!(out.dimensions(), (8, 6));
+        assert_ne!(out.get_pixel(0, 0).0[0], out.get_pixel(0, 0).0[2]);
+        assert_eq!(out.get_pixel(0, 0).0[3], 255);
+        assert_eq!(out.get_pixel(5, 2).0[3], 128);
         let _ = fs::remove_dir_all(dir);
     }
 

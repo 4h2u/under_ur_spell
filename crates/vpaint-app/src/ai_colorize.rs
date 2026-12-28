@@ -286,70 +286,89 @@ impl crate::app::EditorApp {
         if !self.show_ai_colorize_dialog {
             return;
         }
+        self.fill_installed_sidecar(vpaint_core::ai_models::AiTask::Colorize);
         let mut cancel_job = false;
         let mut reset = false;
+        let mut open_models = false;
+        let has_installed_pack = !self.ai_tool_state.program.trim().is_empty()
+            && !self.ai_tool_state.colorize_model.trim().is_empty();
         let (apply, close) = crate::effects::effect_dialog_frame(
             ctx,
-            "External AI Colorize",
+            "AI Colorize",
             "vpaint_ai_colorize_dialog",
             |ui| {
                 ui.set_min_width(460.0);
-                ui.label("Optional external program. No weights are bundled or downloaded.");
-                ui.horizontal(|ui| {
-                    ui.label("Preset:");
-                    for preset in AiPreset::ALL {
-                        if crate::theme::selectable(
-                            ui,
-                            self.ai_colorize_preset == preset,
-                            preset.label(),
-                        )
-                        .clicked()
-                        {
-                            self.ai_colorize_preset = preset;
-                            if preset != AiPreset::Custom {
-                                self.ai_colorize_args = preset.default_args().to_owned();
+                if has_installed_pack {
+                    ui.label("Ready: AI Colorize (DDColor FP16 ONNX, CPU sidecar).");
+                } else {
+                    ui.label(
+                        "AI Colorize pack is not installed. Install it in AI Models (one-click).",
+                    );
+                    if crate::theme::button(ui, "Open AI Models…").clicked() {
+                        open_models = true;
+                    }
+                }
+                ui.add_space(4.0);
+                egui::CollapsingHeader::new("Advanced: Custom External Command")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.label("Optional external program override. Leave empty to use the installed AI Colorize pack.");
+                        ui.horizontal(|ui| {
+                            ui.label("Preset:");
+                            for preset in AiPreset::ALL {
+                                if crate::theme::selectable(
+                                    ui,
+                                    self.ai_colorize_preset == preset,
+                                    preset.label(),
+                                )
+                                .clicked()
+                                {
+                                    self.ai_colorize_preset = preset;
+                                    if preset != AiPreset::Custom {
+                                        self.ai_colorize_args = preset.default_args().to_owned();
+                                    }
+                                    self.settings_dirty = true;
+                                }
                             }
-                            self.settings_dirty = true;
-                        }
-                    }
-                });
-                ui.label(self.ai_colorize_preset.note());
-                ui.horizontal(|ui| {
-                    ui.label("Program:");
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut self.ai_colorize_program)
-                                .hint_text("python"),
-                        )
-                        .changed()
-                    {
-                        self.settings_dirty = true;
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Arguments:");
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut self.ai_colorize_args)
-                                .hint_text("{input} {output}"),
-                        )
-                        .changed()
-                    {
-                        self.settings_dirty = true;
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Model path:");
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut self.ai_colorize_model)
-                                .hint_text("/path/to/weights"),
-                        )
-                        .changed()
-                    {
-                        self.settings_dirty = true;
-                    }
-                });
+                        });
+                        ui.label(self.ai_colorize_preset.note());
+                        ui.horizontal(|ui| {
+                            ui.label("Program:");
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.ai_colorize_program)
+                                        .hint_text("python"),
+                                )
+                                .changed()
+                            {
+                                self.settings_dirty = true;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Arguments:");
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.ai_colorize_args)
+                                        .hint_text("{input} {output}"),
+                                )
+                                .changed()
+                            {
+                                self.settings_dirty = true;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Model path:");
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.ai_colorize_model)
+                                        .hint_text("/path/to/weights"),
+                                )
+                                .changed()
+                            {
+                                self.settings_dirty = true;
+                            }
+                        });
+                    });
                 ui.label(&self.ai_colorize_status);
                 let busy = self.ai_job.is_some();
                 if busy && crate::theme::button(ui, "Cancel job").clicked() {
@@ -366,6 +385,9 @@ impl crate::app::EditorApp {
                 }
             },
         );
+        if open_models {
+            self.open_ai_models_dialog();
+        }
         if reset {
             self.ai_colorize_preset = AiPreset::Custom;
             self.ai_colorize_program.clear();
@@ -434,12 +456,32 @@ impl crate::app::EditorApp {
             self.status = "External colorization needs a bitmap layer.".to_owned();
             return;
         }
-        let spec = ExternalColorizeSpec {
-            program: self.ai_colorize_program.clone(),
-            args: self.ai_colorize_args.clone(),
-            model: self.ai_colorize_model.clone(),
-            timeout: std::time::Duration::from_secs(120),
+        let spec = if self.ai_colorize_program.trim().is_empty()
+            && !self.ai_tool_state.program.trim().is_empty()
+            && !self.ai_tool_state.colorize_model.trim().is_empty()
+        {
+            ExternalColorizeSpec {
+                program: self.ai_tool_state.program.clone(),
+                args: "--effect colorize --input {input} --output {output} --model {model}"
+                    .to_owned(),
+                model: self.ai_tool_state.colorize_model.clone(),
+                timeout: std::time::Duration::from_secs(120),
+            }
+        } else {
+            ExternalColorizeSpec {
+                program: self.ai_colorize_program.clone(),
+                args: self.ai_colorize_args.clone(),
+                model: self.ai_colorize_model.clone(),
+                timeout: std::time::Duration::from_secs(120),
+            }
         };
+        if spec.program.trim().is_empty() {
+            self.error = Some(
+                "Install AI Colorize in AI Models…, or expand Advanced to set a custom external command."
+                    .to_owned(),
+            );
+            return;
+        }
         if let Err(error) = validate_program(&spec.program) {
             self.error = Some(error);
             return;

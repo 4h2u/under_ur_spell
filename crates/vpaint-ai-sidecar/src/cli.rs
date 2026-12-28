@@ -35,6 +35,7 @@ impl DevicePreference {
 pub enum EffectName {
     Inpaint,
     Matte,
+    Colorize,
 }
 
 impl EffectName {
@@ -42,6 +43,7 @@ impl EffectName {
         match self {
             Self::Inpaint => "inpaint",
             Self::Matte => "matte",
+            Self::Colorize => "colorize",
         }
     }
 
@@ -49,8 +51,9 @@ impl EffectName {
         match text {
             "inpaint" => Ok(Self::Inpaint),
             "matte" => Ok(Self::Matte),
+            "colorize" => Ok(Self::Colorize),
             other => Err(CliError(format!(
-                "unknown effect {other}; expected inpaint or matte"
+                "unknown effect {other}; expected inpaint, matte, or colorize"
             ))),
         }
     }
@@ -208,7 +211,7 @@ pub fn help_text() -> &'static str {
     "vpaint-ai-sidecar — external CPU ONNX process for vpaint AI effects.\n\
      Not linked into the editor. Does not download weights. Does not use the GPU.\n\
      \n\
-     vpaint-ai-sidecar --effect inpaint|matte --input <png> --output <png> \\\n\
+     vpaint-ai-sidecar --effect inpaint|matte|colorize --input <png> --output <png> \\\n\
          --model <local model> [--mask <png>] [--mask-polarity erase|known] \\\n\
          [--mask-channel luma|alpha|auto] [--threads N] [--timeout SEC]\n\
      \n\

@@ -27,6 +27,7 @@ pub(crate) struct AiToolState {
     pub(crate) program: String,
     pub(crate) eraser_model: String,
     pub(crate) matte_model: String,
+    pub(crate) colorize_model: String,
     pub(crate) import_path: String,
     pub(crate) device: String,
 }
@@ -39,6 +40,7 @@ impl Default for AiToolState {
             program: String::new(),
             eraser_model: String::new(),
             matte_model: String::new(),
+            colorize_model: String::new(),
             import_path: String::new(),
             device: "auto".to_owned(),
         }
@@ -605,6 +607,19 @@ impl EditorApp {
                     &mut message,
                     &mut changed,
                 );
+                ui.add_space(6.0);
+                self.ai_models_card(
+                    ui,
+                    &root,
+                    &installed,
+                    &packs,
+                    "AI Colorize (CPU)",
+                    "colorize-sidecar",
+                    "ddcolor",
+                    "DDColor FP16 ONNX (Apache-2.0) on CPU via ONNX Runtime.",
+                    &mut message,
+                    &mut changed,
+                );
                 if !message.is_empty() {
                     ui.separator();
                     ui.label(&message);
@@ -712,7 +727,7 @@ impl EditorApp {
         self.trigger_ai_scan();
     }
 
-    fn fill_installed_sidecar(&mut self, task: vpaint_core::ai_models::AiTask) {
+    pub(crate) fn fill_installed_sidecar(&mut self, task: vpaint_core::ai_models::AiTask) {
         if !self.ai_tool_state.program.trim().is_empty() {
             return;
         }
@@ -756,6 +771,9 @@ impl EditorApp {
             }
             vpaint_core::ai_models::AiTask::Matte => {
                 self.ai_tool_state.matte_model = model.display().to_string();
+            }
+            vpaint_core::ai_models::AiTask::Colorize => {
+                self.ai_tool_state.colorize_model = model.display().to_string();
             }
         }
     }

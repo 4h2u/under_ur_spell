@@ -23,6 +23,7 @@ pub enum PackKind {
 pub enum AiTask {
     Inpaint,
     Matte,
+    Colorize,
 }
 
 impl AiTask {
@@ -30,6 +31,7 @@ impl AiTask {
         match self {
             Self::Inpaint => "inpaint",
             Self::Matte => "matte",
+            Self::Colorize => "colorize",
         }
     }
 }
@@ -128,6 +130,7 @@ pub fn test_model_bytes(task: AiTask) -> &'static [u8] {
     match task {
         AiTask::Inpaint => b"vpaint-test-migan-fixture\nnot MI-GAN weights\n",
         AiTask::Matte => b"vpaint-test-u2net-fixture\nnot U2-Net weights\n",
+        AiTask::Colorize => b"vpaint-ai-fixture\nkind=colorize-tint\n",
     }
 }
 
@@ -135,6 +138,7 @@ pub fn builtin_registry() -> Vec<PackManifest> {
     let runtime_hash = sha256(test_runtime_bytes());
     let inpaint_hash = sha256(test_model_bytes(AiTask::Inpaint));
     let matte_hash = sha256(test_model_bytes(AiTask::Matte));
+    let colorize_hash = sha256(test_model_bytes(AiTask::Colorize));
     vec![
         PackManifest {
             id: "test-runtime",
@@ -194,6 +198,25 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             test_only: true,
         },
         PackManifest {
+            id: "test-ddcolor",
+            kind: PackKind::Model,
+            task: Some(AiTask::Colorize),
+            version: "0.0.0-test",
+            platform: "any",
+            arch: "any",
+            license: PackLicense::Apache2,
+            size: test_model_bytes(AiTask::Colorize).len() as u64,
+            sha256: Some(colorize_hash),
+            https_url: None,
+            runtime_id: Some("test-runtime"),
+            min_ram_mb: 16,
+            min_vram_mb: 0,
+            entry: "model.bin",
+            is_archive: false,
+            note: "Test AI Colorize fixture. Not DDColor weights.",
+            test_only: true,
+        },
+        PackManifest {
             id: "cpu-sidecar",
             kind: PackKind::Runtime,
             task: None,
@@ -215,6 +238,30 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             entry: "sidecar",
             is_archive: false,
             note: "External CPU sidecar executable with embedded ONNX Runtime 1.32. Handles inpaint/matte; no GPU path. Not linked into the editor.",
+            test_only: false,
+        },
+        PackManifest {
+            id: "colorize-sidecar",
+            kind: PackKind::Runtime,
+            task: None,
+            version: "0.1.0",
+            platform: "linux",
+            arch: "x86_64",
+            license: PackLicense::Gpl2OrLater,
+            size: 36_497_600,
+            sha256: Some(verified_sha256(
+                "909dacf449051bf76e196f64e00ca5b12d63d4e16665cd71dbf913988c2eebaf",
+            )),
+            https_url: Some(
+                "https://github.com/4h2u/vulkan-paint/releases/download/v0.1.0/vpaint-ai-sidecar-colorize-linux-x86_64"
+                    .to_owned(),
+            ),
+            runtime_id: None,
+            min_ram_mb: 2048,
+            min_vram_mb: 0,
+            entry: "sidecar",
+            is_archive: false,
+            note: "External CPU sidecar executable with embedded ONNX Runtime 1.32. Handles inpaint/matte/colorize; no GPU path. Not linked into the editor.",
             test_only: false,
         },
         PackManifest {
@@ -311,6 +358,30 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             entry: "u2net.ncnn.param",
             is_archive: true,
             note: "U²-Net ncnn-vulkan tar pack (.param + .bin, Apache-2.0) for GPU Remove Background. Not stored in git.",
+            test_only: false,
+        },
+        PackManifest {
+            id: "ddcolor",
+            kind: PackKind::Model,
+            task: Some(AiTask::Colorize),
+            version: "fp16",
+            platform: "any",
+            arch: "any",
+            license: PackLicense::Apache2,
+            size: 113_225_654,
+            sha256: Some(verified_sha256(
+                "40ff5091157701a76f05f630b40ce1de7de8d15f1abfa8c403947e4e4ebab73c",
+            )),
+            https_url: Some(
+                "https://huggingface.co/wavespeed/image-colorizer/resolve/main/ddcolor-fp16.onnx"
+                    .to_owned(),
+            ),
+            runtime_id: Some("colorize-sidecar"),
+            min_ram_mb: 2048,
+            min_vram_mb: 0,
+            entry: "model.bin",
+            is_archive: false,
+            note: "DDColor FP16 ONNX (Apache-2.0) for AI Colorize. Input 1x3xHxW float. Not stored in git.",
             test_only: false,
         },
     ]
@@ -598,6 +669,7 @@ pub fn list_installed(root: &Path) -> Result<Vec<InstalledPack>, ModelError> {
         let task = match parts.next() {
             Some("inpaint") => Some(AiTask::Inpaint),
             Some("matte") => Some(AiTask::Matte),
+            Some("colorize") => Some(AiTask::Colorize),
             _ => None,
         };
         let path = PathBuf::from(parts.next().unwrap_or(""));

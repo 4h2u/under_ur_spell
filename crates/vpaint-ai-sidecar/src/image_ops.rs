@@ -31,6 +31,7 @@ pub enum MaskChannel {
 pub enum FixtureKind {
     InpaintSolid { color: [u8; 3] },
     MatteLuma,
+    ColorizeTint,
     Sleep { seconds: u64 },
 }
 
@@ -177,6 +178,7 @@ fn parse_fixture(body: &str) -> Result<FixtureKind, SidecarError> {
     match kind.as_deref() {
         Some("inpaint-solid") => Ok(FixtureKind::InpaintSolid { color }),
         Some("matte-luma") => Ok(FixtureKind::MatteLuma),
+        Some("colorize-tint") => Ok(FixtureKind::ColorizeTint),
         Some("sleep") => Ok(FixtureKind::Sleep { seconds }),
         Some(other) => Err(SidecarError::Model(format!("unknown fixture kind {other}"))),
         None => Err(SidecarError::Model("fixture has no kind".into())),
@@ -231,6 +233,24 @@ pub fn run_fixture(
             let mut out = input.clone();
             for pixel in out.pixels_mut() {
                 pixel.0[3] = pixel.0[0].max(pixel.0[1]).max(pixel.0[2]);
+            }
+            Ok(out)
+        }
+        FixtureKind::ColorizeTint => {
+            if effect != EffectName::Colorize {
+                return Err(SidecarError::Usage(
+                    "colorize-tint fixture requires --effect colorize".into(),
+                ));
+            }
+            let mut out = input.clone();
+            for pixel in out.pixels_mut() {
+                let luma = (u16::from(pixel.0[0]) * 77
+                    + u16::from(pixel.0[1]) * 150
+                    + u16::from(pixel.0[2]) * 29)
+                    >> 8;
+                pixel.0[0] = luma.saturating_add(28).min(255) as u8;
+                pixel.0[1] = luma.saturating_add(8).min(255) as u8;
+                pixel.0[2] = luma.saturating_sub(24) as u8;
             }
             Ok(out)
         }

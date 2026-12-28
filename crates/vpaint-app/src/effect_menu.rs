@@ -478,7 +478,7 @@ impl EffectMenuId {
             Self::AiUpscale => "AI Upscale…",
             Self::AiDenoise => "AI Denoise…",
             Self::AiSharpen => "AI Sharpen…",
-            Self::AiColorize => "External AI Colorize…",
+            Self::AiColorize => "AI Colorize…",
             Self::ObjectEraser => "Object Eraser…",
             Self::RemoveBackground => "Remove Background…",
             Self::AiModels => "Model Installer…",
