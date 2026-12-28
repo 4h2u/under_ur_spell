@@ -3,12 +3,20 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use thiserror::Error;
-use vpaint_video_audio::{AudioMasterClock, Peak, synthetic_peaks};
-use vpaint_video_cache::{BudgetLru, CacheKey};
+use vpaint_video_audio::{
+    AudioClipRef, AudioMasterClock, AudioTrackState, Peak, RingProducer, mix_interleaved_stereo,
+    synthetic_peaks,
+};
+use vpaint_video_cache::{
+    BudgetLru, CacheKey, DiskProxyCache, FrameView, TILE_SIZE, TileFormat, TileHandle, TilePool,
+};
+use vpaint_video_math::FrameTimeHistogram;
 use vpaint_video_media::{
-    FramePayload, MediaDecoder, MediaError, PixelFormat, SyntheticMediaDecoder, SyntheticScene,
+    FramePayload, GopRingBuffer, MediaDecoder, MediaError, PixelFormat, SyntheticMediaDecoder,
+    SyntheticScene,
 };
 use vpaint_video_model::{
     ClipId, CommandHistory, MediaId, ModelError, TIMEBASE_HZ, Ticks, TimeRange, TimelineCommand,
@@ -17,14 +25,18 @@ use vpaint_video_model::{
 
 use crate::ipc::IpcSessionServer;
 use crate::schedule::{CompiledSchedule, FramePlan, compile_schedule};
-use crate::scheduler::JobScheduler;
+use crate::scheduler::{CancellationToken, JobPoolKind, JobPriority, JobScheduler};
 use crate::session::{SessionBridge, SessionUpdateStatus};
 
 const DEFAULT_FRAME_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const DEFAULT_TILE_POOL_BYTES: usize = 16 * 1024 * 1024;
+const DEFAULT_L2_TILE_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const DEFAULT_GOP_RING_CAPACITY: usize = 16;
 const DEFAULT_HISTORY_CAPACITY: usize = 128;
 const DEFAULT_SYNTHETIC_WIDTH: u32 = 320;
 const DEFAULT_SYNTHETIC_HEIGHT: u32 = 180;
 const DEFAULT_WAVEFORM_BINS_PER_SEC: usize = 8;
+const DEMO_AUDIO_LOOP_SECS: usize = 2;
 
 /// Errors surfaced by [`PlaybackEngine`] and [`SessionBridge`].
 #[derive(Debug, Error)]
@@ -44,16 +56,27 @@ pub enum EngineError {
 }
 
 /// Headless NLE engine owning timeline history, compiled schedule, master clock,
-/// frame cache, session bridge, scheduler, decoders, and precomputed waveform peaks.
+/// multi-level caches, session bridge, scheduler, decoders, audio mixer feed,
+/// waveform peaks, and frame-time telemetry.
 pub struct PlaybackEngine {
     history: CommandHistory,
     schedule: CompiledSchedule,
     clock: AudioMasterClock,
     frame_cache: BudgetLru<CacheKey, Vec<u8>>,
+    gop_rings: HashMap<MediaId, GopRingBuffer>,
+    tile_pool: TilePool,
+    l2_tile_cache: BudgetLru<CacheKey, FrameView>,
+    l2_tile_handles: HashMap<CacheKey, Vec<TileHandle>>,
+    disk_cache: Option<DiskProxyCache>,
     session: SessionBridge,
     scheduler: JobScheduler,
+    active_prefetch_tokens: Vec<CancellationToken>,
     decoders: HashMap<MediaId, Box<dyn MediaDecoder>>,
     waveform_cache: HashMap<ClipId, Vec<Peak>>,
+    audio_producer: Option<RingProducer<f32>>,
+    audio_clip_buffers: HashMap<ClipId, Vec<f32>>,
+    audio_tracks_scratch: Vec<AudioTrackState>,
+    frame_metrics: FrameTimeHistogram,
     looped: bool,
     frame_plan_scratch: FramePlan,
 }
@@ -61,13 +84,14 @@ pub struct PlaybackEngine {
 impl PlaybackEngine {
     /// Creates a headless engine seeded with the reference `demo_timeline()`.
     ///
-    /// Registers deterministic [`SyntheticMediaDecoder`]s for every media asset and
-    /// precomputes waveform peaks for every audio clip.
+    /// Registers deterministic [`SyntheticMediaDecoder`]s for every media asset,
+    /// precomputes waveform peaks, and seeds stereo audio clip buffers.
     pub fn new_demo() -> Self {
         let snapshot = demo_timeline();
         let mut engine = Self::from_snapshot(snapshot);
         engine.register_demo_decoders();
         engine.precompute_audio_waveforms();
+        engine.precompute_audio_clip_buffers();
         engine
     }
 
@@ -80,10 +104,20 @@ impl PlaybackEngine {
             schedule,
             clock: AudioMasterClock::new(sample_rate),
             frame_cache: BudgetLru::new(DEFAULT_FRAME_CACHE_BYTES),
+            gop_rings: HashMap::new(),
+            tile_pool: TilePool::new(DEFAULT_TILE_POOL_BYTES),
+            l2_tile_cache: BudgetLru::new(DEFAULT_L2_TILE_CACHE_BYTES),
+            l2_tile_handles: HashMap::new(),
+            disk_cache: None,
             session: SessionBridge::default(),
             scheduler: JobScheduler::default(),
+            active_prefetch_tokens: Vec::new(),
             decoders: HashMap::new(),
             waveform_cache: HashMap::new(),
+            audio_producer: None,
+            audio_clip_buffers: HashMap::new(),
+            audio_tracks_scratch: Vec::new(),
+            frame_metrics: FrameTimeHistogram::new(),
             looped: false,
             frame_plan_scratch: FramePlan::new(),
         }
@@ -119,8 +153,37 @@ impl PlaybackEngine {
         &self.scheduler
     }
 
+    /// Attaches an L3 persistent disk proxy cache.
+    pub fn attach_disk_cache(&mut self, cache: DiskProxyCache) {
+        self.disk_cache = Some(cache);
+    }
+
+    /// Returns `true` when an L3 persistent disk proxy cache is attached.
+    #[inline]
+    pub fn has_disk_cache(&self) -> bool {
+        self.disk_cache.is_some()
+    }
+
+    /// Attaches a lock-free SPSC ring buffer producer to receive mixed stereo audio frames.
+    pub fn attach_audio_producer(&mut self, producer: RingProducer<f32>) {
+        self.audio_producer = Some(producer);
+    }
+
+    /// Returns a shared reference to the frame-time latency histogram.
+    #[inline]
+    pub fn frame_metrics(&self) -> &FrameTimeHistogram {
+        &self.frame_metrics
+    }
+
+    /// Returns the cancellation tokens belonging to the most recent prefetch batch.
+    #[inline]
+    pub fn active_prefetch_tokens(&self) -> &[CancellationToken] {
+        &self.active_prefetch_tokens
+    }
+
     /// Registers or replaces a decoder for `media_id`.
     pub fn register_decoder(&mut self, media_id: MediaId, decoder: Box<dyn MediaDecoder>) {
+        self.gop_rings.remove(&media_id);
         self.decoders.insert(media_id, decoder);
     }
 
@@ -212,8 +275,92 @@ impl PlaybackEngine {
         self.clock.is_playing()
     }
 
-    /// Seeks the playhead to `ticks`, clamped to `[0, total_duration]`.
+    /// Cancels all in-flight and queued prefetch jobs created by [`Self::prefetch_around_playhead`].
+    pub fn cancel_pending_prefetch(&mut self) {
+        for token in self.active_prefetch_tokens.drain(..) {
+            token.cancel();
+        }
+    }
+
+    /// Schedules asynchronous prefetch jobs around the current playhead.
+    ///
+    /// Cancels any previous prefetch batch first, submits near-forward frames (`+1`, `+2`)
+    /// at [`JobPriority::VisiblePreview`], and remaining frames within `±radius_frames` at
+    /// [`JobPriority::BackgroundRender`] on [`JobPoolKind::Background`].
+    pub fn prefetch_around_playhead(&mut self, radius_frames: i64) {
+        self.cancel_pending_prefetch();
+        if radius_frames <= 0 {
+            return;
+        }
+
+        let cur_frame = self.current_frame();
+        let max_frame = self.schedule.fps.ticks_to_frame(self.total_duration());
+        let mut plan = FramePlan::new();
+
+        // Schedule near-forward frames first at VisiblePreview priority, then the rest.
+        for offset in [1_i64, 2_i64] {
+            if offset > radius_frames {
+                continue;
+            }
+            let target_frame = cur_frame.saturating_add(offset);
+            if target_frame < 0 || target_frame > max_frame {
+                continue;
+            }
+            let target_ticks = self.schedule.fps.frame_to_ticks(target_frame);
+            self.schedule.evaluate_frame_into(target_ticks, &mut plan);
+            let layer_count = plan.video_layers.len();
+            let handle = self.scheduler.submit(
+                JobPriority::VisiblePreview,
+                JobPoolKind::Background,
+                move |token| {
+                    if token.is_cancelled() {
+                        return;
+                    }
+                    for _ in 0..layer_count {
+                        if token.is_cancelled() {
+                            return;
+                        }
+                        std::hint::black_box(target_ticks.0);
+                    }
+                },
+            );
+            self.active_prefetch_tokens.push(handle.cancel);
+        }
+
+        for offset in -radius_frames..=radius_frames {
+            if offset == 0 || offset == 1 || offset == 2 {
+                continue;
+            }
+            let target_frame = cur_frame.saturating_add(offset);
+            if target_frame < 0 || target_frame > max_frame {
+                continue;
+            }
+            let target_ticks = self.schedule.fps.frame_to_ticks(target_frame);
+            self.schedule.evaluate_frame_into(target_ticks, &mut plan);
+            let layer_count = plan.video_layers.len();
+            let handle = self.scheduler.submit(
+                JobPriority::BackgroundRender,
+                JobPoolKind::Background,
+                move |token| {
+                    if token.is_cancelled() {
+                        return;
+                    }
+                    for _ in 0..layer_count {
+                        if token.is_cancelled() {
+                            return;
+                        }
+                        std::hint::black_box(target_ticks.0);
+                    }
+                },
+            );
+            self.active_prefetch_tokens.push(handle.cancel);
+        }
+    }
+
+    /// Seeks the playhead to `ticks`, clamped to `[0, total_duration]`,
+    /// cancelling any stale pending prefetch jobs.
     pub fn seek_ticks(&mut self, ticks: Ticks) {
+        self.cancel_pending_prefetch();
         let clamped = ticks.max(Ticks::ZERO).min(self.total_duration());
         self.clock.seek_ticks(clamped.0, TIMEBASE_HZ);
     }
@@ -295,13 +442,232 @@ impl PlaybackEngine {
         }
     }
 
+    /// Mixes active audio clips at the current playhead timestamp into interleaved
+    /// stereo `out_lr` (`[L, R, L, R, ...]`), pushes to any attached [`RingProducer`],
+    /// and advances the master clock by the written frame count while playing.
+    ///
+    /// Returns the number of stereo frames written (`out_lr.len() / 2`).
+    pub fn fill_audio_buffer(&mut self, out_lr: &mut [f32]) -> usize {
+        let frames = out_lr.len() / 2;
+        if frames == 0 {
+            out_lr.fill(0.0);
+            return 0;
+        }
+        let stereo_len = frames * 2;
+        if out_lr.len() > stereo_len {
+            out_lr[stereo_len] = 0.0;
+        }
+
+        let ticks = self.current_ticks();
+        let sr = self.clock.sample_rate();
+        self.schedule
+            .evaluate_frame_into(ticks, &mut self.frame_plan_scratch);
+
+        self.audio_tracks_scratch.clear();
+        for trk in self.schedule.tracks() {
+            self.audio_tracks_scratch.push(AudioTrackState {
+                muted: trk.muted,
+                solo: trk.solo,
+                gain: 1.0,
+            });
+        }
+
+        let mut wrapped_storage: Vec<Vec<f32>> = Vec::new();
+        let mut active_meta: Vec<(usize, i64, f32, Option<usize>, usize)> = Vec::new();
+
+        for (idx, active) in self.frame_plan_scratch.audio_clips.iter().enumerate() {
+            let Some(buf) = self.audio_clip_buffers.get(&active.clip_id) else {
+                continue;
+            };
+            let buf_frames = buf.len() / 2;
+            if buf_frames == 0 {
+                continue;
+            }
+            let src_frame =
+                ticks_to_samples(active.source_ticks, sr).rem_euclid(buf_frames as i64) as usize;
+            if src_frame + frames <= buf_frames {
+                active_meta.push((active.track_index, src_frame as i64, active.gain, None, idx));
+            } else {
+                let mut windowed = Vec::with_capacity(stereo_len);
+                for f in 0..frames {
+                    let s_idx = ((src_frame + f) % buf_frames) * 2;
+                    windowed.push(buf[s_idx]);
+                    windowed.push(buf[s_idx + 1]);
+                }
+                let slot = wrapped_storage.len();
+                wrapped_storage.push(windowed);
+                active_meta.push((active.track_index, 0, active.gain, Some(slot), idx));
+            }
+        }
+
+        let mut clip_refs: Vec<AudioClipRef<'_>> = Vec::with_capacity(active_meta.len());
+        for (track_index, source_in_sample, gain, wrapped_slot, active_idx) in active_meta {
+            let samples_lr: &[f32] = if let Some(slot) = wrapped_slot {
+                wrapped_storage[slot].as_slice()
+            } else {
+                let clip_id = self.frame_plan_scratch.audio_clips[active_idx].clip_id;
+                match self.audio_clip_buffers.get(&clip_id) {
+                    Some(buf) => buf.as_slice(),
+                    None => continue,
+                }
+            };
+            clip_refs.push(AudioClipRef {
+                track_index,
+                start_sample: 0,
+                duration_samples: frames as i64,
+                source_in_sample,
+                gain,
+                fade_in_samples: 0,
+                fade_out_samples: 0,
+                samples_lr,
+            });
+        }
+
+        mix_interleaved_stereo(
+            &self.audio_tracks_scratch,
+            &clip_refs,
+            0,
+            &mut out_lr[..stereo_len],
+            1.0,
+        );
+
+        if let Some(producer) = &mut self.audio_producer {
+            let _ = producer.push_slice(&out_lr[..stereo_len]);
+        }
+
+        if self.is_playing() {
+            self.clock.advance_samples(frames as i64);
+        }
+
+        frames
+    }
+
     /// Evaluates the timeline at `ticks` and returns a composited RGBA8 preview buffer
-    /// of exact size `out_w * out_h * 4` bytes, backed by the L0 [`BudgetLru`] cache.
+    /// of exact size `out_w * out_h * 4` bytes, backed by the L0 [`BudgetLru`] cache
+    /// and L1 per-media [`GopRingBuffer`]s.
     pub fn render_preview_rgba8(&mut self, ticks: Ticks, out_w: u32, out_h: u32) -> Vec<u8> {
         if out_w == 0 || out_h == 0 {
             return Vec::new();
         }
+        let start = Instant::now();
+        let canvas = self.render_preview_rgba8_inner(ticks, out_w, out_h);
+        self.frame_metrics
+            .record_us(start.elapsed().as_micros() as u64);
+        canvas
+    }
 
+    /// Renders (or returns cached) `256×256` [`TileFormat::Rgba8`] tiles backed by the
+    /// L2 [`TilePool`] and [`BudgetLru`] tile cache, recording frame-time telemetry.
+    pub fn render_preview_tiles(&mut self, ticks: Ticks, out_w: u32, out_h: u32) -> FrameView {
+        if out_w == 0 || out_h == 0 {
+            return FrameView {
+                width: out_w,
+                height: out_h,
+                format: TileFormat::Rgba8,
+                tiles_x: 0,
+                tiles_y: 0,
+                handles: Vec::new(),
+            };
+        }
+
+        let start = Instant::now();
+        let key = CacheKey::l2_tile(
+            0,
+            self.schedule.timeline_version,
+            0,
+            ticks.0,
+            out_w,
+            out_h,
+            0,
+            0,
+            0,
+        );
+        if let Some(cached) = self.l2_tile_cache.get(&key) {
+            let view = cached.clone();
+            self.frame_metrics
+                .record_us(start.elapsed().as_micros() as u64);
+            return view;
+        }
+
+        let rgba = self.render_preview_rgba8_inner(ticks, out_w, out_h);
+        let (tiles_x, tiles_y) = FrameView::grid_dims(out_w, out_h);
+        let tile_count = (tiles_x as usize) * (tiles_y as usize);
+        let tile_bytes = TileFormat::Rgba8.tile_bytes();
+        let mut handles = Vec::with_capacity(tile_count);
+
+        for ty in 0..tiles_y {
+            for tx in 0..tiles_x {
+                let Some(handle) = self.tile_pool.alloc(TileFormat::Rgba8) else {
+                    for h in handles {
+                        self.tile_pool.release(h);
+                    }
+                    self.frame_metrics
+                        .record_us(start.elapsed().as_micros() as u64);
+                    return FrameView {
+                        width: out_w,
+                        height: out_h,
+                        format: TileFormat::Rgba8,
+                        tiles_x: 0,
+                        tiles_y: 0,
+                        handles: Vec::new(),
+                    };
+                };
+
+                if let Some(dst_tile) = self.tile_pool.get_mut(handle) {
+                    let x0 = (tx * TILE_SIZE) as usize;
+                    let y0 = (ty * TILE_SIZE) as usize;
+                    let copy_w = ((out_w as usize).saturating_sub(x0)).min(TILE_SIZE as usize);
+                    let copy_h = ((out_h as usize).saturating_sub(y0)).min(TILE_SIZE as usize);
+                    let src_stride = (out_w as usize) * 4;
+                    let dst_stride = (TILE_SIZE as usize) * 4;
+                    let row_bytes = copy_w * 4;
+                    for row in 0..copy_h {
+                        let src_off = (y0 + row) * src_stride + x0 * 4;
+                        let dst_off = row * dst_stride;
+                        dst_tile[dst_off..dst_off + row_bytes]
+                            .copy_from_slice(&rgba[src_off..src_off + row_bytes]);
+                    }
+                }
+                handles.push(handle);
+            }
+        }
+
+        let view = FrameView {
+            width: out_w,
+            height: out_h,
+            format: TileFormat::Rgba8,
+            tiles_x,
+            tiles_y,
+            handles: handles.clone(),
+        };
+
+        let prev_evictions = self.l2_tile_cache.evictions();
+        let entry_bytes = tile_count * tile_bytes;
+        if let Some(old_handles) = self.l2_tile_handles.insert(key, handles) {
+            for h in old_handles {
+                self.tile_pool.release(h);
+            }
+        }
+        self.l2_tile_cache.insert(key, view.clone(), entry_bytes);
+
+        if self.l2_tile_cache.evictions() > prev_evictions {
+            self.reclaim_evicted_l2_tiles();
+        }
+
+        if self.l2_tile_cache.peek(&key).is_none()
+            && let Some(skipped_handles) = self.l2_tile_handles.remove(&key)
+        {
+            for h in skipped_handles {
+                self.tile_pool.release(h);
+            }
+        }
+
+        self.frame_metrics
+            .record_us(start.elapsed().as_micros() as u64);
+        view
+    }
+
+    fn render_preview_rgba8_inner(&mut self, ticks: Ticks, out_w: u32, out_h: u32) -> Vec<u8> {
         let key =
             CacheKey::l0_composite(self.schedule.timeline_version, 0, ticks.0, out_w, out_h, 0);
         if let Some(cached) = self.frame_cache.get(&key) {
@@ -335,10 +701,15 @@ impl PlaybackEngine {
                     .iter()
                     .find(|(from, to, _)| *from == layer.clip_id && *to == next_layer.clip_id)
                 {
-                    let from_buf =
-                        decode_layer_rgba8(&mut self.decoders, layer.media_id, layer.source_ticks);
+                    let from_buf = decode_layer_rgba8(
+                        &mut self.decoders,
+                        &mut self.gop_rings,
+                        layer.media_id,
+                        layer.source_ticks,
+                    );
                     let to_buf = decode_layer_rgba8(
                         &mut self.decoders,
+                        &mut self.gop_rings,
                         next_layer.media_id,
                         next_layer.source_ticks,
                     );
@@ -390,8 +761,12 @@ impl PlaybackEngine {
 
             let alpha = (layer.opacity * layer.mix_factor).clamp(0.0, 1.0);
             if alpha > 0.0
-                && let Some((sw, sh, spx)) =
-                    decode_layer_rgba8(&mut self.decoders, layer.media_id, layer.source_ticks)
+                && let Some((sw, sh, spx)) = decode_layer_rgba8(
+                    &mut self.decoders,
+                    &mut self.gop_rings,
+                    layer.media_id,
+                    layer.source_ticks,
+                )
             {
                 blend_scaled_rgba8(&mut canvas, out_w, out_h, &spx, sw, sh, alpha);
             }
@@ -420,14 +795,36 @@ impl PlaybackEngine {
         self.frame_cache.bytes_used()
     }
 
+    /// Returns the hit rate of the L2 tiled preview cache (`0.0..=1.0`).
+    #[inline]
+    pub fn l2_cache_hit_rate(&self) -> f64 {
+        self.l2_tile_cache.hit_rate()
+    }
+
+    /// Returns the number of live tile slots currently allocated in the L2 [`TilePool`].
+    #[inline]
+    pub fn l2_tile_pool_live_tiles(&self) -> usize {
+        self.tile_pool.live_tiles()
+    }
+
     /// Drains queued IPC [`crate::session::SessionUpdate`] notifications from `server`
-    /// and applies each to the live session bridge and frame cache.
+    /// and applies each to the live session bridge and caches.
     pub fn poll_ipc_updates(&mut self, server: &IpcSessionServer) -> Vec<SessionUpdateStatus> {
-        server
-            .drain_updates()
-            .into_iter()
-            .map(|update| self.session.apply_update(&update, &mut self.frame_cache))
-            .collect()
+        let updates = server.drain_updates();
+        let mut statuses = Vec::with_capacity(updates.len());
+        for update in updates {
+            let status = self.session.apply_update(&update, &mut self.frame_cache);
+            if matches!(status, SessionUpdateStatus::Accepted { .. }) {
+                if !update.dirty_range.is_empty() {
+                    self.invalidate_l2_ranges(&[update.dirty_range]);
+                } else {
+                    self.clear_l2_tiles();
+                }
+                self.gop_rings.values_mut().for_each(GopRingBuffer::clear);
+            }
+            statuses.push(status);
+        }
+        statuses
     }
 
     fn register_demo_decoders(&mut self) {
@@ -491,6 +888,36 @@ impl PlaybackEngine {
         self.waveform_cache = peaks_map;
     }
 
+    fn precompute_audio_clip_buffers(&mut self) {
+        let (sample_rate, audio_clips): (u32, Vec<(ClipId, MediaId)>) = {
+            let snap = self.snapshot();
+            let mut list = Vec::new();
+            for i in 0..snap.clips.len() {
+                let track_id = snap.clips.clip_track[i];
+                let Some(track) = snap.track(track_id) else {
+                    continue;
+                };
+                if track.kind == TrackKind::Audio {
+                    list.push((snap.clips.clip_id[i], snap.clips.clip_media[i]));
+                }
+            }
+            (snap.sample_rate, list)
+        };
+
+        let loop_frames = (sample_rate as usize).saturating_mul(DEMO_AUDIO_LOOP_SECS);
+        let mut buffers = HashMap::with_capacity(audio_clips.len());
+        for (clip_id, media_id) in audio_clips {
+            let samples = self
+                .decoders
+                .get_mut(&media_id)
+                .and_then(|dec| dec.decode_audio_samples(0, loop_frames).ok())
+                .filter(|s| s.len() >= 2)
+                .unwrap_or_else(|| synthesize_looped_stereo(clip_id, sample_rate, loop_frames));
+            buffers.insert(clip_id, samples);
+        }
+        self.audio_clip_buffers = buffers;
+    }
+
     fn invalidate_ranges(&mut self, ranges: &[TimeRange]) {
         if ranges.is_empty() {
             return;
@@ -499,6 +926,53 @@ impl PlaybackEngine {
             let t = Ticks(key.frame_or_tick);
             ranges.iter().any(|r| r.contains(t))
         });
+        self.invalidate_l2_ranges(ranges);
+        self.gop_rings.values_mut().for_each(GopRingBuffer::clear);
+    }
+
+    fn invalidate_l2_ranges(&mut self, ranges: &[TimeRange]) {
+        let to_remove: Vec<CacheKey> = self
+            .l2_tile_handles
+            .keys()
+            .filter(|key| {
+                let t = Ticks(key.frame_or_tick);
+                ranges.iter().any(|r| r.contains(t))
+            })
+            .copied()
+            .collect();
+        for key in to_remove {
+            self.l2_tile_cache.remove(&key);
+            if let Some(handles) = self.l2_tile_handles.remove(&key) {
+                for h in handles {
+                    self.tile_pool.release(h);
+                }
+            }
+        }
+    }
+
+    fn clear_l2_tiles(&mut self) {
+        self.l2_tile_cache.clear();
+        for (_, handles) in self.l2_tile_handles.drain() {
+            for h in handles {
+                self.tile_pool.release(h);
+            }
+        }
+    }
+
+    fn reclaim_evicted_l2_tiles(&mut self) {
+        let evicted: Vec<CacheKey> = self
+            .l2_tile_handles
+            .keys()
+            .filter(|k| self.l2_tile_cache.peek(k).is_none())
+            .copied()
+            .collect();
+        for key in evicted {
+            if let Some(handles) = self.l2_tile_handles.remove(&key) {
+                for h in handles {
+                    self.tile_pool.release(h);
+                }
+            }
+        }
     }
 
     fn clamp_clock_to_duration(&mut self) {
@@ -509,8 +983,50 @@ impl PlaybackEngine {
     }
 }
 
+fn synthesize_looped_stereo(clip_id: ClipId, sample_rate: u32, frames: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(frames * 2);
+    let sr = f64::from(sample_rate.max(1));
+    let base_hz = 196.0 + f64::from(clip_id.index() % 5) * 33.0;
+    let fade_frames = (frames / 16).max(1);
+    for i in 0..frames {
+        let t = i as f64 / sr;
+        let phase = 2.0 * std::f64::consts::PI * base_hz * t;
+        let mut env = 0.25_f32;
+        if i < fade_frames {
+            env *= i as f32 / fade_frames as f32;
+        } else if i + fade_frames >= frames {
+            env *= (frames.saturating_sub(1 + i)) as f32 / fade_frames as f32;
+        }
+        let l = (phase.sin() as f32) * env;
+        let r = ((phase * 1.25).sin() as f32) * env;
+        out.push(l);
+        out.push(r);
+    }
+    out
+}
+
+fn extract_rgba8_from_frame(
+    frame: &vpaint_video_media::DecodedFrame,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if frame.meta.format != PixelFormat::Rgba8 {
+        return None;
+    }
+    let FramePayload::CpuPlanes(planes) = &frame.payload else {
+        return None;
+    };
+    let plane = planes.first()?;
+    if plane.width == 0 || plane.height == 0 {
+        return None;
+    }
+    if plane.data.len() < (plane.width as usize) * (plane.height as usize) * 4 {
+        return None;
+    }
+    Some((plane.width, plane.height, plane.data.clone()))
+}
+
 fn decode_layer_rgba8(
     decoders: &mut HashMap<MediaId, Box<dyn MediaDecoder>>,
+    gop_rings: &mut HashMap<MediaId, GopRingBuffer>,
     media_id: MediaId,
     source_ticks: Ticks,
 ) -> Option<(u32, u32, Vec<u8>)> {
@@ -518,22 +1034,21 @@ fn decode_layer_rgba8(
     let probe = decoder.probe().ok()?;
     let max_pts = probe.duration_ticks.saturating_sub(1).max(0);
     let clamped_pts = source_ticks.0.clamp(0, max_pts);
+
+    if let Some(ring) = gop_rings.get_mut(&media_id)
+        && let Some(cached) = ring.get_by_pts(clamped_pts)
+    {
+        return extract_rgba8_from_frame(cached);
+    }
+
     decoder.seek(clamped_pts).ok()?;
     let frame = decoder.decode_next_video().ok()??;
-    if frame.meta.format != PixelFormat::Rgba8 {
-        return None;
-    }
-    let FramePayload::CpuPlanes(mut planes) = frame.payload else {
-        return None;
-    };
-    let plane = planes.pop()?;
-    if plane.width == 0 || plane.height == 0 {
-        return None;
-    }
-    if plane.data.len() < (plane.width as usize) * (plane.height as usize) * 4 {
-        return None;
-    }
-    Some((plane.width, plane.height, plane.data))
+    let extracted = extract_rgba8_from_frame(&frame)?;
+    gop_rings
+        .entry(media_id)
+        .or_insert_with(|| GopRingBuffer::new(DEFAULT_GOP_RING_CAPACITY))
+        .push(frame);
+    Some(extracted)
 }
 
 fn blend_scaled_rgba8(

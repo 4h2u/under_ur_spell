@@ -12,5 +12,6 @@ thiserror.workspace = true
 vpaint-video-audio = { path = "../vpaint-video-audio" }
 vpaint-video-cache = { path = "../vpaint-video-cache" }
 vpaint-video-gpu = { path = "../vpaint-video-gpu" }
+vpaint-video-math = { path = "../vpaint-video-math" }
 vpaint-video-media = { path = "../vpaint-video-media" }
 vpaint-video-model = { path = "../vpaint-video-model" }

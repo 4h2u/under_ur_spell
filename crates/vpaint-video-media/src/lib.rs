@@ -11,7 +11,8 @@ pub mod vulkan_surface;
 pub use decoder::{MediaDecoder, MediaEncoder, MediaError, MediaProbeInfo};
 pub use ffmpeg_vaapi::{
     FfmpegVaapiDecoder, FfmpegVaapiSupport, VaDrmPrimeLayer, VaDrmPrimeObject,
-    VaDrmPrimeSurfaceDescriptor, drm_prime_to_dmabuf_descriptor, probe_ffmpeg_vaapi_support,
+    VaDrmPrimeSurfaceDescriptor, decode_sw_planes_from_nv12_yuv420p,
+    drm_prime_to_dmabuf_descriptor, probe_ffmpeg_vaapi_support,
 };
 pub use format::{
     ColorRange, ColorSpace, CpuPlane, DecodedFrame, FramePayload, PixelFormat, VideoFrameMeta,

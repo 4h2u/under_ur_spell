@@ -15,8 +15,8 @@ pub use staging::{
 pub use vulkan_interop::LinuxVulkanInteropBridge;
 pub use vulkan_interop::{
     CpuFallbackInterop, DmaBufDeviceSupport, ImportedPlaneTextures, InteropCapabilities,
-    ZeroCopyImport, default_interop_bridge, import_dmabuf_planes, query_device_dmabuf_support,
-    query_interop_capabilities,
+    VulkanDmabufContext, ZeroCopyImport, default_interop_bridge, import_dmabuf_planes,
+    open_vulkan_device_with_dmabuf, query_device_dmabuf_support, query_interop_capabilities,
 };
 
 #[cfg(test)]
@@ -590,5 +590,40 @@ mod tests {
             .expect("imported readback");
 
         assert_eq!(imported_rgba, ref_rgba);
+    }
+
+    #[test]
+    fn open_vulkan_device_with_dmabuf_succeeds_and_reports_flags() {
+        let ctx = open_vulkan_device_with_dmabuf()
+            .expect("open_vulkan_device_with_dmabuf should succeed with Vulkan/llvmpipe");
+        let queried = query_device_dmabuf_support(&ctx.device);
+
+        println!(
+            "[vpaint-video-gpu] open_vulkan_device_with_dmabuf adapter={:?} software={} dmabuf_support={:?} capabilities={:?}",
+            ctx.capabilities.adapter_name,
+            ctx.capabilities.is_software_adapter,
+            ctx.dmabuf_support,
+            ctx.capabilities,
+        );
+
+        assert_eq!(ctx.capabilities.backend, wgpu::Backend::Vulkan);
+        assert_eq!(ctx.dmabuf_support, queried);
+        if ctx.capabilities.is_software_adapter {
+            assert!(!ctx.capabilities.supports_dmabuf_ext);
+        } else {
+            assert_eq!(
+                ctx.capabilities.supports_dmabuf_ext,
+                ctx.dmabuf_support.is_zero_copy_ready()
+            );
+        }
+
+        // Verify the opened device and queue execute work and drop cleanly.
+        let encoder = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("dmabuf device smoke encoder"),
+            });
+        ctx.queue.submit(std::iter::once(encoder.finish()));
+        ctx.device.poll(wgpu::Maintain::Wait);
     }
 }

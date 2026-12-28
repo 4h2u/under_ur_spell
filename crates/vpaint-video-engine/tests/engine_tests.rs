@@ -762,3 +762,172 @@ fn ipc_server_roundtrip_ping_commit_and_stale_rejection() {
     drop(server);
     assert!(!socket_path.exists());
 }
+
+#[test]
+fn scrub_latency_under_background_load() {
+    let mut engine = PlaybackEngine::new_demo();
+
+    // Submit 8 background render jobs to simulate load on the scheduler.
+    for _ in 0..8 {
+        engine.scheduler().submit(
+            JobPriority::BackgroundRender,
+            JobPoolKind::Background,
+            |tok| {
+                for _ in 0..10 {
+                    if tok.is_cancelled() {
+                        return;
+                    }
+                    std::thread::yield_now();
+                }
+            },
+        );
+    }
+
+    let mut prev_tokens: Vec<vpaint_video_engine::CancellationToken> = Vec::new();
+    for step in 0..50_i64 {
+        let target_frame = step * 30;
+        engine.seek_frame(target_frame);
+        // Any tokens from the previous prefetch must have been cancelled by seek_frame.
+        for tok in &prev_tokens {
+            assert!(
+                tok.is_cancelled(),
+                "expected stale prefetch token to be cancelled on seek_frame({target_frame})"
+            );
+        }
+        engine.prefetch_around_playhead(3);
+        let new_tokens = engine.active_prefetch_tokens().to_vec();
+        assert!(
+            !new_tokens.is_empty(),
+            "expected prefetch tokens for frame {target_frame}"
+        );
+        prev_tokens = new_tokens;
+
+        let ticks = engine.current_ticks();
+        let frame = engine.render_preview_rgba8(ticks, 160, 90);
+        assert_eq!(frame.len(), 160 * 90 * 4);
+    }
+
+    // Cancelling explicitly also cancels the last batch.
+    engine.cancel_pending_prefetch();
+    for tok in &prev_tokens {
+        assert!(tok.is_cancelled());
+    }
+    engine.scheduler().drain();
+
+    let metrics = engine.frame_metrics();
+    assert!(
+        metrics.count() >= 50,
+        "expected >= 50 frame metric samples, got {}",
+        metrics.count()
+    );
+    eprintln!(
+        "[vpaint-video-engine] scrub_latency_under_background_load: count={} p50={}us p95={}us max={}us",
+        metrics.count(),
+        metrics.p50_us(),
+        metrics.p95_us(),
+        metrics.max_us()
+    );
+}
+
+#[test]
+fn live_audio_mixer_feed_produces_non_silent_stereo() {
+    use vpaint_video_audio::spsc_channel;
+
+    let mut engine = PlaybackEngine::new_demo();
+    let (producer, mut consumer) = spsc_channel::<f32>(4096);
+    engine.attach_audio_producer(producer);
+
+    // Seek to 60s where all 3 demo audio tracks have active clips.
+    engine.seek_ticks(Ticks::from_seconds(60));
+    engine.play();
+    let start_ticks = engine.current_ticks();
+
+    let mut buf = vec![0.0_f32; 512]; // 256 stereo frames
+    let written = engine.fill_audio_buffer(&mut buf);
+    assert_eq!(written, 256);
+    assert!(
+        buf.iter().any(|&s| s.abs() > 1e-5),
+        "expected non-silent stereo audio at 60s"
+    );
+    assert!(
+        buf.iter()
+            .all(|&s| s.is_finite() && (-1.0..=1.0).contains(&s)),
+        "audio samples must stay bounded within [-1.0, 1.0]"
+    );
+    assert!(
+        engine.current_ticks() > start_ticks,
+        "expected master clock to advance while playing"
+    );
+
+    // Attached RingProducer should have received the exact pushed stereo samples.
+    let mut received = vec![0.0_f32; 512];
+    assert_eq!(consumer.pop_slice(&mut received), 512);
+    assert_eq!(received, buf);
+
+    // Muting all audio tracks produces exact silence.
+    let audio_tracks: Vec<_> = engine
+        .snapshot()
+        .tracks
+        .iter()
+        .filter(|t| t.kind == TrackKind::Audio)
+        .map(|t| t.id)
+        .collect();
+    for track in audio_tracks {
+        engine
+            .execute(TimelineCommand::SetTrackFlags {
+                track,
+                muted: Some(true),
+                solo: None,
+                locked: None,
+            })
+            .expect("mute audio track");
+    }
+
+    let mut silent = vec![1.0_f32; 512];
+    assert_eq!(engine.fill_audio_buffer(&mut silent), 256);
+    assert!(
+        silent.iter().all(|&s| s == 0.0),
+        "expected silence when all audio tracks are muted"
+    );
+}
+
+#[test]
+fn l2_tile_pool_disk_cache_and_frame_metrics() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use vpaint_video_cache::{DiskProxyCache, TileFormat};
+
+    let mut engine = PlaybackEngine::new_demo();
+    assert!(!engine.has_disk_cache());
+    assert_eq!(engine.l2_tile_pool_live_tiles(), 0);
+    assert_eq!(engine.l2_cache_hit_rate(), 0.0);
+
+    // Render 320x180 -> 2x1 grid of 256x256 RGBA8 tiles.
+    let view1 = engine.render_preview_tiles(Ticks::from_seconds(5), 320, 180);
+    assert_eq!(view1.format, TileFormat::Rgba8);
+    assert_eq!((view1.tiles_x, view1.tiles_y), (2, 1));
+    assert_eq!(view1.handles.len(), 2);
+    assert_eq!(engine.l2_tile_pool_live_tiles(), 2);
+    assert_eq!(engine.frame_metrics().count(), 1);
+    assert_eq!(engine.l2_cache_hit_rate(), 0.0);
+
+    // Repeat call hits L2 cache without allocating additional tiles.
+    let view2 = engine.render_preview_tiles(Ticks::from_seconds(5), 320, 180);
+    assert_eq!(view1, view2);
+    assert_eq!(engine.l2_tile_pool_live_tiles(), 2);
+    assert!(engine.l2_cache_hit_rate() > 0.0);
+    assert_eq!(engine.frame_metrics().count(), 2);
+
+    // Attach L3 DiskProxyCache.
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "vpaint-engine-disk-cache-{}-{unique}",
+        std::process::id()
+    ));
+    let disk = DiskProxyCache::open(dir.clone(), 4 * 1024 * 1024).expect("open DiskProxyCache");
+    engine.attach_disk_cache(disk);
+    assert!(engine.has_disk_cache());
+    let _ = std::fs::remove_dir_all(&dir);
+}

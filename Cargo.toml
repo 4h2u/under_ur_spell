@@ -18,6 +18,7 @@ members = [
     "crates/vpaint-video-audio",
     "crates/vpaint-video-media",
     "crates/vpaint-video-gpu",
+    "crates/vpaint-video-math",
     "crates/vpaint-video-engine",
     "crates/vpaint-video-ui",
     "crates/vpaint-video",

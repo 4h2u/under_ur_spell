@@ -8,14 +8,27 @@ use vpaint_video_model::{ClipId, TimelineCommand};
 
 use crate::theme::{ACCENT_PINK, BG_PANEL, BORDER, TEXT_MUTED, TEXT_PRIMARY};
 
-/// Renders the right clip Inspector panel and returns an optional status message on edit actions.
+/// Action emitted by [`render_inspector`] after a user interaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InspectorAction {
+    /// Informational or error message for the status bar.
+    Status(String),
+    /// User clicked "Edit in vpaint" and linked the clip; caller may launch `vpaint`.
+    SpawnVpaint {
+        clip_id: ClipId,
+        document_path: String,
+        status: String,
+    },
+}
+
+/// Renders the right clip Inspector panel and returns an optional action on user edits.
 pub fn render_inspector(
     ui: &mut egui::Ui,
     engine: &mut PlaybackEngine,
     selected_clip: Option<ClipId>,
     ipc_socket_path: Option<&Path>,
-) -> Option<String> {
-    let mut status = None;
+) -> Option<InspectorAction> {
+    let mut action = None;
 
     ui.set_min_width(240.0);
     ui.painter().rect_filled(ui.max_rect(), 0.0, BG_PANEL);
@@ -157,7 +170,9 @@ pub fn render_inspector(
             opacity,
         })
     {
-        status = Some(format!("Opacity update failed: {err}"));
+        action = Some(InspectorAction::Status(format!(
+            "Opacity update failed: {err}"
+        )));
     }
 
     ui.add_space(6.0);
@@ -172,7 +187,9 @@ pub fn render_inspector(
             gain,
         })
     {
-        status = Some(format!("Gain update failed: {err}"));
+        action = Some(InspectorAction::Status(format!(
+            "Gain update failed: {err}"
+        )));
     }
 
     ui.add_space(10.0);
@@ -245,10 +262,16 @@ pub fn render_inspector(
         let doc_path = format!("vpaint://{name}.vpaint");
         match request_and_apply_vpaint_link(engine, clip_id, &doc_path) {
             Ok(version) => {
-                status = Some(format!("Linked '{name}' to vpaint document v{version}"));
+                action = Some(InspectorAction::SpawnVpaint {
+                    clip_id,
+                    document_path: doc_path,
+                    status: format!("Linked '{name}' to vpaint document v{version}"),
+                });
             }
             Err(err) => {
-                status = Some(format!("Edit in vpaint failed: {err}"));
+                action = Some(InspectorAction::Status(format!(
+                    "Edit in vpaint failed: {err}"
+                )));
             }
         }
     }
@@ -267,7 +290,7 @@ pub fn render_inspector(
         },
     ));
 
-    status
+    action
 }
 
 /// Requests a live `vpaint` edit link for `clip_id` and executes `TimelineCommand::LinkVpaintEdit`.

@@ -64,6 +64,265 @@ pub struct ImportedPlaneTextures {
     pub is_zero_copy: bool,
 }
 
+/// Result of opening a Vulkan-backed [`wgpu::Device`] with best-effort Linux DMA-BUF
+/// external memory extensions enabled via `wgpu-hal`.
+pub struct VulkanDmabufContext {
+    pub instance: wgpu::Instance,
+    pub adapter: wgpu::Adapter,
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+    pub dmabuf_support: DmaBufDeviceSupport,
+    pub capabilities: InteropCapabilities,
+}
+
+struct SyncThreadWaker(std::thread::Thread);
+
+impl std::task::Wake for SyncThreadWaker {
+    fn wake(self: std::sync::Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+fn block_on_sync<F: std::future::Future>(future: F) -> F::Output {
+    let waker =
+        std::task::Waker::from(std::sync::Arc::new(SyncThreadWaker(std::thread::current())));
+    let mut cx = std::task::Context::from_waker(&waker);
+    let mut fut = std::pin::pin!(future);
+    loop {
+        match fut.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(val) => return val,
+            std::task::Poll::Pending => std::thread::park(),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn push_ext_if_advertised(
+    enabled: &mut Vec<&'static std::ffi::CStr>,
+    advertised: &[vk::ExtensionProperties],
+    ext: &'static std::ffi::CStr,
+) -> bool {
+    if enabled.contains(&ext) {
+        return true;
+    }
+    let found = advertised
+        .iter()
+        .any(|prop| prop.extension_name_as_c_str() == Ok(ext));
+    if found {
+        enabled.push(ext);
+    }
+    found
+}
+
+/// Opens a Vulkan [`wgpu::Device`] and explicitly enables Linux DMA-BUF external
+/// memory extensions (`VK_KHR_external_memory`, `VK_KHR_external_memory_fd`,
+/// `VK_EXT_external_memory_dma_buf`, `VK_EXT_image_drm_format_modifier`) when
+/// advertised by the physical device.
+///
+/// Falls back cleanly to standard [`wgpu::Adapter::request_device`] if raw HAL
+/// device creation fails or on non-Linux targets. Always queries and reports the
+/// actual live [`DmaBufDeviceSupport`] flags enabled on the resulting device.
+pub fn open_vulkan_device_with_dmabuf() -> Result<VulkanDmabufContext, GpuError> {
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::VULKAN,
+        ..Default::default()
+    });
+    let adapter = block_on_sync(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        force_fallback_adapter: false,
+        compatible_surface: None,
+    }))
+    .ok_or_else(|| GpuError::InteropUnsupported {
+        reason: "no Vulkan adapter available".to_string(),
+    })?;
+
+    let device_desc = wgpu::DeviceDescriptor {
+        label: Some("vpaint-video-gpu vulkan dmabuf device"),
+        required_features: wgpu::Features::empty(),
+        required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+        memory_hints: wgpu::MemoryHints::Performance,
+    };
+
+    #[cfg(target_os = "linux")]
+    let raw_hal_result: Option<(wgpu::Device, wgpu::Queue)> = {
+        let features = device_desc.required_features;
+        let memory_hints = device_desc.memory_hints.clone();
+
+        // Safety: we follow wgpu-hal 24.0.4's `Adapter::device_from_raw` contract:
+        // - `enabled_exts` starts from `required_device_extensions(features)` and only
+        //   adds advertised extensions with satisfied dependencies.
+        // - `physical_device_features(&enabled_exts, features)` populates `p_next` and
+        //   core features matching `enabled_exts`.
+        // - `family_index` is selected from the physical device's own queue families
+        //   with both GRAPHICS and COMPUTE flags.
+        // - `drop_cb` calls `vkDestroyDevice` once when `DeviceShared::drop_guard` drops.
+        let opened = unsafe {
+            adapter.as_hal::<wgpu::hal::api::Vulkan, _, _>(|opt| {
+                let hal_adapter = opt?;
+                let raw_phys = hal_adapter.raw_physical_device();
+                let raw_instance = hal_adapter.shared_instance().raw_instance();
+                let api_version = hal_adapter
+                    .physical_device_capabilities()
+                    .properties()
+                    .api_version;
+
+                let advertised = raw_instance
+                    .enumerate_device_extension_properties(raw_phys)
+                    .ok()?;
+
+                let mut enabled_exts = hal_adapter.required_device_extensions(features);
+                push_ext_if_advertised(&mut enabled_exts, &advertised, ash::khr::swapchain::NAME);
+                if api_version < vk::API_VERSION_1_2 {
+                    push_ext_if_advertised(
+                        &mut enabled_exts,
+                        &advertised,
+                        ash::khr::timeline_semaphore::NAME,
+                    );
+                }
+                if api_version < vk::API_VERSION_1_3 {
+                    push_ext_if_advertised(
+                        &mut enabled_exts,
+                        &advertised,
+                        ash::khr::synchronization2::NAME,
+                    );
+                }
+
+                let has_ext_mem = push_ext_if_advertised(
+                    &mut enabled_exts,
+                    &advertised,
+                    ash::khr::external_memory::NAME,
+                ) || api_version >= vk::API_VERSION_1_1;
+                let has_ext_mem_fd = has_ext_mem
+                    && push_ext_if_advertised(
+                        &mut enabled_exts,
+                        &advertised,
+                        ash::khr::external_memory_fd::NAME,
+                    );
+                if has_ext_mem_fd {
+                    push_ext_if_advertised(
+                        &mut enabled_exts,
+                        &advertised,
+                        ash::ext::external_memory_dma_buf::NAME,
+                    );
+                }
+                push_ext_if_advertised(
+                    &mut enabled_exts,
+                    &advertised,
+                    ash::ext::image_drm_format_modifier::NAME,
+                );
+
+                let queue_families =
+                    raw_instance.get_physical_device_queue_family_properties(raw_phys);
+                let family_index = queue_families.iter().position(|qf| {
+                    qf.queue_count > 0
+                        && qf
+                            .queue_flags
+                            .contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
+                })? as u32;
+
+                let queue_priorities = [1.0f32];
+                let family_infos = [vk::DeviceQueueCreateInfo::default()
+                    .queue_family_index(family_index)
+                    .queue_priorities(&queue_priorities)];
+
+                let str_pointers: Vec<*const std::ffi::c_char> =
+                    enabled_exts.iter().map(|ext| ext.as_ptr()).collect();
+
+                let mut enabled_phd_features =
+                    hal_adapter.physical_device_features(&enabled_exts, features);
+                let pre_info = vk::DeviceCreateInfo::default()
+                    .queue_create_infos(&family_infos)
+                    .enabled_extension_names(&str_pointers);
+                let info = enabled_phd_features.add_to_device_create(pre_info);
+
+                let raw_device = match raw_instance.create_device(raw_phys, &info, None) {
+                    Ok(dev) => dev,
+                    Err(err) => {
+                        log::warn!(
+                            "raw Vulkan device creation with DMA-BUF extensions failed ({err:?}); falling back to request_device"
+                        );
+                        return None;
+                    }
+                };
+
+                let drop_dev = raw_device.clone();
+                let drop_cb: wgpu_hal::DropCallback = Box::new(move || {
+                    // Safety: `DeviceShared::drop` runs before `drop_guard` drops, so
+                    // all render passes/framebuffers created by wgpu-hal are already destroyed.
+                    drop_dev.destroy_device(None);
+                });
+
+                match hal_adapter.device_from_raw(
+                    raw_device,
+                    Some(drop_cb),
+                    &enabled_exts,
+                    features,
+                    &memory_hints,
+                    family_index,
+                    0,
+                ) {
+                    Ok(open) => Some(open),
+                    Err(err) => {
+                        log::warn!(
+                            "wgpu-hal device_from_raw failed ({err:?}); falling back to request_device"
+                        );
+                        None
+                    }
+                }
+            })
+        };
+
+        if let Some(hal_open_device) = opened {
+            // Safety: `hal_open_device` was created directly from `adapter`'s Vulkan
+            // physical device with matching `features` and `memory_hints`.
+            match unsafe {
+                adapter.create_device_from_hal::<wgpu::hal::api::Vulkan>(
+                    hal_open_device,
+                    &device_desc,
+                    None,
+                )
+            } {
+                Ok(pair) => Some(pair),
+                Err(err) => {
+                    log::warn!(
+                        "wgpu create_device_from_hal failed ({err}); falling back to request_device"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    };
+
+    #[cfg(not(target_os = "linux"))]
+    let raw_hal_result: Option<(wgpu::Device, wgpu::Queue)> = None;
+
+    let (device, queue) = match raw_hal_result {
+        Some(pair) => pair,
+        None => block_on_sync(adapter.request_device(&device_desc, None)).map_err(|err| {
+            GpuError::InteropUnsupported {
+                reason: format!("failed to open Vulkan device: {err}"),
+            }
+        })?,
+    };
+
+    let dmabuf_support = query_device_dmabuf_support(&device);
+    let mut capabilities = query_interop_capabilities(&adapter);
+    if dmabuf_support.is_zero_copy_ready() && !capabilities.is_software_adapter {
+        capabilities.supports_dmabuf_ext = true;
+    }
+
+    Ok(VulkanDmabufContext {
+        instance,
+        adapter,
+        device,
+        queue,
+        dmabuf_support,
+        capabilities,
+    })
+}
+
 /// Queries the live [`wgpu::Device`] for enabled Vulkan DMA-BUF external memory
 /// extensions.
 ///

@@ -3699,6 +3699,13 @@ impl EditorApp {
         }
         self.status =
             format!("Save all: {saved} saved, {skipped} unnamed skipped, {failed} errors");
+        if let Some(active_path) = self
+            .path
+            .clone()
+            .filter(|active| recently_saved.iter().any(|saved_path| saved_path == active))
+        {
+            self.notify_video_session_saved(&active_path);
+        }
         self.error = if errors.is_empty() {
             None
         } else {
@@ -3718,6 +3725,7 @@ impl EditorApp {
                 }
                 self.sync_active_session_metadata();
                 self.status = format!("Saved: {}", path.display());
+                self.notify_video_session_saved(path);
                 self.remember_recent(path);
             }
             Err(err) => {

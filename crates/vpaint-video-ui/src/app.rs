@@ -7,7 +7,7 @@ use egui::{Color32, Pos2, Stroke, TextureHandle, vec2};
 use vpaint_video_engine::{IpcSessionServer, PlaybackEngine, SessionUpdateStatus};
 use vpaint_video_model::{ClipId, Ticks, TimelineCommand, TrackKind};
 
-use crate::inspector::{render_inspector, request_and_apply_vpaint_link};
+use crate::inspector::{InspectorAction, render_inspector, request_and_apply_vpaint_link};
 use crate::theme::{
     ACCENT_PINK, BG_HEADER, BG_PANEL, BG_ROOT, BORDER, TEXT_MUTED, TEXT_PRIMARY, apply_theme,
 };
@@ -27,6 +27,7 @@ pub struct VideoEditorApp {
     pub(crate) ipc_server: Option<IpcSessionServer>,
     filmstrips: HashMap<ClipId, TextureHandle>,
     last_frame_time: Option<Instant>,
+    last_prefetch_ticks: Option<Ticks>,
 }
 
 impl VideoEditorApp {
@@ -65,6 +66,7 @@ impl VideoEditorApp {
         } else {
             Some(engine.snapshot().clips.clip_id[0])
         };
+        let initial_ticks = engine.current_ticks();
         let status_message = if let Some(server) = &ipc_server {
             format!("Ready · IPC: {}", server.socket_path().display())
         } else {
@@ -84,6 +86,7 @@ impl VideoEditorApp {
             ipc_server,
             filmstrips: HashMap::new(),
             last_frame_time: None,
+            last_prefetch_ticks: Some(initial_ticks),
         }
     }
 
@@ -172,6 +175,43 @@ impl VideoEditorApp {
         )?;
         self.status_message = format!("Linked '{name}' to vpaint document v{version}");
         Ok(version)
+    }
+
+    /// Best-effort helper launching `vpaint` attached to the live IPC session socket.
+    ///
+    /// Never panics when running headless or when the `vpaint` binary is absent.
+    pub fn spawn_vpaint_for_clip(
+        &self,
+        clip_id: ClipId,
+        document_path: &str,
+    ) -> Result<String, String> {
+        let Some(server) = &self.ipc_server else {
+            return Err("IPC offline — linked without launching vpaint".to_owned());
+        };
+        let exe_name = if std::env::consts::EXE_EXTENSION.is_empty() {
+            "vpaint".to_owned()
+        } else {
+            format!("vpaint.{}", std::env::consts::EXE_EXTENSION)
+        };
+        let candidate = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|dir| dir.join(&exe_name)))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| std::path::PathBuf::from("vpaint"));
+
+        let clip_arg = format!("{}:{}", clip_id.index(), clip_id.generation());
+        let mut cmd = std::process::Command::new(&candidate);
+        cmd.arg("--session-socket")
+            .arg(server.socket_path())
+            .arg("--session-id")
+            .arg(self.engine.session().session_id())
+            .arg("--clip-id")
+            .arg(&clip_arg)
+            .arg(document_path);
+
+        cmd.spawn()
+            .map(|_| format!("Launched vpaint for clip {clip_arg}"))
+            .map_err(|err| format!("vpaint unavailable ({err}) — link saved"))
     }
 
     /// Renders a single frame of the editor UI. Safe to call inside headless `egui::Context::run`.
@@ -402,8 +442,10 @@ impl VideoEditorApp {
                 } else {
                     format!("{:.2} FPS", snap.fps.as_f64())
                 };
+                let cache_pct = (self.engine.cache_hit_rate() * 100.0).round();
+                let p95_ms = self.engine.frame_metrics().p95_us() as f64 / 1000.0;
                 let summary = format!(
-                    "{}×{}  |  {}  |  Zoom {}  |  ({})  |  {} Video / {} Audio Tracks  |  {}  |  {}",
+                    "{}×{}  |  {}  |  Zoom {}  |  ({})  |  {} Video / {} Audio Tracks  |  {}  |  {}  |  Cache {:.0}%  |  p95 {:.1} ms",
                     snap.width,
                     snap.height,
                     fps_label,
@@ -413,6 +455,8 @@ impl VideoEditorApp {
                     snap.audio_track_count(),
                     snap.name,
                     self.interop_label,
+                    cache_pct,
+                    p95_ms,
                 );
                 ui.horizontal_centered(|ui| {
                     ui.label(egui::RichText::new(summary).size(10.5).monospace().color(TEXT_MUTED));
@@ -478,13 +522,27 @@ impl VideoEditorApp {
                         .stroke(Stroke::new(1.0_f32, BORDER)),
                 )
                 .show(ctx, |ui| {
-                    if let Some(msg) = render_inspector(
+                    if let Some(action) = render_inspector(
                         ui,
                         &mut self.engine,
                         self.timeline.selected_clip,
                         self.ipc_server.as_ref().map(IpcSessionServer::socket_path),
                     ) {
-                        self.status_message = msg;
+                        match action {
+                            InspectorAction::Status(msg) => {
+                                self.status_message = msg;
+                            }
+                            InspectorAction::SpawnVpaint {
+                                clip_id,
+                                document_path,
+                                status,
+                            } => {
+                                let launch_msg = self
+                                    .spawn_vpaint_for_clip(clip_id, &document_path)
+                                    .unwrap_or_else(|e| e);
+                                self.status_message = format!("{status} · {launch_msg}");
+                            }
+                        }
                     }
                 });
         }
@@ -495,6 +553,12 @@ impl VideoEditorApp {
             .show(ctx, |ui| {
                 render_viewport(ui, ctx, &mut self.engine, &mut self.viewport);
             });
+
+        let cur_ticks = self.engine.current_ticks();
+        if self.last_prefetch_ticks != Some(cur_ticks) {
+            self.engine.prefetch_around_playhead(4);
+            self.last_prefetch_ticks = Some(cur_ticks);
+        }
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {

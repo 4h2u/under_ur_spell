@@ -3914,6 +3914,7 @@ dependencies = [
  "vpaint-video-audio",
  "vpaint-video-cache",
  "vpaint-video-gpu",
+ "vpaint-video-math",
  "vpaint-video-media",
  "vpaint-video-model",
 ]
@@ -3930,6 +3931,13 @@ dependencies = [
  "vpaint-video-media",
  "wgpu",
  "wgpu-hal",
+]
+
+[[package]]
+name = "vpaint-video-math"
+version = "0.3.0"
+dependencies = [
+ "thiserror 2.0.21",
 ]
 
 [[package]]
