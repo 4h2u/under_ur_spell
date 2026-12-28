@@ -288,6 +288,13 @@ impl crate::app::EditorApp {
         self.show_ai_colorize_dialog = true;
     }
 
+    fn reference_colorize_installed(&self) -> bool {
+        let installed =
+            vpaint_core::ai_models::list_installed(&self.ai_store_root).unwrap_or_default();
+        installed.iter().any(|pack| pack.id == "dacon-sidecar")
+            && installed.iter().any(|pack| pack.id == "dacon-v1.1")
+    }
+
     fn colorize_model_choices(&self) -> Vec<(String, String, String)> {
         let installed =
             vpaint_core::ai_models::list_installed(&self.ai_store_root).unwrap_or_default();
@@ -354,6 +361,7 @@ impl crate::app::EditorApp {
                     );
                 }
                 let choices = self.colorize_model_choices();
+                let dacon_installed = self.reference_colorize_installed();
                 let selected = choices
                     .iter()
                     .find(|(_, _, model)| model == self.ai_tool_state.colorize_model.trim())
@@ -378,12 +386,26 @@ impl crate::app::EditorApp {
                                         format!("Using {label} for AI Colorize.");
                                 }
                             }
+                            if dacon_installed {
+                                ui.separator();
+                                if ui
+                                    .selectable_label(false, "Reference Colorize (DACoN)…")
+                                    .clicked()
+                                {
+                                    open_reference = true;
+                                }
+                            }
                         });
                     if crate::theme::button(ui, "Model Installer…").clicked() {
                         open_models = true;
                     }
                 });
-                if choices.len() <= 1 {
+                if dacon_installed {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(110, 190, 130),
+                        "Reference Colorize (DACoN) installed — separate reference-image workflow.",
+                    );
+                } else if choices.len() <= 1 {
                     ui.label("Only one colorizer is installed. Use Model Installer… to add Zhang 2016 or DeOldify.");
                 }
                 ui.separator();
