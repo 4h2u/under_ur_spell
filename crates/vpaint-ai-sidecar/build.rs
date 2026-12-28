@@ -1,6 +1,7 @@
 fn main() {
     println!("cargo:rerun-if-env-changed=ORT_ROOT");
     println!("cargo:rerun-if-env-changed=NCNN_ROOT");
+    println!("cargo:rerun-if-env-changed=VULKAN_SDK");
     println!("cargo:rerun-if-changed=native/ort_runner.c");
     println!("cargo:rerun-if-changed=native/ort_runner.h");
     println!("cargo:rerun-if-changed=native/ncnn_runner.cpp");
@@ -91,7 +92,34 @@ fn main() {
         if static_lib {
             println!("cargo:rustc-link-lib=static=ncnn");
             if is_windows {
+                for lib in [
+                    "glslang",
+                    "SPIRV",
+                    "MachineIndependent",
+                    "GenericCodeGen",
+                    "OSDependent",
+                    "OGLCompiler",
+                    "SPIRV-Tools",
+                    "SPIRV-Tools-opt",
+                    "glslang-default-resource-limits",
+                ] {
+                    if std::path::Path::new(&libdir)
+                        .join(format!("{lib}.lib"))
+                        .is_file()
+                    {
+                        println!("cargo:rustc-link-lib=static={lib}");
+                    }
+                }
+                if let Ok(vulkan_sdk) = std::env::var("VULKAN_SDK") {
+                    let vulkan_sdk = vulkan_sdk.trim();
+                    if !vulkan_sdk.is_empty() {
+                        println!("cargo:rustc-link-search=native={vulkan_sdk}/Lib");
+                    }
+                }
                 println!("cargo:rustc-link-lib=dylib=vulkan-1");
+                if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+                    println!("cargo:rustc-link-lib=dylib=vcomp");
+                }
             } else {
                 println!("cargo:rustc-link-lib=dylib=stdc++");
                 println!("cargo:rustc-link-lib=dylib=gomp");

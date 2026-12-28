@@ -353,13 +353,16 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             license: PackLicense::Gpl2OrLater,
             size: 0,
             sha256: None,
-            https_url: None,
+            https_url: Some(
+                "https://github.com/4h2u/vulkan-paint/releases/latest/download/vpaint-ai-gpu-runtime-windows-x86_64.exe"
+                    .to_owned(),
+            ),
             runtime_id: None,
             min_ram_mb: 2048,
             min_vram_mb: 512,
             entry: "sidecar.exe",
             is_archive: false,
-            note: "Windows GPU sidecar (ncnn-vulkan) — not yet published; use the CPU ONNX Runtime packs above.",
+            note: "External Windows GPU+CPU sidecar executable (ncnn-vulkan U²-Net/MI-GAN/DDColor + ONNX Runtime 1.32). Not linked into the editor.",
             test_only: false,
         },
         PackManifest {

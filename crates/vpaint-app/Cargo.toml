@@ -43,6 +43,7 @@ vpaint-io = { path = "../vpaint-io", features = ["avif"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 mimalloc = { version = "0.1", default-features = false }
+vpaint-io = { path = "../vpaint-io", default-features = false, features = ["avif-pure"] }
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Media_Audio",

@@ -8,11 +8,14 @@ rust-version.workspace = true
 [features]
 # AVIF decoding uses the system libdav1d via image's `avif-native` feature.
 # Disable with `--no-default-features` on hosts without libdav1d.
+# `avif-pure` enables pure-Rust AVIF decoding (`avif-decode`) and encoding (`image/avif`).
 default = ["avif"]
 avif = ["image/avif-native"]
+avif-pure = ["dep:avif-decode", "image/avif"]
 
 [dependencies]
 anyhow = { workspace = true }
+avif-decode = { version = "3.0.0", default-features = false, optional = true }
 base64 = { workspace = true }
 flate2 = { workspace = true }
 jflib-img-pdn = { workspace = true }

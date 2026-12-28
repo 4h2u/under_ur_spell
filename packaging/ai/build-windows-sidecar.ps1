@@ -3,8 +3,12 @@
 # Pass -DirectML to build against Microsoft.ML.OnnxRuntime.DirectML NuGet for
 # hardware-accelerated GPU inference on any DX12 GPU (NVIDIA, AMD, Intel) with
 # automatic CPU fallback.
+# Pass -Ncnn to also fetch Tencent/ncnn Windows VS2022 prebuilt static libs and
+# build dist\vpaint-ai-gpu-runtime-windows-x86_64.exe with --features ort,ncnn.
 param(
-    [switch]$DirectML
+    [switch]$DirectML,
+    [switch]$Ncnn,
+    [string]$NcnnVersion = '20261020'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -54,16 +58,66 @@ if ($DirectML) {
 }
 
 $env:ORT_ROOT = $OrtRoot
-Write-Host "Building vpaint-ai-sidecar.exe with embedded ONNX Runtime $OrtVer (DirectML=$DirectML, ORT_ROOT=$OrtRoot)"
-cargo build --release --manifest-path (Join-Path $Root 'Cargo.toml') -p vpaint-ai-sidecar --features ort
-if ($LASTEXITCODE -ne 0) {
-    exit $LASTEXITCODE
+
+if ($Ncnn) {
+    $NcnnName = "ncnn-$NcnnVersion-windows-vs2022"
+    $NcnnZip = Join-Path $Cache "$NcnnName.zip"
+    $NcnnExtract = Join-Path $Cache 'ncnn'
+    $NcnnUrl = "https://github.com/Tencent/ncnn/releases/download/$NcnnVersion/$NcnnName.zip"
+
+    if (-not (Test-Path -LiteralPath $NcnnZip)) {
+        Write-Host "Downloading $NcnnUrl"
+        Invoke-WebRequest -Uri $NcnnUrl -OutFile "$NcnnZip.partial"
+        Move-Item -LiteralPath "$NcnnZip.partial" -Destination $NcnnZip -Force
+    }
+
+    $NcnnRoot = $null
+    if (Test-Path -LiteralPath $NcnnExtract) {
+        $NcnnRoot = Get-ChildItem -LiteralPath $NcnnExtract -Directory -Recurse |
+            Where-Object {
+                ($_.Name -eq 'x64') -and
+                (Test-Path -LiteralPath (Join-Path $_.FullName 'include\ncnn\net.h')) -and
+                (Test-Path -LiteralPath (Join-Path $_.FullName 'lib\ncnn.lib'))
+            } |
+            Select-Object -First 1 -ExpandProperty FullName
+    }
+
+    if (-not $NcnnRoot) {
+        New-Item -ItemType Directory -Force -Path $NcnnExtract | Out-Null
+        Expand-Archive -LiteralPath $NcnnZip -DestinationPath $NcnnExtract -Force
+        $NcnnRoot = Get-ChildItem -LiteralPath $NcnnExtract -Directory -Recurse |
+            Where-Object {
+                ($_.Name -eq 'x64') -and
+                (Test-Path -LiteralPath (Join-Path $_.FullName 'include\ncnn\net.h')) -and
+                (Test-Path -LiteralPath (Join-Path $_.FullName 'lib\ncnn.lib'))
+            } |
+            Select-Object -First 1 -ExpandProperty FullName
+    }
+
+    if (-not $NcnnRoot) {
+        throw "Could not locate x64 prefix containing include\ncnn\net.h and lib\ncnn.lib under $NcnnExtract"
+    }
+
+    $env:NCNN_ROOT = $NcnnRoot
+    Write-Host "Building vpaint-ai-gpu-runtime-windows-x86_64.exe with ORT $OrtVer and ncnn $NcnnVersion (DirectML=$DirectML, ORT_ROOT=$OrtRoot, NCNN_ROOT=$NcnnRoot)"
+    cargo build --release --manifest-path (Join-Path $Root 'Cargo.toml') -p vpaint-ai-sidecar --features 'ort,ncnn'
+    if ($LASTEXITCODE -ne 0) {
+        exit $LASTEXITCODE
+    }
+    $OutName = 'vpaint-ai-gpu-runtime-windows-x86_64.exe'
+} else {
+    Write-Host "Building vpaint-ai-sidecar.exe with embedded ONNX Runtime $OrtVer (DirectML=$DirectML, ORT_ROOT=$OrtRoot)"
+    cargo build --release --manifest-path (Join-Path $Root 'Cargo.toml') -p vpaint-ai-sidecar --features ort
+    if ($LASTEXITCODE -ne 0) {
+        exit $LASTEXITCODE
+    }
+    $OutName = 'vpaint-ai-sidecar-windows-x86_64.exe'
 }
 
 $Built = Join-Path $Root 'target\release\vpaint-ai-sidecar.exe'
-$OutExe = Join-Path $Dist 'vpaint-ai-sidecar-windows-x86_64.exe'
+$OutExe = Join-Path $Dist $OutName
 Copy-Item -LiteralPath $Built -Destination $OutExe -Force
 
 $Hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $OutExe).Hash.ToLowerInvariant()
-"$Hash  vpaint-ai-sidecar-windows-x86_64.exe" | Set-Content -Encoding ascii "$OutExe.sha256"
+"$Hash  $OutName" | Set-Content -Encoding ascii "$OutExe.sha256"
 Write-Host "Built $OutExe (sha256=$Hash)"

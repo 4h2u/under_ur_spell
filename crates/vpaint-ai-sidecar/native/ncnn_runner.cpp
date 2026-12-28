@@ -7,6 +7,28 @@
 #include <cstring>
 #include <string>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+static FILE* open_utf8_rb(const char* path) {
+  if (path == nullptr || path[0] == '\0') {
+    return nullptr;
+  }
+  int needed = MultiByteToWideChar(CP_UTF8, 0, path, -1, nullptr, 0);
+  if (needed <= 0) {
+    return nullptr;
+  }
+  std::wstring wpath(static_cast<size_t>(needed), L'\0');
+  if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath.data(), needed) <= 0) {
+    return nullptr;
+  }
+  return _wfopen(wpath.c_str(), L"rb");
+}
+#endif
+
 struct VpNcnn {
   ncnn::Net net;
   bool use_vulkan;
@@ -65,6 +87,34 @@ int vp_ncnn_open(
   if (ctx->use_vulkan) {
     ctx->net.set_vulkan_device(0);
   }
+#ifdef _WIN32
+  FILE* param_fp = open_utf8_rb(param_path);
+  if (param_fp == nullptr) {
+    set_err(err, err_n, "ncnn failed to open param file");
+    delete ctx;
+    return 3;
+  }
+  int param_rc = ctx->net.load_param(param_fp);
+  std::fclose(param_fp);
+  if (param_rc != 0) {
+    set_err(err, err_n, "ncnn failed to load param file");
+    delete ctx;
+    return 3;
+  }
+  FILE* bin_fp = open_utf8_rb(bin_path);
+  if (bin_fp == nullptr) {
+    set_err(err, err_n, "ncnn failed to open bin file");
+    delete ctx;
+    return 3;
+  }
+  int bin_rc = ctx->net.load_model(bin_fp);
+  std::fclose(bin_fp);
+  if (bin_rc != 0) {
+    set_err(err, err_n, "ncnn failed to load bin file");
+    delete ctx;
+    return 3;
+  }
+#else
   if (ctx->net.load_param(param_path) != 0) {
     set_err(err, err_n, "ncnn failed to load param file");
     delete ctx;
@@ -75,6 +125,7 @@ int vp_ncnn_open(
     delete ctx;
     return 3;
   }
+#endif
   *out = ctx;
   return 0;
 }

@@ -87,7 +87,7 @@ fn is_supported_import_format(format: ImageFormat) -> bool {
         | ImageFormat::Tiff
         | ImageFormat::Qoi
         | ImageFormat::Dds => true,
-        #[cfg(feature = "avif")]
+        #[cfg(any(feature = "avif", feature = "avif-pure"))]
         ImageFormat::Avif => true,
         _ => false,
     }
@@ -103,6 +103,18 @@ enum OutputFormat {
     Tiff,
     Qoi,
     Dds,
+}
+
+#[cfg(all(feature = "avif-pure", not(feature = "avif")))]
+fn has_avif_magic(path: &Path) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 12];
+    if file.read_exact(&mut header).is_err() {
+        return false;
+    }
+    avif::is_avif_magic(&header)
 }
 
 /// Load an image file into a one-layer document.
@@ -128,6 +140,10 @@ pub fn load_image(path: &Path) -> anyhow::Result<Document> {
     }
     if pdn::is_pdn_path(path) {
         return pdn::load_pdn(path);
+    }
+    #[cfg(all(feature = "avif-pure", not(feature = "avif")))]
+    if avif::is_avif_path(path) || has_avif_magic(path) {
+        return avif::load_avif_pure(path);
     }
     match load_image_with_image_crate(path) {
         Ok(document) => Ok(document),
@@ -1027,7 +1043,7 @@ mod tests {
         assert_surface_matches(&loaded, &SAMPLE_COLORS);
     }
 
-    #[cfg(feature = "avif")]
+    #[cfg(any(feature = "avif", feature = "avif-pure"))]
     #[test]
     fn avif_import_fixture_is_decoded() {
         let dir = TestDir::new("avif-import");
@@ -1048,11 +1064,12 @@ mod tests {
         );
     }
 
-    #[cfg(not(feature = "avif"))]
+    #[cfg(not(any(feature = "avif", feature = "avif-pure")))]
     #[test]
     fn avif_import_is_skipped_without_the_feature() {
-        // Without the `avif` feature AVIF is detected from its magic bytes but
-        // rejected as unsupported instead of failing inside the decoder.
+        // Without an AVIF decoder feature (`avif` or `avif-pure`), AVIF is
+        // detected from its magic bytes but rejected as unsupported instead of
+        // failing inside the decoder.
         assert!(!is_supported_import_format(ImageFormat::Avif));
 
         let dir = TestDir::new("avif-disabled");

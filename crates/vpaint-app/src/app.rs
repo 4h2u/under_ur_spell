@@ -2061,8 +2061,12 @@ pub(crate) fn update_notice_from_check_output(stdout: &str) -> Option<String> {
             .map(|value| value.chars().take(12).collect::<String>())
             .unwrap_or_else(|| "unknown".to_owned())
     };
+    #[cfg(target_os = "windows")]
+    let command = ".\\update.ps1";
+    #[cfg(not(target_os = "windows"))]
+    let command = "./update.sh";
     Some(format!(
-        "Update available: {} (installed {}). Run ./update.sh in your checkout to install it.",
+        "Update available: {} (installed {}). Run {command} in your checkout to install it.",
         short(candidate),
         short(installed)
     ))
@@ -2094,6 +2098,28 @@ pub(crate) fn update_install_notice_from_stdout(stdout: &str) -> Result<String, 
     }
 }
 
+fn updater_command(script: &Path) -> std::process::Command {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = std::process::Command::new("powershell.exe");
+        cmd.creation_flags(0x0800_0000);
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ])
+        .arg(script);
+        cmd
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::process::Command::new(script)
+    }
+}
+
 /// Runs one startup check; Err means the check could not complete (for
 /// example offline fetch), so the caller may retry with --no-pull.
 fn run_update_check(
@@ -2102,14 +2128,27 @@ fn run_update_check(
     source: &Path,
     no_pull: bool,
 ) -> Result<Option<String>, ()> {
-    let mut cmd = std::process::Command::new(script);
+    let mut cmd = updater_command(script);
     cmd.env("VPAINT_UPDATE_SOURCE", source);
-    cmd.arg("--check");
-    if no_pull {
-        cmd.arg("--no-pull");
+    #[cfg(target_os = "windows")]
+    {
+        cmd.arg("-Check");
+        if no_pull {
+            cmd.arg("-NoPull");
+        }
+        if let Some(prefix) = prefix {
+            cmd.arg("-Prefix").arg(prefix);
+        }
     }
-    if let Some(prefix) = prefix {
-        cmd.arg("--prefix").arg(prefix);
+    #[cfg(not(target_os = "windows"))]
+    {
+        cmd.arg("--check");
+        if no_pull {
+            cmd.arg("--no-pull");
+        }
+        if let Some(prefix) = prefix {
+            cmd.arg("--prefix").arg(prefix);
+        }
     }
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -2154,13 +2193,20 @@ fn installed_update_context() -> Option<UpdateContext> {
     if source.is_empty() || source.contains(['\n', '\r']) {
         return None;
     }
-    let script = exe_dir.join("update.sh");
+    #[cfg(target_os = "windows")]
+    let script_name = "update.ps1";
+    #[cfg(not(target_os = "windows"))]
+    let script_name = "update.sh";
+    let script = exe_dir.join(script_name);
     if !std::fs::symlink_metadata(&script)
         .map(|meta| meta.file_type().is_file())
         .unwrap_or(false)
     {
         return None;
     }
+    #[cfg(target_os = "windows")]
+    let prefix = Some(exe_dir.to_path_buf());
+    #[cfg(not(target_os = "windows"))]
     let prefix = if exe_dir.file_name().and_then(|name| name.to_str()) == Some("vpaint")
         && exe_dir
             .parent()
@@ -3414,10 +3460,13 @@ impl EditorApp {
         self.update_notice = Some("Updating vpaint in the background…".to_owned());
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            // The real update action must not pass --check.
-            let mut cmd = std::process::Command::new(&context.script);
+            // The real update action must not pass --check / -Check.
+            let mut cmd = updater_command(&context.script);
             cmd.env("VPAINT_UPDATE_SOURCE", &context.source);
             if let Some(prefix) = &context.prefix {
+                #[cfg(target_os = "windows")]
+                cmd.arg("-Prefix").arg(prefix);
+                #[cfg(not(target_os = "windows"))]
                 cmd.arg("--prefix").arg(prefix);
             }
             cmd.stdin(std::process::Stdio::null())

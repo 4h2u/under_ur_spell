@@ -1,8 +1,8 @@
-//! Optional AVIF export through the `avifenc` command line tool.
+//! Optional AVIF export (and pure-Rust import/export under `avif-pure`).
 //!
-//! AVIF import is handled by the `image` crate (`avif-native`/dav1d) and is
-//! unchanged. Export is not covered by the enabled `image` features, so `.avif`
-//! files are encoded with the external `avifenc` program:
+//! By default (`avif` feature), AVIF import is handled by the `image` crate
+//! (`avif-native`/dav1d) and `.avif` export is encoded with the external
+//! `avifenc` program:
 //!
 //! * composite -> temporary PNG next to the target -> `avifenc -q 90 --qalpha 100
 //!   <png> <temp>.avif` -> output check -> atomic rename onto the target path.
@@ -15,30 +15,44 @@
 //! RGB quality 90 is lossy (small tolerances apply); `--qalpha 100` keeps the
 //! alpha channel lossless. If `avifenc` is not installed, only `.avif` export
 //! fails; every other format keeps working unchanged.
+//!
+//! When the `avif-pure` feature is enabled (used on Windows), import uses
+//! `avif-decode` (pure-Rust wrapper around `rav1d`) and export uses
+//! `image::codecs::avif::AvifEncoder` (`ravif`) so neither `libdav1d` nor an
+//! external `avifenc` binary is required.
 
+#[cfg(any(not(feature = "avif-pure"), test))]
 use std::ffi::OsStr;
+#[cfg(any(not(feature = "avif-pure"), not(feature = "avif"), test))]
 use std::fs;
 use std::path::Path;
 
+#[cfg(feature = "avif-pure")]
+use image::ImageEncoder;
 use vpaint_core::Document;
 
 use crate::error::IoError;
+#[cfg(any(not(feature = "avif-pure"), test))]
 use crate::external::{TempPath, require_tool_output, run_tool, target_directory};
 use crate::limits::validate_dimensions;
 
 /// Program used to encode `.avif` files.
+#[cfg(any(not(feature = "avif-pure"), test))]
 const AVIFENC: &str = "avifenc";
-/// RGB quality passed to `avifenc -q`.
+/// RGB quality passed to `avifenc -q` (and `AvifEncoder` under `avif-pure`).
 const AVIF_QUALITY: u8 = 90;
 /// Alpha quality passed to `avifenc --qalpha` (100 = lossless alpha).
+#[cfg(any(not(feature = "avif-pure"), test))]
 const AVIF_ALPHA_QUALITY: u8 = 100;
 
 /// Converter program (injectable for tests; production looks it up on PATH).
+#[cfg(any(not(feature = "avif-pure"), test))]
 #[derive(Clone, Debug)]
 struct AvifTools {
     encoder: String,
 }
 
+#[cfg(any(not(feature = "avif-pure"), test))]
 impl Default for AvifTools {
     fn default() -> Self {
         Self {
@@ -54,11 +68,144 @@ pub(crate) fn is_avif_path(path: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("avif"))
 }
 
+/// Whether `bytes` start with an ISO-BMFF `ftyp` box declaring an AVIF brand.
+#[cfg(any(all(feature = "avif-pure", not(feature = "avif")), test))]
+pub(crate) fn is_avif_magic(bytes: &[u8]) -> bool {
+    // ISO-BMFF: box size + "ftyp" + brand "avif" (still image) / "avis".
+    bytes.len() >= 12
+        && bytes[4..8] == *b"ftyp"
+        && (bytes[8..12] == *b"avif" || bytes[8..12] == *b"avis")
+}
+
+/// Decode an `.avif` file using `avif-decode` (pure-Rust/rav1d, no libdav1d).
+#[cfg(all(feature = "avif-pure", not(feature = "avif")))]
+pub(crate) fn load_avif_pure(path: &Path) -> anyhow::Result<Document> {
+    use avif_decode::{Decoder, Image};
+
+    let bytes = fs::read(path).map_err(|source| IoError::ReadFile {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let decode_err = |error: avif_decode::Error| IoError::DecodeImage {
+        path: path.to_path_buf(),
+        source: image::ImageError::Decoding(image::error::DecodingError::new(
+            image::error::ImageFormatHint::Exact(image::ImageFormat::Avif),
+            error,
+        )),
+    };
+    let image = Decoder::from_avif(&bytes)
+        .map_err(decode_err)?
+        .to_image()
+        .map_err(decode_err)?;
+
+    let (width, height) = match &image {
+        Image::Rgb8(img) => (img.width(), img.height()),
+        Image::Rgba8(img) => (img.width(), img.height()),
+        Image::Rgb16(img) => (img.width(), img.height()),
+        Image::Rgba16(img) => (img.width(), img.height()),
+        Image::Gray8(img) => (img.width(), img.height()),
+        Image::Gray16(img) => (img.width(), img.height()),
+    };
+    let width = u32::try_from(width).map_err(|_| IoError::InvalidDocument {
+        reason: "AVIF width exceeds u32 range",
+    })?;
+    let height = u32::try_from(height).map_err(|_| IoError::InvalidDocument {
+        reason: "AVIF height exceeds u32 range",
+    })?;
+    validate_dimensions(width, height)?;
+
+    let pixel_count = usize::try_from(width)
+        .ok()
+        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+        .and_then(|px| px.checked_mul(4))
+        .ok_or(IoError::InvalidDocument {
+            reason: "AVIF pixel buffer size overflows usize",
+        })?;
+    let mut rgba = Vec::with_capacity(pixel_count);
+    match image {
+        Image::Rgb8(img) => {
+            for p in img.pixels() {
+                rgba.extend_from_slice(&[p.r, p.g, p.b, 255]);
+            }
+        }
+        Image::Rgba8(img) => {
+            for p in img.pixels() {
+                rgba.extend_from_slice(&[p.r, p.g, p.b, p.a]);
+            }
+        }
+        Image::Rgb16(img) => {
+            for p in img.pixels() {
+                rgba.extend_from_slice(&[
+                    (p.r >> 8) as u8,
+                    (p.g >> 8) as u8,
+                    (p.b >> 8) as u8,
+                    255,
+                ]);
+            }
+        }
+        Image::Rgba16(img) => {
+            for p in img.pixels() {
+                rgba.extend_from_slice(&[
+                    (p.r >> 8) as u8,
+                    (p.g >> 8) as u8,
+                    (p.b >> 8) as u8,
+                    (p.a >> 8) as u8,
+                ]);
+            }
+        }
+        Image::Gray8(img) => {
+            for p in img.pixels() {
+                let v = p.value();
+                rgba.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        Image::Gray16(img) => {
+            for p in img.pixels() {
+                let v = (p.value() >> 8) as u8;
+                rgba.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+    }
+
+    let surface = crate::image_io::surface_from_rgba(width, height, rgba)?;
+    Ok(Document::from_surface(
+        surface,
+        crate::image_io::document_name(path),
+    ))
+}
+
+/// Save the document composite as `.avif` using the built-in `ravif` encoder.
+#[cfg(feature = "avif-pure")]
+pub(crate) fn save_avif(doc: &Document, path: &Path) -> anyhow::Result<()> {
+    validate_dimensions(doc.width(), doc.height())?;
+
+    let composite = doc.composite();
+    let mut buf = Vec::new();
+    image::codecs::avif::AvifEncoder::new_with_speed_quality(&mut buf, 6, AVIF_QUALITY)
+        .write_image(
+            composite.as_bytes(),
+            composite.width(),
+            composite.height(),
+            image::ExtendedColorType::Rgba8,
+        )
+        .map_err(|source| IoError::EncodeImage {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    crate::atomic::write_atomic(path, &buf).map_err(|source| IoError::WriteFile {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(())
+}
+
 /// Save the document composite as `.avif` via a temporary PNG and `avifenc`.
+#[cfg(not(feature = "avif-pure"))]
 pub(crate) fn save_avif(doc: &Document, path: &Path) -> anyhow::Result<()> {
     save_avif_with(doc, path, &AvifTools::default())
 }
 
+#[cfg(any(not(feature = "avif-pure"), test))]
 fn save_avif_with(doc: &Document, path: &Path, tools: &AvifTools) -> anyhow::Result<()> {
     validate_dimensions(doc.width(), doc.height())?;
 
@@ -120,10 +267,10 @@ fn save_avif_with(doc: &Document, path: &Path, tools: &AvifTools) -> anyhow::Res
 mod tests {
     use std::fs;
     use std::path::Path;
-    #[cfg(feature = "avif")]
+    #[cfg(all(feature = "avif", not(feature = "avif-pure")))]
     use std::process::Command;
 
-    #[cfg(feature = "avif")]
+    #[cfg(any(feature = "avif", feature = "avif-pure"))]
     use vpaint_core::{Point, Rgba8, Surface};
 
     use super::*;
@@ -131,7 +278,7 @@ mod tests {
     #[cfg(unix)]
     use crate::testutil::{retry_executable_busy, tool_script};
 
-    #[cfg(feature = "avif")]
+    #[cfg(all(feature = "avif", not(feature = "avif-pure")))]
     fn avifenc_available() -> bool {
         Command::new(AVIFENC)
             .arg("--version")
@@ -161,14 +308,6 @@ mod tests {
         let mut expected: Vec<String> = expected.iter().map(|name| (*name).to_owned()).collect();
         expected.sort();
         assert_eq!(entries, expected, "unexpected directory contents");
-    }
-
-    #[cfg(feature = "avif")]
-    fn avif_magic(bytes: &[u8]) -> bool {
-        // ISO-BMFF: box size + "ftyp" + brand "avif" (still image) / "avis".
-        bytes.len() >= 12
-            && bytes[4..8] == *b"ftyp"
-            && (bytes[8..12] == *b"avif" || bytes[8..12] == *b"avis")
     }
 
     fn io_error(error: anyhow::Error) -> IoError {
@@ -282,7 +421,7 @@ mod tests {
         assert_dir_entries(&work, &["out.avif"]);
     }
 
-    #[cfg(feature = "avif")]
+    #[cfg(all(feature = "avif", not(feature = "avif-pure")))]
     #[test]
     fn avif_roundtrip_with_installed_tools() {
         if !avifenc_available() {
@@ -311,7 +450,7 @@ mod tests {
         crate::save_image(&doc, &path).expect("save avif");
         let bytes = fs::read(&path).expect("read avif");
         assert!(
-            avif_magic(&bytes),
+            is_avif_magic(&bytes),
             "unexpected AVIF magic: {:02x?}",
             &bytes[..12]
         );
@@ -352,11 +491,75 @@ mod tests {
         assert_dir_entries(&dir, &["roundtrip.avif"]);
     }
 
-    #[cfg(not(feature = "avif"))]
+    #[cfg(feature = "avif-pure")]
+    #[test]
+    fn avif_pure_roundtrip() {
+        let dir = TestDir::new("avif-pure-roundtrip");
+        let path = dir.file("roundtrip.avif");
+
+        let width = 32usize;
+        let height = 32usize;
+        let pixels = (0..width * height)
+            .map(|index| {
+                let x = (index % width) as u8;
+                let y = (index / width) as u8;
+                let alpha = 64 + (u16::from(x) * 191 / 31) as u8;
+                Rgba8::new(x.saturating_mul(8), y.saturating_mul(8), 128, alpha)
+            })
+            .collect::<Vec<_>>();
+        let surface = Surface::from_pixels(width as u32, height as u32, pixels).expect("surface");
+        let doc = Document::from_surface(surface.clone(), "roundtrip");
+
+        crate::save_image(&doc, &path).expect("save avif");
+        let bytes = fs::read(&path).expect("read avif");
+        assert!(
+            is_avif_magic(&bytes),
+            "unexpected AVIF magic: {:02x?}",
+            &bytes[..12.min(bytes.len())]
+        );
+
+        let loaded = crate::load_image(&path).expect("load avif");
+        assert_eq!((loaded.width(), loaded.height()), (32, 32));
+        assert_eq!(loaded.name, "roundtrip");
+
+        let decoded = &loaded.layers()[0].surface;
+        let mut total_delta = 0u64;
+        let mut max_delta = 0u8;
+        let mut max_alpha_delta = 0u8;
+        for y in 0..height as i32 {
+            for x in 0..width as i32 {
+                let point = Point::new(x, y);
+                let actual = decoded.get(point).expect("pixel");
+                let expected = surface.get(point).expect("pixel");
+                max_alpha_delta = max_alpha_delta.max(actual.a.abs_diff(expected.a));
+                for (actual, expected) in [
+                    (actual.r, expected.r),
+                    (actual.g, expected.g),
+                    (actual.b, expected.b),
+                ] {
+                    let delta = actual.abs_diff(expected);
+                    max_delta = max_delta.max(delta);
+                    total_delta += u64::from(delta);
+                }
+            }
+        }
+        // `AvifEncoder::new_with_speed_quality` encodes both RGB and alpha at q90.
+        assert!(
+            max_alpha_delta <= 16,
+            "q90 max alpha delta {max_alpha_delta}"
+        );
+        assert!(max_delta <= 24, "q90 max channel delta {max_delta}");
+        let mean_delta = total_delta as f64 / (width * height * 3) as f64;
+        assert!(mean_delta <= 6.0, "q90 mean channel delta {mean_delta:.3}");
+
+        assert_dir_entries(&dir, &["roundtrip.avif"]);
+    }
+
+    #[cfg(not(any(feature = "avif", feature = "avif-pure")))]
     #[test]
     fn avif_roundtrip_is_skipped_without_decoder_feature() {
         // Export itself only needs `avifenc`, but verifying the roundtrip needs
-        // the `image` decoder, so it is skipped in no-default-features builds.
-        eprintln!("skipping AVIF roundtrip: avif-native decoder feature disabled");
+        // an AVIF decoder feature (`avif` or `avif-pure`).
+        eprintln!("skipping AVIF roundtrip: neither avif nor avif-pure decoder feature enabled");
     }
 }
