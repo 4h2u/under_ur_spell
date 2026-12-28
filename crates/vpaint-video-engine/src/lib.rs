@@ -1,10 +1,12 @@
 //! Headless scheduling, playback, and live session engine for the modular `vpaint-video` NLE.
 
+pub mod ipc;
 pub mod playback;
 pub mod schedule;
 pub mod scheduler;
 pub mod session;
 
+pub use ipc::{IpcMessage, IpcSessionClient, IpcSessionServer, default_session_socket_path};
 pub use playback::{EngineError, PlaybackEngine};
 pub use schedule::{
     ActiveAudio, ActiveLayer, ActiveTransition, CompiledSchedule, FramePlan, ScheduledClip,

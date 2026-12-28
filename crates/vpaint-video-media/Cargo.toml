@@ -7,3 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 thiserror.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+libloading.workspace = true

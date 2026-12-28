@@ -93,6 +93,7 @@ mod tests {
         assert_eq!(snap.video_track_count(), 2);
         assert_eq!(snap.audio_track_count(), 3);
         assert!(!app.show_inspector);
+        assert!(app.ipc_server.is_none());
 
         let mut waveform_clips = 0usize;
         for i in 0..snap.clips.len() {

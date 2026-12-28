@@ -15,9 +15,10 @@ use vpaint_video_model::{
     TimelineSnapshot, TrackKind, TransitionKind, demo_timeline, ticks_to_samples,
 };
 
+use crate::ipc::IpcSessionServer;
 use crate::schedule::{CompiledSchedule, FramePlan, compile_schedule};
 use crate::scheduler::JobScheduler;
-use crate::session::SessionBridge;
+use crate::session::{SessionBridge, SessionUpdateStatus};
 
 const DEFAULT_FRAME_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_HISTORY_CAPACITY: usize = 128;
@@ -37,6 +38,9 @@ pub enum EngineError {
     /// No decoder was registered for the requested media asset.
     #[error("no media decoder registered for {0}")]
     MissingDecoder(MediaId),
+    /// Unix-domain-socket IPC transport or framing error.
+    #[error("IPC error: {0}")]
+    Ipc(String),
 }
 
 /// Headless NLE engine owning timeline history, compiled schedule, master clock,
@@ -414,6 +418,16 @@ impl PlaybackEngine {
     #[inline]
     pub fn cache_bytes_used(&self) -> usize {
         self.frame_cache.bytes_used()
+    }
+
+    /// Drains queued IPC [`crate::session::SessionUpdate`] notifications from `server`
+    /// and applies each to the live session bridge and frame cache.
+    pub fn poll_ipc_updates(&mut self, server: &IpcSessionServer) -> Vec<SessionUpdateStatus> {
+        server
+            .drain_updates()
+            .into_iter()
+            .map(|update| self.session.apply_update(&update, &mut self.frame_cache))
+            .collect()
     }
 
     fn register_demo_decoders(&mut self) {

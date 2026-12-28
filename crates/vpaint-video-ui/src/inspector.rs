@@ -1,5 +1,7 @@
 //! Collapsible right clip Inspector panel with opacity, gain, effects list, and live vpaint edit linking.
 
+use std::path::Path;
+
 use egui::{Color32, Pos2, Stroke};
 use vpaint_video_engine::PlaybackEngine;
 use vpaint_video_model::{ClipId, TimelineCommand};
@@ -11,6 +13,7 @@ pub fn render_inspector(
     ui: &mut egui::Ui,
     engine: &mut PlaybackEngine,
     selected_clip: Option<ClipId>,
+    ipc_socket_path: Option<&Path>,
 ) -> Option<String> {
     let mut status = None;
 
@@ -249,6 +252,20 @@ pub fn render_inspector(
             }
         }
     }
+
+    ui.add_space(6.0);
+    let ipc_label = if let Some(path) = ipc_socket_path {
+        format!("IPC: {}", path.display())
+    } else {
+        "IPC: offline".to_owned()
+    };
+    ui.label(egui::RichText::new(ipc_label).size(10.0).monospace().color(
+        if ipc_socket_path.is_some() {
+            ACCENT_PINK
+        } else {
+            TEXT_MUTED
+        },
+    ));
 
     status
 }

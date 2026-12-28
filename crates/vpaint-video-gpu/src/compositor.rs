@@ -8,6 +8,7 @@ use vpaint_video_media::{ColorRange, ColorSpace, MediaError};
 
 use crate::pool::{TexturePool, TexturePoolKey};
 use crate::staging::{StagingRing, padded_bytes_per_row};
+use crate::vulkan_interop::ImportedPlaneTextures;
 
 /// Errors returned by GPU video conversion, compositing, readback, or interop operations.
 #[derive(Debug, Error)]
@@ -415,6 +416,72 @@ impl VideoGpuCompositor {
             },
         );
 
+        let out_tex = self.dispatch_nv12_to_rgba16f(
+            device,
+            queue,
+            &y_tex.texture,
+            &uv_tex.texture,
+            width,
+            height,
+            color_space,
+            color_range,
+        );
+
+        // Return plane textures for reuse starting next epoch.
+        self.texture_pool.release(y_tex, self.epoch + 1);
+        self.texture_pool.release(uv_tex, self.epoch + 1);
+
+        Ok(out_tex)
+    }
+
+    /// Converts already-imported zero-copy NV12 plane textures directly into a
+    /// linear-light `Rgba16Float` [`wgpu::Texture`] with no staging buffer, CPU
+    /// copy, or `queue.write_texture`.
+    pub fn convert_imported_nv12_to_rgba16f(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        imported: &ImportedPlaneTextures,
+        color_space: ColorSpace,
+        color_range: ColorRange,
+    ) -> Result<wgpu::Texture, GpuError> {
+        if imported.width == 0 || imported.height == 0 {
+            return Err(GpuError::InvalidDimensions {
+                width: imported.width,
+                height: imported.height,
+            });
+        }
+        let Some(uv_plane) = imported.uv_plane.as_ref() else {
+            return Err(GpuError::InteropUnsupported {
+                reason: "imported plane textures are missing UV plane for NV12 conversion"
+                    .to_string(),
+            });
+        };
+
+        Ok(self.dispatch_nv12_to_rgba16f(
+            device,
+            queue,
+            &imported.y_plane,
+            uv_plane,
+            imported.width,
+            imported.height,
+            color_space,
+            color_range,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_nv12_to_rgba16f(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        y_tex: &wgpu::Texture,
+        uv_tex: &wgpu::Texture,
+        width: u32,
+        height: u32,
+        color_space: ColorSpace,
+        color_range: ColorRange,
+    ) -> wgpu::Texture {
         let out_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("vpaint-video nv12->rgba16f output"),
             size: wgpu::Extent3d {
@@ -446,8 +513,8 @@ impl VideoGpuCompositor {
             bytemuck::bytes_of(&uniforms),
         );
 
-        let y_view = y_tex.default_view();
-        let uv_view = uv_tex.default_view();
+        let y_view = y_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let uv_view = uv_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let out_view = out_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -491,13 +558,7 @@ impl VideoGpuCompositor {
         }
         queue.submit(std::iter::once(encoder.finish()));
 
-        // Views are dropped above; return plane textures for reuse starting next epoch.
-        drop(y_view);
-        drop(uv_view);
-        self.texture_pool.release(y_tex, self.epoch + 1);
-        self.texture_pool.release(uv_tex, self.epoch + 1);
-
-        Ok(out_tex)
+        out_tex
     }
 
     /// Encodes a draw call compositing `src_view` onto `dst_view` using `params`.

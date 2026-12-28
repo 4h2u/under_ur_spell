@@ -6,6 +6,8 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 vpaint-video-audio = { path = "../vpaint-video-audio" }
 vpaint-video-cache = { path = "../vpaint-video-cache" }

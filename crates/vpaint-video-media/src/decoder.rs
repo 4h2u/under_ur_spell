@@ -35,6 +35,9 @@ pub enum MediaError {
     #[error("media I/O error: {0}")]
     Io(String),
 
+    #[error("media backend unavailable: {0}")]
+    BackendUnavailable(String),
+
     #[error("media backend error: {0}")]
     Backend(String),
 }

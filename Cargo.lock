@@ -3878,7 +3878,7 @@ dependencies = [
 
 [[package]]
 name = "vpaint-video"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "eframe",
  "env_logger",
@@ -3889,14 +3889,16 @@ dependencies = [
 
 [[package]]
 name = "vpaint-video-audio"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
+ "libc",
+ "libloading",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "vpaint-video-cache"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -3904,8 +3906,10 @@ dependencies = [
 
 [[package]]
 name = "vpaint-video-engine"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "vpaint-video-audio",
  "vpaint-video-cache",
@@ -3916,25 +3920,30 @@ dependencies = [
 
 [[package]]
 name = "vpaint-video-gpu"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
+ "ash",
  "bytemuck",
+ "libc",
  "log",
  "thiserror 2.0.21",
  "vpaint-video-media",
  "wgpu",
+ "wgpu-hal",
 ]
 
 [[package]]
 name = "vpaint-video-media"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
+ "libc",
+ "libloading",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "vpaint-video-model"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3943,7 +3952,7 @@ dependencies = [
 
 [[package]]
 name = "vpaint-video-ui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "eframe",
  "egui",

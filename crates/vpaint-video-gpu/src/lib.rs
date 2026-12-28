@@ -14,7 +14,8 @@ pub use staging::{
 #[cfg(target_os = "linux")]
 pub use vulkan_interop::LinuxVulkanInteropBridge;
 pub use vulkan_interop::{
-    CpuFallbackInterop, InteropCapabilities, ZeroCopyImport, default_interop_bridge,
+    CpuFallbackInterop, DmaBufDeviceSupport, ImportedPlaneTextures, InteropCapabilities,
+    ZeroCopyImport, default_interop_bridge, import_dmabuf_planes, query_device_dmabuf_support,
     query_interop_capabilities,
 };
 
@@ -398,5 +399,196 @@ mod tests {
         assert!((i16::from(px[1]) - 188).abs() <= 6, "green ch = {}", px[1]);
         assert!(px[2] <= 6, "blue ch = {}", px[2]);
         assert_eq!(px[3], 255);
+    }
+
+    #[test]
+    fn dmabuf_device_support_and_import_validation() {
+        let Some((_adapter, device, _queue)) = headless_vulkan() else {
+            eprintln!("[vpaint-video-gpu] SKIP: no Vulkan adapter available");
+            return;
+        };
+
+        let support = query_device_dmabuf_support(&device);
+        eprintln!("[vpaint-video-gpu] dmabuf device support: {support:?}");
+
+        // Invalid descriptor must fail validation before probing extensions.
+        let invalid = DmaBufDescriptor {
+            fd: -1,
+            width: 64,
+            height: 64,
+            drm_fourcc: DrmFormat::NV12,
+            modifier: 0,
+            plane_offsets: [0, 64 * 64, 0, 0],
+            plane_strides: [64, 64, 0, 0],
+            plane_count: 2,
+        };
+        assert!(matches!(
+            import_dmabuf_planes(&device, &invalid),
+            Err(GpuError::Media(_))
+        ));
+
+        // Valid descriptor on a device without the required DMA-BUF extensions
+        // must cleanly report InteropUnsupported naming missing extension(s).
+        let valid = DmaBufDescriptor {
+            fd: 9,
+            width: 64,
+            height: 64,
+            drm_fourcc: DrmFormat::NV12,
+            modifier: 0,
+            plane_offsets: [0, 64 * 64, 0, 0],
+            plane_strides: [64, 64, 0, 0],
+            plane_count: 2,
+        };
+        if !support.is_zero_copy_ready() {
+            let err = import_dmabuf_planes(&device, &valid)
+                .err()
+                .expect("expected InteropUnsupported when DMA-BUF extensions are missing");
+            assert!(
+                matches!(err, GpuError::InteropUnsupported { ref reason } if reason.contains("VK_")),
+                "unexpected error: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn headless_convert_imported_nv12_matches_reference() {
+        let Some((_adapter, device, queue)) = headless_vulkan() else {
+            eprintln!("[vpaint-video-gpu] SKIP: no Vulkan adapter available");
+            return;
+        };
+
+        let mut comp = VideoGpuCompositor::new(&device);
+        let (w, h) = (64u32, 32u32);
+        let decoder = SyntheticMediaDecoder::new(SyntheticScene::ColorBars, w, h, 100_000, 30, 1);
+        let src_rgba = decoder.render_rgba8(0);
+        let planes = rgba_to_nv12_bt709(&src_rgba, w, h);
+
+        let ref_tex = comp
+            .convert_nv12_to_rgba16f(
+                &device,
+                &queue,
+                &planes[0].data,
+                planes[0].stride,
+                &planes[1].data,
+                planes[1].stride,
+                w,
+                h,
+                ColorSpace::Rec709,
+                ColorRange::Limited,
+            )
+            .expect("reference nv12->rgba16f");
+        let ref_rgba = comp
+            .readback_rgba8(&device, &queue, &ref_tex, w, h)
+            .expect("reference readback");
+
+        let y_plane = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("test imported Y plane"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let uv_w = w / 2;
+        let uv_h = h / 2;
+        let uv_plane = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("test imported UV plane"),
+            size: wgpu::Extent3d {
+                width: uv_w,
+                height: uv_h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rg8Unorm,
+            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &y_plane,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &planes[0].data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(planes[0].stride),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &uv_plane,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &planes[1].data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(planes[1].stride),
+                rows_per_image: Some(uv_h),
+            },
+            wgpu::Extent3d {
+                width: uv_w,
+                height: uv_h,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        let missing_uv = ImportedPlaneTextures {
+            y_plane,
+            uv_plane: None,
+            width: w,
+            height: h,
+            is_zero_copy: true,
+        };
+        assert!(matches!(
+            comp.convert_imported_nv12_to_rgba16f(
+                &device,
+                &queue,
+                &missing_uv,
+                ColorSpace::Rec709,
+                ColorRange::Limited,
+            ),
+            Err(GpuError::InteropUnsupported { .. })
+        ));
+
+        let imported = ImportedPlaneTextures {
+            y_plane: missing_uv.y_plane,
+            uv_plane: Some(uv_plane),
+            width: w,
+            height: h,
+            is_zero_copy: true,
+        };
+        let imported_tex = comp
+            .convert_imported_nv12_to_rgba16f(
+                &device,
+                &queue,
+                &imported,
+                ColorSpace::Rec709,
+                ColorRange::Limited,
+            )
+            .expect("imported nv12->rgba16f");
+        let imported_rgba = comp
+            .readback_rgba8(&device, &queue, &imported_tex, w, h)
+            .expect("imported readback");
+
+        assert_eq!(imported_rgba, ref_rgba);
     }
 }

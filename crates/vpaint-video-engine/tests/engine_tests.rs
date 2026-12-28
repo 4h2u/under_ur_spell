@@ -4,8 +4,9 @@ use std::time::Instant;
 
 use vpaint_video_cache::{BudgetLru, CacheKey};
 use vpaint_video_engine::{
-    JobPoolKind, JobPriority, JobScheduler, PlaybackEngine, SessionBridge, SessionUpdate,
-    SessionUpdateStatus, clip_id_to_u64, compile_schedule, media_id_to_u64,
+    IpcMessage, IpcSessionClient, IpcSessionServer, JobPoolKind, JobPriority, JobScheduler,
+    PlaybackEngine, SessionBridge, SessionUpdate, SessionUpdateStatus, clip_id_to_u64,
+    compile_schedule, media_id_to_u64,
 };
 use vpaint_video_model::{
     ClipFlags, Ticks, TimeRange, TimelineCommand, TimelineSnapshot, TrackKind, TransitionKind,
@@ -645,4 +646,119 @@ fn playback_engine_demo_transport_undo_redo_and_cache() {
 
     assert!(engine.redo());
     assert_eq!(engine.snapshot().version, v_before + 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn ipc_server_roundtrip_ping_commit_and_stale_rejection() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let socket_path =
+        std::env::temp_dir().join(format!("vpaint-ipc-{}-{unique}.sock", std::process::id()));
+
+    let server = IpcSessionServer::bind(socket_path.clone()).expect("bind IPC server");
+    assert!(socket_path.exists());
+
+    // 1. Ping -> Pong roundtrip.
+    let reply = IpcSessionClient::send(&socket_path, &IpcMessage::Ping).expect("send Ping");
+    assert_eq!(reply, IpcMessage::Pong);
+
+    // 2. Link first clip at v1 and populate L0 preview cache.
+    let mut engine = PlaybackEngine::new_demo();
+    let clip0 = engine.snapshot().clips.clip_id[0];
+    let link_cmd = engine
+        .session()
+        .request_edit_link(engine.snapshot(), clip0, "shots/intro.vpaint")
+        .expect("request_edit_link");
+    engine.execute(link_cmd).expect("execute link");
+
+    let open_reply = IpcSessionClient::send(
+        &socket_path,
+        &IpcMessage::OpenClipForEdit {
+            session_id: "sess-ipc".to_owned(),
+            clip_id: clip0,
+            document_path: "shots/intro.vpaint".to_owned(),
+            source_in_ticks: 0,
+            source_out_ticks: Ticks::from_seconds(45).0,
+            version: 1,
+        },
+    )
+    .expect("send OpenClipForEdit");
+    assert_eq!(
+        open_reply,
+        IpcMessage::Ack {
+            session_id: "sess-ipc".to_owned(),
+            accepted: true,
+            current_version: 1,
+            invalidated_entries: 0,
+        }
+    );
+
+    let (w, h) = (64u32, 36u32);
+    let _ = engine.render_preview_rgba8(Ticks::from_seconds(5), w, h);
+    assert!(engine.cache_bytes_used() > 0);
+
+    // 3. Commit v2 covering [4s, 6s) -> accepted and invalidates cached preview frame.
+    let commit_v2_reply = IpcSessionClient::send(
+        &socket_path,
+        &IpcMessage::DocumentCommitted {
+            session_id: "sess-ipc".to_owned(),
+            clip_id: clip0,
+            document_path: "shots/intro_v2.vpaint".to_owned(),
+            document_version: 2,
+            dirty_start_ticks: Ticks::from_seconds(4).0,
+            dirty_duration_ticks: Ticks::from_seconds(2).0,
+        },
+    )
+    .expect("send DocumentCommitted v2");
+    assert_eq!(
+        commit_v2_reply,
+        IpcMessage::Ack {
+            session_id: "sess-ipc".to_owned(),
+            accepted: true,
+            current_version: 2,
+            invalidated_entries: 0,
+        }
+    );
+
+    let statuses = engine.poll_ipc_updates(&server);
+    assert_eq!(
+        statuses,
+        vec![SessionUpdateStatus::Accepted {
+            invalidated_entries: 1,
+        }]
+    );
+    assert_eq!(engine.cache_bytes_used(), 0);
+    assert_eq!(engine.session().link(clip0).unwrap().document_version, 2);
+
+    // 4. Stale commit v1 -> rejected.
+    let _ = IpcSessionClient::send(
+        &socket_path,
+        &IpcMessage::DocumentCommitted {
+            session_id: "sess-ipc".to_owned(),
+            clip_id: clip0,
+            document_path: "shots/intro.vpaint".to_owned(),
+            document_version: 1,
+            dirty_start_ticks: Ticks::from_seconds(4).0,
+            dirty_duration_ticks: Ticks::from_seconds(2).0,
+        },
+    )
+    .expect("send stale DocumentCommitted v1");
+
+    let stale_statuses = engine.poll_ipc_updates(&server);
+    assert_eq!(
+        stale_statuses,
+        vec![SessionUpdateStatus::RejectedStale {
+            current_version: 2,
+            received_version: 1,
+        }]
+    );
+
+    // 5. Dropping the server removes the socket file cleanly.
+    drop(server);
+    assert!(!socket_path.exists());
 }

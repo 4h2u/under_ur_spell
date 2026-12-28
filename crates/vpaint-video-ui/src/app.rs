@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use egui::{Color32, Pos2, Stroke, TextureHandle, vec2};
-use vpaint_video_engine::PlaybackEngine;
+use vpaint_video_engine::{IpcSessionServer, PlaybackEngine, SessionUpdateStatus};
 use vpaint_video_model::{ClipId, Ticks, TimelineCommand, TrackKind};
 
 use crate::inspector::{render_inspector, request_and_apply_vpaint_link};
@@ -24,6 +24,7 @@ pub struct VideoEditorApp {
     pub show_inspector: bool,
     pub interop_label: String,
     pub status_message: String,
+    pub(crate) ipc_server: Option<IpcSessionServer>,
     filmstrips: HashMap<ClipId, TextureHandle>,
     last_frame_time: Option<Instant>,
 }
@@ -39,20 +40,35 @@ impl VideoEditorApp {
         } else {
             "CPU Fallback".to_owned()
         };
-        Self::build(interop_label)
+        #[cfg(unix)]
+        let ipc_server = match IpcSessionServer::bind_default() {
+            Ok(server) => Some(server),
+            Err(err) => {
+                log::warn!("Failed to bind live IPC session socket: {err}");
+                None
+            }
+        };
+        #[cfg(not(unix))]
+        let ipc_server = None;
+        Self::build(interop_label, ipc_server)
     }
 
     /// Creates a headless instance seeded with `demo_timeline()` for automated tests.
     pub fn new_headless() -> Self {
-        Self::build("Headless CPU".to_owned())
+        Self::build("Headless CPU".to_owned(), None)
     }
 
-    fn build(interop_label: String) -> Self {
+    fn build(interop_label: String, ipc_server: Option<IpcSessionServer>) -> Self {
         let engine = PlaybackEngine::new_demo();
         let initial_clip = if engine.snapshot().clips.is_empty() {
             None
         } else {
             Some(engine.snapshot().clips.clip_id[0])
+        };
+        let status_message = if let Some(server) = &ipc_server {
+            format!("Ready · IPC: {}", server.socket_path().display())
+        } else {
+            "Ready".to_owned()
         };
         Self {
             engine,
@@ -64,7 +80,8 @@ impl VideoEditorApp {
             },
             show_inspector: false,
             interop_label,
-            status_message: "Ready".to_owned(),
+            status_message,
+            ipc_server,
             filmstrips: HashMap::new(),
             last_frame_time: None,
         }
@@ -461,9 +478,12 @@ impl VideoEditorApp {
                         .stroke(Stroke::new(1.0_f32, BORDER)),
                 )
                 .show(ctx, |ui| {
-                    if let Some(msg) =
-                        render_inspector(ui, &mut self.engine, self.timeline.selected_clip)
-                    {
+                    if let Some(msg) = render_inspector(
+                        ui,
+                        &mut self.engine,
+                        self.timeline.selected_clip,
+                        self.ipc_server.as_ref().map(IpcSessionServer::socket_path),
+                    ) {
                         self.status_message = msg;
                     }
                 });
@@ -562,6 +582,28 @@ impl VideoEditorApp {
 
 impl eframe::App for VideoEditorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(server) = &self.ipc_server {
+            let statuses = self.engine.poll_ipc_updates(server);
+            let mut accepted_count = 0usize;
+            let mut invalidated_total = 0usize;
+            for status in statuses {
+                if let SessionUpdateStatus::Accepted {
+                    invalidated_entries,
+                } = status
+                {
+                    accepted_count += 1;
+                    invalidated_total += invalidated_entries;
+                }
+            }
+            if accepted_count > 0 {
+                self.viewport.cached_key = (0, -1, 0, 0);
+                self.status_message = format!(
+                    "Applied {accepted_count} live vpaint update(s) ({invalidated_total} cache entries invalidated)"
+                );
+                ctx.request_repaint();
+            }
+        }
+
         let now = Instant::now();
         if let Some(prev) = self.last_frame_time {
             let dt = now.duration_since(prev).as_secs_f64().clamp(0.0, 0.1);
