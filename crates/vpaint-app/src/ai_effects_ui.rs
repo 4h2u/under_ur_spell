@@ -14,10 +14,64 @@ use vpaint_core::{AiRestoreKind, AiUpscaleScope, Layer, Surface};
 
 use crate::app::EditorApp;
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AiInstallProgress {
+    pub(crate) downloaded_bytes: u64,
+    pub(crate) total_bytes: u64,
+    pub(crate) pack_index: usize,
+    pub(crate) pack_count: usize,
+    pub(crate) current_pack: String,
+    pub(crate) verifying: bool,
+}
+
+impl AiInstallProgress {
+    pub(crate) fn fraction(&self) -> f32 {
+        if self.total_bytes > 0 {
+            (self.downloaded_bytes as f64 / self.total_bytes as f64).clamp(0.0, 1.0) as f32
+        } else if self.verifying {
+            0.98
+        } else {
+            0.0
+        }
+    }
+
+    pub(crate) fn percent(&self) -> u8 {
+        (self.fraction() * 100.0).round().clamp(0.0, 100.0) as u8
+    }
+
+    pub(crate) fn format_bytes_progress(&self) -> String {
+        if self.total_bytes > 0 {
+            format!(
+                "{} / {} ({}%)",
+                format_size_mb(self.downloaded_bytes),
+                format_size_mb(self.total_bytes),
+                self.percent()
+            )
+        } else if self.downloaded_bytes > 0 {
+            format_size_mb(self.downloaded_bytes)
+        } else {
+            "Starting…".to_owned()
+        }
+    }
+}
+
+pub(crate) fn format_size_mb(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    const KIB: f64 = 1024.0;
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / MIB)
+    } else if bytes >= 1024 {
+        format!("{:.0} KB", bytes as f64 / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 pub(crate) struct AiInstallJob {
     pub(crate) label: String,
     pub(crate) rx: std::sync::mpsc::Receiver<Result<String, String>>,
     pub(crate) cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) progress: std::sync::Arc<std::sync::Mutex<AiInstallProgress>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -349,12 +403,26 @@ impl EditorApp {
 
     pub(crate) fn ai_install_progress_ui(&mut self, ui: &mut egui::Ui) {
         if let Some(job) = &self.ai_install_job {
+            let snap = job.progress.lock().map(|g| g.clone()).unwrap_or_default();
+            let fraction = snap.fraction();
+            let status_text = if snap.verifying {
+                format!("Verifying {}…", job.label)
+            } else {
+                format!(
+                    "Downloading {} · {}",
+                    job.label,
+                    snap.format_bytes_progress()
+                )
+            };
             ui.group(|ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(format!("Downloading {}…", job.label));
-                    if crate::theme::button(ui, "Cancel").clicked() {
-                        job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
+                ui.vertical(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(status_text);
+                        if crate::theme::button(ui, "Cancel").clicked() {
+                            job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    });
+                    crate::theme::thin_progress_bar(ui, fraction, 220.0, 4.0);
                 });
             });
         } else if let Some(notice) = &self.ai_install_notice {
@@ -828,17 +896,53 @@ impl EditorApp {
         let root = self.ai_store_root.clone();
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let worker_cancel = cancel.clone();
+        let total_bytes: u64 = packs.iter().map(|p| p.size).sum();
+        let pack_count = packs.len();
+        let initial_pack = packs.first().map(|p| p.id.to_owned()).unwrap_or_default();
+        let progress = std::sync::Arc::new(std::sync::Mutex::new(AiInstallProgress {
+            downloaded_bytes: 0,
+            total_bytes,
+            pack_index: usize::from(pack_count > 0),
+            pack_count,
+            current_pack: initial_pack,
+            verifying: false,
+        }));
+        let worker_progress = progress.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut last = String::new();
             let mut result = Ok(());
-            for pack in packs {
+            let mut completed_bytes = 0u64;
+            for (idx, pack) in packs.into_iter().enumerate() {
                 if worker_cancel.load(std::sync::atomic::Ordering::Relaxed) {
                     result = Err("Install cancelled. No files were committed.".to_owned());
                     break;
                 }
-                match install_remote_pack(&root, &pack, license_accepted, &worker_cancel) {
-                    Ok(item) => last = format!("{} at {}", pack.id, item.path.display()),
+                if let Ok(mut guard) = worker_progress.lock() {
+                    guard.pack_index = idx + 1;
+                    guard.current_pack = pack.id.to_owned();
+                    guard.verifying = false;
+                }
+                match install_remote_pack(
+                    &root,
+                    &pack,
+                    license_accepted,
+                    &worker_cancel,
+                    completed_bytes,
+                    &worker_progress,
+                ) {
+                    Ok((item, bytes_downloaded)) => {
+                        completed_bytes =
+                            completed_bytes.saturating_add(pack.size.max(bytes_downloaded));
+                        if let Ok(mut guard) = worker_progress.lock() {
+                            guard.downloaded_bytes = completed_bytes;
+                            if guard.total_bytes > 0 && guard.total_bytes < completed_bytes {
+                                guard.total_bytes = completed_bytes;
+                            }
+                            guard.verifying = false;
+                        }
+                        last = format!("{} at {}", pack.id, item.path.display());
+                    }
                     Err(err) => {
                         result = Err(err);
                         break;
@@ -847,7 +951,12 @@ impl EditorApp {
             }
             let _ = tx.send(result.map(|()| last));
         });
-        self.ai_install_job = Some(AiInstallJob { label, rx, cancel });
+        self.ai_install_job = Some(AiInstallJob {
+            label,
+            rx,
+            cancel,
+            progress,
+        });
         self.ai_install_notice = None;
         self.status = "Model Installer download started in the background.".to_owned();
     }
@@ -1781,23 +1890,42 @@ fn install_remote_pack(
     pack: &vpaint_core::ai_models::PackManifest,
     license_accepted: bool,
     cancel: &std::sync::atomic::AtomicBool,
-) -> Result<vpaint_core::ai_models::InstalledPack, String> {
+    completed_bytes: u64,
+    progress: &std::sync::Mutex<AiInstallProgress>,
+) -> Result<(vpaint_core::ai_models::InstalledPack, u64), String> {
     let url = pack
         .https_url
         .as_deref()
         .ok_or_else(|| format!("{} has no verified HTTPS source.", pack.id))?;
     let temp = root.join(format!(".download-{}", pack.id));
     let result = (|| {
-        crate::ai_download::download_https(
+        let downloaded = crate::ai_download::download_https_with_progress(
             url,
             &temp,
             cancel,
             std::time::Duration::from_secs(600),
             vpaint_core::ai_models::MAX_PACK_BYTES,
+            |bytes, content_len| {
+                if let Ok(mut guard) = progress.lock() {
+                    guard.downloaded_bytes = completed_bytes.saturating_add(bytes);
+                    if guard.total_bytes == 0
+                        && guard.pack_count <= 1
+                        && let Some(len) = content_len
+                    {
+                        guard.total_bytes = len;
+                    }
+                }
+            },
         )?;
+        if let Ok(mut guard) = progress.lock() {
+            guard.downloaded_bytes = completed_bytes.saturating_add(downloaded);
+            guard.verifying = true;
+        }
         let bytes = std::fs::read(&temp).map_err(|err| err.to_string())?;
-        vpaint_core::ai_models::install_bytes(root, pack, &bytes, license_accepted, cancel)
-            .map_err(|err| err.to_string())
+        let installed =
+            vpaint_core::ai_models::install_bytes(root, pack, &bytes, license_accepted, cancel)
+                .map_err(|err| err.to_string())?;
+        Ok((installed, downloaded))
     })();
     let _ = std::fs::remove_file(&temp);
     result
@@ -2264,5 +2392,48 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn ai_install_progress_handles_zero_total_bytes_and_verifying() {
+        let mut p = AiInstallProgress::default();
+        assert_eq!(p.fraction(), 0.0);
+        assert_eq!(p.percent(), 0);
+        assert_eq!(p.format_bytes_progress(), "Starting…");
+
+        p.downloaded_bytes = 5 * 1024 * 1024;
+        assert_eq!(p.fraction(), 0.0);
+        assert_eq!(p.format_bytes_progress(), "5.0 MB");
+
+        p.verifying = true;
+        assert!((p.fraction() - 0.98).abs() < 1e-6);
+        assert_eq!(p.percent(), 98);
+    }
+
+    #[test]
+    fn ai_install_progress_formats_multi_pack_totals_and_clamps() {
+        let mib = 1024 * 1024u64;
+        let mut p = AiInstallProgress {
+            downloaded_bytes: 90 * mib,
+            total_bytes: 200 * mib,
+            pack_index: 1,
+            pack_count: 2,
+            current_pack: "runtime".to_owned(),
+            verifying: false,
+        };
+        assert!((p.fraction() - 0.45).abs() < 1e-6);
+        assert_eq!(p.percent(), 45);
+        assert_eq!(p.format_bytes_progress(), "90.0 MB / 200.0 MB (45%)");
+
+        // Second pack downloaded past initial estimate clamps cleanly to 1.0 / 100%.
+        p.pack_index = 2;
+        p.downloaded_bytes = 250 * mib;
+        assert_eq!(p.fraction(), 1.0);
+        assert_eq!(p.percent(), 100);
+        assert_eq!(p.format_bytes_progress(), "250.0 MB / 200.0 MB (100%)");
+
+        assert_eq!(format_size_mb(512), "512 B");
+        assert_eq!(format_size_mb(2048), "2 KB");
+        assert_eq!(format_size_mb(1536 * 1024), "1.5 MB");
     }
 }

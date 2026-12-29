@@ -807,6 +807,68 @@ pub(crate) fn tool_group_heading(ui: &mut egui::Ui, en: &str, jp: &str) {
     });
 }
 
+/// Sleek, thin, pill-shaped progress bar in the active theme's accent color.
+/// Vertically centers the bar inside the allocated row height so it aligns
+/// cleanly with menu-bar text while keeping a comfortable hover hitbox.
+pub(crate) fn thin_progress_bar(
+    ui: &mut egui::Ui,
+    fraction: f32,
+    width: f32,
+    height: f32,
+) -> egui::Response {
+    let clamped = if fraction.is_finite() {
+        fraction.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let bar_h = height.max(2.0);
+    let alloc_h = bar_h.max(ui.spacing().interact_size.y.min(18.0));
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width.max(16.0), alloc_h), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let accent = ui_accent(ui);
+        let radius = bar_h * 0.5;
+        let cy = rect.center().y;
+        let track_rect = egui::Rect::from_min_max(
+            egui::pos2(rect.left(), cy - bar_h * 0.5),
+            egui::pos2(rect.right(), cy + bar_h * 0.5),
+        );
+        let track_color =
+            egui::Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 42);
+        painter.rect_filled(track_rect, radius, track_color);
+
+        if clamped > 0.0 {
+            let fill_w = (track_rect.width() * clamped)
+                .max(bar_h)
+                .min(track_rect.width());
+            let fill_rect = egui::Rect::from_min_max(
+                track_rect.min,
+                egui::pos2(track_rect.left() + fill_w, track_rect.bottom()),
+            );
+            if clamped < 1.0 {
+                let glow_rect = fill_rect.expand(1.0);
+                let glow =
+                    egui::Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 56);
+                painter.rect_filled(glow_rect, radius + 1.0, glow);
+            }
+            painter.rect_filled(fill_rect, radius, accent);
+            if clamped < 1.0 && fill_w >= bar_h * 1.5 {
+                let tip_r = (bar_h * 0.5).max(1.5);
+                let tip_center = egui::pos2(fill_rect.right() - tip_r, cy);
+                let tip_color = egui::Color32::from_rgba_unmultiplied(
+                    accent.r().saturating_add(48),
+                    accent.g().saturating_add(48),
+                    accent.b().saturating_add(48),
+                    220,
+                );
+                painter.circle_filled(tip_center, tip_r * 0.8, tip_color);
+            }
+        }
+    }
+    response
+}
+
 pub(crate) const FOLD_SECS: f32 = 0.22;
 pub(crate) const RAIL_WIDTH: f32 = 48.0;
 

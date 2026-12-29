@@ -2098,6 +2098,94 @@ pub(crate) fn update_install_notice_from_stdout(stdout: &str) -> Result<String, 
     }
 }
 
+/// Live progress snapshot for the background `update.sh` / `update.ps1` run.
+#[derive(Clone, Debug)]
+pub(crate) struct UpdateInstallProgress {
+    pub(crate) fraction: f32,
+    pub(crate) stage: String,
+    pub(crate) compiled_crates: u32,
+}
+
+impl Default for UpdateInstallProgress {
+    fn default() -> Self {
+        Self {
+            fraction: 0.05,
+            stage: "Checking checkout…".to_owned(),
+            compiled_crates: 0,
+        }
+    }
+}
+
+/// Maps a single stdout/stderr line from `update.sh`, `install.sh`, or `cargo`
+/// into a monotonic wizard progress stage. `progress.fraction` never decreases.
+pub(crate) fn advance_update_progress(progress: &mut UpdateInstallProgress, line: &str) {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+
+    let mut apply = |target: f32, stage: String, allow_same_fraction_stage: bool| {
+        let clamped = target.clamp(0.0, 1.0);
+        if clamped > progress.fraction {
+            progress.fraction = clamped;
+            progress.stage = stage;
+        } else if allow_same_fraction_stage && (clamped - progress.fraction).abs() <= f32::EPSILON {
+            progress.stage = stage;
+        }
+    };
+
+    if trimmed.contains("status: updated")
+        || trimmed.contains("Installed")
+        || trimmed.contains("Installing")
+    {
+        apply(0.97, "Finalizing…".to_owned(), false);
+        return;
+    }
+
+    if trimmed.starts_with("Finished ") || trimmed.contains(" Finished ") {
+        apply(0.90, "Installing binary…".to_owned(), false);
+        return;
+    }
+
+    if let Some(rest) = trimmed
+        .strip_prefix("Compiling ")
+        .or_else(|| trimmed.split_once("Compiling ").map(|(_, tail)| tail))
+    {
+        progress.compiled_crates = progress.compiled_crates.saturating_add(1);
+        let n = progress.compiled_crates as f32;
+        let target = (0.36 + 0.52 * (1.0 - (-n / 28.0).exp())).min(0.88);
+        let crate_name = rest.split_whitespace().next().unwrap_or("");
+        let stage = if crate_name.is_empty() {
+            "Compiling…".to_owned()
+        } else {
+            format!("Compiling {crate_name}…")
+        };
+        apply(target, stage, true);
+        return;
+    }
+
+    if trimmed.contains("Updating crates.io")
+        || trimmed.starts_with("Locking")
+        || trimmed.starts_with("Downloading")
+        || trimmed.contains(" Downloading ")
+    {
+        apply(0.34, "Fetching crates…".to_owned(), false);
+        return;
+    }
+
+    if trimmed.contains("Fast-forward")
+        || trimmed.contains("Pulling")
+        || trimmed.starts_with("Updating ")
+    {
+        apply(0.25, "Pulling changes…".to_owned(), false);
+        return;
+    }
+
+    if trimmed.contains("Fetching origin") || trimmed.contains("git fetch") {
+        apply(0.15, "Fetching updates…".to_owned(), false);
+    }
+}
+
 fn updater_command(script: &Path) -> std::process::Command {
     #[cfg(target_os = "windows")]
     {
@@ -2477,6 +2565,8 @@ pub(crate) struct EditorApp {
     pub(crate) update_notice: Option<String>,
     update_check_rx: Option<std::sync::mpsc::Receiver<Option<String>>>,
     update_install_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    pub(crate) update_install_progress:
+        Option<std::sync::Arc<std::sync::Mutex<UpdateInstallProgress>>>,
     pub(crate) update_can_install: bool,
 
     pub(crate) dialog: Option<FileDialog>,
@@ -3397,6 +3487,7 @@ impl EditorApp {
             update_notice: None,
             update_check_rx: None,
             update_install_rx: None,
+            update_install_progress: None,
             update_can_install: false,
         };
         app.sessions.push(app.snapshot_active_session());
@@ -3475,11 +3566,15 @@ impl EditorApp {
             return;
         };
         let (tx, rx) = std::sync::mpsc::channel();
+        let progress = std::sync::Arc::new(std::sync::Mutex::new(UpdateInstallProgress::default()));
         self.update_install_rx = Some(rx);
+        self.update_install_progress = Some(progress.clone());
         self.update_can_install = false;
         self.update_notice = Some("Updating vpaint in the background…".to_owned());
         let ctx = ctx.clone();
         std::thread::spawn(move || {
+            use std::io::BufRead;
+
             // The real update action must not pass --check / -Check.
             let mut cmd = updater_command(&context.script);
             cmd.env("VPAINT_UPDATE_SOURCE", &context.source);
@@ -3492,11 +3587,77 @@ impl EditorApp {
             cmd.stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
-            let result = match cmd.output() {
-                Ok(output) if output.status.success() => {
-                    update_install_notice_from_stdout(&String::from_utf8_lossy(&output.stdout))
+
+            let result = match cmd.spawn() {
+                Ok(mut child) => {
+                    let stdout_handle = child.stdout.take().map(|pipe| {
+                        let progress = progress.clone();
+                        let ctx = ctx.clone();
+                        std::thread::spawn(move || {
+                            let mut reader = std::io::BufReader::new(pipe);
+                            let mut all = Vec::new();
+                            let mut buf = Vec::new();
+                            while let Ok(n) = reader.read_until(b'\n', &mut buf) {
+                                if n == 0 {
+                                    break;
+                                }
+                                let line = String::from_utf8_lossy(&buf);
+                                if let Ok(mut guard) = progress.lock() {
+                                    advance_update_progress(&mut guard, &line);
+                                }
+                                ctx.request_repaint();
+                                all.extend_from_slice(&buf);
+                                buf.clear();
+                            }
+                            all
+                        })
+                    });
+                    let stderr_handle = child.stderr.take().map(|pipe| {
+                        let progress = progress.clone();
+                        let ctx = ctx.clone();
+                        std::thread::spawn(move || {
+                            let mut reader = std::io::BufReader::new(pipe);
+                            let mut all = Vec::new();
+                            let mut buf = Vec::new();
+                            while let Ok(n) = reader.read_until(b'\n', &mut buf) {
+                                if n == 0 {
+                                    break;
+                                }
+                                let line = String::from_utf8_lossy(&buf);
+                                if let Ok(mut guard) = progress.lock() {
+                                    advance_update_progress(&mut guard, &line);
+                                }
+                                ctx.request_repaint();
+                                all.extend_from_slice(&buf);
+                                buf.clear();
+                            }
+                            all
+                        })
+                    });
+
+                    let wait_res = child.wait();
+                    let stdout = stdout_handle
+                        .and_then(|h| h.join().ok())
+                        .unwrap_or_default();
+                    let stderr = stderr_handle
+                        .and_then(|h| h.join().ok())
+                        .unwrap_or_default();
+
+                    match wait_res {
+                        Ok(status) if status.success() => {
+                            update_install_notice_from_stdout(&String::from_utf8_lossy(&stdout))
+                        }
+                        Ok(status) => {
+                            let output = std::process::Output {
+                                status,
+                                stdout,
+                                stderr,
+                            };
+                            Err(update_error_summary(&output))
+                        }
+                        Err(error) => Err(format!("could not wait for updater: {error}")),
+                    }
                 }
-                Ok(output) => Err(update_error_summary(&output)),
                 Err(error) => Err(format!("could not start updater: {error}")),
             };
             let _ = tx.send(result);
@@ -3515,6 +3676,7 @@ impl EditorApp {
             });
         if let Some(result) = received {
             self.update_install_rx = None;
+            self.update_install_progress = None;
             match result {
                 Some(Ok(notice)) => {
                     let completed = notice.starts_with("Update installed");
@@ -5996,6 +6158,83 @@ mod tests {
         assert!(current.contains("No restart"));
         assert!(update_install_notice_from_stdout("").is_err());
         assert!(update_install_notice_from_stdout("status: diverged\n").is_err());
+    }
+
+    #[test]
+    fn update_progress_advances_monotonically_through_wizard_stages() {
+        let mut p = UpdateInstallProgress::default();
+        assert!((p.fraction - 0.05).abs() < 1e-6);
+        assert_eq!(p.stage, "Checking checkout…");
+
+        let mut prev = p.fraction;
+        advance_update_progress(
+            &mut p,
+            "[update] Fetching origin (no hook execution, no working-tree changes).",
+        );
+        assert!(p.fraction > prev);
+        assert!((p.fraction - 0.15).abs() < 1e-6);
+        assert_eq!(p.stage, "Fetching updates…");
+        prev = p.fraction;
+
+        advance_update_progress(&mut p, "[update] Fast-forwarding master to origin/master.");
+        assert!(p.fraction > prev);
+        assert!((p.fraction - 0.25).abs() < 1e-6);
+        assert_eq!(p.stage, "Pulling changes…");
+        prev = p.fraction;
+
+        // Lowercase "installing" in update.sh banner must not jump straight to Finalizing.
+        advance_update_progress(
+            &mut p,
+            "[update] Building and installing with install.sh (locked Cargo, no sudo).",
+        );
+        assert!((p.fraction - prev).abs() < 1e-6);
+
+        advance_update_progress(&mut p, "    Updating crates.io index");
+        assert!(p.fraction > prev);
+        assert!((p.fraction - 0.34).abs() < 1e-6);
+        assert_eq!(p.stage, "Fetching crates…");
+        prev = p.fraction;
+
+        for (i, crate_name) in ["vpaint-core", "vpaint-gpu", "vpaint-app"]
+            .iter()
+            .enumerate()
+        {
+            advance_update_progress(
+                &mut p,
+                &format!("   Compiling {crate_name} v0.1.0 (/path/to/repo)"),
+            );
+            assert_eq!(p.compiled_crates as usize, i + 1);
+            assert!(p.fraction > prev);
+            assert!(p.fraction <= 0.88);
+            assert_eq!(p.stage, format!("Compiling {crate_name}…"));
+            prev = p.fraction;
+        }
+
+        // Earlier-stage noise must never decrease fraction or regress stage.
+        advance_update_progress(&mut p, "Downloading serde v1.0.0");
+        assert!((p.fraction - prev).abs() < 1e-6);
+        assert_eq!(p.stage, "Compiling vpaint-app…");
+        advance_update_progress(&mut p, "git fetch origin");
+        assert!((p.fraction - prev).abs() < 1e-6);
+
+        advance_update_progress(
+            &mut p,
+            "    Finished `release` profile [optimized] target(s)",
+        );
+        assert!(p.fraction > prev);
+        assert!((p.fraction - 0.90).abs() < 1e-6);
+        assert_eq!(p.stage, "Installing binary…");
+        prev = p.fraction;
+
+        // Stray Compiling line after Finished must not regress progress.
+        advance_update_progress(&mut p, "   Compiling late-crate v0.1.0");
+        assert!((p.fraction - prev).abs() < 1e-6);
+        assert_eq!(p.stage, "Installing binary…");
+
+        advance_update_progress(&mut p, "status: updated");
+        assert!(p.fraction > prev);
+        assert!((p.fraction - 0.97).abs() < 1e-6);
+        assert_eq!(p.stage, "Finalizing…");
     }
 
     /// Test helper: tool key via the Paint.NET table.

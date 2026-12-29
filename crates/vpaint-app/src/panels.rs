@@ -942,11 +942,85 @@ impl super::app::EditorApp {
                             ui.close_menu();
                         }
                     });
+                    self.menu_bar_installer_progress(ui, ctx);
                 });
                 // Washi chrome: brand mark on the right, rose hairline at the bottom.
                 crate::theme::paint_brand(ui, self.theme);
                 crate::theme::chrome_rule(ui, self.theme, true);
             });
+    }
+
+    /// Sleek, thin, theme-colored progress indicator placed right next to
+    /// `Help` in the top menu bar whenever a background vpaint update or AI
+    /// model download is running.
+    fn menu_bar_installer_progress(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if let Some(progress) = &self.update_install_progress {
+            let snap = progress.lock().map(|g| g.clone()).unwrap_or_default();
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            let pct = (snap.fraction.clamp(0.0, 1.0) * 100.0).round() as u8;
+            let accent = self.accent_color();
+            let tooltip = format!("Updating Vulkan Paint: {} ({pct}%)", snap.stage);
+            ui.add_space(14.0);
+            ui.label(
+                egui::RichText::new(format!("Updating {pct}%"))
+                    .small()
+                    .color(accent),
+            )
+            .on_hover_text(&tooltip);
+            crate::theme::thin_progress_bar(ui, snap.fraction, 128.0, 4.0).on_hover_text(&tooltip);
+            ui.label(
+                egui::RichText::new(format!("· {}", snap.stage))
+                    .small()
+                    .weak(),
+            )
+            .on_hover_text(&tooltip);
+            return;
+        }
+
+        let mut cancel_ai = false;
+        if let Some(job) = &self.ai_install_job {
+            let snap = job.progress.lock().map(|g| g.clone()).unwrap_or_default();
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            let fraction = snap.fraction();
+            let pct = snap.percent();
+            let accent = self.accent_color();
+            let label_text = if snap.verifying {
+                format!("Installing {} · Verifying…", job.label)
+            } else {
+                format!("Installing {} · {pct}%", job.label)
+            };
+            let pack_suffix = if snap.pack_count > 1 {
+                format!(" — pack {}/{}", snap.pack_index.max(1), snap.pack_count)
+            } else {
+                String::new()
+            };
+            let tooltip = if snap.verifying {
+                format!("{}: Verifying checksum…{pack_suffix}", job.label)
+            } else {
+                format!(
+                    "{}: {}{pack_suffix}",
+                    job.label,
+                    snap.format_bytes_progress()
+                )
+            };
+            ui.add_space(14.0);
+            ui.label(egui::RichText::new(label_text).small().color(accent))
+                .on_hover_text(&tooltip);
+            crate::theme::thin_progress_bar(ui, fraction, 128.0, 4.0).on_hover_text(&tooltip);
+            if ui
+                .add(egui::Button::new(egui::RichText::new("×").small().weak()).frame(false))
+                .on_hover_text("Cancel download")
+                .clicked()
+            {
+                cancel_ai = true;
+            }
+        }
+        if cancel_ai {
+            if let Some(job) = &self.ai_install_job {
+                job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.status = "Cancelling Model Installer download…".to_owned();
+        }
     }
 
     // ------------------------------------------------------------- Toolbar
@@ -4761,6 +4835,10 @@ impl super::app::EditorApp {
         let Some(message) = self.update_notice.clone() else {
             return;
         };
+        let progress_snap = self
+            .update_install_progress
+            .as_ref()
+            .and_then(|p| p.lock().ok().map(|g| g.clone()));
         let mut dismiss = false;
         let mut install = false;
         egui::Area::new(egui::Id::new("vpaint_update_notice"))
@@ -4769,17 +4847,31 @@ impl super::app::EditorApp {
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.set_max_width(760.0);
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(message).strong());
-                        if self.update_can_install
-                            && crate::theme::small_button(ui, "Update").clicked()
-                        {
-                            install = true;
-                        }
-                        if crate::theme::small_button(ui, "Dismiss").clicked() {
-                            dismiss = true;
-                        }
-                    });
+                    if let Some(snap) = &progress_snap {
+                        let pct = (snap.fraction.clamp(0.0, 1.0) * 100.0).round() as u8;
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("Updating vpaint · {pct}%")).strong(),
+                            );
+                            ui.label(egui::RichText::new(&snap.stage).small().weak());
+                            crate::theme::thin_progress_bar(ui, snap.fraction, 140.0, 4.0);
+                            if crate::theme::small_button(ui, "Dismiss").clicked() {
+                                dismiss = true;
+                            }
+                        });
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(message).strong());
+                            if self.update_can_install
+                                && crate::theme::small_button(ui, "Update").clicked()
+                            {
+                                install = true;
+                            }
+                            if crate::theme::small_button(ui, "Dismiss").clicked() {
+                                dismiss = true;
+                            }
+                        });
+                    }
                 });
             });
         if install {

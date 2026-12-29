@@ -8,12 +8,24 @@ use std::time::Duration;
 
 use vpaint_core::ai_models::{MAX_PACK_BYTES, ModelError, next_https_redirect};
 
+#[allow(dead_code)]
 pub(crate) fn download_https(
     url: &str,
     dest: &Path,
     cancel: &AtomicBool,
     timeout: Duration,
     max_bytes: u64,
+) -> Result<u64, String> {
+    download_https_with_progress(url, dest, cancel, timeout, max_bytes, |_, _| {})
+}
+
+pub(crate) fn download_https_with_progress(
+    url: &str,
+    dest: &Path,
+    cancel: &AtomicBool,
+    timeout: Duration,
+    max_bytes: u64,
+    mut on_progress: impl FnMut(u64, Option<u64>),
 ) -> Result<u64, String> {
     if !url.starts_with("https://") {
         return Err(ModelError::NotHttps.to_string());
@@ -45,6 +57,9 @@ pub(crate) fn download_https(
         if !(200..300).contains(&status) {
             return Err(format!("HTTPS status {status}"));
         }
+        let content_len = response
+            .header("content-length")
+            .and_then(|v| v.trim().parse::<u64>().ok());
         let mut reader = response.into_reader();
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
@@ -52,7 +67,9 @@ pub(crate) fn download_https(
         let mut file = std::fs::File::create(dest).map_err(|err| err.to_string())?;
         let mut buf = [0u8; 16 * 1024];
         let mut total = 0u64;
+        let mut last_reported = 0u64;
         let cap = max_bytes.min(MAX_PACK_BYTES);
+        on_progress(0, content_len);
         loop {
             if cancel.load(Ordering::Relaxed) {
                 let _ = std::fs::remove_file(dest);
@@ -68,6 +85,13 @@ pub(crate) fn download_https(
                 return Err(format!("download exceeded {cap} bytes"));
             }
             file.write_all(&buf[..n]).map_err(|err| err.to_string())?;
+            if total.saturating_sub(last_reported) >= 64 * 1024 {
+                on_progress(total, content_len);
+                last_reported = total;
+            }
+        }
+        if total != last_reported {
+            on_progress(total, content_len);
         }
         file.sync_all().map_err(|err| err.to_string())?;
         return Ok(total);
