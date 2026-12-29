@@ -115,7 +115,26 @@ impl EditorApp {
                     self.fit_to(rect);
                     self.fit_pending = false;
                 }
-                self.draw_canvas(ctx, ui, &painter, rect);
+                let ai_zone_close_rect = self.draw_canvas(ctx, ui, &painter, rect);
+                if let Some(close_rect) = ai_zone_close_rect {
+                    let close_resp = ui
+                        .interact(
+                            close_rect,
+                            ui.id().with("vpaint_ai_zone_close"),
+                            egui::Sense::click(),
+                        )
+                        .on_hover_text("Clear AI Work Zone");
+                    if close_resp.hovered() {
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if close_resp.clicked() {
+                        self.clear_ai_zone();
+                        return;
+                    }
+                    if close_resp.hovered() && ctx.input(|i| i.pointer.any_down()) {
+                        return;
+                    }
+                }
                 self.interact_canvas(ctx, &response, rect);
             });
     }
@@ -126,7 +145,8 @@ impl EditorApp {
         _ui: &egui::Ui,
         painter: &egui::Painter,
         rect: egui::Rect,
-    ) {
+    ) -> Option<egui::Rect> {
+        let mut ai_zone_close_rect: Option<egui::Rect> = None;
         let plugin_texture = self.plugin_canvas_texture(ctx);
         let doc_size = egui::vec2(
             self.doc.width().max(1) as f32,
@@ -393,7 +413,7 @@ impl EditorApp {
                     overlay_painter.line_segment([p0, p1], outline_stroke);
                 }
 
-                // Sleek "AI ZONE" pill badge anchored at the top-left corner of the zone.
+                // Sleek "AI ZONE" pill badge + clickable "×" close button anchored at top-left.
                 let badge_text = if self.ai_zone_lock_layer {
                     "AI ZONE · LOCKED"
                 } else {
@@ -403,16 +423,56 @@ impl EditorApp {
                 let badge_fg = egui::Color32::from_rgb(20, 18, 22);
                 let galley = overlay_painter.layout_no_wrap(badge_text.to_owned(), font, badge_fg);
                 let pill_pad = egui::vec2(6.0, 2.5);
+                let close_size = galley.size().y + pill_pad.y * 2.0;
+                let gap = 3.0_f32;
+                let total_w = galley.size().x + pill_pad.x * 2.0 + gap + close_size;
                 let pill_min = egui::pos2(
                     zone_screen.min.x.clamp(
                         clip.min.x + 2.0,
-                        (clip.max.x - galley.size().x - 16.0).max(clip.min.x + 2.0),
+                        (clip.max.x - total_w - 4.0).max(clip.min.x + 2.0),
                     ),
-                    (zone_screen.min.y - galley.size().y - 8.0).max(clip.min.y + 4.0),
+                    (zone_screen.min.y - close_size - 4.0).max(clip.min.y + 4.0),
                 );
-                let pill_rect = egui::Rect::from_min_size(pill_min, galley.size() + pill_pad * 2.0);
+                let pill_rect = egui::Rect::from_min_size(
+                    pill_min,
+                    egui::vec2(galley.size().x + pill_pad.x * 2.0, close_size),
+                );
                 overlay_painter.rect_filled(pill_rect, 4.0_f32, accent);
                 overlay_painter.galley(pill_rect.min + pill_pad, galley, badge_fg);
+
+                // Close "×" button right next to the "AI ZONE" badge.
+                let close_rect = egui::Rect::from_min_size(
+                    egui::pos2(pill_rect.max.x + gap, pill_rect.min.y),
+                    egui::vec2(close_size, close_size),
+                );
+                let close_hovered = ctx
+                    .input(|i| i.pointer.hover_pos())
+                    .is_some_and(|p| close_rect.contains(p));
+                let close_bg = if close_hovered {
+                    egui::Color32::from_rgb(245, 240, 244)
+                } else {
+                    accent
+                };
+                overlay_painter.rect_filled(close_rect, 4.0_f32, close_bg);
+                let cx = close_rect.center().x;
+                let cy = close_rect.center().y;
+                let half = 3.2_f32;
+                let x_stroke = egui::Stroke::new(1.5_f32, badge_fg);
+                overlay_painter.line_segment(
+                    [
+                        egui::pos2(cx - half, cy - half),
+                        egui::pos2(cx + half, cy + half),
+                    ],
+                    x_stroke,
+                );
+                overlay_painter.line_segment(
+                    [
+                        egui::pos2(cx + half, cy - half),
+                        egui::pos2(cx - half, cy + half),
+                    ],
+                    x_stroke,
+                );
+                ai_zone_close_rect = Some(close_rect);
             }
         }
 
@@ -693,6 +753,7 @@ impl EditorApp {
                 egui::Stroke::new(1.5_f32, self.accent_color()),
             );
         }
+        ai_zone_close_rect
     }
 
     fn plugin_canvas_texture(&mut self, ctx: &egui::Context) -> Option<egui::TextureId> {
