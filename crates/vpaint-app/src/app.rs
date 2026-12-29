@@ -2543,6 +2543,8 @@ pub(crate) struct EditorApp {
     pub(crate) show_layer_properties_dialog: bool,
     pub(crate) layer_properties: LayerPropertiesState,
     pub(crate) show_image_info_dialog: bool,
+    pub(crate) show_mcp_workchains_dialog: bool,
+    pub(crate) mcp_workchains: crate::mcp_ui::McpWorkchainState,
     pub(crate) drag: Option<DragState>,
     /// Last internally copied image, including the original selection geometry.
     pub(crate) copied_from: Option<crate::clipboard::ClipboardCopy>,
@@ -3182,6 +3184,8 @@ impl EditorApp {
             show_layer_properties_dialog: false,
             layer_properties: LayerPropertiesState::default(),
             show_image_info_dialog: false,
+            show_mcp_workchains_dialog: false,
+            mcp_workchains: crate::mcp_ui::McpWorkchainState::default(),
             drag: None,
             copied_from: None,
             clipboard_image_override: None,
@@ -4676,7 +4680,8 @@ impl EditorApp {
             || self.show_pdf_dialog
             || self.show_print_dialog
             || self.show_layer_properties_dialog
-            || self.show_image_info_dialog;
+            || self.show_image_info_dialog
+            || self.show_mcp_workchains_dialog;
         if any {
             self.show_brightness_contrast = false;
             self.show_blur_dialog = false;
@@ -4788,6 +4793,7 @@ impl EditorApp {
             self.pdf_path = None;
             self.show_layer_properties_dialog = false;
             self.show_image_info_dialog = false;
+            self.show_mcp_workchains_dialog = false;
         }
         any
     }

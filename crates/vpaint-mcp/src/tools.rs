@@ -1,7 +1,8 @@
-//! MCP tool definitions (JSON Schemas) and handlers for all 12 `vpaint-mcp` tools.
+//! MCP tool definitions (JSON Schemas) and handlers for all 15 `vpaint-mcp` tools.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use serde::Serialize;
@@ -10,8 +11,9 @@ use vpaint_core::ai_models::{PackKind, builtin_registry, list_installed};
 use vpaint_core::{BlendMode, Document, EffectSpec, Rgba8, Surface};
 use vpaint_headless::ai::{ai_store_root, validate_ai_step_with_cli};
 use vpaint_headless::{
-    ALL_AI_EFFECT_NAMES, AiEffectKind, ChainStep, Device, effect_name, load_mask, parse_step_value,
-    same_file, write_atomic_image,
+    ALL_AI_EFFECT_NAMES, AiEffectKind, ChainStep, Device, default_workflows_dir, effect_name,
+    list_workflows, load_mask, load_workflow, parse_recipe, parse_step_value, same_file,
+    validate_workflow, write_atomic_image,
 };
 
 use crate::contact_sheet::{
@@ -116,6 +118,8 @@ pub fn dispatch_tool(
         "sample_colors" => handle_sample_colors(store, args),
         "preview_gallery" => handle_preview_gallery(store, args),
         "export_image" => handle_export_image(store, args),
+        "list_workflows" => handle_list_workflows(args),
+        "batch_apply" => handle_batch_apply(store, args),
         other => return Err(format!("unknown tool `{other}`")),
     };
     Ok(result.unwrap_or_else(ToolResult::error))
@@ -596,6 +600,93 @@ pub fn tool_definitions() -> Vec<Value> {
                     }
                 },
                 "required": ["session_id", "output_path"]
+            }
+        }),
+        json!({
+            "name": "list_workflows",
+            "description": "List all saved user Workchains (classical and/or AI effect chains) from the shared Vulkan Paint workflows directory.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Optional case-insensitive substring filter applied to workflow id, name, and description."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "batch_apply",
+            "description": "Apply an ordered classical/AI effect chain (from a session, saved Workchain, recipe file, or inline steps) to a folder or list of images. Writes each output atomically and continues past per-file errors.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "input_dir": {
+                        "type": "string",
+                        "description": "Directory of input images (provide exactly one of `input_dir` or `inputs`)."
+                    },
+                    "extensions": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "File extensions to include when scanning `input_dir` (default: [\"png\", \"jpg\", \"jpeg\", \"webp\"])."
+                    },
+                    "recursive": {
+                        "type": "boolean",
+                        "description": "Scan subdirectories recursively when using `input_dir` (default: false)."
+                    },
+                    "inputs": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "minItems": 1,
+                        "description": "Explicit list of input image paths (provide exactly one of `input_dir` or `inputs`)."
+                    },
+                    "output_dir": {
+                        "type": "string",
+                        "description": "Destination directory (created automatically if it does not exist)."
+                    },
+                    "suffix": {
+                        "type": "string",
+                        "description": "Optional filename suffix inserted before the extension (e.g. \"_edited\")."
+                    },
+                    "output_format": {
+                        "type": "string",
+                        "enum": ["png", "jpg", "jpeg", "webp"],
+                        "description": "Optional output image format override (defaults to each input file's extension)."
+                    },
+                    "overwrite": {
+                        "type": "boolean",
+                        "description": "Allow overwriting an input file in place (default: false)."
+                    },
+                    "session_id": {
+                        "type": "string",
+                        "description": "Use committed effect steps from an open session (provide exactly one of `session_id`, `workflow`, `recipe_path`, or `steps`)."
+                    },
+                    "workflow": {
+                        "type": "string",
+                        "description": "Saved user Workchain ID or name from the workflows directory."
+                    },
+                    "recipe_path": {
+                        "type": "string",
+                        "description": "Path to a `vpaint --headless` recipe JSON file."
+                    },
+                    "steps": {
+                        "type": "array",
+                        "minItems": 1,
+                        "description": "Inline array of ChainStep JSON values (classical EffectSpec or {\"ai\": {...}})."
+                    },
+                    "device": {
+                        "type": "string",
+                        "enum": ["auto", "gpu", "cpu"],
+                        "description": "Compute device (default: auto)."
+                    },
+                    "ai_timeout_secs": {
+                        "type": "integer",
+                        "minimum": 5,
+                        "maximum": 3600,
+                        "description": "Per-step AI sidecar timeout in seconds."
+                    }
+                },
+                "required": ["output_dir"]
             }
         }),
     ]
@@ -2032,4 +2123,359 @@ fn handle_preview_gallery(store: &mut SessionStore, args: &Value) -> Result<Tool
         "total_millis": total_millis,
     });
     Ok(ToolResult::ok_image_and_json(png_b64, &payload))
+}
+
+fn handle_list_workflows(args: &Value) -> Result<ToolResult, String> {
+    let query = args
+        .get("query")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let dir = default_workflows_dir();
+    let mut workflows = match &dir {
+        Some(d) => list_workflows(d),
+        None => Vec::new(),
+    };
+    if let Some(q) = &query {
+        workflows.retain(|wf| {
+            wf.id.to_ascii_lowercase().contains(q.as_str())
+                || wf.name.to_ascii_lowercase().contains(q.as_str())
+                || wf.description.to_ascii_lowercase().contains(q.as_str())
+        });
+    }
+
+    let items: Vec<Value> = workflows
+        .into_iter()
+        .map(|wf| {
+            json!({
+                "id": wf.id,
+                "name": wf.name,
+                "description": wf.description,
+                "step_count": wf.effects.len(),
+                "effects": wf.effects,
+            })
+        })
+        .collect();
+
+    Ok(ToolResult::ok_json(&json!({
+        "workflows_dir": dir.as_ref().map(|d| d.display().to_string()),
+        "count": items.len(),
+        "workflows": items,
+    })))
+}
+
+fn handle_batch_apply(store: &mut SessionStore, args: &Value) -> Result<ToolResult, String> {
+    let started = Instant::now();
+    let output_dir = PathBuf::from(require_string(args, "output_dir")?);
+    let device = parse_device(args)?;
+    let ai_timeout_secs = args.get("ai_timeout_secs").and_then(Value::as_u64);
+    let overwrite = args
+        .get("overwrite")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let suffix = args
+        .get("suffix")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let output_format = match args.get("output_format").and_then(Value::as_str) {
+        None => None,
+        Some(raw) => {
+            let norm = raw.trim().trim_start_matches('.').to_ascii_lowercase();
+            match norm.as_str() {
+                "png" | "jpg" | "jpeg" | "webp" => Some(norm),
+                other => {
+                    return Err(format!(
+                        "invalid `output_format` `{other}` (expected png, jpg, jpeg, or webp)"
+                    ));
+                }
+            }
+        }
+    };
+
+    // 1. Validate & resolve input source (exactly one of input_dir or inputs).
+    let input_dir_arg = args.get("input_dir").and_then(Value::as_str);
+    let inputs_arg = args.get("inputs");
+    if input_dir_arg.is_some() == inputs_arg.is_some() {
+        return Err("provide exactly one of `input_dir` or `inputs`".to_owned());
+    }
+
+    let jobs: Vec<(PathBuf, PathBuf)> = if let Some(dir_str) = input_dir_arg {
+        let in_dir = PathBuf::from(dir_str);
+        if !in_dir.is_dir() {
+            return Err(format!(
+                "`input_dir` `{}` does not exist or is not a directory",
+                in_dir.display()
+            ));
+        }
+        let recursive = args
+            .get("recursive")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let extensions: Vec<String> = match args.get("extensions") {
+            None => vec![
+                "png".to_owned(),
+                "jpg".to_owned(),
+                "jpeg".to_owned(),
+                "webp".to_owned(),
+            ],
+            Some(Value::Array(arr)) => {
+                let mut exts = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let s = item
+                        .as_str()
+                        .ok_or_else(|| "`extensions` entries must be strings".to_owned())?;
+                    let norm = s.trim().trim_start_matches('.').to_ascii_lowercase();
+                    if !norm.is_empty() {
+                        exts.push(norm);
+                    }
+                }
+                if exts.is_empty() {
+                    return Err("`extensions` must contain at least one extension".to_owned());
+                }
+                exts
+            }
+            Some(_) => return Err("`extensions` must be an array of strings".to_owned()),
+        };
+
+        let mut files = Vec::new();
+        collect_dir_images(&in_dir, &in_dir, &extensions, recursive, &mut files)?;
+        files.sort();
+        files
+            .into_iter()
+            .map(|(abs_in, rel_parent)| {
+                let out_parent = if rel_parent.as_os_str().is_empty() {
+                    output_dir.clone()
+                } else {
+                    output_dir.join(rel_parent)
+                };
+                let out_path =
+                    build_batch_output_path(&abs_in, &out_parent, suffix, output_format.as_deref());
+                (abs_in, out_path)
+            })
+            .collect()
+    } else {
+        let arr = inputs_arg
+            .and_then(Value::as_array)
+            .ok_or_else(|| "`inputs` must be a non-empty array of file paths".to_owned())?;
+        if arr.is_empty() {
+            return Err("`inputs` must contain at least one file path".to_owned());
+        }
+        let mut pairs = Vec::with_capacity(arr.len());
+        for item in arr {
+            let s = item
+                .as_str()
+                .ok_or_else(|| "`inputs` entries must be strings".to_owned())?;
+            let in_path = PathBuf::from(s);
+            let out_path =
+                build_batch_output_path(&in_path, &output_dir, suffix, output_format.as_deref());
+            pairs.push((in_path, out_path));
+        }
+        pairs
+    };
+
+    // 2. Validate & resolve effect chain (exactly one of session_id, workflow, recipe_path, steps).
+    let chain = resolve_batch_chain(store, args)?;
+    for (idx, step) in chain.iter().enumerate() {
+        if let ChainStep::Ai(ai_step) = step {
+            validate_ai_step_with_cli(idx, ai_step, false).map_err(|err| err.to_string())?;
+        }
+    }
+
+    // 3. Create output_dir and run each file resiliently.
+    fs::create_dir_all(&output_dir).map_err(|err| {
+        format!(
+            "failed to create `output_dir` `{}`: {err}",
+            output_dir.display()
+        )
+    })?;
+
+    let mut results = Vec::with_capacity(jobs.len());
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+
+    for (in_path, out_path) in jobs {
+        let file_started = Instant::now();
+        let outcome: Result<(u32, u32), String> = (|| {
+            if !overwrite && same_file(&in_path, &out_path) {
+                return Err(format!(
+                    "refusing to overwrite input file `{}` (pass overwrite: true or set suffix/output_dir)",
+                    out_path.display()
+                ));
+            }
+            if let Some(parent) = out_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent).map_err(|err| {
+                    format!(
+                        "failed to create output subdirectory `{}`: {err}",
+                        parent.display()
+                    )
+                })?;
+            }
+            let mut surface = load_flat_image(&in_path)?;
+            for step in &chain {
+                let (next_surface, _rec) = store
+                    .run_step(device, &surface, step, None, ai_timeout_secs)
+                    .map_err(|err| err.to_string())?;
+                surface = next_surface;
+            }
+            let (w, h) = (surface.width(), surface.height());
+            let doc_name = out_path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "batch".to_owned());
+            let doc = Document::from_surface(surface, doc_name);
+            write_atomic_image(&doc, &out_path).map_err(|err| err.to_string())?;
+            Ok((w, h))
+        })();
+
+        let millis = (file_started.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+        match outcome {
+            Ok((width, height)) => {
+                succeeded += 1;
+                results.push(json!({
+                    "input": in_path.display().to_string(),
+                    "output": out_path.display().to_string(),
+                    "width": width,
+                    "height": height,
+                    "millis": millis,
+                }));
+            }
+            Err(err) => {
+                failed += 1;
+                results.push(json!({
+                    "input": in_path.display().to_string(),
+                    "output": out_path.display().to_string(),
+                    "millis": millis,
+                    "error": err,
+                }));
+            }
+        }
+    }
+
+    let total = succeeded + failed;
+    let total_millis = (started.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+    Ok(ToolResult::ok_json(&json!({
+        "total": total,
+        "succeeded": succeeded,
+        "failed": failed,
+        "output_dir": output_dir.display().to_string(),
+        "total_millis": total_millis,
+        "results": results,
+    })))
+}
+
+fn collect_dir_images(
+    root: &Path,
+    current: &Path,
+    extensions: &[String],
+    recursive: bool,
+    out: &mut Vec<(PathBuf, PathBuf)>,
+) -> Result<(), String> {
+    let entries = fs::read_dir(current)
+        .map_err(|err| format!("failed to read directory `{}`: {err}", current.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("error reading `{}`: {err}", current.display()))?;
+        let path = entry.path();
+        if path.is_dir() {
+            if recursive {
+                collect_dir_images(root, &path, extensions, true, out)?;
+            }
+            continue;
+        }
+        if !path.is_file() {
+            continue;
+        }
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        let ext_lower = ext.to_ascii_lowercase();
+        if extensions.iter().any(|allowed| allowed == &ext_lower) {
+            let rel_parent = current
+                .strip_prefix(root)
+                .unwrap_or(Path::new(""))
+                .to_path_buf();
+            out.push((path, rel_parent));
+        }
+    }
+    Ok(())
+}
+
+fn build_batch_output_path(
+    input: &Path,
+    out_parent: &Path,
+    suffix: &str,
+    output_format: Option<&str>,
+) -> PathBuf {
+    let stem = input
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "image".to_owned());
+    let ext = match output_format {
+        Some(fmt) => fmt.to_owned(),
+        None => input
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| !e.is_empty())
+            .unwrap_or("png")
+            .to_owned(),
+    };
+    out_parent.join(format!("{stem}{suffix}.{ext}"))
+}
+
+fn resolve_batch_chain(store: &SessionStore, args: &Value) -> Result<Vec<ChainStep>, String> {
+    let session_id = args.get("session_id").and_then(Value::as_str);
+    let workflow = args.get("workflow").and_then(Value::as_str);
+    let recipe_path = args.get("recipe_path").and_then(Value::as_str);
+    let steps = args.get("steps");
+
+    let count = usize::from(session_id.is_some())
+        + usize::from(workflow.is_some())
+        + usize::from(recipe_path.is_some())
+        + usize::from(steps.is_some());
+    if count != 1 {
+        return Err(
+            "provide exactly one of `session_id`, `workflow`, `recipe_path`, or `steps`".to_owned(),
+        );
+    }
+
+    if let Some(sid) = session_id {
+        let session = store.get(sid)?;
+        let chain: Vec<ChainStep> = session.applied_steps().into_iter().cloned().collect();
+        if chain.is_empty() {
+            return Err(format!(
+                "session `{sid}` has no committed effect steps to apply in batch"
+            ));
+        }
+        return Ok(chain);
+    }
+
+    if let Some(wf_name) = workflow {
+        let dir = default_workflows_dir().ok_or_else(|| {
+            "cannot locate workflows directory (set VPAINT_WORKFLOWS_DIR or HOME)".to_owned()
+        })?;
+        let wf = load_workflow(&dir, wf_name)?;
+        return validate_workflow(&wf);
+    }
+
+    if let Some(rpath) = recipe_path {
+        let text = fs::read_to_string(rpath)
+            .map_err(|err| format!("failed to read recipe `{rpath}`: {err}"))?;
+        return parse_recipe(&text).map_err(|err| err.to_string());
+    }
+
+    let arr = steps
+        .and_then(Value::as_array)
+        .ok_or_else(|| "`steps` must be a non-empty array of effect steps".to_owned())?;
+    if arr.is_empty() {
+        return Err("`steps` must contain at least one effect step".to_owned());
+    }
+    let mut chain = Vec::with_capacity(arr.len());
+    for (idx, val) in arr.iter().enumerate() {
+        let step = parse_step_value(idx, val.clone()).map_err(|err| err.to_string())?;
+        chain.push(step);
+    }
+    Ok(chain)
 }

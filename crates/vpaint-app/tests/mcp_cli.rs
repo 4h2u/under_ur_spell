@@ -71,7 +71,7 @@ fn vpaint_mcp_cli_flag_serves_jsonrpc_without_display() {
 
     let r2: Value = serde_json::from_str(lines[1]).unwrap();
     assert_eq!(r2["id"], 2);
-    assert_eq!(r2["result"]["tools"].as_array().unwrap().len(), 13);
+    assert_eq!(r2["result"]["tools"].as_array().unwrap().len(), 15);
 
     let r3: Value = serde_json::from_str(lines[2]).unwrap();
     assert_eq!(r3["id"], 3);

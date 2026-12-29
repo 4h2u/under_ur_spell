@@ -2,10 +2,12 @@
 //!
 //! Strictly separates protocol traffic (`stdout`) from diagnostics (`stderr`).
 
+use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 
 use serde_json::{Value, json};
 
+use crate::prompts::{get_prompt, list_prompts};
 use crate::session::SessionStore;
 use crate::tools::{dispatch_tool, tool_definitions};
 
@@ -18,7 +20,7 @@ const ERR_METHOD_NOT_FOUND: i64 = -32601;
 const ERR_INVALID_PARAMS: i64 = -32602;
 
 const SERVER_INSTRUCTIONS: &str = "Vulkan Paint headless MCP server. Recommended workflow: \
-1) list_effects to discover classical & installed AI effects; \
+1) list_effects / list_workflows (or prompts/list) to discover classical & installed AI effects and saved Workchains; \
 2) session_open (optionally with grid_overlay=true to read exact pixel coordinates); \
 3) sample_colors for dominant palette, point RGBA, and 16-bin luma histogram; \
 4) set_mask (rect/ellipse/gradient/luma/color/from_alpha/invert/feather) for selective edits; \
@@ -26,7 +28,7 @@ const SERVER_INSTRUCTIONS: &str = "Vulkan Paint headless MCP server. Recommended
 6) apply_step using variant_id (e.g. \"V2\") for zero-recompute commit; \
 7) transform (resize/crop/rotate/flip/pad) & composite (over/under); \
 8) inspect_compare to verify before/after; \
-9) export_image (optionally with recipe_path for reproducible `vpaint --headless`).";
+9) export_image (optionally with recipe_path) or batch_apply to run a chain across a whole folder.";
 
 /// Stateful MCP JSON-RPC 2.0 server holding active image editing sessions.
 pub struct McpServer {
@@ -127,7 +129,8 @@ impl McpServer {
                     json!({
                         "protocolVersion": negotiated,
                         "capabilities": {
-                            "tools": {}
+                            "tools": {},
+                            "prompts": {}
                         },
                         "serverInfo": {
                             "name": "vpaint-mcp",
@@ -138,6 +141,42 @@ impl McpServer {
                 ))
             }
             "ping" => Some(ok_value(req_id, json!({}))),
+            "prompts/list" => Some(ok_value(
+                req_id,
+                json!({
+                    "prompts": list_prompts()
+                }),
+            )),
+            "prompts/get" => {
+                let Some(prompt_name) = params.get("name").and_then(Value::as_str) else {
+                    return Some(error_value(
+                        req_id,
+                        ERR_INVALID_PARAMS,
+                        "prompts/get requires string `params.name`",
+                    ));
+                };
+                let mut arguments = HashMap::new();
+                if let Some(arg_val) = params.get("arguments") {
+                    let Some(arg_obj) = arg_val.as_object() else {
+                        return Some(error_value(
+                            req_id,
+                            ERR_INVALID_PARAMS,
+                            "prompts/get `params.arguments` must be a JSON object",
+                        ));
+                    };
+                    for (k, v) in arg_obj {
+                        if let Some(s) = v.as_str() {
+                            arguments.insert(k.clone(), s.to_owned());
+                        } else if !v.is_null() {
+                            arguments.insert(k.clone(), v.to_string());
+                        }
+                    }
+                }
+                match get_prompt(prompt_name, &arguments) {
+                    Ok(result) => Some(ok_value(req_id, result)),
+                    Err(msg) => Some(error_value(req_id, ERR_INVALID_PARAMS, &msg)),
+                }
+            }
             "tools/list" => Some(ok_value(
                 req_id,
                 json!({
@@ -336,13 +375,13 @@ mod tests {
         );
         assert_eq!(ping["result"], json!({}));
 
-        // 4. tools/list -> all 13 tools
+        // 4. tools/list -> all 15 tools
         let list = call(
             &mut server,
             json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
         );
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 13);
+        assert_eq!(tools.len(), 15);
 
         // 5. list_effects
         let effects = call(
@@ -1077,5 +1116,224 @@ mod tests {
         assert_eq!(tool_json(&applied)["applied_steps"], 1);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    static WORKFLOWS_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct WorkflowsDirGuard {
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl WorkflowsDirGuard {
+        fn set(dir: &std::path::Path) -> Self {
+            let prev = std::env::var_os(vpaint_headless::ENV_WORKFLOWS_DIR);
+            // SAFETY: serialized via WORKFLOWS_ENV_LOCK in tests.
+            unsafe {
+                std::env::set_var(vpaint_headless::ENV_WORKFLOWS_DIR, dir);
+            }
+            Self { prev }
+        }
+    }
+
+    impl Drop for WorkflowsDirGuard {
+        fn drop(&mut self) {
+            // SAFETY: serialized via WORKFLOWS_ENV_LOCK in tests.
+            unsafe {
+                match &self.prev {
+                    Some(v) => std::env::set_var(vpaint_headless::ENV_WORKFLOWS_DIR, v),
+                    None => std::env::remove_var(vpaint_headless::ENV_WORKFLOWS_DIR),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prompts_list_and_get_include_builtins_and_dynamic_workchains() {
+        let _lock = WORKFLOWS_ENV_LOCK.lock().unwrap();
+        let wf_dir = temp_dir("prompts_workflows");
+        let _guard = WorkflowsDirGuard::set(&wf_dir);
+
+        let wf = vpaint_headless::Workflow {
+            version: vpaint_headless::WORKFLOW_VERSION,
+            id: "warm_invert".to_owned(),
+            name: "Warm Invert".to_owned(),
+            description: "Invert then slight blur".to_owned(),
+            effects: vec![json!("invert"), json!({"gaussian_blur": {"radius": 1.0}})],
+        };
+        vpaint_headless::save_workflow(&wf_dir, &wf).unwrap();
+
+        let mut server = McpServer::new();
+
+        // initialize advertises both tools and prompts
+        let init = call(
+            &mut server,
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+        );
+        assert!(init["result"]["capabilities"]["prompts"].is_object());
+        assert!(init["result"]["capabilities"]["tools"].is_object());
+
+        // prompts/list includes 4 built-ins + workflow:warm_invert
+        let plist = call(
+            &mut server,
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "prompts/list" }),
+        );
+        let prompts = plist["result"]["prompts"].as_array().unwrap();
+        let names: Vec<&str> = prompts.iter().filter_map(|p| p["name"].as_str()).collect();
+        assert!(names.contains(&"anime_upscale_and_cutout"));
+        assert!(names.contains(&"portrait_background_blur"));
+        assert!(names.contains(&"stylize_explore"));
+        assert!(names.contains(&"product_clean_background"));
+        assert!(names.contains(&"workflow:warm_invert"));
+
+        // prompts/get on built-in prompt with optional args
+        let pget_builtin = call(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "prompts/get",
+                "params": {
+                    "name": "stylize_explore",
+                    "arguments": { "input_path": "photo.png", "output_path": "out.png" }
+                }
+            }),
+        );
+        let text = pget_builtin["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap();
+        assert!(text.contains("photo.png"));
+        assert!(text.contains("out.png"));
+        assert!(text.contains("preview_gallery"));
+
+        // prompts/get on dynamic user Workchain
+        let pget_wf = call(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "prompts/get",
+                "params": {
+                    "name": "workflow:warm_invert",
+                    "arguments": { "input_path": "/tmp/in" }
+                }
+            }),
+        );
+        let wf_text = pget_wf["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap();
+        assert!(wf_text.contains("Warm Invert"));
+        assert!(wf_text.contains("batch_apply"));
+        assert!(wf_text.contains("gaussian_blur"));
+
+        // list_workflows tool returns the saved Workchain
+        let lwf = call_tool(&mut server, 5, "list_workflows", json!({}));
+        assert!(lwf["result"].get("isError").is_none());
+        let lwf_json = tool_json(&lwf);
+        assert_eq!(lwf_json["count"], 1);
+        assert_eq!(lwf_json["workflows"][0]["id"], "warm_invert");
+        assert_eq!(lwf_json["workflows"][0]["step_count"], 2);
+
+        let _ = fs::remove_dir_all(&wf_dir);
+    }
+
+    #[test]
+    fn batch_apply_supports_workflow_session_and_resilience_on_corrupt_file() {
+        let _lock = WORKFLOWS_ENV_LOCK.lock().unwrap();
+        let root = temp_dir("batch_apply");
+        let wf_dir = root.join("workflows");
+        let in_dir = root.join("in");
+        let out_wf = root.join("out_wf");
+        let out_sess = root.join("out_sess");
+        fs::create_dir_all(&in_dir).unwrap();
+        let _guard = WorkflowsDirGuard::set(&wf_dir);
+
+        let wf = vpaint_headless::Workflow {
+            version: vpaint_headless::WORKFLOW_VERSION,
+            id: "invert_it".to_owned(),
+            name: "Invert It".to_owned(),
+            description: "Simple invert".to_owned(),
+            effects: vec![json!("invert")],
+        };
+        vpaint_headless::save_workflow(&wf_dir, &wf).unwrap();
+
+        // Create two valid PNGs + one corrupt PNG in input_dir.
+        let p1 = in_dir.join("a.png");
+        let p2 = in_dir.join("b.png");
+        let p3 = in_dir.join("corrupt.png");
+        let s1 = Surface::new(16, 12, Rgba8::new(10, 20, 30, 255));
+        let s2 = Surface::new(20, 14, Rgba8::new(200, 150, 100, 255));
+        vpaint_io::save_image(&Document::from_surface(s1, "a"), &p1).unwrap();
+        vpaint_io::save_image(&Document::from_surface(s2, "b"), &p2).unwrap();
+        fs::write(&p3, b"not a valid png file").unwrap();
+
+        let mut server = McpServer::new();
+
+        // 1. Folder batch using saved workflow — 2 succeed, 1 corrupt fails without aborting.
+        let batch_wf = call_tool(
+            &mut server,
+            1,
+            "batch_apply",
+            json!({
+                "input_dir": in_dir.to_string_lossy(),
+                "output_dir": out_wf.to_string_lossy(),
+                "workflow": "invert_it",
+                "suffix": "_inv",
+                "device": "cpu"
+            }),
+        );
+        assert!(batch_wf["result"].get("isError").is_none());
+        let bj = tool_json(&batch_wf);
+        assert_eq!(bj["total"], 3);
+        assert_eq!(bj["succeeded"], 2);
+        assert_eq!(bj["failed"], 1);
+        assert!(out_wf.join("a_inv.png").is_file());
+        assert!(out_wf.join("b_inv.png").is_file());
+        // Verify pixel actually inverted (10 -> 245)
+        let out_a = vpaint_io::load_image(&out_wf.join("a_inv.png")).unwrap();
+        let px = out_a.layers()[0].surface.pixels()[0];
+        assert_eq!(px.r, 245);
+        assert_eq!(px.g, 235);
+        assert_eq!(px.b, 225);
+
+        // 2. Batch using an open session's committed steps.
+        let opened = call_tool(
+            &mut server,
+            2,
+            "session_open",
+            json!({ "path": p1.to_string_lossy(), "device": "cpu" }),
+        );
+        let sid = tool_json(&opened)["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let applied = call_tool(
+            &mut server,
+            3,
+            "apply_step",
+            json!({ "session_id": sid, "step": "invert" }),
+        );
+        assert!(applied["result"].get("isError").is_none());
+
+        let batch_sess = call_tool(
+            &mut server,
+            4,
+            "batch_apply",
+            json!({
+                "inputs": [p1.to_string_lossy(), p2.to_string_lossy()],
+                "output_dir": out_sess.to_string_lossy(),
+                "output_format": "webp",
+                "session_id": sid,
+                "device": "cpu"
+            }),
+        );
+        assert!(batch_sess["result"].get("isError").is_none());
+        let sj = tool_json(&batch_sess);
+        assert_eq!(sj["total"], 2);
+        assert_eq!(sj["succeeded"], 2);
+        assert_eq!(sj["failed"], 0);
+        assert!(out_sess.join("a.webp").is_file());
+        assert!(out_sess.join("b.webp").is_file());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

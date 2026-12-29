@@ -12,6 +12,7 @@ pub mod gallery;
 pub mod image_ops;
 pub mod mask_ops;
 pub mod metrics;
+pub mod prompts;
 pub mod protocol;
 pub mod session;
 pub mod tools;

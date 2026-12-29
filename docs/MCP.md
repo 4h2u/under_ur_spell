@@ -38,7 +38,7 @@ Or using the standalone `vpaint-mcp` binary (`cargo build --release -p vpaint-mc
 }
 ```
 
-## Tools (13)
+## Tools (15)
 
 | Tool | Key parameters | What it returns |
 |---|---|---|
@@ -55,6 +55,27 @@ Or using the standalone `vpaint-mcp` binary (`cargo build --release -p vpaint-mc
 | `composite` | `session_id`, `placement?` (`over\|under`, default `over`), `overlay_path` **or** `color` (`[r,g,b,a]`), `x?`, `y?`, `width?`, `height?`, `opacity?` (`1.0`), `blend_mode?` (`normal\|multiply\|screen\|overlay\|darken\|lighten\|add`), `preview_max_dim?`, `grid_overlay?` (`false`) | Composites an image file or solid fill over or under the current surface onto the undo stack; returns updated metrics + preview PNG. |
 | `sample_colors` | `session_id`, `palette_size?` (`6`, max `16`), `points?` (`[{x, y, radius?}]`), `include_histogram?` (`true`) | Pure JSON (zero image tokens): dominant RGB palette (`hex`, `rgb`, `pct`, skipping transparent pixels), exact/neighborhood RGBA point samples, and a 16-bin normalized BT.709 luminance histogram. |
 | `export_image` | `session_id`, `output_path`, `overwrite?` (`false`), `recipe_path?` | Atomically writes the final image (refusing to overwrite the original input unless `overwrite: true`) and optionally writes a valid `{"version": 1, "effects": [...]}` recipe for `vpaint --headless` (noting any non-recipe `transform`/`composite` ops in the JSON response). |
+| `list_workflows` | `query?` | Lists all saved user Workchains from the shared workflows directory (`workflows_dir`, `count`, and `workflows: [{ id, name, description, step_count, effects }]`). |
+| `batch_apply` | (`input_dir` (+ `extensions?`, `recursive?`) **or** `inputs`), `output_dir`, `suffix?`, `output_format?` (`png\|jpg\|jpeg\|webp`), `overwrite?` (`false`), (`session_id` **or** `workflow` **or** `recipe_path` **or** `steps`), `device?`, `ai_timeout_secs?` | Applies an ordered classical/AI effect chain across a whole folder or explicit file list. Writes each output atomically, refuses overwriting inputs unless `overwrite: true`, and continues past per-file errors (`total`, `succeeded`, `failed`, `results`). |
+
+## MCP Prompts (`prompts/list` & `prompts/get`)
+
+`vpaint-mcp` advertises `"prompts": {}` in `initialize` capabilities and exposes:
+
+- **4 built-in Vision-LLM starter prompts** (all accept optional `input_path` and `output_path` arguments):
+  - `anime_upscale_and_cutout` — AI super-resolution + anime matting cutout + checkerboard edge inspection.
+  - `portrait_background_blur` — depth bokeh or soft-masked selective background blur + split comparison.
+  - `stylize_explore` — visual look exploration via `preview_gallery` and `sweep_effect` contact sheets.
+  - `product_clean_background` — product cutout + studio backdrop compositing + contrast/sharpness polish.
+- **Dynamic user Workchains (`workflow:<id>`)**: on every `prompts/list` and `prompts/get`, the server loads saved Workchains from the shared workflows directory (`$VPAINT_WORKFLOWS_DIR`, `$XDG_CONFIG_HOME/vpaint/workflows`, `$HOME/.config/vpaint/workflows`, or `%APPDATA%\vpaint\workflows` on Windows). Calling `prompts/get` on `workflow:<id>` returns the exact ordered JSON steps and instructions to run them via `batch_apply` or step-by-step via `apply_step`.
+
+## Editor Integration (`MCP` Menu → `Workchains…`)
+
+Inside the Vulkan Paint desktop editor, the top menu bar includes an **MCP** menu next to **Help**:
+
+- **Workchains…** — opens the Workchain builder dialog where you can create, duplicate, reorder, edit, live-validate, save, delete, and test-run (`Run on Active Layer`) reusable classical + AI effect chains. Saved Workchains are written atomically to the shared workflows directory and are immediately available to `vpaint --mcp`.
+- **Copy MCP Client Config** — copies the ready-to-paste `{"mcpServers":{"vpaint":{"command":"vpaint","args":["--mcp"]}}}` snippet to your clipboard.
+- **Open Workflows Folder** — creates (if needed) and opens the shared workflows directory in your OS file manager.
 
 ## Recommended Vision-LLM workflow
 

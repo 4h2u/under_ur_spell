@@ -17,6 +17,7 @@ pub mod chain;
 pub mod mask;
 pub mod recipe;
 pub mod report;
+pub mod workflow;
 
 use std::ffi::OsString;
 use std::fs;
@@ -42,6 +43,11 @@ pub use recipe::{
     ChainStep, RECIPE_VERSION, effect_name, parse_inline_effects, parse_recipe, parse_step_value,
 };
 pub use report::{Report, StepReport, format_duration};
+pub use workflow::{
+    ENV_WORKFLOWS_DIR, WORKFLOW_VERSION, Workflow, default_workflows_dir, delete_workflow,
+    is_valid_workflow_id, list_workflows, load_workflow, save_workflow, slugify_workflow_id,
+    validate_workflow,
+};
 
 /// Exit code: success.
 pub const EXIT_OK: u8 = 0;

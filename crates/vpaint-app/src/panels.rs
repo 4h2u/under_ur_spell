@@ -942,6 +942,21 @@ impl super::app::EditorApp {
                             ui.close_menu();
                         }
                     });
+                    ui.menu_button("MCP", |ui| {
+                        if crate::theme::button(ui, "Workchains…").clicked() {
+                            self.open_mcp_workchains_dialog();
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if crate::theme::button(ui, "Copy MCP Client Config").clicked() {
+                            self.copy_mcp_client_config(ctx);
+                            ui.close_menu();
+                        }
+                        if crate::theme::button(ui, "Open Workflows Folder").clicked() {
+                            self.open_mcp_workflows_folder();
+                            ui.close_menu();
+                        }
+                    });
                     self.menu_bar_installer_progress(ui, ctx);
                 });
                 // Washi chrome: brand mark on the right, rose hairline at the bottom.
@@ -5249,6 +5264,9 @@ impl super::app::EditorApp {
         }
         if self.show_image_info_dialog {
             self.image_info_dialog(ctx);
+        }
+        if self.show_mcp_workchains_dialog {
+            self.show_mcp_workchains_dialog(ctx);
         }
         if self.show_text_dialog {
             self.text_dialog(ctx);
