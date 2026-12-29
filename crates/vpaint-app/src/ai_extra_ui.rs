@@ -15,9 +15,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use vpaint_core::ai_models::{
-    AiTask, resolve_installed_models_for_task, resolve_pair, resolve_sam_triple,
-};
+use vpaint_core::ai_models::AiTask;
 use vpaint_core::surface::ResampleFilter;
 use vpaint_core::{AiUpscaleError, AiUpscaleScope, AiUpscaleSpec, Document, Point, Rgba8, Surface};
 
@@ -26,6 +24,11 @@ use crate::app::{AnimationFrame, EditorApp};
 #[derive(Clone)]
 pub(crate) struct AiExtraState {
     pub(crate) superres_model_id: String,
+    pub(crate) lineart_model_id: String,
+    pub(crate) depth_model_id: String,
+    pub(crate) deblur_model_id: String,
+    pub(crate) face_model_id: String,
+    pub(crate) interp_model_id: String,
     pub(crate) superres_scope: AiUpscaleScope,
     pub(crate) sam_points: Vec<(i32, i32, bool)>,
     pub(crate) sam_preview: Option<egui::TextureHandle>,
@@ -52,6 +55,11 @@ impl Default for AiExtraState {
     fn default() -> Self {
         Self {
             superres_model_id: String::new(),
+            lineart_model_id: String::new(),
+            depth_model_id: String::new(),
+            deblur_model_id: String::new(),
+            face_model_id: String::new(),
+            interp_model_id: String::new(),
             superres_scope: AiUpscaleScope::Document,
             sam_points: Vec::new(),
             sam_preview: None,
@@ -216,21 +224,8 @@ impl EditorApp {
     // --------------------------------------------------------- Dialogs
 
     pub(crate) fn ai_superres_dialog(&mut self, ctx: &egui::Context) {
-        let installed = resolve_installed_models_for_task(&self.ai_store_root, AiTask::Upscale)
-            .unwrap_or_default();
-        let selected_idx = if installed.is_empty() {
-            None
-        } else if let Some(idx) = installed
-            .iter()
-            .position(|(id, _, _)| id == &self.ai_extra_state.superres_model_id)
-        {
-            Some(idx)
-        } else {
-            self.ai_extra_state.superres_model_id = installed[0].0.clone();
-            Some(0)
-        };
-        let resolved = selected_idx.map(|idx| installed[idx].clone());
         let mut open_models = false;
+        let mut resolved: Option<(String, PathBuf, PathBuf)> = None;
         let (apply, close) = crate::effects::effect_dialog_frame(
             ctx,
             "AI Super-Resolution (Real-ESRGAN)",
@@ -243,19 +238,21 @@ impl EditorApp {
                 ));
                 ui.separator();
                 ui.label("Upscales the image using Real-ESRGAN via the local AI sidecar.");
-                if installed.len() > 1 {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("Model:");
-                        for (model_id, _, _) in &installed {
-                            crate::theme::selectable_value(
-                                ui,
-                                &mut self.ai_extra_state.superres_model_id,
-                                model_id.clone(),
-                                model_id,
-                            );
-                        }
-                    });
+                let current = self.ai_extra_state.superres_model_id.clone();
+                let picker = self.ai_model_picker_ui(ui, AiTask::Upscale, "Real-ESRGAN", &current);
+                self.ai_extra_state.superres_model_id = picker.selected_id;
+                if let Some((ref id, _, ref model)) = picker.ready_model {
+                    let factor = infer_upscale_factor(id, model);
+                    self.ai_extra_state.superres_model = model.display().to_string();
+                    ui.label(format!(
+                        "Scale: {factor}× → {}×{}",
+                        self.doc.width().saturating_mul(factor),
+                        self.doc.height().saturating_mul(factor)
+                    ));
+                } else if self.ai_extra_state.superres_model_id.is_empty() {
+                    self.ai_extra_state.superres_model.clear();
                 }
+                resolved = picker.ready_model;
                 ui.horizontal(|ui| {
                     ui.label("Apply to:");
                     crate::theme::selectable_value(
@@ -272,20 +269,6 @@ impl EditorApp {
                     );
                 });
                 let ready = resolved.is_some();
-                if let Some((ref id, ref runtime, ref model)) = resolved {
-                    let factor = infer_upscale_factor(id, model);
-                    self.ai_extra_state.superres_model = model.display().to_string();
-                    ui.label(format!(
-                        "Scale: {factor}× → {}×{}",
-                        self.doc.width().saturating_mul(factor),
-                        self.doc.height().saturating_mul(factor)
-                    ));
-                    ui.label(format!("Runtime: {}", runtime.display()));
-                    ui.label(format!("Model: {}", model.display()));
-                } else {
-                    not_installed_warning(ui, "Real-ESRGAN");
-                    self.ai_recommended_install_ui(ui, AiTask::Upscale, "Real-ESRGAN");
-                }
                 device_selector(ui, &mut self.ai_tool_state.device);
                 dialog_footer(ui, ready, "Apply", &mut open_models)
             },
@@ -309,10 +292,13 @@ impl EditorApp {
     }
 
     pub(crate) fn ai_sam_dialog(&mut self, ctx: &egui::Context) {
-        let resolved = resolve_sam_triple(&self.ai_store_root).unwrap_or(None);
+        let resolved = self.cached_sam_triple();
         if let Some((_, ref enc, ref dec)) = resolved {
             self.ai_extra_state.sam_encoder = enc.display().to_string();
             self.ai_extra_state.sam_decoder = dec.display().to_string();
+        } else {
+            self.ai_extra_state.sam_encoder.clear();
+            self.ai_extra_state.sam_decoder.clear();
         }
         let active_surface = self.doc.active_layer().surface.clone();
         let src_w = active_surface.width().max(1);
@@ -383,15 +369,33 @@ impl EditorApp {
                         self.ai_extra_state.sam_points.clear();
                     }
                 });
-                let ready = resolved.is_some() && !self.ai_extra_state.sam_points.is_empty();
-                if let Some((ref runtime, ref enc, ref dec)) = resolved {
-                    ui.label(format!("Runtime: {}", runtime.display()));
-                    ui.label(format!("Encoder: {}", enc.display()));
-                    ui.label(format!("Decoder: {}", dec.display()));
+                let runtime_outdated = if let Some((ref runtime, ref enc, ref dec)) = resolved {
+                    ui.label(egui::RichText::new("Active model: MobileSAM").strong());
+                    ui.label(
+                        egui::RichText::new(
+                            "Click foreground and background points to create a smart selection.",
+                        )
+                        .small(),
+                    );
+                    let outdated = self.ai_runtime_outdated_ui(ui, "ai-sidecar");
+                    egui::CollapsingHeader::new("Details")
+                        .id_salt("vpaint_ai_sam_details")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            ui.label(format!("Runtime: {}", runtime.display()));
+                            ui.label(format!("Encoder: {}", enc.display()));
+                            ui.label(format!("Decoder: {}", dec.display()));
+                        });
+                    outdated
                 } else {
                     not_installed_warning(ui, "Smart Select (MobileSAM)");
                     self.ai_recommended_install_ui(ui, AiTask::Segment, "Smart Select (MobileSAM)");
-                }
+                    false
+                };
+                self.ai_install_progress_ui(ui);
+                let ready = resolved.is_some()
+                    && !runtime_outdated
+                    && !self.ai_extra_state.sam_points.is_empty();
                 device_selector(ui, &mut self.ai_tool_state.device);
                 dialog_footer(ui, ready, "Apply", &mut open_models)
             },
@@ -414,11 +418,8 @@ impl EditorApp {
     }
 
     pub(crate) fn ai_lineart_dialog(&mut self, ctx: &egui::Context) {
-        let resolved = resolve_pair(&self.ai_store_root, AiTask::LineArt).unwrap_or(None);
-        if let Some((_, ref model)) = resolved {
-            self.ai_extra_state.lineart_model = model.display().to_string();
-        }
         let mut open_models = false;
+        let mut resolved: Option<(String, PathBuf, PathBuf)> = None;
         let (apply, close) = crate::effects::effect_dialog_frame(
             ctx,
             "AI Line-Art Extraction",
@@ -433,14 +434,17 @@ impl EditorApp {
                     &mut self.ai_extra_state.lineart_as_new_layer,
                     "Add as new layer",
                 );
-                let ready = resolved.is_some();
-                if let Some((ref runtime, ref model)) = resolved {
-                    ui.label(format!("Runtime: {}", runtime.display()));
-                    ui.label(format!("Model: {}", model.display()));
-                } else {
-                    not_installed_warning(ui, "Line-Art Extraction");
-                    self.ai_recommended_install_ui(ui, AiTask::LineArt, "Line-Art Extraction");
+                let current = self.ai_extra_state.lineart_model_id.clone();
+                let picker =
+                    self.ai_model_picker_ui(ui, AiTask::LineArt, "Line-Art Extraction", &current);
+                self.ai_extra_state.lineart_model_id = picker.selected_id;
+                if let Some((_, _, ref model)) = picker.ready_model {
+                    self.ai_extra_state.lineart_model = model.display().to_string();
+                } else if self.ai_extra_state.lineart_model_id.is_empty() {
+                    self.ai_extra_state.lineart_model.clear();
                 }
+                resolved = picker.ready_model;
+                let ready = resolved.is_some();
                 device_selector(ui, &mut self.ai_tool_state.device);
                 dialog_footer(ui, ready, "Apply", &mut open_models)
             },
@@ -450,7 +454,7 @@ impl EditorApp {
             self.open_ai_models_dialog_for(Some(AiTask::LineArt));
         } else if apply {
             self.show_ai_lineart_dialog = false;
-            if let Some((runtime, model)) = resolved {
+            if let Some((_, runtime, model)) = resolved {
                 self.apply_ai_lineart_with(
                     &runtime.display().to_string(),
                     &model.display().to_string(),
@@ -462,11 +466,8 @@ impl EditorApp {
     }
 
     pub(crate) fn ai_depth_dialog(&mut self, ctx: &egui::Context) {
-        let resolved = resolve_pair(&self.ai_store_root, AiTask::Depth).unwrap_or(None);
-        if let Some((_, ref model)) = resolved {
-            self.ai_extra_state.depth_model = model.display().to_string();
-        }
         let mut open_models = false;
+        let mut resolved: Option<(String, PathBuf, PathBuf)> = None;
         let (apply, close) = crate::effects::effect_dialog_frame(
             ctx,
             "AI Depth / Bokeh",
@@ -494,14 +495,16 @@ impl EditorApp {
                         "Add depth map as new layer",
                     );
                 }
-                let ready = resolved.is_some();
-                if let Some((ref runtime, ref model)) = resolved {
-                    ui.label(format!("Runtime: {}", runtime.display()));
-                    ui.label(format!("Model: {}", model.display()));
-                } else {
-                    not_installed_warning(ui, "Depth / Bokeh");
-                    self.ai_recommended_install_ui(ui, AiTask::Depth, "Depth / Bokeh");
+                let current = self.ai_extra_state.depth_model_id.clone();
+                let picker = self.ai_model_picker_ui(ui, AiTask::Depth, "Depth / Bokeh", &current);
+                self.ai_extra_state.depth_model_id = picker.selected_id;
+                if let Some((_, _, ref model)) = picker.ready_model {
+                    self.ai_extra_state.depth_model = model.display().to_string();
+                } else if self.ai_extra_state.depth_model_id.is_empty() {
+                    self.ai_extra_state.depth_model.clear();
                 }
+                resolved = picker.ready_model;
+                let ready = resolved.is_some();
                 device_selector(ui, &mut self.ai_tool_state.device);
                 dialog_footer(ui, ready, "Apply", &mut open_models)
             },
@@ -511,7 +514,7 @@ impl EditorApp {
             self.open_ai_models_dialog_for(Some(AiTask::Depth));
         } else if apply {
             self.show_ai_depth_dialog = false;
-            if let Some((runtime, model)) = resolved {
+            if let Some((_, runtime, model)) = resolved {
                 self.apply_ai_depth_with(
                     &runtime.display().to_string(),
                     &model.display().to_string(),
@@ -523,11 +526,8 @@ impl EditorApp {
     }
 
     pub(crate) fn ai_deblur_dialog(&mut self, ctx: &egui::Context) {
-        let resolved = resolve_pair(&self.ai_store_root, AiTask::Deblur).unwrap_or(None);
-        if let Some((_, ref model)) = resolved {
-            self.ai_extra_state.deblur_model = model.display().to_string();
-        }
         let mut open_models = false;
+        let mut resolved: Option<(String, PathBuf, PathBuf)> = None;
         let (apply, close) = crate::effects::effect_dialog_frame(
             ctx,
             "AI Neural Deblur",
@@ -536,14 +536,16 @@ impl EditorApp {
                 self.effect_layer_caption(ui);
                 ui.separator();
                 ui.label("Removes motion blur and camera shake using NAFNet.");
-                let ready = resolved.is_some();
-                if let Some((ref runtime, ref model)) = resolved {
-                    ui.label(format!("Runtime: {}", runtime.display()));
-                    ui.label(format!("Model: {}", model.display()));
-                } else {
-                    not_installed_warning(ui, "Neural Deblur");
-                    self.ai_recommended_install_ui(ui, AiTask::Deblur, "Neural Deblur");
+                let current = self.ai_extra_state.deblur_model_id.clone();
+                let picker = self.ai_model_picker_ui(ui, AiTask::Deblur, "Neural Deblur", &current);
+                self.ai_extra_state.deblur_model_id = picker.selected_id;
+                if let Some((_, _, ref model)) = picker.ready_model {
+                    self.ai_extra_state.deblur_model = model.display().to_string();
+                } else if self.ai_extra_state.deblur_model_id.is_empty() {
+                    self.ai_extra_state.deblur_model.clear();
                 }
+                resolved = picker.ready_model;
+                let ready = resolved.is_some();
                 device_selector(ui, &mut self.ai_tool_state.device);
                 dialog_footer(ui, ready, "Apply", &mut open_models)
             },
@@ -553,7 +555,7 @@ impl EditorApp {
             self.open_ai_models_dialog_for(Some(AiTask::Deblur));
         } else if apply {
             self.show_ai_deblur_dialog = false;
-            if let Some((runtime, model)) = resolved {
+            if let Some((_, runtime, model)) = resolved {
                 self.apply_ai_deblur_with(
                     &runtime.display().to_string(),
                     &model.display().to_string(),
@@ -565,11 +567,8 @@ impl EditorApp {
     }
 
     pub(crate) fn ai_face_dialog(&mut self, ctx: &egui::Context) {
-        let resolved = resolve_pair(&self.ai_store_root, AiTask::FaceRestore).unwrap_or(None);
-        if let Some((_, ref model)) = resolved {
-            self.ai_extra_state.face_model = model.display().to_string();
-        }
         let mut open_models = false;
+        let mut resolved: Option<(String, PathBuf, PathBuf)> = None;
         let (apply, close) = crate::effects::effect_dialog_frame(
             ctx,
             "AI Face Restore",
@@ -583,14 +582,17 @@ impl EditorApp {
                     egui::Slider::new(&mut self.ai_extra_state.face_blend, 0.0..=1.0)
                         .text("Restore strength"),
                 );
-                let ready = resolved.is_some();
-                if let Some((ref runtime, ref model)) = resolved {
-                    ui.label(format!("Runtime: {}", runtime.display()));
-                    ui.label(format!("Model: {}", model.display()));
-                } else {
-                    not_installed_warning(ui, "Face Restore");
-                    self.ai_recommended_install_ui(ui, AiTask::FaceRestore, "Face Restore");
+                let current = self.ai_extra_state.face_model_id.clone();
+                let picker =
+                    self.ai_model_picker_ui(ui, AiTask::FaceRestore, "Face Restore", &current);
+                self.ai_extra_state.face_model_id = picker.selected_id;
+                if let Some((_, _, ref model)) = picker.ready_model {
+                    self.ai_extra_state.face_model = model.display().to_string();
+                } else if self.ai_extra_state.face_model_id.is_empty() {
+                    self.ai_extra_state.face_model.clear();
                 }
+                resolved = picker.ready_model;
+                let ready = resolved.is_some();
                 device_selector(ui, &mut self.ai_tool_state.device);
                 dialog_footer(ui, ready, "Apply", &mut open_models)
             },
@@ -600,7 +602,7 @@ impl EditorApp {
             self.open_ai_models_dialog_for(Some(AiTask::FaceRestore));
         } else if apply {
             self.show_ai_face_dialog = false;
-            if let Some((runtime, model)) = resolved {
+            if let Some((_, runtime, model)) = resolved {
                 self.apply_ai_face_with(
                     &runtime.display().to_string(),
                     &model.display().to_string(),
@@ -612,11 +614,8 @@ impl EditorApp {
     }
 
     pub(crate) fn ai_interpolate_dialog(&mut self, ctx: &egui::Context) {
-        let resolved = resolve_pair(&self.ai_store_root, AiTask::Interpolate).unwrap_or(None);
-        if let Some((_, ref model)) = resolved {
-            self.ai_extra_state.interp_model = model.display().to_string();
-        }
         let mut open_models = false;
+        let mut resolved: Option<(String, PathBuf, PathBuf)> = None;
         let (apply, close) = crate::effects::effect_dialog_frame(
             ctx,
             "AI Frame Interpolation (RIFE)",
@@ -654,18 +653,21 @@ impl EditorApp {
                             .text("Timestep"),
                     );
                 }
-                let ready = resolved.is_some() && self.animation_frames.len() >= 2;
-                if let Some((ref runtime, ref model)) = resolved {
-                    ui.label(format!("Runtime: {}", runtime.display()));
-                    ui.label(format!("Model: {}", model.display()));
-                } else {
-                    not_installed_warning(ui, "Frame Interpolation (RIFE)");
-                    self.ai_recommended_install_ui(
-                        ui,
-                        AiTask::Interpolate,
-                        "Frame Interpolation (RIFE)",
-                    );
+                let current = self.ai_extra_state.interp_model_id.clone();
+                let picker = self.ai_model_picker_ui(
+                    ui,
+                    AiTask::Interpolate,
+                    "Frame Interpolation (RIFE)",
+                    &current,
+                );
+                self.ai_extra_state.interp_model_id = picker.selected_id;
+                if let Some((_, _, ref model)) = picker.ready_model {
+                    self.ai_extra_state.interp_model = model.display().to_string();
+                } else if self.ai_extra_state.interp_model_id.is_empty() {
+                    self.ai_extra_state.interp_model.clear();
                 }
+                resolved = picker.ready_model;
+                let ready = resolved.is_some() && self.animation_frames.len() >= 2;
                 device_selector(ui, &mut self.ai_tool_state.device);
                 dialog_footer(ui, ready, "Apply", &mut open_models)
             },
@@ -675,7 +677,7 @@ impl EditorApp {
             self.open_ai_models_dialog_for(Some(AiTask::Interpolate));
         } else if apply {
             self.show_ai_interpolate_dialog = false;
-            if let Some((runtime, model)) = resolved {
+            if let Some((_, runtime, model)) = resolved {
                 self.apply_ai_interpolate_with(
                     &runtime.display().to_string(),
                     &model.display().to_string(),

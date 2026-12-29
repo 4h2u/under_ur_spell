@@ -19,7 +19,7 @@ pub enum PackKind {
     Model,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AiTask {
     Inpaint,
     Matte,
@@ -48,6 +48,22 @@ impl AiTask {
             Self::Deblur => "deblur",
             Self::FaceRestore => "face-restore",
             Self::Interpolate => "interpolate",
+        }
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Inpaint => "Object Eraser",
+            Self::Matte => "Remove Background",
+            Self::Colorize => "AI Colorize",
+            Self::ReferenceColorize => "Reference Colorize",
+            Self::Upscale => "AI Super-Resolution",
+            Self::Segment => "Smart Select",
+            Self::LineArt => "AI Line-Art Extraction",
+            Self::Depth => "AI Depth & Bokeh",
+            Self::Deblur => "AI Neural Deblur",
+            Self::FaceRestore => "AI Face Restore",
+            Self::Interpolate => "AI Frame Interpolation",
         }
     }
 }
@@ -92,6 +108,66 @@ pub struct PackManifest {
     pub is_archive: bool,
     pub note: &'static str,
     pub test_only: bool,
+}
+
+impl PackManifest {
+    pub fn display_name(&self) -> &str {
+        match self.id {
+            "realesrgan-x4-anime" => "Real-ESRGAN Anime 6B (4×)",
+            "realesrgan-x4v3" => "Real-ESRGAN v3 (4× Fast)",
+            "realesrgan-x2plus" => "Real-ESRGAN x2plus (2×)",
+            "isnet-anime" => "ISNet-anime (Anime / Lineart)",
+            "birefnet-lite" => "BiRefNet Lite (Hair / Fine Edges)",
+            "u2net-ncnn" => "U²-Net (GPU, Fast)",
+            "u2net" => "U²-Net (CPU)",
+            "migan-ncnn" => "MI-GAN (GPU, Fast)",
+            "migan" => "MI-GAN (CPU)",
+            "lama" => "LaMa (Large Areas)",
+            "ddcolor-ncnn" => "DDColor (GPU)",
+            "ddcolor" => "DDColor (CPU)",
+            "zhang2016-ncnn" => "Zhang 2016 (GPU)",
+            "deoldify-ncnn" => "DeOldify (GPU)",
+            "dacon-v1.1" => "DACoN v1.1 (Reference)",
+            "mobilesam-encoder" | "mobilesam-decoder" => "MobileSAM",
+            "lineart-anime" => "Line-Art Anime",
+            "depth-anything-v2" => "Depth-Anything V2",
+            "nafnet-deblur" => "NAFNet Deblur",
+            "gfpgan-v1.4" => "GFPGAN v1.4",
+            "rife-v4.9" => "RIFE v4.9",
+            other => other,
+        }
+    }
+
+    pub fn short_summary(&self) -> &str {
+        match self.id {
+            "realesrgan-x4-anime" => "Compact, fast 4× upscaling tuned for anime and lineart.",
+            "realesrgan-x4v3" => "Fast general-purpose 4× upscaling with light denoising.",
+            "realesrgan-x2plus" => "Crisp 2× upscaling for photos and illustrations.",
+            "isnet-anime" => "Sharp 1024×1024 background removal for anime and illustrations.",
+            "birefnet-lite" => "High-resolution 1024×1024 matting for hair and fine edges.",
+            "u2net-ncnn" => "Fast Vulkan GPU background removal; falls back to CPU if needed.",
+            "u2net" => "General background removal on CPU; works without a Vulkan GPU.",
+            "migan-ncnn" => "Fast Vulkan GPU object removal; falls back to CPU if needed.",
+            "migan" => "Object removal on CPU; works without a Vulkan GPU.",
+            "lama" => "Fourier-convolution inpainting for large holes and repeating structures.",
+            "ddcolor-ncnn" => "GPU-accelerated colorization; falls back to CPU if needed.",
+            "ddcolor" => "Automatic photo colorization on CPU via ONNX Runtime.",
+            "zhang2016-ncnn" => "Fast classic GPU colorization (ECCV 2016).",
+            "deoldify-ncnn" => "Artistic GPU colorization with rich, natural tones.",
+            "dacon-v1.1" => {
+                "Copies colors from a reference image into closed anime line-art regions."
+            }
+            "mobilesam-encoder" | "mobilesam-decoder" => {
+                "Click foreground and background points to create a smart selection."
+            }
+            "lineart-anime" => "Extracts clean anime and manga ink outlines for coloring.",
+            "depth-anything-v2" => "Estimates per-pixel depth maps or depth-of-field bokeh blur.",
+            "nafnet-deblur" => "Removes motion blur and camera shake.",
+            "gfpgan-v1.4" => "Restores degraded or low-resolution portraits.",
+            "rife-v4.9" => "Synthesizes intermediate animation frames between keyframes.",
+            _ => self.note,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1346,11 +1422,6 @@ fn resolve_runtime_for_id(
             if let Some(bundled) = bundled_sidecar_path() {
                 return Some(bundled);
             }
-            for fallback in ["gpu-sidecar", "cpu-sidecar"] {
-                if let Some(runtime) = installed.iter().find(|pack| pack.id == fallback) {
-                    return Some(runtime.path.clone());
-                }
-            }
         }
         "cpu-sidecar" => {
             for fallback in ["ai-sidecar", "gpu-sidecar"] {
@@ -1371,6 +1442,38 @@ fn resolve_runtime_for_id(
         return bundled_sidecar_path();
     }
     None
+}
+
+/// Returns `Some((installed_version, required_version))` when `runtime_id` is
+/// installed in `installed` with a version that differs from the non-test
+/// registry entry in `builtin_registry()`.
+pub fn outdated_runtime_in_installed(
+    installed: &[InstalledPack],
+    runtime_id: &str,
+) -> Option<(String, String)> {
+    let registry = builtin_registry();
+    let required = registry
+        .iter()
+        .find(|pack| pack.id == runtime_id && pack.kind == PackKind::Runtime && !pack.test_only)?;
+    let current = installed
+        .iter()
+        .find(|pack| pack.id == runtime_id && pack.kind == PackKind::Runtime)?;
+    if current.version != required.version {
+        Some((current.version.clone(), required.version.to_owned()))
+    } else {
+        None
+    }
+}
+
+/// Returns `Some((installed_version, required_version))` when `runtime_id` is
+/// installed under `root` with an outdated version compared to
+/// `builtin_registry()`.
+pub fn outdated_runtime_for_id(
+    root: &Path,
+    runtime_id: &str,
+) -> Result<Option<(String, String)>, ModelError> {
+    let installed = list_installed(root)?;
+    Ok(outdated_runtime_in_installed(&installed, runtime_id))
 }
 
 /// Runtime + model packs installed by an effect dialog's one-click
@@ -1399,11 +1502,11 @@ pub fn recommended_packs(task: AiTask) -> Vec<PackManifest> {
         .collect()
 }
 
-pub fn resolve_installed_models_for_task(
+pub fn resolve_installed_models_for_task_in_installed(
     root: &Path,
+    installed: &[InstalledPack],
     task: AiTask,
-) -> Result<Vec<(String, PathBuf, PathBuf)>, ModelError> {
-    let installed = list_installed(root)?;
+) -> Vec<(String, PathBuf, PathBuf)> {
     let registry = builtin_registry();
     let mut candidates: Vec<&InstalledPack> = installed
         .iter()
@@ -1417,11 +1520,21 @@ pub fn resolve_installed_models_for_task(
         let Some(runtime_id) = manifest.and_then(|pack| pack.runtime_id) else {
             continue;
         };
-        if let Some(runtime_path) = resolve_runtime_for_id(root, &installed, runtime_id) {
+        if let Some(runtime_path) = resolve_runtime_for_id(root, installed, runtime_id) {
             resolved.push((model.id.clone(), runtime_path, model.path.clone()));
         }
     }
-    Ok(resolved)
+    resolved
+}
+
+pub fn resolve_installed_models_for_task(
+    root: &Path,
+    task: AiTask,
+) -> Result<Vec<(String, PathBuf, PathBuf)>, ModelError> {
+    let installed = list_installed(root)?;
+    Ok(resolve_installed_models_for_task_in_installed(
+        root, &installed, task,
+    ))
 }
 
 pub fn resolve_pair(root: &Path, task: AiTask) -> Result<Option<(PathBuf, PathBuf)>, ModelError> {
@@ -1431,21 +1544,17 @@ pub fn resolve_pair(root: &Path, task: AiTask) -> Result<Option<(PathBuf, PathBu
         .map(|(_, runtime, model)| (runtime, model)))
 }
 
-pub fn resolve_sam_triple(root: &Path) -> Result<Option<(PathBuf, PathBuf, PathBuf)>, ModelError> {
-    let installed = list_installed(root)?;
+pub fn resolve_sam_triple_in_installed(
+    root: &Path,
+    installed: &[InstalledPack],
+) -> Option<(PathBuf, PathBuf, PathBuf)> {
     let registry = builtin_registry();
-    let Some(encoder) = installed
+    let encoder = installed
         .iter()
-        .find(|pack| pack.kind == PackKind::Model && pack.id == "mobilesam-encoder")
-    else {
-        return Ok(None);
-    };
-    let Some(decoder) = installed
+        .find(|pack| pack.kind == PackKind::Model && pack.id == "mobilesam-encoder")?;
+    let decoder = installed
         .iter()
-        .find(|pack| pack.kind == PackKind::Model && pack.id == "mobilesam-decoder")
-    else {
-        return Ok(None);
-    };
+        .find(|pack| pack.kind == PackKind::Model && pack.id == "mobilesam-decoder")?;
     let runtime_id = registry
         .iter()
         .find(|pack| pack.id == encoder.id)
@@ -1457,10 +1566,13 @@ pub fn resolve_sam_triple(root: &Path) -> Result<Option<(PathBuf, PathBuf, PathB
                 .and_then(|pack| pack.runtime_id)
         })
         .unwrap_or("ai-sidecar");
-    let Some(runtime) = resolve_runtime_for_id(root, &installed, runtime_id) else {
-        return Ok(None);
-    };
-    Ok(Some((runtime, encoder.path.clone(), decoder.path.clone())))
+    let runtime = resolve_runtime_for_id(root, installed, runtime_id)?;
+    Some((runtime, encoder.path.clone(), decoder.path.clone()))
+}
+
+pub fn resolve_sam_triple(root: &Path) -> Result<Option<(PathBuf, PathBuf, PathBuf)>, ModelError> {
+    let installed = list_installed(root)?;
+    Ok(resolve_sam_triple_in_installed(root, &installed))
 }
 
 fn extract_tar_safely(bytes: &[u8], dest: &Path) -> Result<(), ModelError> {
@@ -2180,7 +2292,8 @@ mod tests {
         let (rt_colorize, _) = resolve_pair(&root, AiTask::Colorize).unwrap().unwrap();
         assert_eq!(rt_colorize, root.join("ai-sidecar"));
 
-        // gpu-sidecar and cpu-sidecar fall back for ai-sidecar models when ai-sidecar is absent.
+        // ai-sidecar must NOT fall back to legacy gpu-sidecar or cpu-sidecar;
+        // only an installed ai-sidecar or bundled sidecar satisfies it.
         let gpu_installed = vec![InstalledPack {
             id: "gpu-sidecar".to_owned(),
             version: "0.5.0".to_owned(),
@@ -2190,10 +2303,9 @@ mod tests {
             sha256: [0; 32],
             source: "local-import".to_owned(),
         }];
-        let expected_gpu = bundled.clone().unwrap_or_else(|| root.join("gpu-sidecar"));
         assert_eq!(
             resolve_runtime_for_id(&root, &gpu_installed, lama.runtime_id.unwrap()),
-            Some(expected_gpu)
+            bundled.clone()
         );
         let cpu_installed = vec![InstalledPack {
             id: "cpu-sidecar".to_owned(),
@@ -2204,12 +2316,84 @@ mod tests {
             sha256: [0; 32],
             source: "local-import".to_owned(),
         }];
-        let expected_cpu = bundled.unwrap_or_else(|| root.join("cpu-sidecar"));
         assert_eq!(
             resolve_runtime_for_id(&root, &cpu_installed, lama.runtime_id.unwrap()),
-            Some(expected_cpu)
+            bundled
         );
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn outdated_runtime_for_id_detects_old_version_and_clears_on_upgrade() {
+        let root = std::env::temp_dir().join(format!("vpaint-outdated-rt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let registry = builtin_registry();
+        let ai_rt = registry
+            .iter()
+            .find(|p| p.id == "ai-sidecar" && !p.test_only)
+            .unwrap();
+        let cancel = AtomicBool::new(false);
+
+        // Not installed -> None.
+        assert_eq!(outdated_runtime_for_id(&root, "ai-sidecar").unwrap(), None);
+
+        // Install an outdated version (e.g. 0.6.0 vs 0.7.0, or 0.5.0 on Windows where registry is 0.6.0).
+        let old_ver = if ai_rt.version == "0.6.0" {
+            "0.5.0"
+        } else {
+            "0.6.0"
+        };
+        let old_manifest = PackManifest {
+            version: old_ver,
+            size: 0,
+            sha256: None,
+            ..ai_rt.clone()
+        };
+        install_bytes(&root, &old_manifest, b"old-sidecar", true, &cancel).unwrap();
+        assert_eq!(
+            outdated_runtime_for_id(&root, "ai-sidecar").unwrap(),
+            Some((old_ver.to_owned(), ai_rt.version.to_owned()))
+        );
+
+        // Upgrade to current registry version -> clears to None.
+        let current_manifest = PackManifest {
+            size: 0,
+            sha256: None,
+            ..ai_rt.clone()
+        };
+        install_bytes(&root, &current_manifest, b"new-sidecar", true, &cancel).unwrap();
+        assert_eq!(outdated_runtime_for_id(&root, "ai-sidecar").unwrap(), None);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn all_non_test_models_have_display_name_and_short_summary() {
+        let registry = builtin_registry();
+        let models: Vec<&PackManifest> = registry
+            .iter()
+            .filter(|pack| pack.kind == PackKind::Model && !pack.test_only)
+            .collect();
+        assert!(!models.is_empty());
+        for model in models {
+            let name = model.display_name();
+            let summary = model.short_summary();
+            assert!(
+                !name.trim().is_empty(),
+                "empty display_name for {}",
+                model.id
+            );
+            assert!(
+                !summary.trim().is_empty(),
+                "empty short_summary for {}",
+                model.id
+            );
+            assert_ne!(
+                name, model.id,
+                "model {} should have a human-friendly display_name",
+                model.id
+            );
+        }
     }
 
     #[test]

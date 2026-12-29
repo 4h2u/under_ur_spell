@@ -933,7 +933,7 @@ fn resolve_sidecar_program(
 
     // 2. Installed runtime pack (same fallback order as `vpaint_core::ai_models::resolve_runtime_for_id`).
     let runtime_candidates: &[&str] = match runtime_id {
-        "ai-sidecar" => &["ai-sidecar", "gpu-sidecar", "cpu-sidecar"],
+        "ai-sidecar" => &["ai-sidecar"],
         "cpu-sidecar" => &["cpu-sidecar", "ai-sidecar", "gpu-sidecar"],
         "colorize-sidecar" => &["colorize-sidecar", "ai-sidecar", "gpu-sidecar"],
         "gpu-sidecar" => &["gpu-sidecar", "ai-sidecar", "cpu-sidecar"],

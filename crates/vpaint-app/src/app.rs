@@ -2579,6 +2579,7 @@ pub(crate) struct EditorApp {
     pub(crate) ai_install_note: String,
     pub(crate) ai_install_job: Option<crate::ai_effects_ui::AiInstallJob>,
     pub(crate) ai_scan_cache: Vec<vpaint_core::ai_models::PackReport>,
+    pub(crate) ai_install_cache: crate::ai_effects_ui::AiInstallCache,
     pub(crate) ai_scan_dirty: bool,
     pub(crate) ai_scan_rx: Option<
         std::sync::mpsc::Receiver<(std::path::PathBuf, Vec<vpaint_core::ai_models::PackReport>)>,
@@ -3194,6 +3195,7 @@ impl EditorApp {
             ai_install_note: String::new(),
             ai_install_job: None,
             ai_scan_cache: Vec::new(),
+            ai_install_cache: crate::ai_effects_ui::AiInstallCache::default(),
             ai_scan_dirty: true,
             ai_scan_rx: None,
             ai_install_notice: None,
