@@ -46,6 +46,7 @@ mod gpu;
 mod image_zoom;
 mod instance;
 mod lineart_ui;
+mod mcp_effect_params;
 mod mcp_ui;
 mod ops;
 mod panels;

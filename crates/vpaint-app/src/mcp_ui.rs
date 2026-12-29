@@ -4,19 +4,25 @@
 //! Workchain saved here is immediately visible to `vpaint --mcp` (`prompts/list`,
 //! `list_workflows`, and `batch_apply`).
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use eframe::egui;
 use serde_json::{Value, json};
 use vpaint_core::EffectSpec;
-use vpaint_core::ai_models::{PackKind, builtin_registry};
 use vpaint_headless::{
-    ALL_AI_EFFECT_NAMES, AiEffectKind, ChainStep, WORKFLOW_VERSION, Workflow,
-    default_workflows_dir, delete_workflow, effect_name, list_workflows, parse_step_value,
-    save_workflow, slugify_workflow_id, validate_workflow,
+    ALL_AI_EFFECT_NAMES, ChainStep, WORKFLOW_VERSION, Workflow, default_workflows_dir,
+    delete_workflow, effect_name, list_workflows, parse_step_value, save_workflow,
+    slugify_workflow_id, validate_workflow,
 };
 
 use crate::app::EditorApp;
+use crate::effect_menu::EffectCategory;
+use crate::mcp_effect_params::{
+    ai_effect_display_name, ai_models_with_labels, ai_step_summary, edit_ai_step_ui,
+    edit_effect_spec_ui, effect_category, effect_display_name, effect_spec_summary,
+    initial_workchain_spec,
+};
 
 /// Ready-to-paste MCP client configuration JSON for Claude Desktop / Cursor / Codex / Antigravity.
 pub(crate) const MCP_CLIENT_CONFIG_JSON: &str =
@@ -30,10 +36,11 @@ pub(crate) struct McpWorkchainState {
     pub(crate) name: String,
     pub(crate) description: String,
     pub(crate) steps: Vec<String>,
-    pub(crate) classical_filter: String,
-    pub(crate) selected_classical_idx: usize,
-    pub(crate) selected_ai_idx: usize,
-    pub(crate) selected_ai_model: String,
+    pub(crate) step_expanded: Vec<bool>,
+    pub(crate) dragging_step: Option<usize>,
+    pub(crate) filter_category: Option<EffectCategory>,
+    pub(crate) filter_search: String,
+    pub(crate) selected_ai_models: BTreeMap<String, String>,
     pub(crate) notice: Option<(bool, String)>,
 }
 
@@ -45,16 +52,25 @@ impl Default for McpWorkchainState {
             name: "My Workchain".to_owned(),
             description: String::new(),
             steps: Vec::new(),
-            classical_filter: String::new(),
-            selected_classical_idx: 0,
-            selected_ai_idx: 0,
-            selected_ai_model: String::new(),
+            step_expanded: Vec::new(),
+            dragging_step: None,
+            filter_category: None,
+            filter_search: String::new(),
+            selected_ai_models: BTreeMap::new(),
             notice: None,
         }
     }
 }
 
 impl McpWorkchainState {
+    fn sync_step_expanded(&mut self) {
+        if self.step_expanded.len() < self.steps.len() {
+            self.step_expanded.resize(self.steps.len(), true);
+        } else if self.step_expanded.len() > self.steps.len() {
+            self.step_expanded.truncate(self.steps.len());
+        }
+    }
+
     /// Refreshes the cached list of saved Workchains from `dir`.
     pub(crate) fn refresh_from_dir(&mut self, dir: &Path) {
         self.workflows = list_workflows(dir);
@@ -71,6 +87,8 @@ impl McpWorkchainState {
         self.name = "My Workchain".to_owned();
         self.description.clear();
         self.steps.clear();
+        self.step_expanded.clear();
+        self.dragging_step = None;
         self.notice = None;
     }
 
@@ -80,6 +98,9 @@ impl McpWorkchainState {
         self.name = wf.name.clone();
         self.description = wf.description.clone();
         self.steps = wf.effects.iter().map(Value::to_string).collect();
+        let default_open = self.steps.len() <= 2;
+        self.step_expanded = vec![default_open; self.steps.len()];
+        self.dragging_step = None;
         self.notice = None;
     }
 
@@ -108,37 +129,57 @@ impl McpWorkchainState {
 
     /// Appends a classical `EffectSpec` step serialized as compact JSON.
     pub(crate) fn add_classical_step(&mut self, spec: EffectSpec) {
+        self.sync_step_expanded();
         let json_str =
             serde_json::to_string(&spec).unwrap_or_else(|_| format!("\"{}\"", effect_name(&spec)));
         self.steps.push(json_str);
+        self.step_expanded.push(true);
         self.notice = None;
     }
 
     /// Appends an AI step (`{"ai": {"effect": ..., "model": ...}}`).
     pub(crate) fn add_ai_step(&mut self, effect: &str, model: Option<&str>) {
+        self.sync_step_expanded();
         let step = match model.map(str::trim).filter(|m| !m.is_empty()) {
             Some(m) => json!({ "ai": { "effect": effect, "model": m } }),
             None => json!({ "ai": { "effect": effect } }),
         };
         self.steps.push(step.to_string());
+        self.step_expanded.push(true);
         self.notice = None;
+    }
+
+    /// Moves a step from index `from` to index `to`, preserving its expanded state.
+    pub(crate) fn move_step(&mut self, from: usize, to: usize) {
+        let len = self.steps.len();
+        if from >= len || to >= len || from == to {
+            return;
+        }
+        self.sync_step_expanded();
+        let step = self.steps.remove(from);
+        self.steps.insert(to, step);
+        let expanded = self.step_expanded.remove(from);
+        self.step_expanded.insert(to, expanded);
     }
 
     pub(crate) fn move_step_up(&mut self, idx: usize) {
         if idx > 0 && idx < self.steps.len() {
-            self.steps.swap(idx - 1, idx);
+            self.move_step(idx, idx - 1);
         }
     }
 
     pub(crate) fn move_step_down(&mut self, idx: usize) {
         if idx + 1 < self.steps.len() {
-            self.steps.swap(idx, idx + 1);
+            self.move_step(idx, idx + 1);
         }
     }
 
     pub(crate) fn remove_step(&mut self, idx: usize) {
         if idx < self.steps.len() {
+            self.sync_step_expanded();
             self.steps.remove(idx);
+            self.step_expanded.remove(idx);
+            self.dragging_step = None;
         }
     }
 
@@ -193,42 +234,186 @@ impl McpWorkchainState {
     }
 }
 
-/// Sorted list of all classical `EffectSpec` variants by their canonical snake_case name.
-fn sorted_classical_effects() -> Vec<(String, &'static str, EffectSpec)> {
-    let mut items: Vec<(String, &'static str, EffectSpec)> = EffectSpec::ALL
+#[derive(Clone, Debug)]
+enum PickerEntry {
+    Classical {
+        category: EffectCategory,
+        title: &'static str,
+        id: String,
+        spec: EffectSpec,
+    },
+    Ai {
+        title: &'static str,
+        id: &'static str,
+    },
+}
+
+impl PickerEntry {
+    fn category(&self) -> EffectCategory {
+        match self {
+            Self::Classical { category, .. } => *category,
+            Self::Ai { .. } => EffectCategory::Ai,
+        }
+    }
+
+    fn title(&self) -> &'static str {
+        match self {
+            Self::Classical { title, .. } => title,
+            Self::Ai { title, .. } => title,
+        }
+    }
+
+    fn id_str(&self) -> &str {
+        match self {
+            Self::Classical { id, .. } => id.as_str(),
+            Self::Ai { id, .. } => id,
+        }
+    }
+}
+
+fn category_sort_order(cat: EffectCategory) -> usize {
+    EffectCategory::ALL
         .iter()
-        .map(|&spec| (effect_name(&spec), spec.label(), spec))
-        .collect();
-    items.sort_by(|a, b| a.0.cmp(&b.0));
-    items
+        .position(|&c| c == cat)
+        .unwrap_or(EffectCategory::ALL.len())
 }
 
-/// Models registered in `builtin_registry()` for a given AI effect name.
-fn models_for_ai_effect(effect_name: &str) -> Vec<(String, String)> {
-    let Some(kind) = AiEffectKind::from_name(effect_name) else {
-        return Vec::new();
+/// Returns all classical and AI filter picker entries matching `selected_category`
+/// and `search_query`, sorted cleanly by category order and then display title.
+fn filtered_picker_entries(
+    selected_category: Option<EffectCategory>,
+    search_query: &str,
+) -> Vec<PickerEntry> {
+    let q = search_query.trim().to_ascii_lowercase();
+    let mut entries = Vec::with_capacity(EffectSpec::ALL.len() + ALL_AI_EFFECT_NAMES.len());
+
+    if selected_category != Some(EffectCategory::Ai) {
+        for &spec in &EffectSpec::ALL {
+            let category = effect_category(&spec);
+            if let Some(filter_cat) = selected_category
+                && category != filter_cat
+            {
+                continue;
+            }
+            let title = effect_display_name(&spec);
+            let id = effect_name(&spec);
+            if q.is_empty()
+                || title.to_ascii_lowercase().contains(&q)
+                || id.contains(&q)
+                || category.label().to_ascii_lowercase().contains(&q)
+            {
+                entries.push(PickerEntry::Classical {
+                    category,
+                    title,
+                    id,
+                    spec,
+                });
+            }
+        }
+    }
+
+    if selected_category.is_none() || selected_category == Some(EffectCategory::Ai) {
+        let ai_cat_lower = EffectCategory::Ai.label().to_ascii_lowercase();
+        for &id in ALL_AI_EFFECT_NAMES {
+            let title = ai_effect_display_name(id);
+            if q.is_empty()
+                || title.to_ascii_lowercase().contains(&q)
+                || id.contains(&q)
+                || ai_cat_lower.contains(&q)
+            {
+                entries.push(PickerEntry::Ai { title, id });
+            }
+        }
+    }
+
+    entries.sort_by(|a, b| {
+        category_sort_order(a.category())
+            .cmp(&category_sort_order(b.category()))
+            .then_with(|| {
+                a.title()
+                    .to_ascii_lowercase()
+                    .cmp(&b.title().to_ascii_lowercase())
+            })
+            .then_with(|| a.id_str().cmp(b.id_str()))
+    });
+
+    entries
+}
+
+/// Parsed representation of one editable step line for the step card UI.
+struct StepCardInfo {
+    title: String,
+    summary: String,
+    parsed_classical: Option<EffectSpec>,
+    parsed_ai_json: Option<Value>,
+    validation_error: Option<String>,
+}
+
+fn inspect_step_line(index: usize, raw: &str) -> StepCardInfo {
+    let parsed_json: Result<Value, String> =
+        serde_json::from_str(raw.trim()).map_err(|err| format!("JSON error: {err}"));
+    let val = match parsed_json {
+        Ok(v) => v,
+        Err(err) => {
+            return StepCardInfo {
+                title: "Invalid step".to_owned(),
+                summary: String::new(),
+                parsed_classical: None,
+                parsed_ai_json: None,
+                validation_error: Some(err),
+            };
+        }
     };
-    let task = kind.task();
-    builtin_registry()
-        .into_iter()
-        .filter(|p| !p.test_only && p.kind == PackKind::Model && p.task == Some(task))
-        .map(|p| (p.id.to_owned(), p.display_name().to_owned()))
-        .collect()
-}
 
-/// Validates a single editable JSON step line and returns either a human-readable
-/// label or a validation error message.
-fn describe_step_line(index: usize, raw: &str) -> Result<String, String> {
-    let val: Value =
-        serde_json::from_str(raw.trim()).map_err(|err| format!("JSON error: {err}"))?;
-    let step = parse_step_value(index, val).map_err(|err| err.to_string())?;
-    Ok(match step {
-        ChainStep::Classical(spec) => spec.label().to_owned(),
-        ChainStep::Ai(ai) => match &ai.model {
-            Some(m) => format!("AI: {} ({m})", ai.effect.as_str()),
-            None => format!("AI: {}", ai.effect.as_str()),
+    let is_ai_obj = val.get("ai").and_then(Value::as_object).is_some();
+    let ai_effect_name = val
+        .get("ai")
+        .and_then(|ai| ai.get("effect"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
+    match parse_step_value(index, val.clone()) {
+        Ok(ChainStep::Classical(spec)) => StepCardInfo {
+            title: effect_display_name(&spec).to_owned(),
+            summary: effect_spec_summary(&spec),
+            parsed_classical: Some(spec),
+            parsed_ai_json: None,
+            validation_error: None,
         },
-    })
+        Ok(ChainStep::Ai(ai)) => StepCardInfo {
+            title: ai_effect_display_name(ai.effect.as_str()).to_owned(),
+            summary: ai_step_summary(&val),
+            parsed_classical: None,
+            parsed_ai_json: Some(val),
+            validation_error: None,
+        },
+        Err(err) => {
+            // Even when an AI step is missing a required param (e.g. `input2` or
+            // `reference`), keep rendering the typed AI parameter editor so the
+            // user can fill it in without touching raw JSON.
+            let title = if is_ai_obj {
+                ai_effect_name
+                    .as_deref()
+                    .map(ai_effect_display_name)
+                    .unwrap_or("AI Effect")
+                    .to_owned()
+            } else {
+                "Invalid step".to_owned()
+            };
+            let summary = if is_ai_obj {
+                ai_step_summary(&val)
+            } else {
+                String::new()
+            };
+            StepCardInfo {
+                title,
+                summary,
+                parsed_classical: None,
+                parsed_ai_json: if is_ai_obj { Some(val) } else { None },
+                validation_error: Some(err.to_string()),
+            }
+        }
+    }
 }
 
 impl EditorApp {
@@ -292,7 +477,7 @@ impl EditorApp {
             "MCP Workchains",
             "vpaint_mcp_workchains_dialog",
             |ui| {
-                ui.set_min_width(560.0);
+                ui.set_min_width(660.0);
                 let mut clicked_close = false;
 
                 ui.label(
@@ -364,7 +549,7 @@ impl EditorApp {
                         ui.horizontal(|ui| {
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.mcp_workchains.name)
-                                    .desired_width(260.0)
+                                    .desired_width(280.0)
                                     .hint_text("e.g. Anime Upscale & Cutout"),
                             );
                             let slug = self.mcp_workchains.effective_id();
@@ -380,52 +565,126 @@ impl EditorApp {
                         ui.label("Description:");
                         ui.add(
                             egui::TextEdit::singleline(&mut self.mcp_workchains.description)
-                                .desired_width(400.0)
+                                .desired_width(440.0)
                                 .hint_text("Optional short description for MCP clients"),
                         );
                         ui.end_row();
                     });
 
                 ui.add_space(6.0);
-                ui.strong(format!(
-                    "Ordered Steps ({})",
-                    self.mcp_workchains.steps.len()
-                ));
 
-                // --- Steps list ---
+                // --- Ordered Steps (with drag-and-drop + inline settings) ---
+                self.mcp_workchains.sync_step_expanded();
+                let step_count = self.mcp_workchains.steps.len();
+                ui.horizontal(|ui| {
+                    ui.strong(format!("Ordered Steps ({step_count})"));
+                    if step_count > 1 {
+                        ui.label(
+                            egui::RichText::new("Drag ⠿ or use ↑/↓ to reorder")
+                                .weak()
+                                .small(),
+                        );
+                    }
+                });
+
                 let mut move_up: Option<usize> = None;
                 let mut move_down: Option<usize> = None;
                 let mut remove_idx: Option<usize> = None;
-                let step_count = self.mcp_workchains.steps.len();
+                let mut drag_move: Option<(usize, usize)> = None;
+                let accent = ui.visuals().selection.stroke.color;
 
                 if step_count == 0 {
                     ui.label(
-                        egui::RichText::new("No steps yet — add a Classical or AI effect below.")
+                        egui::RichText::new("No steps yet — pick a filter below and click + Add.")
                             .weak()
                             .italics(),
                     );
                 } else {
+                    let mut card_rects: Vec<egui::Rect> = Vec::with_capacity(step_count);
+
                     egui::ScrollArea::vertical()
                         .id_salt("mcp_workchain_steps_scroll")
-                        .max_height(210.0)
+                        .max_height(250.0)
                         .show(ui, |ui| {
                             for idx in 0..step_count {
-                                ui.group(|ui| {
-                                    let validation =
-                                        describe_step_line(idx, &self.mcp_workchains.steps[idx]);
+                                let is_dragged = self.mcp_workchains.dragging_step == Some(idx);
+                                let mut frame = egui::Frame::group(ui.style())
+                                    .inner_margin(egui::Margin::symmetric(8, 6));
+                                if is_dragged {
+                                    frame = frame
+                                        .stroke(egui::Stroke::new(1.5_f32, accent))
+                                        .fill(accent.gamma_multiply(0.10));
+                                }
+
+                                let card_resp = frame.show(ui, |ui| {
+                                    let info =
+                                        inspect_step_line(idx, &self.mcp_workchains.steps[idx]);
+
+                                    // Card header row
                                     ui.horizontal(|ui| {
+                                        // Drag handle
+                                        let handle_resp = ui
+                                            .add(
+                                                egui::Label::new(
+                                                    egui::RichText::new("⠿").strong().size(15.0),
+                                                )
+                                                .sense(egui::Sense::drag()),
+                                            )
+                                            .on_hover_text("Drag to reorder step");
+                                        if handle_resp.hovered() || is_dragged {
+                                            ctx.set_cursor_icon(if is_dragged {
+                                                egui::CursorIcon::Grabbing
+                                            } else {
+                                                egui::CursorIcon::Grab
+                                            });
+                                        }
+                                        if handle_resp.drag_started() {
+                                            self.mcp_workchains.dragging_step = Some(idx);
+                                        }
+
+                                        // Collapse / expand toggle
+                                        let expanded = self.mcp_workchains.step_expanded[idx];
+                                        let chevron = if expanded { "▾" } else { "▸" };
+                                        if ui
+                                            .add(
+                                                egui::Button::new(chevron)
+                                                    .frame(false)
+                                                    .min_size(egui::vec2(16.0, 18.0)),
+                                            )
+                                            .on_hover_text(if expanded {
+                                                "Collapse settings"
+                                            } else {
+                                                "Expand settings"
+                                            })
+                                            .clicked()
+                                        {
+                                            self.mcp_workchains.step_expanded[idx] = !expanded;
+                                        }
+
                                         ui.strong(format!("{}.", idx + 1));
-                                        match &validation {
-                                            Ok(label) => {
-                                                ui.label(label);
-                                            }
-                                            Err(_) => {
-                                                ui.colored_label(
-                                                    egui::Color32::from_rgb(235, 95, 95),
-                                                    "Invalid step",
+
+                                        if info.validation_error.is_some()
+                                            && info.parsed_classical.is_none()
+                                            && info.parsed_ai_json.is_none()
+                                        {
+                                            ui.colored_label(
+                                                egui::Color32::from_rgb(235, 95, 95),
+                                                &info.title,
+                                            );
+                                        } else {
+                                            ui.strong(&info.title);
+                                            if !info.summary.is_empty() {
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "— {}",
+                                                        info.summary
+                                                    ))
+                                                    .weak()
+                                                    .small(),
                                                 );
                                             }
                                         }
+
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
@@ -450,25 +709,110 @@ impl EditorApp {
                                             },
                                         );
                                     });
-                                    ui.add(
-                                        egui::TextEdit::singleline(
-                                            &mut self.mcp_workchains.steps[idx],
-                                        )
-                                        .font(egui::TextStyle::Monospace)
-                                        .desired_width(f32::INFINITY),
-                                    );
-                                    if let Err(err) = validation {
+
+                                    // Inline parameter editor (collapsible)
+                                    if self.mcp_workchains.step_expanded[idx] {
+                                        ui.add_space(4.0);
+                                        ui.indent(egui::Id::new(("mcp_step_body", idx)), |ui| {
+                                            if let Some(mut spec) = info.parsed_classical {
+                                                if edit_effect_spec_ui(ui, &mut spec)
+                                                    && let Ok(serialized) =
+                                                        serde_json::to_string(&spec)
+                                                {
+                                                    self.mcp_workchains.steps[idx] = serialized;
+                                                }
+                                            } else if let Some(mut ai_val) = info.parsed_ai_json {
+                                                if edit_ai_step_ui(ui, &mut ai_val) {
+                                                    self.mcp_workchains.steps[idx] =
+                                                        ai_val.to_string();
+                                                }
+                                            }
+
+                                            if let Some(err) = &info.validation_error {
+                                                ui.colored_label(
+                                                    egui::Color32::from_rgb(235, 95, 95),
+                                                    egui::RichText::new(err).small(),
+                                                );
+                                            }
+
+                                            ui.add_space(2.0);
+                                            egui::CollapsingHeader::new(
+                                                egui::RichText::new("Advanced JSON").weak().small(),
+                                            )
+                                            .id_salt(("mcp_step_raw_json", idx))
+                                            .default_open(false)
+                                            .show(
+                                                ui,
+                                                |ui| {
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut self.mcp_workchains.steps[idx],
+                                                        )
+                                                        .font(egui::TextStyle::Monospace)
+                                                        .desired_width(f32::INFINITY),
+                                                    );
+                                                },
+                                            );
+                                        });
+                                    } else if let Some(err) = &info.validation_error {
                                         ui.colored_label(
                                             egui::Color32::from_rgb(235, 95, 95),
                                             egui::RichText::new(err).small(),
                                         );
                                     }
                                 });
+
+                                card_rects.push(card_resp.response.rect);
+                            }
+
+                            // Render drop target line and finalize drag on pointer release
+                            if let Some(from_idx) = self.mcp_workchains.dragging_step {
+                                let pointer_down = ctx.input(|i| i.pointer.any_down());
+                                if let Some(pos) = ctx.pointer_interact_pos()
+                                    && !card_rects.is_empty()
+                                {
+                                    let insert_slot = card_rects
+                                        .iter()
+                                        .position(|r| pos.y < r.center().y)
+                                        .unwrap_or(card_rects.len());
+
+                                    let line_y = if insert_slot == 0 {
+                                        card_rects[0].top() - 2.0
+                                    } else if insert_slot < card_rects.len() {
+                                        0.5 * (card_rects[insert_slot - 1].bottom()
+                                            + card_rects[insert_slot].top())
+                                    } else {
+                                        card_rects[card_rects.len() - 1].bottom() + 2.0
+                                    };
+                                    let left = card_rects[0].left();
+                                    let right = card_rects[0].right();
+                                    let painter = ui.painter();
+                                    painter.line_segment(
+                                        [egui::pos2(left, line_y), egui::pos2(right, line_y)],
+                                        egui::Stroke::new(2.5_f32, accent),
+                                    );
+                                    painter.circle_filled(egui::pos2(left, line_y), 3.5, accent);
+                                    painter.circle_filled(egui::pos2(right, line_y), 3.5, accent);
+
+                                    if !pointer_down {
+                                        let target = if insert_slot > from_idx {
+                                            insert_slot - 1
+                                        } else {
+                                            insert_slot
+                                        };
+                                        drag_move = Some((from_idx, target));
+                                        self.mcp_workchains.dragging_step = None;
+                                    }
+                                } else if !pointer_down {
+                                    self.mcp_workchains.dragging_step = None;
+                                }
                             }
                         });
                 }
 
-                if let Some(i) = move_up {
+                if let Some((from, to)) = drag_move {
+                    self.mcp_workchains.move_step(from, to);
+                } else if let Some(i) = move_up {
                     self.mcp_workchains.move_step_up(i);
                 } else if let Some(i) = move_down {
                     self.mcp_workchains.move_step_down(i);
@@ -479,137 +823,169 @@ impl EditorApp {
                 ui.add_space(6.0);
                 ui.separator();
 
-                // --- Add Classical Effect ---
-                let all_classical = sorted_classical_effects();
-                let filter_q = self
-                    .mcp_workchains
-                    .classical_filter
-                    .trim()
-                    .to_ascii_lowercase();
-                let filtered_indices: Vec<usize> = all_classical
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, (name, label, _))| {
-                        filter_q.is_empty()
-                            || name.contains(&filter_q)
-                            || label.to_ascii_lowercase().contains(&filter_q)
-                    })
-                    .map(|(i, _)| i)
-                    .collect();
-
-                if !filtered_indices.is_empty()
-                    && !filtered_indices.contains(&self.mcp_workchains.selected_classical_idx)
-                {
-                    self.mcp_workchains.selected_classical_idx = filtered_indices[0];
-                }
-
+                // --- Categorized, Sorted Filter Picker ---
                 ui.horizontal(|ui| {
-                    ui.label("Classical:");
+                    ui.strong("Add Filter");
+                    ui.add_space(6.0);
                     ui.add(
-                        egui::TextEdit::singleline(&mut self.mcp_workchains.classical_filter)
-                            .desired_width(110.0)
-                            .hint_text("Filter…"),
+                        egui::TextEdit::singleline(&mut self.mcp_workchains.filter_search)
+                            .desired_width(240.0)
+                            .hint_text("Search filters…"),
                     );
-                    let current_text = all_classical
-                        .get(self.mcp_workchains.selected_classical_idx)
-                        .map(|(n, l, _)| format!("{n} ({l})"))
-                        .unwrap_or_else(|| "(none)".to_owned());
-                    egui::ComboBox::from_id_salt("mcp_wf_classical_combo")
-                        .width(230.0)
-                        .selected_text(current_text)
-                        .show_ui(ui, |ui| {
-                            for &i in &filtered_indices {
-                                let (ref name, label, _) = all_classical[i];
-                                ui.selectable_value(
-                                    &mut self.mcp_workchains.selected_classical_idx,
-                                    i,
-                                    format!("{name} ({label})"),
-                                );
-                            }
-                        });
-                    if ui
-                        .add_enabled(!filtered_indices.is_empty(), egui::Button::new("Add"))
-                        .clicked()
-                        && let Some((_, _, spec)) =
-                            all_classical.get(self.mcp_workchains.selected_classical_idx)
+                    if !self.mcp_workchains.filter_search.is_empty()
+                        && ui
+                            .add(egui::Button::new("×").frame(false))
+                            .on_hover_text("Clear search")
+                            .clicked()
                     {
-                        self.mcp_workchains.add_classical_step(*spec);
+                        self.mcp_workchains.filter_search.clear();
                     }
                 });
 
-                // --- Add AI Effect ---
-                let ai_idx = self
-                    .mcp_workchains
-                    .selected_ai_idx
-                    .min(ALL_AI_EFFECT_NAMES.len().saturating_sub(1));
-                let ai_effect = ALL_AI_EFFECT_NAMES[ai_idx];
-                let ai_models = models_for_ai_effect(ai_effect);
-                if !self.mcp_workchains.selected_ai_model.is_empty()
-                    && !ai_models
-                        .iter()
-                        .any(|(id, _)| id == &self.mcp_workchains.selected_ai_model)
-                {
-                    self.mcp_workchains.selected_ai_model.clear();
-                }
-
-                ui.horizontal(|ui| {
-                    ui.label("AI Effect:");
-                    let prev_ai_idx = self.mcp_workchains.selected_ai_idx;
-                    egui::ComboBox::from_id_salt("mcp_wf_ai_effect_combo")
-                        .width(145.0)
-                        .selected_text(ai_effect)
-                        .show_ui(ui, |ui| {
-                            for (i, &name) in ALL_AI_EFFECT_NAMES.iter().enumerate() {
-                                ui.selectable_value(
-                                    &mut self.mcp_workchains.selected_ai_idx,
-                                    i,
-                                    name,
-                                );
-                            }
-                        });
-                    if self.mcp_workchains.selected_ai_idx != prev_ai_idx {
-                        self.mcp_workchains.selected_ai_model.clear();
-                    }
-
-                    let model_label = if self.mcp_workchains.selected_ai_model.is_empty() {
-                        "(auto model)".to_owned()
-                    } else {
-                        self.mcp_workchains.selected_ai_model.clone()
-                    };
-                    egui::ComboBox::from_id_salt("mcp_wf_ai_model_combo")
-                        .width(195.0)
-                        .selected_text(model_label)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut self.mcp_workchains.selected_ai_model,
-                                String::new(),
-                                "(auto model)",
-                            );
-                            for (id, display) in &ai_models {
-                                ui.selectable_value(
-                                    &mut self.mcp_workchains.selected_ai_model,
-                                    id.clone(),
-                                    format!("{id} — {display}"),
-                                );
-                            }
-                        });
-
-                    if crate::theme::button(ui, "Add AI").clicked() {
-                        let effect = ALL_AI_EFFECT_NAMES[self
-                            .mcp_workchains
-                            .selected_ai_idx
-                            .min(ALL_AI_EFFECT_NAMES.len().saturating_sub(1))];
-                        let model = self.mcp_workchains.selected_ai_model.clone();
-                        self.mcp_workchains.add_ai_step(
-                            effect,
-                            if model.is_empty() {
-                                None
-                            } else {
-                                Some(model.as_str())
-                            },
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    crate::theme::selectable_value(
+                        ui,
+                        &mut self.mcp_workchains.filter_category,
+                        None,
+                        "All",
+                    );
+                    for cat in EffectCategory::ALL {
+                        crate::theme::selectable_value(
+                            ui,
+                            &mut self.mcp_workchains.filter_category,
+                            Some(cat),
+                            cat.label(),
                         );
                     }
                 });
+
+                ui.add_space(4.0);
+                let entries = filtered_picker_entries(
+                    self.mcp_workchains.filter_category,
+                    &self.mcp_workchains.filter_search,
+                );
+                let show_group_headers = self.mcp_workchains.filter_category.is_none();
+
+                if entries.is_empty() {
+                    ui.label(egui::RichText::new("No matching filters.").weak().italics());
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("mcp_filter_picker_scroll")
+                        .max_height(190.0)
+                        .show(ui, |ui| {
+                            let mut last_category: Option<EffectCategory> = None;
+                            for entry in &entries {
+                                if show_group_headers && last_category != Some(entry.category()) {
+                                    if last_category.is_some() {
+                                        ui.add_space(4.0);
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(entry.category().label())
+                                            .strong()
+                                            .small()
+                                            .color(accent),
+                                    );
+                                    last_category = Some(entry.category());
+                                }
+
+                                match entry {
+                                    PickerEntry::Classical {
+                                        title, id, spec, ..
+                                    } => {
+                                        ui.horizontal(|ui| {
+                                            ui.label(*title);
+                                            ui.label(
+                                                egui::RichText::new(id).monospace().weak().small(),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if crate::theme::button(ui, "+ Add").clicked() {
+                                                        let initial = initial_workchain_spec(*spec);
+                                                        self.mcp_workchains
+                                                            .add_classical_step(initial);
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    }
+                                    PickerEntry::Ai { title, id } => {
+                                        let models = ai_models_with_labels(id);
+                                        let selected_model = self
+                                            .mcp_workchains
+                                            .selected_ai_models
+                                            .entry((*id).to_owned())
+                                            .or_default();
+                                        if !selected_model.is_empty()
+                                            && !models.iter().any(|(mid, _)| mid == selected_model)
+                                        {
+                                            selected_model.clear();
+                                        }
+                                        let selected_label = if selected_model.is_empty() {
+                                            "(auto model)".to_owned()
+                                        } else {
+                                            models
+                                                .iter()
+                                                .find(|(mid, _)| mid == selected_model)
+                                                .map(|(_, label)| label.clone())
+                                                .unwrap_or_else(|| selected_model.clone())
+                                        };
+
+                                        let mut add_clicked = false;
+                                        ui.horizontal(|ui| {
+                                            ui.label(*title);
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if crate::theme::button(ui, "+ Add").clicked() {
+                                                        add_clicked = true;
+                                                    }
+                                                    egui::ComboBox::from_id_salt((
+                                                        "mcp_picker_ai_model",
+                                                        *id,
+                                                    ))
+                                                    .width(230.0)
+                                                    .selected_text(selected_label)
+                                                    .show_ui(ui, |ui| {
+                                                        ui.selectable_value(
+                                                            selected_model,
+                                                            String::new(),
+                                                            "(auto model)",
+                                                        );
+                                                        for (mid, label) in &models {
+                                                            ui.selectable_value(
+                                                                selected_model,
+                                                                mid.clone(),
+                                                                label,
+                                                            );
+                                                        }
+                                                    });
+                                                },
+                                            );
+                                        });
+
+                                        if add_clicked {
+                                            let chosen = self
+                                                .mcp_workchains
+                                                .selected_ai_models
+                                                .get(*id)
+                                                .cloned()
+                                                .unwrap_or_default();
+                                            self.mcp_workchains.add_ai_step(
+                                                id,
+                                                if chosen.is_empty() {
+                                                    None
+                                                } else {
+                                                    Some(chosen.as_str())
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                }
 
                 // --- Status / Notice ---
                 if let Some((is_err, msg)) = &self.mcp_workchains.notice {
@@ -804,7 +1180,7 @@ mod tests {
     }
 
     #[test]
-    fn create_add_reorder_save_load_and_delete_workchain() {
+    fn mcp_create_add_reorder_save_load_and_delete_workchain() {
         let dir = temp_workflows_dir("crud");
         let mut state = McpWorkchainState::default();
         state.new_workchain();
@@ -849,7 +1225,7 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_and_invalid_step_validation() {
+    fn mcp_duplicate_and_invalid_step_validation() {
         let mut state = McpWorkchainState::default();
         state.selected_id = Some("orig".to_owned());
         state.name = "Orig".to_owned();
@@ -863,5 +1239,62 @@ mod tests {
         assert!(state.selected_id.is_none());
         assert_eq!(state.name, "Orig Copy");
         assert_eq!(state.effective_id(), "orig-copy");
+    }
+
+    #[test]
+    fn mcp_move_step_reorders_and_preserves_expanded_state() {
+        let mut state = McpWorkchainState::default();
+        state.add_classical_step(EffectSpec::Invert);
+        state.add_classical_step(EffectSpec::Grayscale);
+        state.add_classical_step(EffectSpec::Sepia);
+        state.add_classical_step(EffectSpec::AutoLevel);
+        state.step_expanded = vec![true, false, true, false];
+
+        // Move forward (0 -> 2)
+        state.move_step(0, 2);
+        assert_eq!(
+            state.steps,
+            vec!["\"grayscale\"", "\"sepia\"", "\"invert\"", "\"auto_level\""]
+        );
+        assert_eq!(state.step_expanded, vec![false, true, true, false]);
+
+        // Move backward (3 -> 0, to front)
+        state.move_step(3, 0);
+        assert_eq!(
+            state.steps,
+            vec!["\"auto_level\"", "\"grayscale\"", "\"sepia\"", "\"invert\""]
+        );
+        assert_eq!(state.step_expanded, vec![false, false, true, true]);
+
+        // Move to back (1 -> 3)
+        state.move_step(1, 3);
+        assert_eq!(
+            state.steps,
+            vec!["\"auto_level\"", "\"sepia\"", "\"invert\"", "\"grayscale\""]
+        );
+        assert_eq!(state.step_expanded, vec![false, true, true, false]);
+
+        // No-op and out-of-bounds moves are ignored
+        let snapshot = (state.steps.clone(), state.step_expanded.clone());
+        state.move_step(2, 2);
+        state.move_step(0, 99);
+        state.move_step(99, 0);
+        assert_eq!((state.steps, state.step_expanded), snapshot);
+    }
+
+    #[test]
+    fn mcp_picker_lists_all_classical_and_ai_effects_sorted() {
+        let all = filtered_picker_entries(None, "");
+        assert_eq!(all.len(), EffectSpec::ALL.len() + ALL_AI_EFFECT_NAMES.len());
+
+        let blur = filtered_picker_entries(Some(EffectCategory::Blur), "");
+        assert!(!blur.is_empty());
+        assert!(blur.iter().all(|e| e.category() == EffectCategory::Blur));
+
+        let ai = filtered_picker_entries(Some(EffectCategory::Ai), "");
+        assert_eq!(ai.len(), ALL_AI_EFFECT_NAMES.len());
+
+        let search = filtered_picker_entries(None, "gaussian_blur");
+        assert!(search.iter().any(|e| e.id_str() == "gaussian_blur"));
     }
 }
