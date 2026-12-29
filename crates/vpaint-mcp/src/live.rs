@@ -49,11 +49,11 @@ pub const LIVE_TOOL_NAMES: &[&str] = &[
 const LIVE_SERVER_INSTRUCTIONS: &str = "Vulkan Paint Live GUI MCP server. \
 Connects to an open Vulkan Paint window when `MCP -> Live MCP Bridge` is enabled. \
 Recommended workflow: \
-1) live_status to inspect document size, layers, active layer, selection, and undo/redo counts; \
-2) live_screenshot (optionally with grid_overlay=true) to see the current canvas and pixel coordinates; \
-3) live_layers to add/select/rename/reorder layers or adjust visibility, opacity, and blend mode; \
+1) live_status to inspect document size, layers, active layer, selection, active AI Work Zone (`ai_zone`), and undo/redo counts; \
+2) live_screenshot (optionally with `crop: \"ai_zone\"` or `grid_overlay: true`) to see the current canvas and pixel coordinates; \
+3) live_layers to add/select/rename/reorder layers or adjust visibility, opacity, and blend mode (if `ai_zone.lock_layer` is true, stay on the active layer); \
 4) live_selection to set or modify marching-ants selections live; \
-5) live_draw / live_selection_edit / live_apply_effect to edit the active layer with real GUI undo steps; \
+5) live_draw / live_selection_edit / live_apply_effect to edit the active layer with real GUI undo steps (automatically clipped to `ai_zone` when active); \
 6) live_sweep_preview to compare classical effect variants non-destructively in a contact sheet before applying; \
 7) live_undo_redo to step through the editor's undo/redo history; \
 8) live_export to write the current composite atomically to disk without modifying the open document.";
@@ -150,7 +150,7 @@ pub fn live_tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "live_status",
-            "description": "Inspect the active document in the running Vulkan Paint window: document name, dimensions, full layer list (index, id, name, visible, opacity, blend_mode, active), selection coverage, and undo/redo counts.",
+            "description": "Inspect the active document in the running Vulkan Paint window: document name, dimensions, full layer list (index, id, name, visible, opacity, blend_mode, active), selection coverage, AI Work Zone (`ai_zone` bounds/coverage/lock_layer), and undo/redo counts.",
             "inputSchema": {
                 "type": "object",
                 "properties": {}
@@ -158,7 +158,7 @@ pub fn live_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "live_screenshot",
-            "description": "Capture a PNG preview and numerical ImageMetrics of the open canvas (either the full composite or just the active layer), with optional 1:1 crop, checkerboard mode, and original-pixel coordinate grid overlay.",
+            "description": "Capture a PNG preview and numerical ImageMetrics of the open canvas (either the full composite or just the active layer), with optional 1:1 crop (object or \"ai_zone\" shortcut), AI Work Zone outline overlay, checkerboard mode, and original-pixel coordinate grid overlay.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -168,7 +168,14 @@ pub fn live_tool_definitions() -> Vec<Value> {
                         "default": "composite",
                         "description": "Render either the full composited canvas or only the active layer."
                     },
-                    "crop": crop_schema,
+                    "crop": {
+                        "description": "Optional 1:1 crop region as {x, y, width, height} or the string \"ai_zone\" to zoom directly into the active AI Work Zone."
+                    },
+                    "show_ai_zone": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "Draw the AI Work Zone sakura border on full (non-cropped) screenshots when an AI Work Zone is active (default: true)."
+                    },
                     "max_dim": {
                         "type": "integer",
                         "minimum": 64,

@@ -63,10 +63,12 @@ pub enum Tool {
     Healing,
     Path,
     Liquify,
+    /// AI Work Zone selector — defines the sandbox region Live MCP may edit.
+    AiZone,
 }
 
 impl Tool {
-    pub const ALL: [Self; 33] = [
+    pub const ALL: [Self; 34] = [
         Self::Brush,
         Self::Eraser,
         Self::RectSelect,
@@ -100,6 +102,7 @@ impl Tool {
         Self::Healing,
         Self::Path,
         Self::Liquify,
+        Self::AiZone,
     ];
 
     pub const COUNT: usize = Self::ALL.len();
@@ -139,6 +142,7 @@ impl Tool {
             Self::Healing => "Healing",
             Self::Path => "Path / Text on path",
             Self::Liquify => "Liquify",
+            Self::AiZone => "AI Work Zone",
         }
     }
 
@@ -246,6 +250,7 @@ impl Tool {
             Self::Healing => None,
             Self::Path => None,
             Self::Liquify => None,
+            Self::AiZone => None,
         }
     }
 

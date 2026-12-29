@@ -677,12 +677,29 @@ pub(crate) struct CloneStroke {
 }
 
 /// In-progress drag operation on the canvas.
+/// Shape mode for the AI Work Zone selector tool (`Tool::AiZone`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum AiZoneShape {
+    #[default]
+    Rect,
+    Ellipse,
+    Lasso,
+}
+
 pub(crate) enum DragState {
     Select {
         start: Point,
         current: Point,
     },
     Lasso {
+        points: Vec<Point>,
+        current: Point,
+    },
+    AiZoneSelect {
+        start: Point,
+        current: Point,
+    },
+    AiZoneLasso {
         points: Vec<Point>,
         current: Point,
     },
@@ -789,6 +806,10 @@ pub(crate) struct DocumentSession {
     pub(crate) paste_transform: Option<PasteTransform>,
     pub(crate) paste_move_pending: bool,
     pub(crate) floating_shape: Option<FloatingShape>,
+    /// Separate per-tab AI Work Zone sandbox mask (independent of `doc.selection()`).
+    pub(crate) ai_zone: Option<vpaint_core::Selection>,
+    /// When true, Live MCP is restricted to the active layer.
+    pub(crate) ai_zone_lock_layer: bool,
 }
 
 /// Live effect preview: base document + last applied spec.
@@ -1555,13 +1576,11 @@ pub(crate) fn curve_preview_points(from: Point, to: Point, bend: f32) -> Vec<Poi
 }
 
 /// Threshold of the selection outline (at least half coverage).
-#[cfg(test)]
 pub(crate) const SELECTION_OUTLINE_THRESHOLD: u8 = 128;
 
-/// Outline of a selection as screen segments (marching-ants basis).
+/// Outline of a selection as screen segments (marching-ants / AI Work Zone basis).
 ///
 /// `to_screen` maps pixel-corner coordinates to screen positions.
-#[cfg(test)]
 pub(crate) fn selection_outline_screen(
     selection: &vpaint_core::selection::Selection,
     to_screen: impl Fn(Point) -> egui::Pos2,
@@ -2546,6 +2565,12 @@ pub(crate) struct EditorApp {
     pub(crate) show_mcp_workchains_dialog: bool,
     pub(crate) mcp_workchains: crate::mcp_ui::McpWorkchainState,
     pub(crate) mcp_live: Option<crate::mcp_live::McpLiveBridge>,
+    /// User-defined AI Work Zone mask (independent of `doc.selection()`).
+    pub(crate) ai_zone: Option<vpaint_core::Selection>,
+    /// When true, Live MCP cannot switch, delete, or reorder layers.
+    pub(crate) ai_zone_lock_layer: bool,
+    pub(crate) ai_zone_shape: AiZoneShape,
+    pub(crate) ai_zone_combine: SelectionCombineMode,
     pub(crate) drag: Option<DragState>,
     /// Last internally copied image, including the original selection geometry.
     pub(crate) copied_from: Option<crate::clipboard::ClipboardCopy>,
@@ -3188,6 +3213,10 @@ impl EditorApp {
             show_mcp_workchains_dialog: false,
             mcp_workchains: crate::mcp_ui::McpWorkchainState::default(),
             mcp_live: None,
+            ai_zone: None,
+            ai_zone_lock_layer: false,
+            ai_zone_shape: AiZoneShape::default(),
+            ai_zone_combine: SelectionCombineMode::Replace,
             drag: None,
             copied_from: None,
             clipboard_image_override: None,
@@ -5433,6 +5462,8 @@ impl EditorApp {
             paste_transform: self.paste_transform.clone(),
             paste_move_pending: self.paste_move_pending,
             floating_shape: self.floating_shape.clone(),
+            ai_zone: self.ai_zone.clone(),
+            ai_zone_lock_layer: self.ai_zone_lock_layer,
         }
     }
 
@@ -5469,6 +5500,8 @@ impl EditorApp {
         let paste_transform = session.paste_transform.take();
         let paste_move_pending = session.paste_move_pending;
         let floating_shape = session.floating_shape.take();
+        let ai_zone = session.ai_zone.clone();
+        let ai_zone_lock_layer = session.ai_zone_lock_layer;
         session.paste_move_pending = false;
         self.gpu_dirty = true;
         self.clear_partial_upload();
@@ -5480,6 +5513,8 @@ impl EditorApp {
         self.paste_transform = paste_transform;
         self.paste_move_pending = paste_move_pending;
         self.floating_shape = floating_shape;
+        self.ai_zone = ai_zone;
+        self.ai_zone_lock_layer = ai_zone_lock_layer;
         self.paste_drag = None;
         if self.paste_transform.is_some() {
             self.tool = Tool::Move;
@@ -5576,6 +5611,8 @@ impl EditorApp {
             paste_transform: None,
             paste_move_pending: false,
             floating_shape: None,
+            ai_zone: None,
+            ai_zone_lock_layer: false,
         };
         if self.active_session_is_unused_empty() {
             self.sessions[self.active_session] = session;
@@ -5667,6 +5704,8 @@ impl EditorApp {
                     paste_transform: None,
                     paste_move_pending: false,
                     floating_shape: None,
+                    ai_zone: None,
+                    ai_zone_lock_layer: false,
                 });
                 self.active_session = 0;
             } else {
@@ -8460,7 +8499,7 @@ mod tests {
         assert!(!Tool::CurveShape.is_paint());
         assert_eq!(Tool::CurveShape.shortcut(), Some('o'));
         assert_eq!(Tool::CurveShape.label(), "Curve");
-        assert_eq!(Tool::COUNT, 33);
+        assert_eq!(Tool::COUNT, 34);
         assert_eq!(Tool::from_shortcut('c'), Some(Tool::Crop));
         assert_eq!(Tool::from_shortcut('n'), Some(Tool::Smudge));
         assert_eq!(tool_key_char(egui::Key::C), Some('c'));

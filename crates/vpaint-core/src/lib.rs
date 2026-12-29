@@ -1219,7 +1219,7 @@ mod api_contract {
         assert!(Tool::ALL.contains(&Tool::EllipseShape));
         assert!(Tool::ALL.contains(&Tool::LineShape));
         assert!(Tool::ALL.contains(&Tool::Text));
-        assert_eq!(Tool::COUNT, 33);
+        assert_eq!(Tool::COUNT, 34);
         assert!(Tool::ALL.contains(&Tool::RoundedRect));
         assert!(Tool::ALL.contains(&Tool::Crop));
         assert!(Tool::ALL.contains(&Tool::Smudge));

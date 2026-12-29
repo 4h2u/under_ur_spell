@@ -27,7 +27,10 @@ use std::time::Duration;
 use eframe::egui;
 use serde_json::{Value, json};
 use vpaint_core::geom::{Point, Rect};
-use vpaint_core::{BlendMode, EffectSpec, Rgba8, Selection, Surface, apply_effect, apply_masked};
+use vpaint_core::{
+    BlendMode, EffectSpec, Rgba8, Selection, SelectionCombineMode, Surface, apply_effect,
+    apply_masked,
+};
 use vpaint_headless::{
     ChainStep, default_workflows_dir, effect_name, list_workflows, load_workflow, parse_step_value,
     write_atomic_image,
@@ -45,7 +48,7 @@ use vpaint_mcp::mask_ops::{
 use vpaint_mcp::metrics::compute_metrics;
 use vpaint_mcp::tools::ToolResult;
 
-use crate::app::EditorApp;
+use crate::app::{DragState, EditorApp};
 
 /// Ready-to-paste Live GUI MCP client config JSON for Claude Desktop / Cursor / Codex / Antigravity.
 pub(crate) const MCP_LIVE_CLIENT_CONFIG_JSON: &str =
@@ -298,6 +301,158 @@ impl EditorApp {
             .collect()
     }
 
+    // -----------------------------------------------------------------------
+    // AI Work Zone (Co-Creation Sandbox) helpers
+    // -----------------------------------------------------------------------
+
+    /// Copies the human's current `doc.selection()` into `self.ai_zone`.
+    pub(crate) fn set_ai_zone_from_selection(&mut self) {
+        if let Some(sel) = self.doc.selection().cloned() {
+            self.ai_zone = Some(sel);
+            self.status = "AI Work Zone set from current selection.".to_owned();
+            self.error = None;
+        } else {
+            self.status = "No active selection to copy into AI Work Zone.".to_owned();
+        }
+    }
+
+    /// Inverts the active AI Work Zone mask.
+    pub(crate) fn invert_ai_zone(&mut self) {
+        if let Some(zone) = &self.ai_zone {
+            let inverted = zone.inverted();
+            self.ai_zone = if inverted.bounds().is_some() {
+                Some(inverted)
+            } else {
+                None
+            };
+            self.status = "Inverted AI Work Zone.".to_owned();
+            self.error = None;
+        } else {
+            self.status = "No active AI Work Zone to invert.".to_owned();
+        }
+    }
+
+    /// Clears the active AI Work Zone.
+    pub(crate) fn clear_ai_zone(&mut self) {
+        if self.ai_zone.take().is_some() {
+            self.status = "Cleared AI Work Zone.".to_owned();
+            self.error = None;
+        }
+    }
+
+    /// Combines `candidate` into `self.ai_zone` using `mode`.
+    pub(crate) fn apply_ai_zone_shape(
+        &mut self,
+        candidate: Selection,
+        shape: &str,
+        mode: SelectionCombineMode,
+    ) {
+        if candidate.width() != self.doc.width() || candidate.height() != self.doc.height() {
+            return;
+        }
+        let current = self
+            .ai_zone
+            .as_ref()
+            .filter(|z| z.width() == self.doc.width() && z.height() == self.doc.height());
+        self.ai_zone = crate::selection_ui::combine_selection(current, &candidate, mode);
+        let label = crate::selection_ui::combine_label(mode);
+        self.status = if self.ai_zone.is_some() {
+            format!("AI Work Zone: {label} ({shape})")
+        } else {
+            format!("AI Work Zone: {label} ({shape}) — cleared")
+        };
+        self.error = None;
+    }
+
+    /// Commits a dragged Rect or Ellipse AI Work Zone.
+    pub(crate) fn commit_ai_zone_selection(&mut self, ellipse: bool, mode: SelectionCombineMode) {
+        let Some(DragState::AiZoneSelect { start, current }) = self.drag.take() else {
+            return;
+        };
+        let rect = Rect::from_points(start, current);
+        if rect.is_empty() {
+            return;
+        }
+        let (w, h) = (self.doc.width(), self.doc.height());
+        let candidate = if ellipse {
+            Selection::ellipse(w, h, rect)
+        } else {
+            Selection::rectangle(w, h, rect)
+        };
+        let shape = if ellipse { "Ellipse" } else { "Rectangle" };
+        self.apply_ai_zone_shape(candidate, shape, mode);
+    }
+
+    /// Commits a dragged Lasso AI Work Zone.
+    pub(crate) fn commit_ai_zone_lasso(&mut self, mode: SelectionCombineMode) {
+        let Some(DragState::AiZoneLasso { points, current }) = self.drag.take() else {
+            return;
+        };
+        let mut polygon = points;
+        if polygon.last().is_none_or(|p| *p != current) {
+            polygon.push(current);
+        }
+        if polygon.len() < 3 {
+            return;
+        }
+        let candidate = Selection::from_polygon(self.doc.width(), self.doc.height(), &polygon);
+        self.apply_ai_zone_shape(candidate, "Lasso", mode);
+    }
+
+    /// Returns the active AI Work Zone if it matches the current document size and is non-empty.
+    pub(crate) fn active_ai_zone(&self) -> Option<&Selection> {
+        self.ai_zone.as_ref().filter(|z| {
+            z.width() == self.doc.width() && z.height() == self.doc.height() && z.bounds().is_some()
+        })
+    }
+
+    /// Computes the hard-enforced effective mask for Live MCP mutations.
+    ///
+    /// `ignore_selection: true` may ONLY ignore `doc.selection()`, NEVER `self.ai_zone`.
+    /// When both `ai_zone` and `doc.selection()` are active (and `!ignore_selection`),
+    /// returns the pixel-wise intersection `min(zone[i], sel[i])`.
+    pub(crate) fn effective_ai_mask(&self, ignore_selection: bool) -> Option<Selection> {
+        let (w, h) = (self.doc.width(), self.doc.height());
+        let zone = self.active_ai_zone();
+        let sel = if ignore_selection {
+            None
+        } else {
+            self.doc
+                .selection()
+                .filter(|s| s.width() == w && s.height() == h)
+        };
+        match (zone, sel) {
+            (Some(z), Some(s)) => intersect_masks_min(z, s),
+            (Some(z), None) => Some(z.clone()),
+            (None, Some(s)) => Some(s.clone()),
+            (None, None) => None,
+        }
+    }
+
+    fn ai_zone_status_json(&self) -> Value {
+        if let Some(zone) = self.active_ai_zone()
+            && let Some(bounds) = zone.bounds()
+        {
+            let stats = compute_mask_stats(Some(zone), self.doc.width(), self.doc.height());
+            json!({
+                "active": true,
+                "bounds": {
+                    "x": bounds.x.max(0) as u32,
+                    "y": bounds.y.max(0) as u32,
+                    "width": bounds.width,
+                    "height": bounds.height,
+                },
+                "coverage_pct": stats.masked_pct,
+                "lock_layer": self.ai_zone_lock_layer,
+            })
+        } else {
+            json!({
+                "active": false,
+                "lock_layer": self.ai_zone_lock_layer,
+            })
+        }
+    }
+
     fn live_tool_status(&self) -> Result<ToolResult, String> {
         let sel_stats =
             compute_mask_stats(self.doc.selection(), self.doc.width(), self.doc.height());
@@ -313,6 +468,7 @@ impl EditorApp {
             "layer_count": self.doc.layer_count(),
             "layers": self.live_layers_json(),
             "selection": sel_stats,
+            "ai_zone": self.ai_zone_status_json(),
             "undo_count": undo_count,
             "redo_count": redo_count,
             "can_undo": self.history.can_undo(),
@@ -334,9 +490,35 @@ impl EditorApp {
             .clamp(64, 1536) as u32;
         let checkerboard = parse_checkerboard(args)?;
         let grid_overlay = parse_grid_overlay(args);
-        let crop = parse_optional_crop(args)?;
+        let show_ai_zone = args
+            .get("show_ai_zone")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
 
-        let source = match target.as_str() {
+        let crop: Option<CropRect> = match args.get("crop").filter(|v| !v.is_null()) {
+            Some(Value::String(s)) if s.trim().eq_ignore_ascii_case("ai_zone") => {
+                let zone = self.active_ai_zone().ok_or_else(|| {
+                    "cannot crop to \"ai_zone\": no AI Work Zone is active".to_owned()
+                })?;
+                let b = zone.bounds().ok_or_else(|| {
+                    "cannot crop to \"ai_zone\": AI Work Zone is empty".to_owned()
+                })?;
+                Some(CropRect {
+                    x: b.x.max(0) as u32,
+                    y: b.y.max(0) as u32,
+                    width: b.width,
+                    height: b.height,
+                })
+            }
+            Some(Value::String(other)) => {
+                return Err(format!(
+                    "invalid string `crop` `{other}` (expected \"ai_zone\" or {{x, y, width, height}} object)"
+                ));
+            }
+            _ => parse_optional_crop(args)?,
+        };
+
+        let mut source = match target.as_str() {
             "composite" => self.doc.composite(),
             "active_layer" => self.doc.active_layer().surface.clone(),
             other => {
@@ -348,7 +530,12 @@ impl EditorApp {
 
         let effective = match crop {
             Some(rect) => apply_crop(&source, rect)?,
-            None => source,
+            None => {
+                if show_ai_zone && let Some(zone) = self.active_ai_zone() {
+                    draw_ai_zone_border(&mut source, zone);
+                }
+                source
+            }
         };
         let metrics = compute_metrics(&effective, None);
         let preview =
@@ -361,6 +548,7 @@ impl EditorApp {
             "width": effective.width(),
             "height": effective.height(),
             "cropped": crop.is_some(),
+            "ai_zone": self.ai_zone_status_json(),
             "grid_overlay": grid_overlay,
             "metrics": metrics,
         });
@@ -390,6 +578,23 @@ impl EditorApp {
                 None => Ok(active_idx),
             }
         };
+
+        if self.ai_zone_lock_layer && action != "list" {
+            let locked_err = || {
+                Err("AI is locked to the active layer by the user (MCP -> Lock AI to Active Layer)."
+                    .to_owned())
+            };
+            match action.as_str() {
+                "select" | "delete" | "move" | "add" | "duplicate" => return locked_err(),
+                "rename" | "set_visibility" | "set_opacity" | "set_blend_mode" => {
+                    let idx = resolve_index(false)?;
+                    if idx != active_idx {
+                        return locked_err();
+                    }
+                }
+                _ => {}
+            }
+        }
 
         match action.as_str() {
             "list" => {}
@@ -537,14 +742,8 @@ impl EditorApp {
         let grid_overlay = parse_grid_overlay(args);
 
         let base = self.doc.active_layer().surface.clone();
-        let effective_mask = if ignore_mask {
-            None
-        } else {
-            self.doc
-                .selection()
-                .filter(|m| m.width() == base.width() && m.height() == base.height())
-                .cloned()
-        };
+        let clipped_to_ai_zone = self.active_ai_zone().is_some();
+        let effective_mask = self.effective_ai_mask(ignore_mask);
         let mask_used = effective_mask.is_some();
 
         let (drawn, op_names) = execute_draw_batch(&base, raw_ops, effective_mask.as_ref())?;
@@ -574,6 +773,7 @@ impl EditorApp {
             "ops_applied": op_names.len(),
             "ops": op_names,
             "mask_used": mask_used,
+            "clipped_to_ai_zone": clipped_to_ai_zone,
             "active_layer_index": self.doc.active_index(),
             "width": composite.width(),
             "height": composite.height(),
@@ -663,14 +863,8 @@ impl EditorApp {
         let grid_overlay = parse_grid_overlay(args);
 
         let base = self.doc.active_layer().surface.clone();
-        let effective_mask = if ignore_mask {
-            None
-        } else {
-            self.doc
-                .selection()
-                .filter(|m| m.width() == base.width() && m.height() == base.height())
-                .cloned()
-        };
+        let clipped_to_ai_zone = self.active_ai_zone().is_some();
+        let effective_mask = self.effective_ai_mask(ignore_mask);
         let mask_used = effective_mask.is_some();
 
         let mut working = base.clone();
@@ -700,6 +894,7 @@ impl EditorApp {
         let payload = json!({
             "effects_applied": applied_names,
             "mask_used": mask_used,
+            "clipped_to_ai_zone": clipped_to_ai_zone,
             "active_layer_index": self.doc.active_index(),
             "width": composite.width(),
             "height": composite.height(),
@@ -754,14 +949,8 @@ impl EditorApp {
             .unwrap_or(false);
 
         let base = self.doc.active_layer().surface.clone();
-        let effective_mask = if ignore_mask {
-            None
-        } else {
-            self.doc
-                .selection()
-                .filter(|m| m.width() == base.width() && m.height() == base.height())
-                .cloned()
-        };
+        let clipped_to_ai_zone = self.active_ai_zone().is_some();
+        let effective_mask = self.effective_ai_mask(ignore_mask);
         let mask_used = effective_mask.is_some();
 
         let mut specs = Vec::with_capacity(variants_arr.len());
@@ -844,6 +1033,7 @@ impl EditorApp {
         let payload = json!({
             "non_destructive": true,
             "mask_used": mask_used,
+            "clipped_to_ai_zone": clipped_to_ai_zone,
             "include_original": include_original,
             "cropped": crop.is_some(),
             "variant_count": variant_reports.len(),
@@ -964,7 +1154,9 @@ impl EditorApp {
         let grid_overlay = parse_grid_overlay(args);
 
         let base = self.doc.active_layer().surface.clone();
-        let mask = self
+        let active_zone = self.active_ai_zone().cloned();
+        let clipped_to_ai_zone = active_zone.is_some();
+        let raw_selection = self
             .doc
             .selection()
             .filter(|m| m.width() == base.width() && m.height() == base.height())
@@ -973,6 +1165,10 @@ impl EditorApp {
                 "live_selection_edit requires an active selection; call live_selection first"
                     .to_owned()
             })?;
+        let mask = match &active_zone {
+            Some(zone) => intersect_masks_min(&raw_selection, zone).unwrap_or(raw_selection),
+            None => raw_selection,
+        };
 
         let mut next_selection_override: Option<Option<Selection>> = None;
         let mut extra_fields = serde_json::Map::new();
@@ -984,6 +1180,12 @@ impl EditorApp {
                     .get("trim_transparent")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                if trim_transparent && clipped_to_ai_zone {
+                    return Err(
+                        "Cannot resize document (trim_transparent) while an AI Work Zone is active."
+                            .to_owned(),
+                    );
+                }
                 let padding = args
                     .get("padding")
                     .and_then(Value::as_u64)
@@ -1092,8 +1294,9 @@ impl EditorApp {
             }
         };
 
+        let final_edited = apply_masked(&base, &edited, active_zone.as_ref());
         self.record_before_labeled(label.clone());
-        self.doc.active_layer_mut().surface = edited;
+        self.doc.active_layer_mut().surface = final_edited;
         if let Some((crop, padding)) = trim_crop {
             let rect = Rect::new(crop.x as i32, crop.y as i32, crop.width, crop.height);
             self.doc.crop(rect);
@@ -1127,6 +1330,7 @@ impl EditorApp {
             "width": composite.width(),
             "height": composite.height(),
             "has_selection": self.doc.has_selection(),
+            "clipped_to_ai_zone": clipped_to_ai_zone,
             "undo_count": self.history.undo_labels().count(),
             "metrics": metrics,
             "grid_overlay": grid_overlay,
@@ -1409,6 +1613,51 @@ fn parse_optional_rgba(args: &Value, key: &str) -> Result<Option<Rgba8>, String>
     Ok(Some(Rgba8::new(ch[0], ch[1], ch[2], ch[3])))
 }
 
+/// Pixel-wise intersection `min(a[i], b[i])` of two same-sized selection masks.
+fn intersect_masks_min(a: &Selection, b: &Selection) -> Option<Selection> {
+    if a.width() != b.width() || a.height() != b.height() {
+        return None;
+    }
+    let combined: Vec<u8> = a
+        .mask()
+        .iter()
+        .zip(b.mask().iter())
+        .map(|(&x, &y)| x.min(y))
+        .collect();
+    Selection::from_mask(a.width(), a.height(), combined)
+}
+
+/// Draws a crisp dashed Sakura-accent (`#E89BAE`) border along the contour of `zone`
+/// on a full-canvas screenshot preview surface.
+fn draw_ai_zone_border(surface: &mut Surface, zone: &Selection) {
+    let w = surface.width();
+    let h = surface.height();
+    if w != zone.width() || h != zone.height() || w == 0 || h == 0 {
+        return;
+    }
+    let mask = zone.mask();
+    let sakura = Rgba8::new(232, 155, 174, 255);
+    let inside = |x: u32, y: u32| -> bool { mask[(y * w + x) as usize] > 0 };
+    for y in 0..h {
+        for x in 0..w {
+            if !inside(x, y) {
+                continue;
+            }
+            let is_edge = x == 0
+                || y == 0
+                || x + 1 == w
+                || y + 1 == h
+                || !inside(x - 1, y)
+                || !inside(x + 1, y)
+                || !inside(x, y - 1)
+                || !inside(x, y + 1);
+            if is_edge && ((x + y) / 4) % 2 == 0 {
+                let _ = surface.set(Point::new(x as i32, y as i32), sakura);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1628,5 +1877,158 @@ mod tests {
         assert!(!overwrite_ok.is_error);
 
         let _ = std::fs::remove_file(&out_path);
+    }
+
+    #[test]
+    fn mcp_ai_zone_is_independent_and_hard_enforces_sandbox() {
+        let mut app = EditorApp::test_new(Document::new(64, 64));
+        // Fill base layer with a known solid blue color.
+        let blue = Rgba8::new(40, 80, 200, 255);
+        app.doc.active_layer_mut().surface.pixels_mut().fill(blue);
+
+        // Set an AI Work Zone covering [16..40, 16..40] (24x24).
+        let zone = Selection::rectangle(64, 64, Rect::new(16, 16, 24, 24));
+        app.apply_ai_zone_shape(zone, "Rectangle", SelectionCombineMode::Replace);
+
+        // AI Zone is completely independent of `doc.selection()`.
+        assert!(app.active_ai_zone().is_some());
+        assert!(!app.doc.has_selection());
+
+        // Setting a human selection does not overwrite or clear `ai_zone`.
+        app.doc
+            .set_selection(Some(Selection::rectangle(64, 64, Rect::new(0, 0, 64, 64))));
+        assert!(app.active_ai_zone().is_some());
+        assert!(app.doc.has_selection());
+
+        // `live_status` reports exact `ai_zone` bounds and `lock_layer`.
+        let status = extract_json(&app.execute_live_tool("live_status", &json!({})));
+        assert_eq!(status["ai_zone"]["active"], true);
+        assert_eq!(status["ai_zone"]["bounds"]["x"], 16);
+        assert_eq!(status["ai_zone"]["bounds"]["y"], 16);
+        assert_eq!(status["ai_zone"]["bounds"]["width"], 24);
+        assert_eq!(status["ai_zone"]["bounds"]["height"], 24);
+        assert_eq!(status["ai_zone"]["lock_layer"], false);
+
+        // `live_screenshot` with `crop: "ai_zone"` zooms 1:1 to the AI Zone bounds.
+        let shot = extract_json(&app.execute_live_tool(
+            "live_screenshot",
+            &json!({ "crop": "ai_zone", "max_dim": 256 }),
+        ));
+        assert_eq!(shot["cropped"], true);
+        assert_eq!(shot["width"], 24);
+        assert_eq!(shot["height"], 24);
+
+        // `live_draw` over the ENTIRE canvas with `ignore_mask: true` MUST STILL
+        // be clipped to `ai_zone` — pixels outside [16..40, 16..40] MUST remain untouched!
+        let draw_json = extract_json(&app.execute_live_tool(
+            "live_draw",
+            &json!({
+                "ops": [{
+                    "op": "rect",
+                    "x": 0,
+                    "y": 0,
+                    "width": 64,
+                    "height": 64,
+                    "fill": [250, 30, 30, 255]
+                }],
+                "ignore_mask": true
+            }),
+        ));
+        assert_eq!(draw_json["clipped_to_ai_zone"], true);
+        // Inside AI zone -> painted red.
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(24, 24)),
+            Some(Rgba8::new(250, 30, 30, 255))
+        );
+        // Outside AI zone -> untouched blue!
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(4, 4)),
+            Some(blue)
+        );
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(56, 56)),
+            Some(blue)
+        );
+
+        // `live_apply_effect` with `ignore_mask: true` MUST STILL be clipped to `ai_zone`!
+        let eff_json = extract_json(&app.execute_live_tool(
+            "live_apply_effect",
+            &json!({
+                "step": "invert",
+                "ignore_mask": true
+            }),
+        ));
+        assert_eq!(eff_json["clipped_to_ai_zone"], true);
+        // Inside AI zone -> inverted red -> cyan (5, 225, 225, 255).
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(24, 24)),
+            Some(Rgba8::new(5, 225, 225, 255))
+        );
+        // Outside AI zone -> STILL untouched blue!
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(4, 4)),
+            Some(blue)
+        );
+
+        // `live_selection_edit(extract_cutout, trim_transparent: true)` is BLOCKED while AI Zone is active.
+        let blocked_trim = app.execute_live_tool(
+            "live_selection_edit",
+            &json!({
+                "op": "extract_cutout",
+                "trim_transparent": true
+            }),
+        );
+        assert!(blocked_trim.is_error);
+        let ContentBlock::Text { text } = &blocked_trim.content[0] else {
+            panic!("expected error text");
+        };
+        assert!(
+            text.contains("trim_transparent"),
+            "unexpected error text: {text}"
+        );
+        assert_eq!(app.doc.width(), 64);
+        assert_eq!(app.doc.height(), 64);
+    }
+
+    #[test]
+    fn mcp_ai_zone_lock_layer_blocks_layer_switching_and_deletion() {
+        let mut app = EditorApp::test_new(Document::new(32, 32));
+        app.doc.add_layer("Layer 2");
+        assert_eq!(app.doc.layer_count(), 2);
+        assert_eq!(app.doc.active_index(), 1);
+
+        app.ai_zone_lock_layer = true;
+
+        // `live_status` reflects `lock_layer: true`.
+        let status = extract_json(&app.execute_live_tool("live_status", &json!({})));
+        assert_eq!(status["ai_zone"]["lock_layer"], true);
+
+        // `select`, `delete`, `move` are all blocked!
+        for req in [
+            json!({ "action": "select", "index": 0 }),
+            json!({ "action": "delete", "index": 1 }),
+            json!({ "action": "move", "index": 1, "target_index": 0 }),
+            json!({ "action": "rename", "index": 0, "name": "Other" }),
+        ] {
+            let res = app.execute_live_tool("live_layers", &req);
+            assert!(res.is_error, "expected {req} to be blocked by lock_layer");
+            let ContentBlock::Text { text } = &res.content[0] else {
+                panic!("expected error text");
+            };
+            assert!(
+                text.contains("Lock AI to Active Layer"),
+                "unexpected error text: {text}"
+            );
+        }
+
+        // `list` and renaming the active layer remain allowed.
+        let list =
+            extract_json(&app.execute_live_tool("live_layers", &json!({ "action": "list" })));
+        assert_eq!(list["layer_count"], 2);
+        let rename_active = extract_json(&app.execute_live_tool(
+            "live_layers",
+            &json!({ "action": "rename", "index": 1, "name": "Active Renamed" }),
+        ));
+        assert_eq!(rename_active["layers"][1]["name"], "Active Renamed");
     }
 }

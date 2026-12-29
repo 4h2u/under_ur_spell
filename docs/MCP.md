@@ -71,6 +71,24 @@ Works with Claude Desktop, Cursor, Antigravity, Codex, or any stdio MCP client. 
 | `live_undo_redo` | `action` (`undo\|redo`), `steps?` (`1`, max `64`), `preview_max_dim?`, `grid_overlay?` | Steps through the editor's real undo/redo history and returns the updated canvas preview. |
 | `live_export` | `output_path`, `overwrite?` (`false`) | Atomically writes the current live composite to disk without modifying the open document or its dirty state. |
 
+### AI Work Zone (Co-Creation Sandbox)
+
+To let an AI co-edit part of a canvas without risking accidental edits elsewhere, Vulkan Paint includes a dedicated **AI Work Zone** — completely separate from the human's normal selection (`doc.selection()`):
+
+- **AI Work Zone Tool (`Tool::AiZone`)**: select it from the toolbar or **MCP → AI Work Zone → Select AI Zone Tool**. Draw, add to, or subtract from the AI Work Zone on the canvas using **Rect**, **Ellipse**, or **Lasso** shapes (`Replace` / `Add` / `Subtract` modes).
+- **Distinct Canvas Visuals**: protected areas outside the AI Work Zone are subtly shaded with a dark translucent veil, while the active zone is framed by a crisp Sakura dashed contour and an **`AI ZONE`** pill badge (never interfering with normal marching ants).
+- **`MCP → AI Work Zone` Menu**:
+  - **Select AI Zone Tool** — activates the AI Work Zone selector.
+  - **Set AI Zone from Current Selection** — copies the current normal selection into the AI Work Zone.
+  - **Invert AI Zone** / **Clear AI Zone** — inverts or removes the sandbox.
+  - **Lock AI to Active Layer** — prevents `live_layers` from switching, deleting, adding, duplicating, or reordering layers (only `list` and metadata edits on the active layer remain allowed).
+- **Hard Server-Side Enforcement**:
+  - `live_draw`, `live_apply_effect`, `live_sweep_preview`, and `live_selection_edit` automatically clip every pixel mutation to the AI Work Zone (and intersect with `doc.selection()` when both are active). Passing `ignore_mask: true` may only ignore the normal selection — **the AI can never bypass, clear, or disable the AI Work Zone**.
+  - `live_selection_edit` blocks document-resizing `extract_cutout` (`trim_transparent: true`) while an AI Work Zone is active.
+- **2nd-Order AI Awareness**:
+  - `live_status` reports `ai_zone: { active, bounds?, coverage_pct?, lock_layer }`.
+  - `live_screenshot` accepts `crop: "ai_zone"` to zoom 1:1 directly into the AI Work Zone's bounding box, and draws the AI Work Zone sakura border on full screenshots when `show_ai_zone` is `true` (default).
+
 ## Headless Tools (18)
 
 | Tool | Key parameters | What it returns |

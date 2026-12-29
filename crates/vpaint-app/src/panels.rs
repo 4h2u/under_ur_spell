@@ -970,6 +970,31 @@ impl super::app::EditorApp {
                             self.toggle_mcp_live_bridge(ctx);
                             ui.close_menu();
                         }
+                        ui.menu_button("AI Work Zone", |ui| {
+                            if crate::theme::button(ui, "Select AI Zone Tool").clicked() {
+                                self.tool = Tool::AiZone;
+                                ui.close_menu();
+                            }
+                            if crate::theme::button(ui, "Set AI Zone from Current Selection")
+                                .clicked()
+                            {
+                                self.set_ai_zone_from_selection();
+                                ui.close_menu();
+                            }
+                            if crate::theme::button(ui, "Invert AI Zone").clicked() {
+                                self.invert_ai_zone();
+                                ui.close_menu();
+                            }
+                            if crate::theme::button(ui, "Clear AI Zone").clicked() {
+                                self.clear_ai_zone();
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            ui.checkbox(&mut self.ai_zone_lock_layer, "Lock AI to Active Layer")
+                                .on_hover_text(
+                                    "Prevent Live MCP from switching, deleting, or reordering layers.",
+                                );
+                        });
                         ui.separator();
                         if crate::theme::button(ui, "Workchains…").clicked() {
                             self.open_mcp_workchains_dialog();
@@ -3224,6 +3249,66 @@ impl super::app::EditorApp {
                         .text("Hardness"),
                 );
                 ui.label("Drag warps the active layer. The complete stroke is undoable.");
+            }
+            Tool::AiZone => {
+                ui.label("Draw the sandbox region Live MCP is allowed to edit.");
+                ui.horizontal(|ui| {
+                    ui.label("Shape:");
+                    crate::theme::selectable_value(
+                        ui,
+                        &mut self.ai_zone_shape,
+                        crate::app::AiZoneShape::Rect,
+                        "Rect",
+                    );
+                    crate::theme::selectable_value(
+                        ui,
+                        &mut self.ai_zone_shape,
+                        crate::app::AiZoneShape::Ellipse,
+                        "Ellipse",
+                    );
+                    crate::theme::selectable_value(
+                        ui,
+                        &mut self.ai_zone_shape,
+                        crate::app::AiZoneShape::Lasso,
+                        "Lasso",
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Mode:");
+                    crate::theme::selectable_value(
+                        ui,
+                        &mut self.ai_zone_combine,
+                        SelectionCombineMode::Replace,
+                        "Replace",
+                    );
+                    crate::theme::selectable_value(
+                        ui,
+                        &mut self.ai_zone_combine,
+                        SelectionCombineMode::Add,
+                        "Add",
+                    );
+                    crate::theme::selectable_value(
+                        ui,
+                        &mut self.ai_zone_combine,
+                        SelectionCombineMode::Subtract,
+                        "Subtract",
+                    );
+                });
+                ui.horizontal(|ui| {
+                    if crate::theme::button(ui, "From Selection").clicked() {
+                        self.set_ai_zone_from_selection();
+                    }
+                    if crate::theme::button(ui, "Invert").clicked() {
+                        self.invert_ai_zone();
+                    }
+                    if crate::theme::button(ui, "Clear").clicked() {
+                        self.clear_ai_zone();
+                    }
+                });
+                ui.checkbox(&mut self.ai_zone_lock_layer, "Lock AI to Active Layer")
+                    .on_hover_text(
+                        "Prevent Live MCP from switching, deleting, or reordering layers.",
+                    );
             }
             Tool::Path => {
                 // The text box is the first control, above the sliders, so a

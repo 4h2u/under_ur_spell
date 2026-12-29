@@ -282,6 +282,14 @@ pub(crate) fn paint(painter: &egui::Painter, rect: egui::Rect, tool: Tool, color
             line(painter, rect, (4.0, 8.0), (12.0, 8.0), color);
             line(painter, rect, (8.0, 4.0), (8.0, 12.0), color);
         }
+        Tool::AiZone => {
+            corners(painter, rect, color);
+            // Tiny 4-point sparkle diamond in center.
+            line(painter, rect, (8.0, 4.5), (11.5, 8.0), color);
+            line(painter, rect, (11.5, 8.0), (8.0, 11.5), color);
+            line(painter, rect, (8.0, 11.5), (4.5, 8.0), color);
+            line(painter, rect, (4.5, 8.0), (8.0, 4.5), color);
+        }
     }
 }
 

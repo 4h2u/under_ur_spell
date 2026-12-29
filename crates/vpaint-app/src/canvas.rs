@@ -321,6 +321,120 @@ impl EditorApp {
             }
         }
 
+        // Active AI Work Zone overlay (completely independent of `doc.selection()`).
+        // Draws a subtle dark veil outside the zone bounds, a crisp Sakura dashed
+        // contour/border, and a sleek "AI ZONE" pill badge at the top-left corner.
+        if let Some(zone) = self
+            .ai_zone
+            .as_ref()
+            .filter(|z| z.width() == self.doc.width() && z.height() == self.doc.height())
+            && let Some(bounds) = zone.bounds()
+        {
+            let clip = image_rect.intersect(rect);
+            if clip.width() > 0.0 && clip.height() > 0.0 {
+                let zone_screen = self.screen_rect(bounds);
+                let overlay_painter = painter.with_clip_rect(clip);
+                let veil = egui::Color32::from_rgba_unmultiplied(12, 10, 16, 105);
+                // Top, bottom, left, right strips outside the AI Zone bounds.
+                let top = egui::Rect::from_min_max(
+                    image_rect.min,
+                    egui::pos2(image_rect.max.x, zone_screen.min.y.max(image_rect.min.y)),
+                );
+                if top.height() > 0.0 {
+                    overlay_painter.rect_filled(top, 0.0, veil);
+                }
+                let bottom = egui::Rect::from_min_max(
+                    egui::pos2(image_rect.min.x, zone_screen.max.y.min(image_rect.max.y)),
+                    image_rect.max,
+                );
+                if bottom.height() > 0.0 {
+                    overlay_painter.rect_filled(bottom, 0.0, veil);
+                }
+                let mid_top = zone_screen.min.y.max(image_rect.min.y);
+                let mid_bot = zone_screen.max.y.min(image_rect.max.y);
+                if mid_bot > mid_top {
+                    let left = egui::Rect::from_min_max(
+                        egui::pos2(image_rect.min.x, mid_top),
+                        egui::pos2(zone_screen.min.x.max(image_rect.min.x), mid_bot),
+                    );
+                    if left.width() > 0.0 {
+                        overlay_painter.rect_filled(left, 0.0, veil);
+                    }
+                    let right = egui::Rect::from_min_max(
+                        egui::pos2(zone_screen.max.x.min(image_rect.max.x), mid_top),
+                        egui::pos2(image_rect.max.x, mid_bot),
+                    );
+                    if right.width() > 0.0 {
+                        overlay_painter.rect_filled(right, 0.0, veil);
+                    }
+                }
+
+                // Crisp Sakura-accent dashed contour around the AI Work Zone.
+                let sakura = egui::Color32::from_rgb(232, 155, 174);
+                let dash_stroke = egui::Stroke::new(1.8_f32, sakura);
+                let segments =
+                    crate::app::selection_outline_screen(zone, |pt| self.doc_to_screen(pt));
+                for (idx, &[p0, p1]) in segments.iter().enumerate() {
+                    if idx % 2 == 0 {
+                        overlay_painter.line_segment([p0, p1], dash_stroke);
+                    }
+                }
+                // Sleek "AI ZONE" pill badge anchored at the top-left corner of the zone.
+                let badge_text = if self.ai_zone_lock_layer {
+                    "AI ZONE · LOCKED"
+                } else {
+                    "AI ZONE"
+                };
+                let font = egui::FontId::proportional(10.5_f32);
+                let galley = overlay_painter.layout_no_wrap(
+                    badge_text.to_owned(),
+                    font,
+                    egui::Color32::from_rgb(24, 18, 22),
+                );
+                let pill_pad = egui::vec2(6.0, 2.5);
+                let pill_min = egui::pos2(
+                    zone_screen.min.x.clamp(
+                        clip.min.x + 2.0,
+                        (clip.max.x - galley.size().x - 16.0).max(clip.min.x + 2.0),
+                    ),
+                    (zone_screen.min.y - galley.size().y - 8.0).max(clip.min.y + 4.0),
+                );
+                let pill_rect = egui::Rect::from_min_size(pill_min, galley.size() + pill_pad * 2.0);
+                overlay_painter.rect_filled(pill_rect, 4.0_f32, sakura);
+                overlay_painter.galley(
+                    pill_rect.min + pill_pad,
+                    galley,
+                    egui::Color32::from_rgb(24, 18, 22),
+                );
+            }
+        }
+
+        // Preview of an in-progress AI Work Zone drag.
+        if let Some(DragState::AiZoneSelect { start, current }) = &self.drag {
+            let preview = self.screen_rect(Rect::from_points(*start, *current));
+            let sakura = egui::Color32::from_rgb(232, 155, 174);
+            let tint = egui::Color32::from_rgba_unmultiplied(232, 155, 174, 52);
+            painter.rect_filled(preview, 0.0, tint);
+            painter.rect_stroke(
+                preview,
+                0.0,
+                egui::Stroke::new(1.5_f32, sakura),
+                egui::StrokeKind::Middle,
+            );
+        }
+        if let Some(DragState::AiZoneLasso { points, current }) = &self.drag {
+            let mut screen: Vec<egui::Pos2> =
+                points.iter().map(|p| self.doc_to_screen(*p)).collect();
+            screen.push(self.doc_to_screen(*current));
+            if screen.len() >= 2 {
+                let sakura = egui::Color32::from_rgb(232, 155, 174);
+                painter.add(egui::Shape::closed_line(
+                    screen,
+                    egui::Stroke::new(1.5_f32, sakura),
+                ));
+            }
+        }
+
         // Preview of the freeform polygon (points + cursor, closed outline
         // once there are enough points).
         if self.tool == Tool::FreeformShape && !self.freeform_points.is_empty() {
@@ -1001,7 +1115,8 @@ impl EditorApp {
                     | Tool::Measure
                     | Tool::Healing
                     | Tool::Path
-                    | Tool::Liquify => egui::CursorIcon::Crosshair,
+                    | Tool::Liquify
+                    | Tool::AiZone => egui::CursorIcon::Crosshair,
                 }
             };
             ctx.set_cursor_icon(icon);
@@ -1388,6 +1503,63 @@ impl EditorApp {
                 }
                 if response.drag_stopped_by(primary) {
                     self.end_stroke();
+                }
+            }
+            Tool::AiZone => {
+                let zone_mode = ctx.input(|input| {
+                    crate::selection_ui::mode_with_modifiers(self.ai_zone_combine, &input.modifiers)
+                });
+                match self.ai_zone_shape {
+                    crate::app::AiZoneShape::Rect | crate::app::AiZoneShape::Ellipse => {
+                        let ellipse = self.ai_zone_shape == crate::app::AiZoneShape::Ellipse;
+                        if response.drag_started_by(primary) {
+                            self.drag = Some(DragState::AiZoneSelect {
+                                start: doc_point,
+                                current: doc_point,
+                            });
+                        } else if response.dragged_by(primary)
+                            && let Some(DragState::AiZoneSelect { current, .. }) =
+                                self.drag.as_mut()
+                        {
+                            *current = doc_point;
+                        }
+                        if response.drag_stopped_by(primary) {
+                            self.commit_ai_zone_selection(ellipse, zone_mode);
+                        } else if response.clicked_by(primary)
+                            && zone_mode == SelectionCombineMode::Replace
+                        {
+                            self.clear_ai_zone();
+                        }
+                        if response.clicked_by(secondary) {
+                            self.clear_ai_zone();
+                        }
+                    }
+                    crate::app::AiZoneShape::Lasso => {
+                        if response.drag_started_by(primary) {
+                            self.drag = Some(DragState::AiZoneLasso {
+                                points: vec![doc_point],
+                                current: doc_point,
+                            });
+                        } else if response.dragged_by(primary)
+                            && let Some(DragState::AiZoneLasso { points, current }) =
+                                self.drag.as_mut()
+                        {
+                            *current = doc_point;
+                            if points.last().is_none_or(|last| *last != doc_point) {
+                                points.push(doc_point);
+                            }
+                        }
+                        if response.drag_stopped_by(primary) {
+                            self.commit_ai_zone_lasso(zone_mode);
+                        } else if response.clicked_by(primary)
+                            && zone_mode == SelectionCombineMode::Replace
+                        {
+                            self.clear_ai_zone();
+                        }
+                        if response.clicked_by(secondary) {
+                            self.clear_ai_zone();
+                        }
+                    }
                 }
             }
             Tool::Crop => {
