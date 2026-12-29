@@ -21,14 +21,16 @@ const ERR_INVALID_PARAMS: i64 = -32602;
 
 const SERVER_INSTRUCTIONS: &str = "Vulkan Paint headless MCP server. Recommended workflow: \
 1) list_effects / list_workflows (or prompts/list) to discover classical & installed AI effects and saved Workchains; \
-2) session_open (optionally with grid_overlay=true to read exact pixel coordinates); \
-3) sample_colors for dominant palette, point RGBA, and 16-bin luma histogram; \
-4) set_mask (rect/ellipse/gradient/luma/color/from_alpha/invert/feather) for selective edits; \
-5) sweep_effect with 2..8 variants to visually compare labeled tiles (ORIG, V1..Vn) in one contact sheet; \
-6) apply_step using variant_id (e.g. \"V2\") for zero-recompute commit; \
-7) transform (resize/crop/rotate/flip/pad) & composite (over/under); \
-8) inspect_compare to verify before/after; \
-9) export_image (optionally with recipe_path) or batch_apply to run a chain across a whole folder.";
+2) session_open (existing image) or session_create (blank canvas, optionally with grid_overlay=true to read exact pixel coordinates); \
+3) draw to paint brush/eraser strokes, shapes, curves, gradients, or flood fills in one undoable batch; \
+4) sample_colors for dominant palette, point RGBA, and 16-bin luma histogram; \
+5) set_mask (rect/ellipse/polygon/magic_wand/gradient/luma/color/from_alpha/invert/feather) for selective edits; \
+6) selection_edit (extract_cutout, clear_masked, fill_masked, move_selection) to cut out, heal, or move masked regions; \
+7) sweep_effect with 2..8 variants to visually compare labeled tiles (ORIG, V1..Vn) in one contact sheet; \
+8) apply_step using variant_id (e.g. \"V2\") for zero-recompute commit; \
+9) transform (resize/crop/rotate/flip/pad) & composite (over/under); \
+10) inspect_compare to verify before/after; \
+11) export_image (optionally with recipe_path) or batch_apply to run a chain across a whole folder.";
 
 /// Stateful MCP JSON-RPC 2.0 server holding active image editing sessions.
 pub struct McpServer {
@@ -375,13 +377,13 @@ mod tests {
         );
         assert_eq!(ping["result"], json!({}));
 
-        // 4. tools/list -> all 15 tools
+        // 4. tools/list -> all 18 tools
         let list = call(
             &mut server,
             json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
         );
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 15);
+        assert_eq!(tools.len(), 18);
 
         // 5. list_effects
         let effects = call(
@@ -1335,5 +1337,380 @@ mod tests {
         assert!(out_sess.join("b.webp").is_file());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn session_create_draw_undo_and_export() {
+        let dir = temp_dir("create-draw");
+        let out_png = dir.join("drawn.png");
+        let mut server = McpServer::new();
+
+        // 1. session_create with transparent canvas + grid overlay.
+        let created = call_tool(
+            &mut server,
+            1,
+            "session_create",
+            json!({
+                "width": 64,
+                "height": 64,
+                "device": "cpu",
+                "grid_overlay": true
+            }),
+        );
+        assert!(created["result"].get("isError").is_none(), "{created}");
+        assert_eq!(created["result"]["content"][0]["type"], "image");
+        let cj = tool_json(&created);
+        let sid = cj["session_id"].as_str().unwrap().to_owned();
+        assert_eq!(cj["width"], 64);
+        assert_eq!(cj["height"], 64);
+        assert_eq!(cj["background"], json!([0, 0, 0, 0]));
+        assert_eq!(cj["grid_overlay"], true);
+
+        // 2. draw batch exercising all 10 primitives.
+        let drawn = call_tool(
+            &mut server,
+            2,
+            "draw",
+            json!({
+                "session_id": sid,
+                "ops": [
+                    {
+                        "op": "gradient",
+                        "kind": "linear",
+                        "x0": 0, "y0": 0, "x1": 63, "y1": 0,
+                        "start_color": [20, 30, 60, 255],
+                        "end_color": [80, 120, 200, 255]
+                    },
+                    {
+                        "op": "rect",
+                        "x": 4, "y": 4, "width": 20, "height": 16,
+                        "fill": [220, 40, 40, 255],
+                        "stroke": [255, 255, 255, 255],
+                        "stroke_width": 2.0
+                    },
+                    {
+                        "op": "rounded_rect",
+                        "x": 30, "y": 4, "width": 26, "height": 18,
+                        "radius": 5.0,
+                        "fill": [40, 200, 90, 255]
+                    },
+                    {
+                        "op": "ellipse",
+                        "cx": 16, "cy": 44, "rx": 10, "ry": 8,
+                        "fill": [40, 110, 250, 255]
+                    },
+                    {
+                        "op": "polygon",
+                        "points": [[36, 30], [58, 34], [48, 56]],
+                        "fill": [240, 140, 200, 255],
+                        "stroke": [255, 255, 255, 255],
+                        "stroke_width": 1.5
+                    },
+                    {
+                        "op": "line",
+                        "x0": 2, "y0": 60, "x1": 61, "y1": 60,
+                        "color": [255, 255, 0, 255],
+                        "width": 2.0
+                    },
+                    {
+                        "op": "curve",
+                        "x0": 4, "y0": 28, "cx": 32, "cy": 14, "x1": 60, "y1": 28,
+                        "color": [255, 180, 0, 255],
+                        "width": 2.0
+                    },
+                    {
+                        "op": "brush_stroke",
+                        "points": [[8, 32], [18, 34], [24, 32]],
+                        "color": [255, 255, 255, 255],
+                        "radius": 2.5,
+                        "hardness": 1.0
+                    },
+                    {
+                        "op": "flood_fill",
+                        "x": 12, "y": 10,
+                        "color": [255, 128, 0, 255],
+                        "tolerance": 8,
+                        "contiguous": true
+                    },
+                    {
+                        "op": "eraser_stroke",
+                        "points": [[42, 12], [46, 12]],
+                        "radius": 2.0,
+                        "hardness": 1.0,
+                        "opacity": 1.0
+                    }
+                ]
+            }),
+        );
+        assert!(drawn["result"].get("isError").is_none(), "{drawn}");
+        assert_eq!(drawn["result"]["content"][0]["type"], "image");
+        let dj = tool_json(&drawn);
+        assert_eq!(dj["ops_applied"], 10);
+        assert_eq!(dj["applied_steps"], 1);
+        assert_eq!(dj["mask_used"], false);
+
+        let cur = server.sessions.get(&sid).unwrap().current_surface();
+        // Flood fill turned rect interior orange.
+        assert_eq!(
+            cur.get(vpaint_core::geom::Point::new(12, 10)).unwrap(),
+            Rgba8::new(255, 128, 0, 255)
+        );
+        // Eraser cleared alpha at (42, 12).
+        assert_eq!(cur.get(vpaint_core::geom::Point::new(42, 12)).unwrap().a, 0);
+
+        // 3. Export blank-origin session without overwrite issues.
+        let exp = call_tool(
+            &mut server,
+            3,
+            "export_image",
+            json!({ "session_id": sid, "output_path": out_png.to_string_lossy() }),
+        );
+        assert!(exp["result"].get("isError").is_none(), "{exp}");
+        assert!(out_png.is_file());
+
+        // 4. Undo reverts the entire batch back to transparent canvas.
+        let undone = call_tool(&mut server, 4, "undo", json!({ "session_id": sid }));
+        assert_eq!(tool_json(&undone)["undone"], true);
+        assert_eq!(tool_json(&undone)["applied_steps"], 0);
+        let reverted = server.sessions.get(&sid).unwrap().current_surface();
+        assert_eq!(
+            reverted.get(vpaint_core::geom::Point::new(12, 10)).unwrap(),
+            Rgba8::TRANSPARENT
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn polygon_magic_wand_and_selection_edit_workflow() {
+        let mut server = McpServer::new();
+
+        // Create 64x64 solid dark canvas and paint two red squares.
+        let created = call_tool(
+            &mut server,
+            1,
+            "session_create",
+            json!({
+                "width": 64,
+                "height": 64,
+                "background": [20, 30, 50, 255],
+                "device": "cpu"
+            }),
+        );
+        let sid = tool_json(&created)["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let _ = call_tool(
+            &mut server,
+            2,
+            "draw",
+            json!({
+                "session_id": sid,
+                "ops": [
+                    { "op": "rect", "x": 8, "y": 8, "width": 16, "height": 16, "fill": [240, 20, 20, 255] },
+                    { "op": "rect", "x": 40, "y": 8, "width": 16, "height": 16, "fill": [240, 20, 20, 255] }
+                ]
+            }),
+        );
+
+        // selection_edit without active mask returns actionable error.
+        let no_mask = call_tool(
+            &mut server,
+            3,
+            "selection_edit",
+            json!({ "session_id": sid, "op": "clear_masked" }),
+        );
+        assert_eq!(no_mask["result"]["isError"], true);
+
+        // set_mask polygon.
+        let poly = call_tool(
+            &mut server,
+            4,
+            "set_mask",
+            json!({
+                "session_id": sid,
+                "mode": "polygon",
+                "points": [[6, 6], [26, 6], [26, 26], [6, 26]]
+            }),
+        );
+        assert!(poly["result"].get("isError").is_none(), "{poly}");
+        assert_eq!(tool_json(&poly)["has_mask"], true);
+        assert!(tool_json(&poly)["masked_pct"].as_f64().unwrap() > 0.0);
+
+        // set_mask magic_wand on first red square (contiguous=true).
+        let wand = call_tool(
+            &mut server,
+            5,
+            "set_mask",
+            json!({
+                "session_id": sid,
+                "mode": "magic_wand",
+                "x": 12,
+                "y": 12,
+                "tolerance": 16,
+                "contiguous": true
+            }),
+        );
+        assert!(wand["result"].get("isError").is_none(), "{wand}");
+        // 16*16 / (64*64) = 6.25%
+        assert_eq!(tool_json(&wand)["masked_pct"], 6.25);
+
+        // 1. fill_masked with solid color.
+        let fill_col = call_tool(
+            &mut server,
+            6,
+            "selection_edit",
+            json!({
+                "session_id": sid,
+                "op": "fill_masked",
+                "color": [0, 220, 100, 255]
+            }),
+        );
+        assert!(fill_col["result"].get("isError").is_none(), "{fill_col}");
+        assert_eq!(
+            server
+                .sessions
+                .get(&sid)
+                .unwrap()
+                .current_surface()
+                .get(vpaint_core::geom::Point::new(12, 12))
+                .unwrap(),
+            Rgba8::new(0, 220, 100, 255)
+        );
+
+        // 2. fill_masked with content_aware.
+        let fill_ca = call_tool(
+            &mut server,
+            7,
+            "selection_edit",
+            json!({
+                "session_id": sid,
+                "op": "fill_masked",
+                "content_aware": true
+            }),
+        );
+        assert!(fill_ca["result"].get("isError").is_none(), "{fill_ca}");
+        assert_ne!(
+            server
+                .sessions
+                .get(&sid)
+                .unwrap()
+                .current_surface()
+                .get(vpaint_core::geom::Point::new(12, 12))
+                .unwrap(),
+            Rgba8::new(0, 220, 100, 255)
+        );
+
+        // Undo both fills to restore red square.
+        let _ = call_tool(&mut server, 8, "undo", json!({ "session_id": sid }));
+        let _ = call_tool(&mut server, 9, "undo", json!({ "session_id": sid }));
+
+        // 3. clear_masked erases inside mask to transparent.
+        let cleared = call_tool(
+            &mut server,
+            10,
+            "selection_edit",
+            json!({ "session_id": sid, "op": "clear_masked" }),
+        );
+        assert!(cleared["result"].get("isError").is_none(), "{cleared}");
+        assert_eq!(
+            server
+                .sessions
+                .get(&sid)
+                .unwrap()
+                .current_surface()
+                .get(vpaint_core::geom::Point::new(12, 12))
+                .unwrap()
+                .a,
+            0
+        );
+        let _ = call_tool(&mut server, 11, "undo", json!({ "session_id": sid }));
+
+        // 4. move_selection moves red square down by 24px and shifts active_mask.
+        let moved = call_tool(
+            &mut server,
+            12,
+            "selection_edit",
+            json!({
+                "session_id": sid,
+                "op": "move_selection",
+                "dx": 0,
+                "dy": 24,
+                "fill_hole": "transparent"
+            }),
+        );
+        assert!(moved["result"].get("isError").is_none(), "{moved}");
+        {
+            let sess = server.sessions.get(&sid).unwrap();
+            assert_eq!(
+                sess.current_surface()
+                    .get(vpaint_core::geom::Point::new(12, 12))
+                    .unwrap()
+                    .a,
+                0
+            );
+            assert_eq!(
+                sess.current_surface()
+                    .get(vpaint_core::geom::Point::new(12, 36))
+                    .unwrap(),
+                Rgba8::new(240, 20, 20, 255)
+            );
+            assert_eq!(
+                sess.active_mask
+                    .as_ref()
+                    .unwrap()
+                    .coverage(vpaint_core::geom::Point::new(12, 36)),
+                255
+            );
+        }
+
+        // 5. extract_cutout without trim keeps 64x64 canvas.
+        let cut_full = call_tool(
+            &mut server,
+            13,
+            "selection_edit",
+            json!({
+                "session_id": sid,
+                "op": "extract_cutout",
+                "trim_transparent": false
+            }),
+        );
+        assert!(cut_full["result"].get("isError").is_none(), "{cut_full}");
+        assert_eq!(tool_json(&cut_full)["width"], 64);
+        assert_eq!(tool_json(&cut_full)["height"], 64);
+        assert_eq!(tool_json(&cut_full)["mask_cleared"], false);
+        assert_eq!(
+            server
+                .sessions
+                .get(&sid)
+                .unwrap()
+                .current_surface()
+                .get(vpaint_core::geom::Point::new(0, 0))
+                .unwrap()
+                .a,
+            0
+        );
+
+        // 6. extract_cutout with trim_transparent=true and padding=2 -> 20x20 sprite & clears mask!
+        let cut_trim = call_tool(
+            &mut server,
+            14,
+            "selection_edit",
+            json!({
+                "session_id": sid,
+                "op": "extract_cutout",
+                "trim_transparent": true,
+                "padding": 2
+            }),
+        );
+        assert!(cut_trim["result"].get("isError").is_none(), "{cut_trim}");
+        let tj = tool_json(&cut_trim);
+        assert_eq!(tj["width"], 20);
+        assert_eq!(tj["height"], 20);
+        assert_eq!(tj["trimmed"], true);
+        assert_eq!(tj["mask_cleared"], true);
+        assert_eq!(tj["has_mask"], false);
     }
 }

@@ -40,7 +40,7 @@ pub struct Checkpoint {
 #[derive(Clone, Debug)]
 pub struct Session {
     pub id: String,
-    pub source_path: PathBuf,
+    pub source_path: Option<PathBuf>,
     pub device: Device,
     pub original: Surface,
     pub checkpoints: Vec<Checkpoint>,
@@ -197,10 +197,10 @@ impl SessionStore {
         self.ai_ctx_override = Some(ctx);
     }
 
-    /// Opens a new session from an already-loaded surface and returns its ID.
+    /// Opens a new session from an already-loaded or newly-created surface and returns its ID.
     pub fn insert_session(
         &mut self,
-        source_path: PathBuf,
+        source_path: Option<PathBuf>,
         device: Device,
         surface: Surface,
     ) -> &Session {
@@ -220,15 +220,15 @@ impl SessionStore {
     }
 
     pub fn get(&self, session_id: &str) -> Result<&Session, String> {
-        self.sessions
-            .get(session_id)
-            .ok_or_else(|| format!("unknown session_id `{session_id}` (call session_open first)"))
+        self.sessions.get(session_id).ok_or_else(|| {
+            format!("unknown session_id `{session_id}` (call session_open or session_create first)")
+        })
     }
 
     pub fn get_mut(&mut self, session_id: &str) -> Result<&mut Session, String> {
-        self.sessions
-            .get_mut(session_id)
-            .ok_or_else(|| format!("unknown session_id `{session_id}` (call session_open first)"))
+        self.sessions.get_mut(session_id).ok_or_else(|| {
+            format!("unknown session_id `{session_id}` (call session_open or session_create first)")
+        })
     }
 
     pub fn close(&mut self, session_id: &str) -> Result<bool, String> {

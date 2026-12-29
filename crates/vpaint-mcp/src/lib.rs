@@ -8,6 +8,7 @@
 //! window or display server. All diagnostics go strictly to `stderr`.
 
 pub mod contact_sheet;
+pub mod draw_ops;
 pub mod gallery;
 pub mod image_ops;
 pub mod mask_ops;

@@ -3,13 +3,17 @@
 use std::path::Path;
 
 use serde::Serialize;
-use vpaint_core::geom::Rect;
-use vpaint_core::{Rgba8, Selection, Surface};
+use vpaint_core::geom::{Point, Rect};
+use vpaint_core::{
+    BlendMode, ContentFillOptions, MagicWandOptions, Rgba8, Selection, Surface, blend_over,
+    content_aware_fill, magic_wand,
+};
 use vpaint_headless::load_mask;
 
 use crate::contact_sheet::{
-    CheckerboardMode, composite_checkerboard, draw_coordinate_grid, fit_within,
+    CheckerboardMode, CropRect, composite_checkerboard, draw_coordinate_grid, fit_within,
 };
+use crate::image_ops::pad_surface;
 
 const SAKURA_OVERLAY: Rgba8 = Rgba8::new(232, 155, 174, 255); // #E89BAE
 
@@ -330,6 +334,236 @@ pub fn mask_from_file(
     finalize_mask(sel, 0.0, invert)
 }
 
+/// Creates a polygon (lasso) selection mask from 3+ `[x, y]` vertices via `Selection::from_polygon`.
+pub fn mask_polygon(
+    img_w: u32,
+    img_h: u32,
+    points: &[Point],
+    feather: f32,
+    invert: bool,
+) -> Result<Selection, String> {
+    if points.len() < 3 {
+        return Err(format!(
+            "polygon mask requires at least 3 points (got {})",
+            points.len()
+        ));
+    }
+    let sel = Selection::from_polygon(img_w, img_h, points);
+    finalize_mask(sel, feather, invert)
+}
+
+/// Creates a color-similarity selection mask from seed `(x, y)` via `vpaint_core::magic_wand`.
+#[allow(clippy::too_many_arguments)]
+pub fn mask_magic_wand(
+    surface: &Surface,
+    x: u32,
+    y: u32,
+    tolerance: u8,
+    contiguous: bool,
+    feather: f32,
+    invert: bool,
+) -> Result<Selection, String> {
+    if x >= surface.width() || y >= surface.height() {
+        return Err(format!(
+            "magic_wand seed ({x}, {y}) is outside image bounds ({}x{})",
+            surface.width(),
+            surface.height()
+        ));
+    }
+    let opts = if contiguous {
+        MagicWandOptions::Contiguous
+    } else {
+        MagicWandOptions::Global
+    };
+    let sel = magic_wand(surface, Point::new(x as i32, y as i32), tolerance, opts);
+    finalize_mask(sel, feather, invert)
+}
+
+/// Hole-filling strategy for [`move_selection`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HoleFillMode {
+    Transparent,
+    ContentAware,
+    Color(Rgba8),
+}
+
+/// Keeps pixels inside `mask` (multiplying alpha by mask coverage so soft edges stay smooth)
+/// and makes everything outside transparent. When `trim_transparent` is true, crops tightly to
+/// the non-transparent bounding box and optionally pads all four sides with `padding` transparent
+/// pixels.
+///
+/// Returns `(cutout_surface, optional_crop_rect, mask_invalidated)`.
+pub fn extract_cutout(
+    surface: &Surface,
+    mask: &Selection,
+    trim_transparent: bool,
+    padding: u32,
+) -> Result<(Surface, Option<CropRect>, bool), String> {
+    let mut out = surface.clone();
+    let pixels = out.pixels_mut();
+    for (px, &cov) in pixels.iter_mut().zip(mask.mask().iter()) {
+        let new_a = ((u32::from(px.a) * u32::from(cov) + 127) / 255) as u8;
+        if new_a == 0 {
+            *px = Rgba8::TRANSPARENT;
+        } else {
+            px.a = new_a;
+        }
+    }
+
+    if !trim_transparent {
+        return Ok((out, None, false));
+    }
+
+    let w = out.width();
+    let h = out.height();
+    let mut min_x = w;
+    let mut max_x = 0u32;
+    let mut min_y = h;
+    let mut max_y = 0u32;
+    let mut found = false;
+    let px_slice = out.pixels();
+    for y in 0..h {
+        let row = y as usize * w as usize;
+        for x in 0..w {
+            if px_slice[row + x as usize].a > 0 {
+                found = true;
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    if !found {
+        return Err(
+            "extract_cutout with trim_transparent=true produced a fully transparent cutout"
+                .to_owned(),
+        );
+    }
+
+    let crop_w = max_x - min_x + 1;
+    let crop_h = max_y - min_y + 1;
+    let crop_rect = CropRect {
+        x: min_x,
+        y: min_y,
+        width: crop_w,
+        height: crop_h,
+    };
+    let mut trimmed = out
+        .cropped(Rect::new(min_x as i32, min_y as i32, crop_w, crop_h))
+        .ok_or_else(|| "failed to crop trimmed cutout".to_owned())?;
+    if padding > 0 {
+        trimmed = pad_surface(
+            &trimmed,
+            padding,
+            padding,
+            padding,
+            padding,
+            Rgba8::TRANSPARENT,
+        )?;
+    }
+    let invalidated = min_x != 0 || min_y != 0 || trimmed.width() != w || trimmed.height() != h;
+    Ok((trimmed, Some(crop_rect), invalidated))
+}
+
+/// Erases pixels inside `mask` to transparent, proportional to soft mask coverage.
+pub fn clear_masked(surface: &Surface, mask: &Selection) -> Surface {
+    let mut out = surface.clone();
+    let pixels = out.pixels_mut();
+    for (px, &cov) in pixels.iter_mut().zip(mask.mask().iter()) {
+        if cov == 0 || px.a == 0 {
+            continue;
+        }
+        let inv = 255 - u32::from(cov);
+        let new_a = ((u32::from(px.a) * inv + 127) / 255) as u8;
+        if new_a == 0 {
+            *px = Rgba8::TRANSPARENT;
+        } else {
+            px.a = new_a;
+        }
+    }
+    out
+}
+
+/// Fills pixels inside `mask` with `color`, respecting soft mask coverage.
+pub fn fill_masked_color(surface: &Surface, mask: &Selection, color: Rgba8) -> Surface {
+    if color.a == 0 {
+        return clear_masked(surface, mask);
+    }
+    let mut out = surface.clone();
+    let pixels = out.pixels_mut();
+    for (px, &cov) in pixels.iter_mut().zip(mask.mask().iter()) {
+        if cov == 0 {
+            continue;
+        }
+        *px = blend_over(*px, color, BlendMode::Normal, f32::from(cov) / 255.0);
+    }
+    out
+}
+
+/// Heals/fills pixels inside `mask` using `vpaint_core::content_aware_fill`.
+pub fn fill_masked_content_aware(
+    surface: &Surface,
+    mask: &Selection,
+    sample_radius: u32,
+    patch_size: u32,
+    seed: u64,
+) -> Surface {
+    let mut out = surface.clone();
+    let _ = content_aware_fill(
+        &mut out,
+        mask,
+        ContentFillOptions {
+            sample_radius,
+            patch_size,
+            seed,
+            blend: 1.0,
+        },
+    );
+    out
+}
+
+/// Lifts the masked region, optionally fills or clears the original hole (unless
+/// `keep_original` is true), composites the lifted pixels at `(dx, dy)`, and returns
+/// the updated surface along with the translated selection mask.
+pub fn move_selection(
+    surface: &Surface,
+    mask: &Selection,
+    dx: i32,
+    dy: i32,
+    fill_hole: HoleFillMode,
+    keep_original: bool,
+) -> (Surface, Selection) {
+    // 1. Lift masked object into a transparent layer (soft edges preserved).
+    let mut lifted = Surface::transparent(surface.width(), surface.height());
+    {
+        let src_px = surface.pixels();
+        let dst_px = lifted.pixels_mut();
+        for ((dst, &src), &cov) in dst_px.iter_mut().zip(src_px.iter()).zip(mask.mask().iter()) {
+            let a = ((u32::from(src.a) * u32::from(cov) + 127) / 255) as u8;
+            if a > 0 {
+                *dst = Rgba8::new(src.r, src.g, src.b, a);
+            }
+        }
+    }
+
+    // 2. Prepare base surface (leave original intact if keep_original, else clear/fill hole).
+    let mut base = if keep_original {
+        surface.clone()
+    } else {
+        match fill_hole {
+            HoleFillMode::Transparent => clear_masked(surface, mask),
+            HoleFillMode::Color(c) => fill_masked_color(surface, mask, c),
+            HoleFillMode::ContentAware => fill_masked_content_aware(surface, mask, 32, 2, 0),
+        }
+    };
+
+    // 3. Composite lifted pixels at (dx, dy) and shift active mask by (dx, dy).
+    base.blit(&lifted, Point::new(dx, dy), BlendMode::Normal, 1.0);
+    let shifted_mask = mask.translate(dx, dy);
+    (base, shifted_mask)
+}
+
 /// Renders a preview PNG surface showing `surface` with a sakura-tinted translucent
 /// mask overlay (and optional coordinate grid).
 pub fn render_mask_preview(
@@ -442,5 +676,85 @@ mod tests {
         let p2 = render_mask_preview(&surf, Some(&alpha), 256, true);
         assert_eq!((p1.width(), p1.height()), (32, 16));
         assert_ne!(p1.pixels(), p2.pixels());
+    }
+
+    #[test]
+    fn polygon_magic_wand_and_selection_edits() {
+        let mut surf = Surface::new(32, 32, Rgba8::new(20, 40, 60, 255));
+        surf.fill_rect(Rect::new(4, 4, 8, 8), Rgba8::RED);
+        surf.fill_rect(Rect::new(20, 4, 8, 8), Rgba8::RED);
+
+        // Polygon triangle mask.
+        let poly = mask_polygon(
+            32,
+            32,
+            &[Point::new(2, 2), Point::new(14, 2), Point::new(8, 14)],
+            0.0,
+            false,
+        )
+        .unwrap();
+        assert_eq!(poly.coverage(Point::new(8, 6)), 255);
+        assert_eq!(poly.coverage(Point::new(28, 28)), 0);
+
+        // Magic wand contiguous vs global.
+        let wand_c = mask_magic_wand(&surf, 6, 6, 8, true, 0.0, false).unwrap();
+        assert_eq!(wand_c.coverage(Point::new(6, 6)), 255);
+        assert_eq!(wand_c.coverage(Point::new(22, 6)), 0);
+
+        let wand_g = mask_magic_wand(&surf, 6, 6, 8, false, 0.0, false).unwrap();
+        assert_eq!(wand_g.coverage(Point::new(6, 6)), 255);
+        assert_eq!(wand_g.coverage(Point::new(22, 6)), 255);
+
+        // extract_cutout without and with trim_transparent + padding.
+        let (cut_full, crop_none, inv_false) = extract_cutout(&surf, &wand_c, false, 0).unwrap();
+        assert!(crop_none.is_none());
+        assert!(!inv_false);
+        assert_eq!((cut_full.width(), cut_full.height()), (32, 32));
+        assert_eq!(cut_full.get(Point::new(6, 6)).unwrap(), Rgba8::RED);
+        assert_eq!(cut_full.get(Point::new(0, 0)).unwrap().a, 0);
+
+        let (cut_trim, crop_box, inv_true) = extract_cutout(&surf, &wand_c, true, 2).unwrap();
+        assert!(inv_true);
+        assert_eq!(
+            crop_box,
+            Some(CropRect {
+                x: 4,
+                y: 4,
+                width: 8,
+                height: 8
+            })
+        );
+        assert_eq!((cut_trim.width(), cut_trim.height()), (12, 12));
+        assert_eq!(cut_trim.get(Point::new(0, 0)).unwrap().a, 0);
+        assert_eq!(cut_trim.get(Point::new(2, 2)).unwrap(), Rgba8::RED);
+
+        // clear_masked.
+        let cleared = clear_masked(&surf, &wand_c);
+        assert_eq!(cleared.get(Point::new(6, 6)).unwrap().a, 0);
+        assert_eq!(cleared.get(Point::new(22, 6)).unwrap(), Rgba8::RED);
+
+        // fill_masked_color & fill_masked_content_aware.
+        let filled_col = fill_masked_color(&surf, &wand_c, Rgba8::GREEN);
+        assert_eq!(filled_col.get(Point::new(6, 6)).unwrap(), Rgba8::GREEN);
+        assert_eq!(
+            filled_col.get(Point::new(0, 0)).unwrap(),
+            Rgba8::new(20, 40, 60, 255)
+        );
+
+        let healed = fill_masked_content_aware(&surf, &wand_c, 12, 2, 0);
+        assert_ne!(healed.get(Point::new(6, 6)).unwrap(), Rgba8::RED);
+
+        // move_selection (cut + shift mask).
+        let (moved, shifted_mask) =
+            move_selection(&surf, &wand_c, 0, 12, HoleFillMode::Transparent, false);
+        assert_eq!(moved.get(Point::new(6, 6)).unwrap().a, 0);
+        assert_eq!(moved.get(Point::new(6, 18)).unwrap(), Rgba8::RED);
+        assert_eq!(shifted_mask.coverage(Point::new(6, 6)), 0);
+        assert_eq!(shifted_mask.coverage(Point::new(6, 18)), 255);
+
+        // move_selection with keep_original=true (duplicate).
+        let (duped, _) = move_selection(&surf, &wand_c, 0, 12, HoleFillMode::Transparent, true);
+        assert_eq!(duped.get(Point::new(6, 6)).unwrap(), Rgba8::RED);
+        assert_eq!(duped.get(Point::new(6, 18)).unwrap(), Rgba8::RED);
     }
 }

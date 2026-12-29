@@ -24,7 +24,7 @@ pub fn category_presets(category: &str) -> Result<Vec<(String, EffectSpec)>, Str
             let spec = if name == "gaussian_blur" {
                 EffectSpec::GaussianBlur { radius: 4.0 }
             } else {
-                spec.clone()
+                *spec
             };
             out.push((name, spec.sanitized()));
         }
