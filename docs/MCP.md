@@ -2,7 +2,12 @@
 
 Vulkan Paint includes a headless **Model Context Protocol (MCP)** server over `stdio` (newline-delimited JSON-RPC 2.0, `protocolVersion: "2024-11-05"`). It runs directly on `vpaint-headless`, `vpaint-core`, `vpaint-gpu`, `vpaint-io`, and `vpaint-ai` with **zero GUI dependencies** — no window, no display server (`DISPLAY`/`WAYLAND_DISPLAY` may be unset), and all diagnostics go strictly to `stderr`.
 
-Its signature capability for Vision-LLMs is **labeled Contact-Sheet sweeps** (`sweep_effect`): run 2–16 classical parameter variants or installed AI models in a single tool call, fuse them into one PNG grid with `ORIG` and `V1`..`Vn` headers, optional 1:1 `crop` for fine details, automatic transparency checkerboard, and per-tile numerical metrics (`mean_luma`, `contrast_std`, `sharpness`, `clipped_*_pct`, `mean_abs_diff_vs_base`). The model visually picks a winner by `variant_id`, commits it with zero recomputation, and exports both the final image and a reproducible `vpaint --headless` recipe JSON.
+Built for Vision-LLMs, it provides:
+- **Labeled Contact-Sheet sweeps (`sweep_effect`)**: run 1–16 classical parameter variants or installed AI models in one tool call, fused into a single PNG grid with `ORIG` and `V1`..`Vn` headers, optional 1:1 `crop`, automatic transparency checkerboard, and per-tile numerical metrics (`mean_luma`, `contrast_std`, `sharpness`, `clipped_*_pct`, `mean_abs_diff_vs_base`).
+- **Coordinate Grid Overlay (`grid_overlay: true`)**: subtle translucent grid lines + crisp bitmap-font pixel labels in **original image coordinates** along the top and left edges (supported on `session_open`, `apply_step`, `undo`, `inspect_compare`, `set_mask`, `transform`, and `composite`) so Vision-LLMs can read exact `(x, y)` coordinates for crops, masks, MobileSAM points, and LaMa inpainting.
+- **Session Soft Masks (`set_mask`)**: create/modify soft 8-bit selection masks (`rect`, `ellipse`, `linear_gradient`, `radial_gradient`, `luma_range`, `color_range`, `from_alpha`, `from_file`, `invert`, `feather`, `clear`) with sakura-tinted overlay previews; `sweep_effect` and `apply_step` automatically respect the active mask unless `ignore_mask: true`.
+- **Undoable Geometry & Compositing (`transform`, `composite`)**: Lanczos3 `resize`, `crop`, `rotate`, `flip`, `pad`, and `over`/`under` compositing (with image overlays or solid RGBA fills, blend modes, and opacity) on the same undo stack.
+- **Zero-Image-Token Color & Histogram Inspection (`sample_colors`)**: fast deterministic dominant palette extraction, exact/neighborhood RGBA point sampling, and a 16-bin normalized luminance histogram as pure JSON.
 
 ## Client configuration
 
@@ -33,34 +38,41 @@ Or using the standalone `vpaint-mcp` binary (`cargo build --release -p vpaint-mc
 }
 ```
 
-## Tools
+## Tools (12)
 
 | Tool | Key parameters | What it returns |
 |---|---|---|
 | `list_effects` | `query?`, `include_ai?` (`true`), `limit?` (`30`, max `120`) | Classical `EffectSpec` entries with exact `snake_case` JSON examples + all 11 AI effects with installed vs. available models. |
-| `session_open` | `path`, `device?` (`auto\|gpu\|cpu`), `preview_max_dim?` (`512`) | `session_id`, image dimensions, `ImageMetrics`, and a preview PNG. Rejects `.vpaint` project files clearly. |
+| `session_open` | `path`, `device?` (`auto\|gpu\|cpu`), `preview_max_dim?` (`512`), `grid_overlay?` (`false`) | `session_id`, image dimensions, `ImageMetrics`, and a preview PNG (optionally with original-pixel coordinate grid). Rejects `.vpaint` project files clearly. |
 | `session_close` | `session_id` | Frees the session's in-memory surfaces. |
-| `sweep_effect` | `session_id`, `variants` (`1..=16`), `labels?`, `include_original?` (`true`), `crop?`, `tile_size?` (`384`), `columns?`, `mask_path?`, `checkerboard?` (`auto\|always\|never`), `ai_timeout_secs?` | One labeled contact-sheet PNG (`ORIG`, `V1`..`Vn`) + JSON array of per-variant metrics, backends, timings, and any per-variant runtime errors (rendered as an `ERROR` tile so other variants still succeed). Caches `V1`..`Vn` on the session. |
-| `apply_step` | `session_id`, `variant_id` **or** `step`, `mask_path?`, `ai_timeout_secs?`, `preview_max_dim?` | Commits either a cached `variant_id` (instant, zero recompute) or a direct `ChainStep` onto the checkpoint stack; returns updated metrics + preview PNG. |
-| `undo` | `session_id`, `reset?` (`false`), `preview_max_dim?` | Pops the last step (or resets to `original` when `reset: true`); returns updated metrics + preview PNG. |
-| `inspect_compare` | `session_id`, `mode?` (`side_by_side\|split`), `against?` (`original\|previous`), `crop?`, `max_dim?` (`768`), `checkerboard?` | Labeled `BEFORE` / `AFTER` comparison PNG + before/after metrics and pixel diff. |
-| `export_image` | `session_id`, `output_path`, `overwrite?` (`false`), `recipe_path?` | Atomically writes the final image (refusing to overwrite the original input unless `overwrite: true`) and optionally writes a valid `{"version": 1, "effects": [...]}` recipe for `vpaint --headless`. |
+| `sweep_effect` | `session_id`, `variants` (`1..=16`), `labels?`, `include_original?` (`true`), `crop?`, `tile_size?` (`384`), `columns?`, `mask_path?`, `ignore_mask?` (`false`), `checkerboard?` (`auto\|always\|never`), `ai_timeout_secs?` | One labeled contact-sheet PNG (`ORIG`, `V1`..`Vn`) + JSON array of per-variant metrics, `mask_used`, backends, timings, and any per-variant runtime errors (rendered as an `ERROR` tile so other variants still succeed). Automatically uses the session's `active_mask` unless `mask_path` is given or `ignore_mask: true`. Caches `V1`..`Vn` on the session. |
+| `apply_step` | `session_id`, `variant_id` **or** `step`, `mask_path?`, `ignore_mask?` (`false`), `ai_timeout_secs?`, `preview_max_dim?`, `grid_overlay?` (`false`) | Commits either a cached `variant_id` (instant, zero recompute) or a direct `ChainStep` onto the checkpoint stack (auto-using `active_mask` unless `ignore_mask: true`); returns `mask_used`, updated metrics, and preview PNG. |
+| `undo` | `session_id`, `reset?` (`false`), `preview_max_dim?`, `grid_overlay?` (`false`) | Pops the last checkpoint (`apply_step`, `transform`, or `composite`), or resets to `original` and clears `active_mask` when `reset: true`; returns updated metrics + preview PNG. |
+| `inspect_compare` | `session_id`, `mode?` (`side_by_side\|split`), `against?` (`original\|previous`), `crop?`, `max_dim?` (`768`), `checkerboard?`, `grid_overlay?` (`false`) | Labeled `BEFORE` / `AFTER` comparison PNG + before/after metrics and pixel diff. |
+| `set_mask` | `session_id`, `mode` (`rect\|ellipse\|linear_gradient\|radial_gradient\|luma_range\|color_range\|from_alpha\|from_file\|invert\|feather\|clear`), mode params, `feather?`, `invert?`, `preview_max_dim?`, `grid_overlay?` (`false`) | Sets, modifies, or clears the session's `active_mask`; returns coverage stats (`has_mask`, `masked_pct`, `unmasked_pct`, `width`, `height`) + a sakura-tinted mask overlay preview PNG. |
+| `transform` | `session_id`, `op` (`resize\|crop\|rotate\|flip\|pad`), `width?`, `height?`, `x?`, `y?`, `degrees?` (`90\|180\|270`), `axis?` (`horizontal\|vertical`), `top/right/bottom/left?`, `color?`, `preview_max_dim?`, `grid_overlay?` (`false`) | Applies a geometry transform (`resize` uses Lanczos3 and preserves aspect ratio when only one side is given) onto the undo stack. Clears `active_mask` if dimensions change. Returns updated metrics + preview PNG. |
+| `composite` | `session_id`, `placement?` (`over\|under`, default `over`), `overlay_path` **or** `color` (`[r,g,b,a]`), `x?`, `y?`, `width?`, `height?`, `opacity?` (`1.0`), `blend_mode?` (`normal\|multiply\|screen\|overlay\|darken\|lighten\|add`), `preview_max_dim?`, `grid_overlay?` (`false`) | Composites an image file or solid fill over or under the current surface onto the undo stack; returns updated metrics + preview PNG. |
+| `sample_colors` | `session_id`, `palette_size?` (`6`, max `16`), `points?` (`[{x, y, radius?}]`), `include_histogram?` (`true`) | Pure JSON (zero image tokens): dominant RGB palette (`hex`, `rgb`, `pct`, skipping transparent pixels), exact/neighborhood RGBA point samples, and a 16-bin normalized BT.709 luminance histogram. |
+| `export_image` | `session_id`, `output_path`, `overwrite?` (`false`), `recipe_path?` | Atomically writes the final image (refusing to overwrite the original input unless `overwrite: true`) and optionally writes a valid `{"version": 1, "effects": [...]}` recipe for `vpaint --headless` (noting any non-recipe `transform`/`composite` ops in the JSON response). |
 
 ## Recommended Vision-LLM workflow
 
 1. **Discover effects & installed AI models:** call `list_effects` (optionally with `query`).
-2. **Open the image:** call `session_open` to get `session_id`, dimensions, baseline metrics, and a preview PNG.
-3. **Coarse parameter sweep:** call `sweep_effect` with 4–6 widely spaced variants to inspect the global look in one contact sheet.
-4. **Fine 1:1 detail sweep:** call `sweep_effect` around the best candidate with `crop: {"x": ..., "y": ..., "width": 320, "height": 320}` to inspect edges, grain, hair, or halos at 1:1 pixels.
-5. **Commit winner:** call `apply_step` with `{"session_id": "s1", "variant_id": "V2"}` (instant, zero recomputation). Repeat steps 3–5 for additional effects.
-6. **Verify:** call `inspect_compare` (`mode: "split"` or `"side_by_side"`) against `"original"` or `"previous"`.
-7. **Export + recipe:** call `export_image` with `output_path` and `recipe_path` so the exact edit chain can be replayed deterministically later with `vpaint --headless --recipe chain.json`.
+2. **Open the image with coordinates:** call `session_open` with `grid_overlay: true` to inspect the image and read exact `(x, y)` coordinates.
+3. **Inspect palette & exposure cheaply:** call `sample_colors` to get dominant hex colors, point RGBA values, and the 16-bin luminance histogram without spending image tokens.
+4. **Target regions with `set_mask`:** build a soft selection (`rect`, `ellipse`, `linear_gradient`, `radial_gradient`, `luma_range`, `color_range`, `from_alpha`, etc.) and verify it via the sakura-tinted overlay preview.
+5. **Coarse & 1:1 contact-sheet sweeps:** call `sweep_effect` with 3–6 variants (optionally with `crop: {"x": ..., "y": ..., "width": 320, "height": 320}` for 1:1 detail inspection). `active_mask` is applied automatically.
+6. **Commit winner:** call `apply_step` with `{"session_id": "s1", "variant_id": "V2"}` (instant, zero recomputation).
+7. **Geometry & compositing:** use `transform` (`crop`, `resize`, `pad`, `rotate`, `flip`) and `composite` (`over` / `under`) — all undoable with `undo`.
+8. **Verify & export:** call `inspect_compare` (`mode: "split"` or `"side_by_side"`) and `export_image` (with optional `recipe_path`).
 
-## Example: AI background-removal model sweep
-
-Compare installed matting models side by side on a transparency checkerboard in a single tool call:
+## Pro Workflow Example: Portrait Cutout + Selective Background Blur + Studio Backdrop
 
 ```json
+// 1. Open with coordinate grid overlay so exact pixel coordinates are legible
+{ "name": "session_open", "arguments": { "path": "portrait.jpg", "grid_overlay": true } }
+
+// 2. Compare matting models on a checkerboard in one contact sheet
 {
   "name": "sweep_effect",
   "arguments": {
@@ -75,6 +87,42 @@ Compare installed matting models side by side on a transparency checkerboard in 
     "tile_size": 384
   }
 }
+
+// 3. Commit the cleanest cutout (BiRefNet Lite) with zero recomputation
+{ "name": "apply_step", "arguments": { "session_id": "s1", "variant_id": "V3" } }
+
+// 4. Extract inverted alpha mask (selects background / edge fringe) with slight feather
+{ "name": "set_mask", "arguments": { "session_id": "s1", "mode": "from_alpha", "feather": 2.0, "invert": true } }
+
+// 5. Place a clean studio backdrop UNDER the transparent cutout
+{
+  "name": "composite",
+  "arguments": {
+    "session_id": "s1",
+    "placement": "under",
+    "overlay_path": "studio_bg.png",
+    "width": 1920,
+    "height": 1080
+  }
+}
+
+// 6. Sweep background blur strengths — active_mask protects the foreground subject automatically!
+{
+  "name": "sweep_effect",
+  "arguments": {
+    "session_id": "s1",
+    "variants": [
+      { "gaussian_blur": { "radius": 4.0 } },
+      { "gaussian_blur": { "radius": 10.0 } },
+      { "gaussian_blur": { "radius": 18.0 } }
+    ]
+  }
+}
+
+// 7. Commit winner, verify split comparison, and export
+{ "name": "apply_step", "arguments": { "session_id": "s1", "variant_id": "V2" } }
+{ "name": "inspect_compare", "arguments": { "session_id": "s1", "mode": "split", "against": "original" } }
+{ "name": "export_image", "arguments": { "session_id": "s1", "output_path": "portrait_studio.png" } }
 ```
 
-If one model is not installed locally, its tile renders as `ERROR` with the actionable reason while the installed models still render normally in the same contact sheet.
+If an AI model in `sweep_effect` is not installed locally, its tile renders as `ERROR` with the actionable reason while the other variants still render normally in the same contact sheet.

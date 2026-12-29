@@ -19,11 +19,14 @@ const ERR_INVALID_PARAMS: i64 = -32602;
 
 const SERVER_INSTRUCTIONS: &str = "Vulkan Paint headless MCP server. Recommended workflow: \
 1) list_effects to discover classical & installed AI effects; \
-2) session_open to load an image; \
-3) sweep_effect with 2..8 variants to visually compare labeled tiles (ORIG, V1..Vn) in one contact sheet (optionally with 1:1 crop); \
-4) apply_step using variant_id (e.g. \"V2\") for zero-recompute commit; \
-5) inspect_compare to verify before/after; \
-6) export_image (optionally with recipe_path for reproducible `vpaint --headless`).";
+2) session_open (optionally with grid_overlay=true to read exact pixel coordinates); \
+3) sample_colors for dominant palette, point RGBA, and 16-bin luma histogram; \
+4) set_mask (rect/ellipse/gradient/luma/color/from_alpha/invert/feather) for selective edits; \
+5) sweep_effect with 2..8 variants to visually compare labeled tiles (ORIG, V1..Vn) in one contact sheet; \
+6) apply_step using variant_id (e.g. \"V2\") for zero-recompute commit; \
+7) transform (resize/crop/rotate/flip/pad) & composite (over/under); \
+8) inspect_compare to verify before/after; \
+9) export_image (optionally with recipe_path for reproducible `vpaint --headless`).";
 
 /// Stateful MCP JSON-RPC 2.0 server holding active image editing sessions.
 pub struct McpServer {
@@ -333,13 +336,13 @@ mod tests {
         );
         assert_eq!(ping["result"], json!({}));
 
-        // 4. tools/list -> all 8 tools
+        // 4. tools/list -> all 12 tools
         let list = call(
             &mut server,
             json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
         );
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 8);
+        assert_eq!(tools.len(), 12);
 
         // 5. list_effects
         let effects = call(
@@ -649,6 +652,361 @@ mod tests {
         let data = tool_json(&sweep);
         assert!(data["variants"][0].get("error").is_none());
         assert!(data["variants"][1]["error"].as_str().is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn call_tool(server: &mut McpServer, id: u64, name: &str, arguments: Value) -> Value {
+        call(
+            server,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": name,
+                    "arguments": arguments
+                }
+            }),
+        )
+    }
+
+    #[test]
+    fn set_mask_modes_and_auto_mask_in_sweep_and_apply() {
+        let dir = temp_dir("mask");
+        let input_png = dir.join("input.png");
+        // 64x48: left half bright red opaque, top-right dark blue opaque, bottom-right transparent.
+        let mut pixels = Vec::with_capacity(64 * 48);
+        for y in 0..48 {
+            for x in 0..64 {
+                if x < 32 {
+                    pixels.push(Rgba8::new(240, 20, 20, 255));
+                } else if y < 24 {
+                    pixels.push(Rgba8::new(20, 30, 60, 255));
+                } else {
+                    pixels.push(Rgba8::TRANSPARENT);
+                }
+            }
+        }
+        let surf = Surface::from_pixels(64, 48, pixels).unwrap();
+        let doc = Document::from_surface(surf, "mask-src".to_owned());
+        vpaint_io::save_image(&doc, &input_png).unwrap();
+
+        let mut server = McpServer::new();
+        let open = call_tool(
+            &mut server,
+            1,
+            "session_open",
+            json!({ "path": input_png.to_string_lossy(), "device": "cpu", "grid_overlay": true }),
+        );
+        assert_eq!(tool_json(&open)["grid_overlay"], true);
+        let sid = tool_json(&open)["session_id"].as_str().unwrap().to_owned();
+
+        // Test all procedural/image mask modes.
+        for (idx, args) in [
+            json!({ "session_id": sid, "mode": "rect", "x": 0, "y": 0, "width": 32, "height": 48, "grid_overlay": true }),
+            json!({ "session_id": sid, "mode": "ellipse", "cx": 32.0, "cy": 24.0, "rx": 16.0, "ry": 12.0 }),
+            json!({ "session_id": sid, "mode": "linear_gradient", "x0": 0.0, "y0": 0.0, "x1": 64.0, "y1": 0.0 }),
+            json!({ "session_id": sid, "mode": "radial_gradient", "cx": 32.0, "cy": 24.0, "inner_radius": 6.0, "outer_radius": 20.0 }),
+            json!({ "session_id": sid, "mode": "luma_range", "min": 0.2, "max": 1.0, "softness": 0.05 }),
+            json!({ "session_id": sid, "mode": "color_range", "r": 240, "g": 20, "b": 20, "tolerance": 0.1 }),
+            json!({ "session_id": sid, "mode": "from_alpha" }),
+            json!({ "session_id": sid, "mode": "invert" }),
+            json!({ "session_id": sid, "mode": "feather", "radius": 2.0 }),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let r = call_tool(&mut server, 10 + idx as u64, "set_mask", args);
+            assert!(r["result"].get("isError").is_none(), "mask failed: {r}");
+            assert_eq!(r["result"]["content"][0]["type"], "image");
+            let j = tool_json(&r);
+            assert_eq!(j["has_mask"], true);
+            assert!(j["masked_pct"].as_f64().unwrap() > 0.0);
+        }
+
+        // Set exact left-half rect mask and verify sweep_effect + apply_step automatically respect it.
+        let rect_r = call_tool(
+            &mut server,
+            30,
+            "set_mask",
+            json!({ "session_id": sid, "mode": "rect", "x": 0, "y": 0, "width": 32, "height": 48 }),
+        );
+        assert_eq!(tool_json(&rect_r)["masked_pct"], 50.0);
+
+        let sweep = call_tool(
+            &mut server,
+            31,
+            "sweep_effect",
+            json!({ "session_id": sid, "variants": ["invert"], "tile_size": 128 }),
+        );
+        let sweep_j = tool_json(&sweep);
+        assert_eq!(sweep_j["mask_used"], true);
+
+        // Apply cached V1 -> left half inverted, right half untouched!
+        let app = call_tool(
+            &mut server,
+            32,
+            "apply_step",
+            json!({ "session_id": sid, "variant_id": "V1" }),
+        );
+        assert_eq!(tool_json(&app)["mask_used"], true);
+        let cur = server.sessions.get(&sid).unwrap().current_surface();
+        // Left half (10, 10) inverted from (240, 20, 20) -> (15, 235, 235).
+        assert_eq!(
+            cur.get(vpaint_core::geom::Point::new(10, 10)).unwrap(),
+            Rgba8::new(15, 235, 235, 255)
+        );
+        // Top-right (50, 10) untouched: (20, 30, 60, 255).
+        assert_eq!(
+            cur.get(vpaint_core::geom::Point::new(50, 10)).unwrap(),
+            Rgba8::new(20, 30, 60, 255)
+        );
+
+        // ignore_mask=true bypasses active_mask.
+        let app_ign = call_tool(
+            &mut server,
+            33,
+            "apply_step",
+            json!({ "session_id": sid, "step": "invert", "ignore_mask": true }),
+        );
+        assert_eq!(tool_json(&app_ign)["mask_used"], false);
+
+        // Clear mask.
+        let cleared = call_tool(
+            &mut server,
+            34,
+            "set_mask",
+            json!({ "session_id": sid, "mode": "clear" }),
+        );
+        assert_eq!(tool_json(&cleared)["has_mask"], false);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transform_composite_undo_and_sample_colors_workflow() {
+        let dir = temp_dir("geom-comp");
+        let cutout_png = dir.join("cutout.png");
+        let badge_png = dir.join("badge.png");
+        let out_png = dir.join("final.png");
+        let recipe_json = dir.join("recipe.json");
+
+        // 40x20 cutout: left 20px solid crimson, right 20px transparent.
+        let mut pixels = Vec::with_capacity(40 * 20);
+        for _y in 0..20 {
+            for x in 0..40 {
+                if x < 20 {
+                    pixels.push(Rgba8::new(200, 30, 50, 255));
+                } else {
+                    pixels.push(Rgba8::TRANSPARENT);
+                }
+            }
+        }
+        vpaint_io::save_image(
+            &Document::from_surface(
+                Surface::from_pixels(40, 20, pixels).unwrap(),
+                "c".to_owned(),
+            ),
+            &cutout_png,
+        )
+        .unwrap();
+        vpaint_io::save_image(
+            &Document::from_surface(
+                Surface::new(10, 10, Rgba8::new(30, 200, 60, 255)),
+                "b".to_owned(),
+            ),
+            &badge_png,
+        )
+        .unwrap();
+
+        let mut server = McpServer::new();
+        let open = call_tool(
+            &mut server,
+            1,
+            "session_open",
+            json!({ "path": cutout_png.to_string_lossy(), "device": "cpu" }),
+        );
+        let sid = tool_json(&open)["session_id"].as_str().unwrap().to_owned();
+
+        // sample_colors returns pure JSON (no image block) with palette, points, and 16-bin histogram.
+        let sampled = call_tool(
+            &mut server,
+            2,
+            "sample_colors",
+            json!({
+                "session_id": sid,
+                "palette_size": 4,
+                "points": [{ "x": 5, "y": 5 }, { "x": 30, "y": 5 }],
+                "include_histogram": true
+            }),
+        );
+        assert_eq!(sampled["result"]["content"].as_array().unwrap().len(), 1);
+        assert_eq!(sampled["result"]["content"][0]["type"], "text");
+        let sj = tool_json(&sampled);
+        assert_eq!(sj["palette"][0]["hex"], "#C81E32");
+        assert_eq!(sj["points"][0]["rgba"], json!([200, 30, 50, 255]));
+        assert_eq!(sj["points"][1]["rgba"], json!([0, 0, 0, 0]));
+        assert_eq!(sj["luma_histogram_16"].as_array().unwrap().len(), 16);
+
+        // Set a mask, then resize -> mask must be cleared automatically.
+        call_tool(
+            &mut server,
+            3,
+            "set_mask",
+            json!({ "session_id": sid, "mode": "rect", "x": 0, "y": 0, "width": 20, "height": 20 }),
+        );
+        let resized = call_tool(
+            &mut server,
+            4,
+            "transform",
+            json!({ "session_id": sid, "op": "resize", "width": 20, "grid_overlay": true }),
+        );
+        let rj = tool_json(&resized);
+        assert_eq!(rj["width"], 20);
+        assert_eq!(rj["height"], 10);
+        assert_eq!(rj["mask_cleared"], true);
+
+        // Undo resize -> restores original 40x20.
+        let undone = call_tool(&mut server, 5, "undo", json!({ "session_id": sid }));
+        assert_eq!(tool_json(&undone)["undone"], true);
+        assert_eq!(
+            server.sessions.get(&sid).unwrap().current_surface().width(),
+            40
+        );
+        assert_eq!(
+            server
+                .sessions
+                .get(&sid)
+                .unwrap()
+                .current_surface()
+                .height(),
+            20
+        );
+
+        // Test crop, rotate, flip, pad + undo back.
+        let cropped = call_tool(
+            &mut server,
+            6,
+            "transform",
+            json!({ "session_id": sid, "op": "crop", "x": 0, "y": 0, "width": 30, "height": 20 }),
+        );
+        assert_eq!(tool_json(&cropped)["width"], 30);
+        let rotated = call_tool(
+            &mut server,
+            7,
+            "transform",
+            json!({ "session_id": sid, "op": "rotate", "degrees": 90 }),
+        );
+        assert_eq!(tool_json(&rotated)["width"], 20);
+        assert_eq!(tool_json(&rotated)["height"], 30);
+        let flipped = call_tool(
+            &mut server,
+            8,
+            "transform",
+            json!({ "session_id": sid, "op": "flip", "axis": "horizontal" }),
+        );
+        assert_eq!(tool_json(&flipped)["width"], 20);
+        let padded = call_tool(
+            &mut server,
+            9,
+            "transform",
+            json!({ "session_id": sid, "op": "pad", "top": 2, "right": 3, "bottom": 4, "left": 5, "color": [10, 20, 30, 255] }),
+        );
+        assert_eq!(tool_json(&padded)["width"], 28);
+        assert_eq!(tool_json(&padded)["height"], 36);
+
+        // Reset back to original 40x20 cutout.
+        call_tool(
+            &mut server,
+            10,
+            "undo",
+            json!({ "session_id": sid, "reset": true }),
+        );
+
+        // Composite solid white background UNDER the transparent cutout.
+        let under = call_tool(
+            &mut server,
+            11,
+            "composite",
+            json!({
+                "session_id": sid,
+                "placement": "under",
+                "color": [255, 255, 255, 255]
+            }),
+        );
+        assert!(under["result"].get("isError").is_none());
+        let cur = server.sessions.get(&sid).unwrap().current_surface();
+        assert_eq!(
+            cur.get(vpaint_core::geom::Point::new(5, 5)).unwrap(),
+            Rgba8::new(200, 30, 50, 255)
+        );
+        assert_eq!(
+            cur.get(vpaint_core::geom::Point::new(30, 5)).unwrap(),
+            Rgba8::WHITE
+        );
+
+        // Composite image badge OVER at (25, 5) with opacity 0.5.
+        let over = call_tool(
+            &mut server,
+            12,
+            "composite",
+            json!({
+                "session_id": sid,
+                "placement": "over",
+                "overlay_path": badge_png.to_string_lossy(),
+                "x": 25,
+                "y": 5,
+                "opacity": 0.5,
+                "blend_mode": "normal"
+            }),
+        );
+        assert!(over["result"].get("isError").is_none());
+        let px = server
+            .sessions
+            .get(&sid)
+            .unwrap()
+            .current_surface()
+            .get(vpaint_core::geom::Point::new(26, 6))
+            .unwrap();
+        assert!(px.g > px.r && px.g > px.b);
+
+        // Undo composite over -> (26, 6) goes back to pure white.
+        call_tool(&mut server, 13, "undo", json!({ "session_id": sid }));
+        assert_eq!(
+            server
+                .sessions
+                .get(&sid)
+                .unwrap()
+                .current_surface()
+                .get(vpaint_core::geom::Point::new(26, 6))
+                .unwrap(),
+            Rgba8::WHITE
+        );
+
+        // Apply one recipe effect step, then export with recipe_path -> notes non_recipe_ops!
+        call_tool(
+            &mut server,
+            14,
+            "apply_step",
+            json!({ "session_id": sid, "step": "invert" }),
+        );
+        let exp = call_tool(
+            &mut server,
+            15,
+            "export_image",
+            json!({
+                "session_id": sid,
+                "output_path": out_png.to_string_lossy(),
+                "recipe_path": recipe_json.to_string_lossy()
+            }),
+        );
+        let ej = tool_json(&exp);
+        assert_eq!(ej["recipe_steps"], 1);
+        assert!(ej["non_recipe_ops"].as_array().unwrap().len() == 1);
+        assert!(ej["recipe_note"].as_str().is_some());
+        let parsed = parse_recipe(&fs::read_to_string(&recipe_json).unwrap()).unwrap();
+        assert_eq!(parsed.len(), 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

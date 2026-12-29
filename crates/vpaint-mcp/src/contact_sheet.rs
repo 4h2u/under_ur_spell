@@ -191,9 +191,196 @@ pub fn prepare_preview_surface(
     max_dim: u32,
     checkerboard: CheckerboardMode,
 ) -> Surface {
+    prepare_preview_surface_with_grid(surface, max_dim, checkerboard, false)
+}
+
+/// Prepares a standalone preview surface with optional coordinate grid overlay
+/// labeled in `surface`'s original pixel coordinates.
+pub fn prepare_preview_surface_with_grid(
+    surface: &Surface,
+    max_dim: u32,
+    checkerboard: CheckerboardMode,
+    grid_overlay: bool,
+) -> Surface {
     let max_dim = max_dim.clamp(64, 1536);
     let composited = composite_checkerboard(surface, checkerboard);
-    fit_within(&composited, max_dim, max_dim)
+    let mut preview = fit_within(&composited, max_dim, max_dim);
+    if grid_overlay {
+        draw_coordinate_grid(&mut preview, surface.width(), surface.height());
+    }
+    preview
+}
+
+/// Overlays subtle translucent grid lines and crisp bitmap-font pixel coordinate
+/// labels (in original image pixel coordinates) along the top and left edges.
+///
+/// Safe on any image size (including tiny 1x1 or large images); never panics.
+pub fn draw_coordinate_grid(surface: &mut Surface, orig_width: u32, orig_height: u32) {
+    let sw = surface.width();
+    let sh = surface.height();
+    if sw == 0 || sh == 0 || orig_width == 0 || orig_height == 0 {
+        return;
+    }
+
+    let step = choose_grid_step(sw, sh, orig_width, orig_height);
+    let scale_x = f64::from(sw) / f64::from(orig_width);
+    let scale_y = f64::from(sh) / f64::from(orig_height);
+
+    let line_light = Rgba8::new(255, 255, 255, 115);
+    let line_dark = Rgba8::new(16, 16, 22, 85);
+    let pill_bg = Rgba8::new(16, 16, 22, 195);
+    let label_fg = Rgba8::new(245, 232, 236, 255);
+
+    // Draw vertical grid lines.
+    let mut ox = step;
+    while ox < orig_width {
+        let px = ((f64::from(ox) * scale_x).round() as u32).min(sw.saturating_sub(1));
+        draw_vline_blend(surface, px, line_light);
+        if px + 1 < sw {
+            draw_vline_blend(surface, px + 1, line_dark);
+        }
+        ox = ox.saturating_add(step);
+    }
+
+    // Draw horizontal grid lines.
+    let mut oy = step;
+    while oy < orig_height {
+        let py = ((f64::from(oy) * scale_y).round() as u32).min(sh.saturating_sub(1));
+        draw_hline_blend(surface, py, line_light);
+        if py + 1 < sh {
+            draw_hline_blend(surface, py + 1, line_dark);
+        }
+        oy = oy.saturating_add(step);
+    }
+
+    // Draw top-edge X labels (only if surface is tall enough to fit a 9px pill).
+    if sh >= 10 && sw >= 16 {
+        let mut last_right: u32 = 0;
+        let mut ox = step;
+        while ox < orig_width {
+            let px = ((f64::from(ox) * scale_x).round() as u32).min(sw.saturating_sub(1));
+            let label = ox.to_string();
+            let tw = text_width(&label, 1);
+            let pill_w = tw + 4;
+            let pill_h = 9;
+            let lx = px.saturating_add(2);
+            if lx >= last_right.saturating_add(2) && lx.saturating_add(pill_w) <= sw {
+                fill_rect_blend(surface, lx, 1, pill_w, pill_h, pill_bg);
+                draw_text(surface, lx + 2, 2, &label, label_fg, 1);
+                last_right = lx.saturating_add(pill_w);
+            }
+            ox = ox.saturating_add(step);
+        }
+    }
+
+    // Draw left-edge Y labels.
+    if sw >= 16 && sh >= 16 {
+        let mut last_bottom: u32 = 11; // leave space for top edge
+        let mut oy = step;
+        while oy < orig_height {
+            let py = ((f64::from(oy) * scale_y).round() as u32).min(sh.saturating_sub(1));
+            let label = oy.to_string();
+            let tw = text_width(&label, 1);
+            let pill_w = tw + 4;
+            let pill_h = 9;
+            let ly = py.saturating_add(2);
+            if ly >= last_bottom.saturating_add(2) && ly.saturating_add(pill_h) <= sh && pill_w < sw
+            {
+                fill_rect_blend(surface, 1, ly, pill_w, pill_h, pill_bg);
+                draw_text(surface, 3, ly + 1, &label, label_fg, 1);
+                last_bottom = ly.saturating_add(pill_h);
+            }
+            oy = oy.saturating_add(step);
+        }
+    }
+}
+
+fn choose_grid_step(surf_w: u32, surf_h: u32, orig_w: u32, orig_h: u32) -> u32 {
+    const CANDIDATES: &[u32] = &[16, 32, 64, 128, 256, 512, 1024, 2048, 4096];
+    let max_orig = orig_w.max(orig_h);
+    let min_scale = (f64::from(surf_w) / f64::from(orig_w))
+        .min(f64::from(surf_h) / f64::from(orig_h))
+        .max(1e-6);
+    let min_px_spacing = 44.0_f64.min(f64::from(surf_w.min(surf_h)) / 2.0).max(8.0);
+
+    for &step in CANDIDATES {
+        if step >= max_orig {
+            break;
+        }
+        let rendered_spacing = f64::from(step) * min_scale;
+        let line_count = max_orig / step;
+        if rendered_spacing >= min_px_spacing && line_count <= 10 {
+            return step;
+        }
+    }
+    // Fallback for tiny images (< 32px) or huge images.
+    if max_orig <= 32 {
+        (max_orig / 2).max(1)
+    } else {
+        *CANDIDATES.last().unwrap_or(&512)
+    }
+}
+
+#[inline]
+fn alpha_blend_over(dst: Rgba8, src: Rgba8) -> Rgba8 {
+    let a = u32::from(src.a);
+    if a == 0 {
+        return dst;
+    }
+    if a == 255 {
+        return src;
+    }
+    let inv = 255 - a;
+    let r = ((u32::from(src.r) * a + u32::from(dst.r) * inv + 127) / 255) as u8;
+    let g = ((u32::from(src.g) * a + u32::from(dst.g) * inv + 127) / 255) as u8;
+    let b = ((u32::from(src.b) * a + u32::from(dst.b) * inv + 127) / 255) as u8;
+    let out_a = (a + (u32::from(dst.a) * inv + 127) / 255).min(255) as u8;
+    Rgba8::new(r, g, b, out_a)
+}
+
+fn draw_vline_blend(surface: &mut Surface, x: u32, color: Rgba8) {
+    let sw = surface.width();
+    let sh = surface.height();
+    if x >= sw {
+        return;
+    }
+    let pixels = surface.pixels_mut();
+    for y in 0..sh {
+        let idx = (y * sw + x) as usize;
+        pixels[idx] = alpha_blend_over(pixels[idx], color);
+    }
+}
+
+fn draw_hline_blend(surface: &mut Surface, y: u32, color: Rgba8) {
+    let sw = surface.width();
+    let sh = surface.height();
+    if y >= sh {
+        return;
+    }
+    let pixels = surface.pixels_mut();
+    let row = (y * sw) as usize;
+    for x in 0..sw {
+        let idx = row + x as usize;
+        pixels[idx] = alpha_blend_over(pixels[idx], color);
+    }
+}
+
+fn fill_rect_blend(surface: &mut Surface, x: u32, y: u32, w: u32, h: u32, color: Rgba8) {
+    let sw = surface.width();
+    let sh = surface.height();
+    let x1 = x.saturating_add(w).min(sw);
+    let y1 = y.saturating_add(h).min(sh);
+    if x >= x1 || y >= y1 {
+        return;
+    }
+    let pixels = surface.pixels_mut();
+    for py in y..y1 {
+        let row = (py * sw) as usize;
+        for px in x..x1 {
+            let idx = row + px as usize;
+            pixels[idx] = alpha_blend_over(pixels[idx], color);
+        }
+    }
 }
 
 /// Fuses labeled tiles into a single contact sheet [`Surface`].
@@ -328,25 +515,61 @@ pub fn compose_before_after(
     max_dim: u32,
     checkerboard: CheckerboardMode,
 ) -> Surface {
+    compose_before_after_with_grid(before, after, mode, max_dim, checkerboard, false)
+}
+
+/// Builds a labeled `BEFORE` / `AFTER` visual comparison image with optional
+/// coordinate grid overlay labeled in the input surfaces' pixel coordinates.
+pub fn compose_before_after_with_grid(
+    before: &Surface,
+    after: &Surface,
+    mode: CompareMode,
+    max_dim: u32,
+    checkerboard: CheckerboardMode,
+    grid_overlay: bool,
+) -> Surface {
     let max_dim = max_dim.clamp(128, 1536);
     match mode {
         CompareMode::SideBySide => {
             let panel_size = (max_dim / 2).clamp(MIN_TILE_SIZE, MAX_TILE_SIZE);
-            let tiles = [
-                ContactTile {
-                    id: "BEFORE".to_owned(),
-                    label: format!("{}x{}", before.width(), before.height()),
-                    surface: Some(before),
-                    error: None,
-                },
-                ContactTile {
-                    id: "AFTER".to_owned(),
-                    label: format!("{}x{}", after.width(), after.height()),
-                    surface: Some(after),
-                    error: None,
-                },
-            ];
-            compose_contact_sheet(&tiles, panel_size, Some(2), checkerboard)
+            if !grid_overlay {
+                let tiles = [
+                    ContactTile {
+                        id: "BEFORE".to_owned(),
+                        label: format!("{}x{}", before.width(), before.height()),
+                        surface: Some(before),
+                        error: None,
+                    },
+                    ContactTile {
+                        id: "AFTER".to_owned(),
+                        label: format!("{}x{}", after.width(), after.height()),
+                        surface: Some(after),
+                        error: None,
+                    },
+                ];
+                compose_contact_sheet(&tiles, panel_size, Some(2), checkerboard)
+            } else {
+                // Pre-scale panels so bitmap coordinate labels stay crisp at 1:1 pixels.
+                let before_panel =
+                    prepare_preview_surface_with_grid(before, panel_size, checkerboard, true);
+                let after_panel =
+                    prepare_preview_surface_with_grid(after, panel_size, checkerboard, true);
+                let tiles = [
+                    ContactTile {
+                        id: "BEFORE".to_owned(),
+                        label: format!("{}x{}", before.width(), before.height()),
+                        surface: Some(&before_panel),
+                        error: None,
+                    },
+                    ContactTile {
+                        id: "AFTER".to_owned(),
+                        label: format!("{}x{}", after.width(), after.height()),
+                        surface: Some(&after_panel),
+                        error: None,
+                    },
+                ];
+                compose_contact_sheet(&tiles, panel_size, Some(2), CheckerboardMode::Never)
+            }
         }
         CompareMode::Split => {
             let before_c = composite_checkerboard(before, checkerboard);
@@ -368,6 +591,31 @@ pub fn compose_before_after(
                     ResampleFilter::Bilinear,
                 )
             };
+
+            // Combine left half (BEFORE) and right half (AFTER) into one split image.
+            let mut split_img = Surface::new(after_fit.width(), after_fit.height(), TILE_BG);
+            let split_x = after_fit.width() / 2;
+            if split_x > 0
+                && let Some(left) =
+                    before_aligned.cropped(Rect::new(0, 0, split_x, after_fit.height()))
+            {
+                split_img.blit(&left, Point::new(0, 0), BlendMode::Normal, 1.0);
+            }
+            let right_w = after_fit.width().saturating_sub(split_x);
+            if right_w > 0
+                && let Some(right) =
+                    after_fit.cropped(Rect::new(split_x as i32, 0, right_w, after_fit.height()))
+            {
+                split_img.blit(
+                    &right,
+                    Point::new(split_x as i32, 0),
+                    BlendMode::Normal,
+                    1.0,
+                );
+            }
+            if grid_overlay {
+                draw_coordinate_grid(&mut split_img, after.width(), after.height());
+            }
 
             let cell_w = body_w + BORDER * 2;
             let cell_h = HEADER_HEIGHT + body_h + BORDER * 2;
@@ -405,34 +653,14 @@ pub fn compose_before_after(
             let body_y = inner_y + HEADER_HEIGHT;
             fill_rect(&mut canvas, body_x, body_y, body_w, body_h, TILE_BG);
 
-            let ox = body_x + (body_w.saturating_sub(after_fit.width())) / 2;
-            let oy = body_y + (body_h.saturating_sub(after_fit.height())) / 2;
-            let split_x = after_fit.width() / 2;
-
-            // Left half = BEFORE, right half = AFTER.
-            if split_x > 0
-                && let Some(left) =
-                    before_aligned.cropped(Rect::new(0, 0, split_x, after_fit.height()))
-            {
-                canvas.blit(
-                    &left,
-                    Point::new(ox as i32, oy as i32),
-                    BlendMode::Normal,
-                    1.0,
-                );
-            }
-            let right_w = after_fit.width().saturating_sub(split_x);
-            if right_w > 0
-                && let Some(right) =
-                    after_fit.cropped(Rect::new(split_x as i32, 0, right_w, after_fit.height()))
-            {
-                canvas.blit(
-                    &right,
-                    Point::new((ox + split_x) as i32, oy as i32),
-                    BlendMode::Normal,
-                    1.0,
-                );
-            }
+            let ox = body_x + (body_w.saturating_sub(split_img.width())) / 2;
+            let oy = body_y + (body_h.saturating_sub(split_img.height())) / 2;
+            canvas.blit(
+                &split_img,
+                Point::new(ox as i32, oy as i32),
+                BlendMode::Normal,
+                1.0,
+            );
 
             // Crisp 2px sakura vertical divider.
             let div_x = (ox + split_x).saturating_sub(1);
@@ -778,5 +1006,82 @@ mod tests {
         );
         assert!(split.width() >= 128);
         assert!(split.pixels().contains(&SAKURA_ACCENT));
+    }
+
+    #[test]
+    fn draw_coordinate_grid_handles_tiny_and_large_images_cleanly() {
+        // Tiny 1x1 and 4x4 images must never panic.
+        let mut tiny1 = Surface::new(1, 1, Rgba8::new(100, 100, 100, 255));
+        draw_coordinate_grid(&mut tiny1, 1, 1);
+        let mut tiny4 = Surface::new(4, 4, Rgba8::new(100, 100, 100, 255));
+        draw_coordinate_grid(&mut tiny4, 4, 4);
+
+        // Standard 256x192 preview representing a 1024x768 original image.
+        let base_color = Rgba8::new(40, 80, 120, 255);
+        let mut preview = Surface::new(256, 192, base_color);
+        draw_coordinate_grid(&mut preview, 1024, 768);
+        let modified_count = preview
+            .pixels()
+            .iter()
+            .filter(|&&p| p != base_color)
+            .count();
+        assert!(
+            modified_count > 400,
+            "expected grid lines and coordinate labels to modify pixels, got {modified_count}"
+        );
+        // Top-edge label band should have modified pixels.
+        let top_band_modified = preview.pixels()[..(256 * 10)]
+            .iter()
+            .any(|&p| p != base_color);
+        assert!(top_band_modified);
+
+        // Large 1536x1024 preview representing a 4096x2730 original image.
+        let mut large = Surface::new(512, 341, Rgba8::new(20, 20, 20, 255));
+        draw_coordinate_grid(&mut large, 4096, 2730);
+        assert!(
+            large
+                .pixels()
+                .iter()
+                .any(|&p| p != Rgba8::new(20, 20, 20, 255))
+        );
+
+        // Both SideBySide and Split compare modes with grid_overlay=true work cleanly.
+        let b = Surface::new(128, 96, Rgba8::new(30, 60, 90, 255));
+        let a = Surface::new(128, 96, Rgba8::new(90, 60, 30, 255));
+        let sbs_grid = compose_before_after_with_grid(
+            &b,
+            &a,
+            CompareMode::SideBySide,
+            512,
+            CheckerboardMode::Auto,
+            true,
+        );
+        let sbs_plain = compose_before_after_with_grid(
+            &b,
+            &a,
+            CompareMode::SideBySide,
+            512,
+            CheckerboardMode::Auto,
+            false,
+        );
+        assert_ne!(sbs_grid.pixels(), sbs_plain.pixels());
+
+        let split_grid = compose_before_after_with_grid(
+            &b,
+            &a,
+            CompareMode::Split,
+            256,
+            CheckerboardMode::Auto,
+            true,
+        );
+        let split_plain = compose_before_after_with_grid(
+            &b,
+            &a,
+            CompareMode::Split,
+            256,
+            CheckerboardMode::Auto,
+            false,
+        );
+        assert_ne!(split_grid.pixels(), split_plain.pixels());
     }
 }

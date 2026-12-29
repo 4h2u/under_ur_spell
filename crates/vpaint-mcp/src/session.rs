@@ -21,6 +21,19 @@ pub struct SweepVariant {
     pub variant_id: String,
     pub step: ChainStep,
     pub surface: Surface,
+    pub mask_used: bool,
+}
+
+/// One committed entry on a session's undo stack.
+///
+/// Effect steps carry `step: Some(ChainStep)` for `vpaint --headless` recipe export;
+/// geometry (`transform`) and layer (`composite`) ops carry `step: None` with a
+/// human-readable `description`.
+#[derive(Clone, Debug)]
+pub struct Checkpoint {
+    pub surface: Surface,
+    pub step: Option<ChainStep>,
+    pub description: String,
 }
 
 /// Active headless editing session for one image.
@@ -30,8 +43,9 @@ pub struct Session {
     pub source_path: PathBuf,
     pub device: Device,
     pub original: Surface,
-    pub checkpoints: Vec<(Surface, ChainStep)>,
+    pub checkpoints: Vec<Checkpoint>,
     pub last_sweep: Vec<SweepVariant>,
+    pub active_mask: Option<Selection>,
 }
 
 impl Session {
@@ -39,43 +53,92 @@ impl Session {
     pub fn current_surface(&self) -> &Surface {
         self.checkpoints
             .last()
-            .map(|(surface, _)| surface)
+            .map(|cp| &cp.surface)
             .unwrap_or(&self.original)
     }
 
     /// Surface immediately before the latest applied checkpoint (or `original`).
     pub fn previous_surface(&self) -> &Surface {
         if self.checkpoints.len() >= 2 {
-            &self.checkpoints[self.checkpoints.len() - 2].0
+            &self.checkpoints[self.checkpoints.len() - 2].surface
         } else {
             &self.original
         }
     }
 
-    /// All applied steps in order.
+    /// All applied recipe-exportable steps in order.
     pub fn applied_steps(&self) -> Vec<&ChainStep> {
-        self.checkpoints.iter().map(|(_, step)| step).collect()
+        self.checkpoints
+            .iter()
+            .filter_map(|cp| cp.step.as_ref())
+            .collect()
     }
 
-    /// Pushes a new committed step onto the checkpoint stack and clears stale sweep cache.
+    /// Returns `true` if any geometry (`transform`) or `composite` op was applied.
+    pub fn has_non_recipe_ops(&self) -> bool {
+        self.checkpoints.iter().any(|cp| cp.step.is_none())
+    }
+
+    /// Descriptions of any non-recipe ops (`transform`, `composite`) in order.
+    pub fn non_recipe_ops(&self) -> Vec<&str> {
+        self.checkpoints
+            .iter()
+            .filter(|cp| cp.step.is_none())
+            .map(|cp| cp.description.as_str())
+            .collect()
+    }
+
+    /// Clears `active_mask` if its dimensions no longer match `current_surface()`.
+    fn clear_mask_if_dims_mismatch(&mut self) {
+        let (w, h) = {
+            let s = self.current_surface();
+            (s.width(), s.height())
+        };
+        if let Some(mask) = &self.active_mask
+            && (mask.width() != w || mask.height() != h)
+        {
+            self.active_mask = None;
+        }
+    }
+
+    /// Pushes a new committed effect step onto the checkpoint stack and clears stale sweep cache.
     pub fn push_step(&mut self, surface: Surface, step: ChainStep) {
-        self.checkpoints.push((surface, step));
+        let description = compact_step_label(&step);
+        self.checkpoints.push(Checkpoint {
+            surface,
+            step: Some(step),
+            description,
+        });
         self.last_sweep.clear();
+        self.clear_mask_if_dims_mismatch();
     }
 
-    /// Pops the last applied step. Returns `true` if a step was undone.
+    /// Pushes a non-recipe operation (`transform` or `composite`) onto the checkpoint stack.
+    pub fn push_op(&mut self, surface: Surface, description: String) {
+        self.checkpoints.push(Checkpoint {
+            surface,
+            step: None,
+            description,
+        });
+        self.last_sweep.clear();
+        self.clear_mask_if_dims_mismatch();
+    }
+
+    /// Pops the last applied checkpoint. Returns `true` if a checkpoint was undone.
     pub fn undo(&mut self) -> bool {
         let popped = self.checkpoints.pop().is_some();
         if popped {
             self.last_sweep.clear();
+            self.clear_mask_if_dims_mismatch();
         }
         popped
     }
 
-    /// Resets the session back to `original`.
+    /// Resets the session back to `original` and clears any active mask.
     pub fn reset(&mut self) {
         self.checkpoints.clear();
         self.last_sweep.clear();
+        self.active_mask = None;
     }
 
     /// Looks up a variant by ID (e.g. `"V2"`, case-insensitive) from `last_sweep`.
@@ -86,13 +149,13 @@ impl Session {
             .find(|v| v.variant_id.eq_ignore_ascii_case(target))
     }
 
-    /// Exports applied steps as a valid `vpaint --headless` recipe JSON object:
+    /// Exports applied effect steps as a valid `vpaint --headless` recipe JSON object:
     /// `{"version": 1, "effects": [...]}`.
     pub fn to_recipe_json(&self) -> Value {
         let effects: Vec<Value> = self
             .checkpoints
             .iter()
-            .map(|(_, step)| step_to_json(step))
+            .filter_map(|cp| cp.step.as_ref().map(step_to_json))
             .collect();
         json!({
             "version": RECIPE_VERSION,
@@ -150,6 +213,7 @@ impl SessionStore {
             original: surface,
             checkpoints: Vec::new(),
             last_sweep: Vec::new(),
+            active_mask: None,
         };
         self.sessions.insert(id.clone(), session);
         self.sessions.get(&id).expect("just inserted")

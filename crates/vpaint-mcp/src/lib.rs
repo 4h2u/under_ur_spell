@@ -8,6 +8,8 @@
 //! window or display server. All diagnostics go strictly to `stderr`.
 
 pub mod contact_sheet;
+pub mod image_ops;
+pub mod mask_ops;
 pub mod metrics;
 pub mod protocol;
 pub mod session;
@@ -15,8 +17,12 @@ pub mod tools;
 
 pub use contact_sheet::{
     CheckerboardMode, CompareMode, ContactTile, CropRect, compose_before_after,
-    compose_contact_sheet, encode_surface_png_base64,
+    compose_before_after_with_grid, compose_contact_sheet, draw_coordinate_grid,
+    encode_surface_png_base64,
 };
-pub use metrics::{ImageMetrics, compute_metrics};
+pub use metrics::{
+    ColorPaletteEntry, ColorSampleReport, ImageMetrics, SamplePointRequest, SampledPoint,
+    compute_metrics, sample_surface_colors,
+};
 pub use protocol::{McpServer, PROTOCOL_VERSION, run_stdio};
-pub use session::{Session, SessionStore};
+pub use session::{Checkpoint, Session, SessionStore};

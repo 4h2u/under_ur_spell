@@ -1,4 +1,4 @@
-//! MCP tool definitions (JSON Schemas) and handlers for all 8 `vpaint-mcp` tools.
+//! MCP tool definitions (JSON Schemas) and handlers for all 12 `vpaint-mcp` tools.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -7,7 +7,7 @@ use std::time::Instant;
 use serde::Serialize;
 use serde_json::{Value, json};
 use vpaint_core::ai_models::{PackKind, builtin_registry, list_installed};
-use vpaint_core::{Document, EffectSpec, Surface};
+use vpaint_core::{BlendMode, Document, EffectSpec, Rgba8, Surface};
 use vpaint_headless::ai::{ai_store_root, validate_ai_step_with_cli};
 use vpaint_headless::{
     ALL_AI_EFFECT_NAMES, AiEffectKind, ChainStep, Device, effect_name, load_mask, parse_step_value,
@@ -16,10 +16,18 @@ use vpaint_headless::{
 
 use crate::contact_sheet::{
     CheckerboardMode, CompareMode, ContactTile, CropRect, DEFAULT_TILE_SIZE, apply_crop,
-    compose_before_after, compose_contact_sheet, encode_surface_png_base64,
-    prepare_preview_surface,
+    compose_before_after_with_grid, compose_contact_sheet, encode_surface_png_base64,
+    prepare_preview_surface_with_grid,
 };
-use crate::metrics::compute_metrics;
+use crate::image_ops::{
+    CompositePlacement, composite_surfaces, crop_surface, flip_surface, pad_surface,
+    parse_blend_mode, resize_lanczos3, rotate_surface,
+};
+use crate::mask_ops::{
+    compute_mask_stats, mask_color_range, mask_ellipse, mask_from_alpha, mask_from_file,
+    mask_linear_gradient, mask_luma_range, mask_radial_gradient, mask_rect, render_mask_preview,
+};
+use crate::metrics::{SamplePointRequest, compute_metrics, sample_surface_colors};
 use crate::session::{
     SessionStore, SweepVariant, compact_step_label, load_flat_image, step_to_json,
     write_atomic_json,
@@ -102,6 +110,10 @@ pub fn dispatch_tool(
         "apply_step" => handle_apply_step(store, args),
         "undo" => handle_undo(store, args),
         "inspect_compare" => handle_inspect_compare(store, args),
+        "set_mask" => handle_set_mask(store, args),
+        "transform" => handle_transform(store, args),
+        "composite" => handle_composite(store, args),
+        "sample_colors" => handle_sample_colors(store, args),
         "export_image" => handle_export_image(store, args),
         other => return Err(format!("unknown tool `{other}`")),
     };
@@ -120,6 +132,19 @@ pub fn tool_definitions() -> Vec<Value> {
             "height": { "type": "integer", "minimum": 1 }
         },
         "required": ["x", "y", "width", "height"]
+    });
+
+    let grid_overlay_schema = json!({
+        "type": "boolean",
+        "description": "Overlay subtle coordinate grid lines and original pixel coordinate labels along top & left edges (default: false)."
+    });
+
+    let rgba_array_schema = json!({
+        "type": "array",
+        "items": { "type": "integer", "minimum": 0, "maximum": 255 },
+        "minItems": 4,
+        "maxItems": 4,
+        "description": "RGBA color as [r, g, b, a] with 0..=255 channels."
     });
 
     vec![
@@ -166,7 +191,8 @@ pub fn tool_definitions() -> Vec<Value> {
                         "minimum": 64,
                         "maximum": 1536,
                         "description": "Max side length in pixels for the returned preview PNG (default: 512)."
-                    }
+                    },
+                    "grid_overlay": grid_overlay_schema
                 },
                 "required": ["path"]
             }
@@ -184,7 +210,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "sweep_effect",
-            "description": "Run 1..16 classical or AI effect variants against the current session surface, cache them as V1..Vn, and return ONE labeled PNG contact sheet (with ORIG + V1..Vn tiles, optional 1:1 crop, automatic checkerboard for alpha) plus per-variant metrics and timings.",
+            "description": "Run 1..16 classical or AI effect variants against the current session surface, cache them as V1..Vn, and return ONE labeled PNG contact sheet (with ORIG + V1..Vn tiles, optional 1:1 crop, automatic checkerboard for alpha) plus per-variant metrics and timings. Automatically uses the session's active_mask unless mask_path is given or ignore_mask=true.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -219,7 +245,11 @@ pub fn tool_definitions() -> Vec<Value> {
                     },
                     "mask_path": {
                         "type": "string",
-                        "description": "Optional soft selection mask image path matching the current surface dimensions."
+                        "description": "Optional soft selection mask image path matching the current surface dimensions (overrides session active_mask)."
+                    },
+                    "ignore_mask": {
+                        "type": "boolean",
+                        "description": "If true, ignore the session's active_mask for this sweep (default: false)."
                     },
                     "checkerboard": {
                         "type": "string",
@@ -238,7 +268,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "apply_step",
-            "description": "Commit a step onto the session checkpoint stack. Pass EITHER variant_id (e.g. \"V2\" from the last sweep_effect — instant, zero recompute) OR step (a ChainStep JSON value).",
+            "description": "Commit a step onto the session checkpoint stack. Pass EITHER variant_id (e.g. \"V2\" from the last sweep_effect — instant, zero recompute) OR step (a ChainStep JSON value). Automatically uses session active_mask unless mask_path is given or ignore_mask=true.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -252,7 +282,11 @@ pub fn tool_definitions() -> Vec<Value> {
                     },
                     "mask_path": {
                         "type": "string",
-                        "description": "Optional soft selection mask path (used when executing `step`)."
+                        "description": "Optional soft selection mask path (used when executing `step`; overrides session active_mask)."
+                    },
+                    "ignore_mask": {
+                        "type": "boolean",
+                        "description": "If true, ignore the session's active_mask when executing `step` (default: false)."
                     },
                     "ai_timeout_secs": {
                         "type": "integer",
@@ -264,34 +298,36 @@ pub fn tool_definitions() -> Vec<Value> {
                         "minimum": 64,
                         "maximum": 1536,
                         "description": "Max side length for the returned preview PNG (default: 512)."
-                    }
+                    },
+                    "grid_overlay": grid_overlay_schema
                 },
                 "required": ["session_id"]
             }
         }),
         json!({
             "name": "undo",
-            "description": "Undo the most recent applied step (or reset the entire session back to original when reset=true) and return updated metrics + preview PNG.",
+            "description": "Undo the most recent applied step, transform, or composite (or reset the entire session back to original and clear active_mask when reset=true) and return updated metrics + preview PNG.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "session_id": { "type": "string" },
                     "reset": {
                         "type": "boolean",
-                        "description": "If true, discard all applied steps and revert to the original image (default: false)."
+                        "description": "If true, discard all applied checkpoints, clear active_mask, and revert to the original image (default: false)."
                     },
                     "preview_max_dim": {
                         "type": "integer",
                         "minimum": 64,
                         "maximum": 1536
-                    }
+                    },
+                    "grid_overlay": grid_overlay_schema
                 },
                 "required": ["session_id"]
             }
         }),
         json!({
             "name": "inspect_compare",
-            "description": "Generate a labeled BEFORE / AFTER comparison PNG (side_by_side or split) against either original or previous checkpoint, with optional 1:1 crop and diff metrics.",
+            "description": "Generate a labeled BEFORE / AFTER comparison PNG (side_by_side or split) against either original or previous checkpoint, with optional 1:1 crop, coordinate grid, and diff metrics.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -316,6 +352,173 @@ pub fn tool_definitions() -> Vec<Value> {
                     "checkerboard": {
                         "type": "string",
                         "enum": ["auto", "always", "never"]
+                    },
+                    "grid_overlay": grid_overlay_schema
+                },
+                "required": ["session_id"]
+            }
+        }),
+        json!({
+            "name": "set_mask",
+            "description": "Create, modify, or clear the session's active soft selection mask. Subsequent sweep_effect and apply_step calls automatically respect this mask unless ignore_mask=true. Returns mask coverage stats + a sakura-tinted mask overlay preview PNG.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "mode": {
+                        "type": "string",
+                        "enum": [
+                            "rect",
+                            "ellipse",
+                            "linear_gradient",
+                            "radial_gradient",
+                            "luma_range",
+                            "color_range",
+                            "from_alpha",
+                            "from_file",
+                            "invert",
+                            "feather",
+                            "clear"
+                        ],
+                        "description": "Mask operation mode."
+                    },
+                    "x": { "type": "integer", "description": "rect: left X coordinate." },
+                    "y": { "type": "integer", "description": "rect: top Y coordinate." },
+                    "width": { "type": "integer", "minimum": 1, "description": "rect: width in pixels." },
+                    "height": { "type": "integer", "minimum": 1, "description": "rect: height in pixels." },
+                    "cx": { "type": "number", "description": "ellipse / radial_gradient: center X." },
+                    "cy": { "type": "number", "description": "ellipse / radial_gradient: center Y." },
+                    "rx": { "type": "number", "description": "ellipse: horizontal radius > 0." },
+                    "ry": { "type": "number", "description": "ellipse: vertical radius > 0." },
+                    "x0": { "type": "number", "description": "linear_gradient: start X (255 selected)." },
+                    "y0": { "type": "number", "description": "linear_gradient: start Y (255 selected)." },
+                    "x1": { "type": "number", "description": "linear_gradient: end X (0 unselected)." },
+                    "y1": { "type": "number", "description": "linear_gradient: end Y (0 unselected)." },
+                    "inner_radius": { "type": "number", "minimum": 0, "description": "radial_gradient: full-coverage inner radius." },
+                    "outer_radius": { "type": "number", "description": "radial_gradient: zero-coverage outer radius." },
+                    "min": { "type": "number", "minimum": 0, "maximum": 1, "description": "luma_range: minimum BT.709 luminance (0.0..=1.0)." },
+                    "max": { "type": "number", "minimum": 0, "maximum": 1, "description": "luma_range: maximum BT.709 luminance (0.0..=1.0)." },
+                    "r": { "type": "integer", "minimum": 0, "maximum": 255, "description": "color_range: target red channel." },
+                    "g": { "type": "integer", "minimum": 0, "maximum": 255, "description": "color_range: target green channel." },
+                    "b": { "type": "integer", "minimum": 0, "maximum": 255, "description": "color_range: target blue channel." },
+                    "tolerance": { "type": "number", "minimum": 0, "maximum": 1, "description": "color_range: normalized RGB distance tolerance (0.0..=1.0)." },
+                    "softness": { "type": "number", "minimum": 0, "maximum": 1, "description": "luma_range / color_range: falloff softness (default: 0.0)." },
+                    "path": { "type": "string", "description": "from_file: path to mask image matching surface dimensions." },
+                    "feather": { "type": "number", "minimum": 0, "description": "Optional Gaussian feather radius in pixels (for rect, ellipse, from_alpha)." },
+                    "radius": { "type": "number", "minimum": 0, "description": "feather mode: Gaussian feather radius in pixels." },
+                    "invert": { "type": "boolean", "description": "Invert resulting mask coverage (default: false)." },
+                    "preview_max_dim": {
+                        "type": "integer",
+                        "minimum": 64,
+                        "maximum": 1536,
+                        "description": "Max side length for the returned preview PNG (default: 512)."
+                    },
+                    "grid_overlay": grid_overlay_schema
+                },
+                "required": ["session_id", "mode"]
+            }
+        }),
+        json!({
+            "name": "transform",
+            "description": "Apply a geometry transform (resize with Lanczos3, crop, rotate 90/180/270 CW, flip horizontal/vertical, or pad) onto the session undo stack. Clears active_mask if dimensions change. Returns updated metrics + preview PNG.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "op": {
+                        "type": "string",
+                        "enum": ["resize", "crop", "rotate", "flip", "pad"],
+                        "description": "Geometry operation."
+                    },
+                    "width": { "type": "integer", "minimum": 1, "description": "resize / crop: width in pixels (for resize, omitting height preserves aspect ratio)." },
+                    "height": { "type": "integer", "minimum": 1, "description": "resize / crop: height in pixels (for resize, omitting width preserves aspect ratio)." },
+                    "x": { "type": "integer", "minimum": 0, "description": "crop: left X coordinate." },
+                    "y": { "type": "integer", "minimum": 0, "description": "crop: top Y coordinate." },
+                    "degrees": { "type": "integer", "enum": [90, 180, 270], "description": "rotate: clockwise rotation degrees." },
+                    "axis": { "type": "string", "enum": ["horizontal", "vertical"], "description": "flip: flip axis." },
+                    "top": { "type": "integer", "minimum": 0, "description": "pad: top padding in pixels (default: 0)." },
+                    "right": { "type": "integer", "minimum": 0, "description": "pad: right padding in pixels (default: 0)." },
+                    "bottom": { "type": "integer", "minimum": 0, "description": "pad: bottom padding in pixels (default: 0)." },
+                    "left": { "type": "integer", "minimum": 0, "description": "pad: left padding in pixels (default: 0)." },
+                    "color": rgba_array_schema,
+                    "preview_max_dim": {
+                        "type": "integer",
+                        "minimum": 64,
+                        "maximum": 1536,
+                        "description": "Max side length for the returned preview PNG (default: 512)."
+                    },
+                    "grid_overlay": grid_overlay_schema
+                },
+                "required": ["session_id", "op"]
+            }
+        }),
+        json!({
+            "name": "composite",
+            "description": "Composite an image file (overlay_path) or solid RGBA color (color) OVER or UNDER the current session surface with optional offset, resize, opacity, and blend mode. Undoable via undo. Returns updated metrics + preview PNG.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "placement": {
+                        "type": "string",
+                        "enum": ["over", "under"],
+                        "description": "Composite overlay above (\"over\", default) or behind (\"under\", e.g. background behind a transparent cutout) the current surface."
+                    },
+                    "overlay_path": {
+                        "type": "string",
+                        "description": "Path to a flat image file to composite (mutually exclusive with `color`)."
+                    },
+                    "color": rgba_array_schema,
+                    "x": { "type": "integer", "description": "Horizontal offset in pixels (default: 0)." },
+                    "y": { "type": "integer", "description": "Vertical offset in pixels (default: 0)." },
+                    "width": { "type": "integer", "minimum": 1, "description": "Optional target width for the overlay (resizes overlay_path with Lanczos3, or sets solid fill width)." },
+                    "height": { "type": "integer", "minimum": 1, "description": "Optional target height for the overlay (resizes overlay_path with Lanczos3, or sets solid fill height)." },
+                    "opacity": { "type": "number", "minimum": 0, "maximum": 1, "description": "Overlay opacity in 0.0..=1.0 (default: 1.0)." },
+                    "blend_mode": {
+                        "type": "string",
+                        "enum": ["normal", "multiply", "screen", "overlay", "darken", "lighten", "add"],
+                        "description": "Blend mode (default: \"normal\")."
+                    },
+                    "preview_max_dim": {
+                        "type": "integer",
+                        "minimum": 64,
+                        "maximum": 1536,
+                        "description": "Max side length for the returned preview PNG (default: 512)."
+                    },
+                    "grid_overlay": grid_overlay_schema
+                },
+                "required": ["session_id"]
+            }
+        }),
+        json!({
+            "name": "sample_colors",
+            "description": "Extract dominant color palette (hex/RGB/pct, ignoring transparent pixels), sample exact pixel or neighborhood RGBA values at requested coordinates, and compute a 16-bin normalized luminance histogram. Returns pure JSON (zero image tokens).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "palette_size": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 16,
+                        "description": "Number of dominant palette colors to return (default: 6, max: 16)."
+                    },
+                    "points": {
+                        "type": "array",
+                        "description": "Optional list of pixel coordinates to sample.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "x": { "type": "integer", "minimum": 0 },
+                                "y": { "type": "integer", "minimum": 0 },
+                                "radius": { "type": "integer", "minimum": 0, "maximum": 64, "description": "Optional square neighborhood half-width (default: 0 = exact pixel)." }
+                            },
+                            "required": ["x", "y"]
+                        }
+                    },
+                    "include_histogram": {
+                        "type": "boolean",
+                        "description": "Include 16-bin normalized BT.709 luminance histogram (default: true)."
                     }
                 },
                 "required": ["session_id"]
@@ -527,6 +730,68 @@ fn require_string<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("missing required string parameter `{key}`"))
 }
 
+fn parse_grid_overlay(args: &Value) -> bool {
+    args.get("grid_overlay")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn require_f32(args: &Value, key: &str) -> Result<f32, String> {
+    args.get(key)
+        .and_then(Value::as_f64)
+        .map(|v| v as f32)
+        .ok_or_else(|| format!("missing required numeric parameter `{key}`"))
+}
+
+fn require_i32(args: &Value, key: &str) -> Result<i32, String> {
+    args.get(key)
+        .and_then(Value::as_i64)
+        .and_then(|v| i32::try_from(v).ok())
+        .ok_or_else(|| format!("missing required integer parameter `{key}`"))
+}
+
+fn require_u32(args: &Value, key: &str) -> Result<u32, String> {
+    args.get(key)
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| format!("missing required non-negative integer parameter `{key}`"))
+}
+
+fn require_u8(args: &Value, key: &str) -> Result<u8, String> {
+    args.get(key)
+        .and_then(Value::as_u64)
+        .and_then(|v| u8::try_from(v).ok())
+        .ok_or_else(|| format!("missing required byte parameter `{key}` (0..=255)"))
+}
+
+fn parse_optional_rgba(args: &Value, key: &str) -> Result<Option<Rgba8>, String> {
+    let Some(val) = args.get(key).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let arr = val
+        .as_array()
+        .ok_or_else(|| format!("`{key}` must be an array of 4 integers [r, g, b, a]"))?;
+    if arr.len() != 4 {
+        return Err(format!(
+            "`{key}` must have exactly 4 elements [r, g, b, a] (got {})",
+            arr.len()
+        ));
+    }
+    let mut channels = [0u8; 4];
+    for (i, item) in arr.iter().enumerate() {
+        channels[i] = item
+            .as_u64()
+            .and_then(|v| u8::try_from(v).ok())
+            .ok_or_else(|| format!("`{key}[{i}]` must be an integer in 0..=255"))?;
+    }
+    Ok(Some(Rgba8::new(
+        channels[0],
+        channels[1],
+        channels[2],
+        channels[3],
+    )))
+}
+
 fn handle_session_open(store: &mut SessionStore, args: &Value) -> Result<ToolResult, String> {
     let path_str = require_string(args, "path")?;
     let device = parse_device(args)?;
@@ -534,11 +799,17 @@ fn handle_session_open(store: &mut SessionStore, args: &Value) -> Result<ToolRes
         .get("preview_max_dim")
         .and_then(Value::as_u64)
         .unwrap_or(512) as u32;
+    let grid_overlay = parse_grid_overlay(args);
 
     let path = PathBuf::from(path_str);
     let surface = load_flat_image(&path)?;
     let metrics = compute_metrics(&surface, None);
-    let preview = prepare_preview_surface(&surface, preview_max_dim, CheckerboardMode::Auto);
+    let preview = prepare_preview_surface_with_grid(
+        &surface,
+        preview_max_dim,
+        CheckerboardMode::Auto,
+        grid_overlay,
+    );
     let png_b64 = encode_surface_png_base64(&preview)?;
 
     let session = store.insert_session(path, device, surface);
@@ -550,6 +821,7 @@ fn handle_session_open(store: &mut SessionStore, args: &Value) -> Result<ToolRes
         "height": metrics.height,
         "metrics": metrics,
         "applied_steps": 0,
+        "grid_overlay": grid_overlay,
     });
     Ok(ToolResult::ok_image_and_json(png_b64, &payload))
 }
@@ -605,39 +877,50 @@ fn handle_sweep_effect(store: &mut SessionStore, args: &Value) -> Result<ToolRes
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
+    let ignore_mask = args
+        .get("ignore_mask")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let ai_timeout_secs = args.get("ai_timeout_secs").and_then(Value::as_u64);
 
-    // 1. Validate every ChainStep upfront before running anything.
-    let mut parsed_steps: Vec<ChainStep> = Vec::with_capacity(raw_variants.len());
-    for (idx, val) in raw_variants.iter().enumerate() {
-        let step = parse_step_value(idx, val.clone())
-            .map_err(|err| format!("variant V{}: {err}", idx + 1))?;
-        if let ChainStep::Ai(ai_step) = &step {
-            validate_ai_step_with_cli(idx, ai_step, mask_path.is_some())
-                .map_err(|err| format!("variant V{}: {err}", idx + 1))?;
-        }
-        parsed_steps.push(step);
-    }
-
-    // 2. Snapshot current surface & device from session.
-    let (base_surface, device) = {
+    // 1. Snapshot current surface, device, and active mask from session.
+    let (base_surface, device, session_mask) = {
         let session = store.get(session_id)?;
-        (session.current_surface().clone(), session.device)
+        (
+            session.current_surface().clone(),
+            session.device,
+            session.active_mask.clone(),
+        )
     };
 
-    // Validate crop upfront against base surface.
-    let base_crop_surface = match crop {
-        Some(rect) => Some(apply_crop(&base_surface, rect)?),
-        None => None,
-    };
-
-    // Load optional mask once.
+    // Resolve effective mask: explicit mask_path > session active_mask (unless ignore_mask).
     let mask_selection = match &mask_path {
         Some(path) => {
             let (sel, _) = load_mask(path, base_surface.width(), base_surface.height())
                 .map_err(|err| err.to_string())?;
             Some(sel)
         }
+        None if !ignore_mask => session_mask
+            .filter(|m| m.width() == base_surface.width() && m.height() == base_surface.height()),
+        None => None,
+    };
+    let mask_used = mask_selection.is_some();
+
+    // 2. Validate every ChainStep upfront before running anything.
+    let mut parsed_steps: Vec<ChainStep> = Vec::with_capacity(raw_variants.len());
+    for (idx, val) in raw_variants.iter().enumerate() {
+        let step = parse_step_value(idx, val.clone())
+            .map_err(|err| format!("variant V{}: {err}", idx + 1))?;
+        if let ChainStep::Ai(ai_step) = &step {
+            validate_ai_step_with_cli(idx, ai_step, mask_used)
+                .map_err(|err| format!("variant V{}: {err}", idx + 1))?;
+        }
+        parsed_steps.push(step);
+    }
+
+    // Validate crop upfront against base surface.
+    let base_crop_surface = match crop {
+        Some(rect) => Some(apply_crop(&base_surface, rect)?),
         None => None,
     };
 
@@ -695,6 +978,7 @@ fn handle_sweep_effect(store: &mut SessionStore, args: &Value) -> Result<ToolRes
                     variant_id: variant_id.clone(),
                     step: step.clone(),
                     surface: out_surface.clone(),
+                    mask_used,
                 });
                 rendered.push(RenderedVariant {
                     variant_id,
@@ -790,6 +1074,7 @@ fn handle_sweep_effect(store: &mut SessionStore, args: &Value) -> Result<ToolRes
         "sheet_height": sheet.height(),
         "crop": crop,
         "include_original": include_original,
+        "mask_used": mask_used,
         "variants": variant_reports,
         "total_millis": total_millis,
     });
@@ -828,6 +1113,7 @@ fn handle_apply_step(store: &mut SessionStore, args: &Value) -> Result<ToolResul
         .get("preview_max_dim")
         .and_then(Value::as_u64)
         .unwrap_or(512) as u32;
+    let grid_overlay = parse_grid_overlay(args);
 
     if variant_id.is_some() && raw_step.is_some() {
         return Err("provide either `variant_id` or `step`, not both".to_owned());
@@ -838,7 +1124,8 @@ fn handle_apply_step(store: &mut SessionStore, args: &Value) -> Result<ToolResul
         );
     }
 
-    let (committed_surface, committed_step, backend, millis, cached) = if let Some(vid) = variant_id
+    let (committed_surface, committed_step, backend, millis, cached, mask_used) = if let Some(vid) =
+        variant_id
     {
         let session = store.get(session_id)?;
         let found = session.find_sweep_variant(vid).ok_or_else(|| {
@@ -864,6 +1151,7 @@ fn handle_apply_step(store: &mut SessionStore, args: &Value) -> Result<ToolResul
             "cached-sweep".to_owned(),
             0.0,
             true,
+            found.mask_used,
         )
     } else {
         let mask_path = args
@@ -871,15 +1159,19 @@ fn handle_apply_step(store: &mut SessionStore, args: &Value) -> Result<ToolResul
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
+        let ignore_mask = args
+            .get("ignore_mask")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let ai_timeout_secs = args.get("ai_timeout_secs").and_then(Value::as_u64);
         let step = parse_step_value(0, raw_step.unwrap().clone()).map_err(|err| err.to_string())?;
-        if let ChainStep::Ai(ai_step) = &step {
-            validate_ai_step_with_cli(0, ai_step, mask_path.is_some())
-                .map_err(|err| err.to_string())?;
-        }
-        let (base, device) = {
+        let (base, device, session_mask) = {
             let session = store.get(session_id)?;
-            (session.current_surface().clone(), session.device)
+            (
+                session.current_surface().clone(),
+                session.device,
+                session.active_mask.clone(),
+            )
         };
         let mask_selection = match &mask_path {
             Some(path) => {
@@ -887,8 +1179,15 @@ fn handle_apply_step(store: &mut SessionStore, args: &Value) -> Result<ToolResul
                     load_mask(path, base.width(), base.height()).map_err(|err| err.to_string())?;
                 Some(sel)
             }
+            None if !ignore_mask => {
+                session_mask.filter(|m| m.width() == base.width() && m.height() == base.height())
+            }
             None => None,
         };
+        let mask_used = mask_selection.is_some();
+        if let ChainStep::Ai(ai_step) = &step {
+            validate_ai_step_with_cli(0, ai_step, mask_used).map_err(|err| err.to_string())?;
+        }
         let (out, record) = store
             .run_step(
                 device,
@@ -904,6 +1203,7 @@ fn handle_apply_step(store: &mut SessionStore, args: &Value) -> Result<ToolResul
             record.backend.as_str().to_owned(),
             record.millis,
             false,
+            mask_used,
         )
     };
 
@@ -913,7 +1213,12 @@ fn handle_apply_step(store: &mut SessionStore, args: &Value) -> Result<ToolResul
         session.push_step(committed_surface, committed_step.clone());
         let curr = session.current_surface();
         let metrics = compute_metrics(curr, Some(&prev));
-        let preview = prepare_preview_surface(curr, preview_max_dim, CheckerboardMode::Auto);
+        let preview = prepare_preview_surface_with_grid(
+            curr,
+            preview_max_dim,
+            CheckerboardMode::Auto,
+            grid_overlay,
+        );
         let b64 = encode_surface_png_base64(&preview)?;
         (metrics, session.checkpoints.len(), b64)
     };
@@ -924,8 +1229,10 @@ fn handle_apply_step(store: &mut SessionStore, args: &Value) -> Result<ToolResul
         "applied_steps": applied_steps,
         "backend": backend,
         "cached": cached,
+        "mask_used": mask_used,
         "millis": (millis * 100.0).round() / 100.0,
         "metrics": metrics,
+        "grid_overlay": grid_overlay,
     });
     Ok(ToolResult::ok_image_and_json(preview_b64, &payload))
 }
@@ -937,10 +1244,11 @@ fn handle_undo(store: &mut SessionStore, args: &Value) -> Result<ToolResult, Str
         .get("preview_max_dim")
         .and_then(Value::as_u64)
         .unwrap_or(512) as u32;
+    let grid_overlay = parse_grid_overlay(args);
 
     let session = store.get_mut(session_id)?;
     let undone = if reset {
-        let had = !session.checkpoints.is_empty();
+        let had = !session.checkpoints.is_empty() || session.active_mask.is_some();
         session.reset();
         had
     } else {
@@ -949,7 +1257,12 @@ fn handle_undo(store: &mut SessionStore, args: &Value) -> Result<ToolResult, Str
 
     let curr = session.current_surface();
     let metrics = compute_metrics(curr, Some(&session.original));
-    let preview = prepare_preview_surface(curr, preview_max_dim, CheckerboardMode::Auto);
+    let preview = prepare_preview_surface_with_grid(
+        curr,
+        preview_max_dim,
+        CheckerboardMode::Auto,
+        grid_overlay,
+    );
     let b64 = encode_surface_png_base64(&preview)?;
 
     let payload = json!({
@@ -957,7 +1270,9 @@ fn handle_undo(store: &mut SessionStore, args: &Value) -> Result<ToolResult, Str
         "reset": reset,
         "undone": undone,
         "applied_steps": session.checkpoints.len(),
+        "has_mask": session.active_mask.is_some(),
         "metrics": metrics,
+        "grid_overlay": grid_overlay,
     });
     Ok(ToolResult::ok_image_and_json(b64, &payload))
 }
@@ -980,6 +1295,7 @@ fn handle_inspect_compare(store: &mut SessionStore, args: &Value) -> Result<Tool
     let crop = parse_crop(args)?;
     let max_dim = args.get("max_dim").and_then(Value::as_u64).unwrap_or(768) as u32;
     let checkerboard = parse_checkerboard(args)?;
+    let grid_overlay = parse_grid_overlay(args);
 
     let session = store.get(session_id)?;
     let before_full = if against == "previous" {
@@ -1005,7 +1321,14 @@ fn handle_inspect_compare(store: &mut SessionStore, args: &Value) -> Result<Tool
         None => (before_full.clone(), after_full.clone()),
     };
 
-    let compared = compose_before_after(&before_view, &after_view, mode, max_dim, checkerboard);
+    let compared = compose_before_after_with_grid(
+        &before_view,
+        &after_view,
+        mode,
+        max_dim,
+        checkerboard,
+        grid_overlay,
+    );
     let png_b64 = encode_surface_png_base64(&compared)?;
 
     let before_metrics = compute_metrics(&before_view, None);
@@ -1019,11 +1342,371 @@ fn handle_inspect_compare(store: &mut SessionStore, args: &Value) -> Result<Tool
         },
         "against": against,
         "crop": crop,
+        "grid_overlay": grid_overlay,
         "applied_steps": session.checkpoints.len(),
         "before_metrics": before_metrics,
         "after_metrics": after_metrics,
     });
     Ok(ToolResult::ok_image_and_json(png_b64, &payload))
+}
+
+fn handle_set_mask(store: &mut SessionStore, args: &Value) -> Result<ToolResult, String> {
+    let session_id = require_string(args, "session_id")?;
+    let mode = require_string(args, "mode")?.trim().to_ascii_lowercase();
+    let preview_max_dim = args
+        .get("preview_max_dim")
+        .and_then(Value::as_u64)
+        .unwrap_or(512) as u32;
+    let grid_overlay = parse_grid_overlay(args);
+    let invert = args.get("invert").and_then(Value::as_bool).unwrap_or(false);
+    let feather = args.get("feather").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+    let softness = args.get("softness").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+
+    let session = store.get_mut(session_id)?;
+    let surf = session.current_surface().clone();
+    let (w, h) = (surf.width(), surf.height());
+
+    let new_mask = match mode.as_str() {
+        "rect" => {
+            let x = require_i32(args, "x")?;
+            let y = require_i32(args, "y")?;
+            let width = require_u32(args, "width")?;
+            let height = require_u32(args, "height")?;
+            Some(mask_rect(w, h, x, y, width, height, feather, invert)?)
+        }
+        "ellipse" => {
+            let cx = require_f32(args, "cx")?;
+            let cy = require_f32(args, "cy")?;
+            let rx = require_f32(args, "rx")?;
+            let ry = require_f32(args, "ry")?;
+            Some(mask_ellipse(w, h, cx, cy, rx, ry, feather, invert)?)
+        }
+        "linear_gradient" => {
+            let x0 = require_f32(args, "x0")?;
+            let y0 = require_f32(args, "y0")?;
+            let x1 = require_f32(args, "x1")?;
+            let y1 = require_f32(args, "y1")?;
+            Some(mask_linear_gradient(w, h, x0, y0, x1, y1, invert)?)
+        }
+        "radial_gradient" => {
+            let cx = require_f32(args, "cx")?;
+            let cy = require_f32(args, "cy")?;
+            let inner_radius = require_f32(args, "inner_radius")?;
+            let outer_radius = require_f32(args, "outer_radius")?;
+            Some(mask_radial_gradient(
+                w,
+                h,
+                cx,
+                cy,
+                inner_radius,
+                outer_radius,
+                invert,
+            )?)
+        }
+        "luma_range" => {
+            let min = require_f32(args, "min")?;
+            let max = require_f32(args, "max")?;
+            Some(mask_luma_range(&surf, min, max, softness, invert)?)
+        }
+        "color_range" => {
+            let r = require_u8(args, "r")?;
+            let g = require_u8(args, "g")?;
+            let b = require_u8(args, "b")?;
+            let tolerance = require_f32(args, "tolerance")?;
+            Some(mask_color_range(
+                &surf, r, g, b, tolerance, softness, invert,
+            )?)
+        }
+        "from_alpha" => Some(mask_from_alpha(&surf, feather, invert)?),
+        "from_file" => {
+            let path = require_string(args, "path")?;
+            Some(mask_from_file(std::path::Path::new(path), w, h, invert)?)
+        }
+        "invert" => {
+            let current = session
+                .active_mask
+                .as_ref()
+                .ok_or_else(|| "cannot invert mask: no active mask is set".to_owned())?;
+            Some(current.inverted())
+        }
+        "feather" => {
+            let radius = require_f32(args, "radius")?;
+            if !radius.is_finite() || radius < 0.0 {
+                return Err(format!("feather `radius` must be >= 0.0 (got {radius})"));
+            }
+            let current = session
+                .active_mask
+                .as_ref()
+                .ok_or_else(|| "cannot feather mask: no active mask is set".to_owned())?;
+            Some(current.feather(radius))
+        }
+        "clear" => None,
+        other => {
+            return Err(format!(
+                "invalid set_mask `mode` `{other}` (expected rect, ellipse, linear_gradient, radial_gradient, luma_range, color_range, from_alpha, from_file, invert, feather, or clear)"
+            ));
+        }
+    };
+
+    session.active_mask = new_mask;
+    let stats = compute_mask_stats(session.active_mask.as_ref(), w, h);
+    let preview = render_mask_preview(
+        &surf,
+        session.active_mask.as_ref(),
+        preview_max_dim,
+        grid_overlay,
+    );
+    let png_b64 = encode_surface_png_base64(&preview)?;
+
+    let payload = json!({
+        "session_id": session_id,
+        "mode": mode,
+        "has_mask": stats.has_mask,
+        "masked_pct": stats.masked_pct,
+        "unmasked_pct": stats.unmasked_pct,
+        "width": stats.width,
+        "height": stats.height,
+        "grid_overlay": grid_overlay,
+    });
+    Ok(ToolResult::ok_image_and_json(png_b64, &payload))
+}
+
+fn handle_transform(store: &mut SessionStore, args: &Value) -> Result<ToolResult, String> {
+    let session_id = require_string(args, "session_id")?;
+    let op = require_string(args, "op")?.trim().to_ascii_lowercase();
+    let preview_max_dim = args
+        .get("preview_max_dim")
+        .and_then(Value::as_u64)
+        .unwrap_or(512) as u32;
+    let grid_overlay = parse_grid_overlay(args);
+
+    let base = store.get(session_id)?.current_surface().clone();
+    let (transformed, description) = match op.as_str() {
+        "resize" => {
+            let width = args
+                .get("width")
+                .and_then(Value::as_u64)
+                .map(|v| u32::try_from(v).map_err(|_| "`width` out of u32 range".to_owned()))
+                .transpose()?;
+            let height = args
+                .get("height")
+                .and_then(Value::as_u64)
+                .map(|v| u32::try_from(v).map_err(|_| "`height` out of u32 range".to_owned()))
+                .transpose()?;
+            let out = resize_lanczos3(&base, width, height)?;
+            let desc = format!("transform:resize {}x{}", out.width(), out.height());
+            (out, desc)
+        }
+        "crop" => {
+            let x = require_u32(args, "x")?;
+            let y = require_u32(args, "y")?;
+            let width = require_u32(args, "width")?;
+            let height = require_u32(args, "height")?;
+            let out = crop_surface(&base, x, y, width, height)?;
+            let desc = format!("transform:crop {x},{y} {width}x{height}");
+            (out, desc)
+        }
+        "rotate" => {
+            let degrees = require_i32(args, "degrees")?;
+            let out = rotate_surface(&base, degrees)?;
+            let desc = format!("transform:rotate {degrees}");
+            (out, desc)
+        }
+        "flip" => {
+            let axis = require_string(args, "axis")?;
+            let out = flip_surface(&base, axis)?;
+            let desc = format!("transform:flip {axis}");
+            (out, desc)
+        }
+        "pad" => {
+            let top = args.get("top").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let right = args.get("right").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let bottom = args.get("bottom").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let left = args.get("left").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let color = parse_optional_rgba(args, "color")?.unwrap_or(Rgba8::TRANSPARENT);
+            let out = pad_surface(&base, top, right, bottom, left, color)?;
+            let desc = format!("transform:pad {top},{right},{bottom},{left}");
+            (out, desc)
+        }
+        other => {
+            return Err(format!(
+                "invalid transform `op` `{other}` (expected resize, crop, rotate, flip, or pad)"
+            ));
+        }
+    };
+
+    let session = store.get_mut(session_id)?;
+    let had_mask = session.active_mask.is_some();
+    session.push_op(transformed, description.clone());
+    let mask_cleared = had_mask && session.active_mask.is_none();
+    let curr = session.current_surface();
+    let metrics = compute_metrics(curr, Some(&base));
+    let preview = prepare_preview_surface_with_grid(
+        curr,
+        preview_max_dim,
+        CheckerboardMode::Auto,
+        grid_overlay,
+    );
+    let png_b64 = encode_surface_png_base64(&preview)?;
+
+    let payload = json!({
+        "session_id": session_id,
+        "op": op,
+        "description": description,
+        "width": curr.width(),
+        "height": curr.height(),
+        "applied_steps": session.checkpoints.len(),
+        "mask_cleared": mask_cleared,
+        "metrics": metrics,
+        "grid_overlay": grid_overlay,
+    });
+    Ok(ToolResult::ok_image_and_json(png_b64, &payload))
+}
+
+fn handle_composite(store: &mut SessionStore, args: &Value) -> Result<ToolResult, String> {
+    let session_id = require_string(args, "session_id")?;
+    let placement = match args.get("placement").and_then(Value::as_str) {
+        None => CompositePlacement::Over,
+        Some(s) => CompositePlacement::parse(s)?,
+    };
+    let overlay_path = args
+        .get("overlay_path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let color = parse_optional_rgba(args, "color")?;
+
+    if overlay_path.is_some() && color.is_some() {
+        return Err("provide either `overlay_path` or `color`, not both".to_owned());
+    }
+    if overlay_path.is_none() && color.is_none() {
+        return Err("composite requires either `overlay_path` or `color`".to_owned());
+    }
+
+    let x = args.get("x").and_then(Value::as_i64).unwrap_or(0) as i32;
+    let y = args.get("y").and_then(Value::as_i64).unwrap_or(0) as i32;
+    let target_w = args
+        .get("width")
+        .and_then(Value::as_u64)
+        .map(|v| u32::try_from(v).map_err(|_| "`width` out of u32 range".to_owned()))
+        .transpose()?;
+    let target_h = args
+        .get("height")
+        .and_then(Value::as_u64)
+        .map(|v| u32::try_from(v).map_err(|_| "`height` out of u32 range".to_owned()))
+        .transpose()?;
+    let opacity = args.get("opacity").and_then(Value::as_f64).unwrap_or(1.0) as f32;
+    let blend_mode = match args.get("blend_mode").and_then(Value::as_str) {
+        None => BlendMode::Normal,
+        Some(s) => parse_blend_mode(s)?,
+    };
+    let preview_max_dim = args
+        .get("preview_max_dim")
+        .and_then(Value::as_u64)
+        .unwrap_or(512) as u32;
+    let grid_overlay = parse_grid_overlay(args);
+
+    let base = store.get(session_id)?.current_surface().clone();
+    let (overlay, source_desc) = if let Some(path) = overlay_path {
+        let loaded = load_flat_image(&path)?;
+        let sized = if target_w.is_some() || target_h.is_some() {
+            resize_lanczos3(&loaded, target_w, target_h)?
+        } else {
+            loaded
+        };
+        (sized, format!("file:{}", path.display()))
+    } else {
+        let fill = color.unwrap();
+        let w = target_w.unwrap_or(base.width());
+        let h = target_h.unwrap_or(base.height());
+        if w == 0 || h == 0 {
+            return Err("composite solid fill `width` and `height` must be > 0".to_owned());
+        }
+        (
+            Surface::new(w, h, fill),
+            format!("rgba({},{},{},{})", fill.r, fill.g, fill.b, fill.a),
+        )
+    };
+
+    let composited = composite_surfaces(&base, &overlay, placement, x, y, blend_mode, opacity)?;
+    let description = format!("composite:{} {}", placement.as_str(), source_desc);
+
+    let session = store.get_mut(session_id)?;
+    session.push_op(composited, description.clone());
+    let curr = session.current_surface();
+    let metrics = compute_metrics(curr, Some(&base));
+    let preview = prepare_preview_surface_with_grid(
+        curr,
+        preview_max_dim,
+        CheckerboardMode::Auto,
+        grid_overlay,
+    );
+    let png_b64 = encode_surface_png_base64(&preview)?;
+
+    let payload = json!({
+        "session_id": session_id,
+        "placement": placement.as_str(),
+        "description": description,
+        "width": curr.width(),
+        "height": curr.height(),
+        "applied_steps": session.checkpoints.len(),
+        "metrics": metrics,
+        "grid_overlay": grid_overlay,
+    });
+    Ok(ToolResult::ok_image_and_json(png_b64, &payload))
+}
+
+fn handle_sample_colors(store: &mut SessionStore, args: &Value) -> Result<ToolResult, String> {
+    let session_id = require_string(args, "session_id")?;
+    let palette_size = args
+        .get("palette_size")
+        .and_then(Value::as_u64)
+        .unwrap_or(6)
+        .clamp(1, 16) as usize;
+    let include_histogram = args
+        .get("include_histogram")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    let mut points: Vec<SamplePointRequest> = Vec::new();
+    if let Some(raw_points) = args.get("points").filter(|v| !v.is_null()) {
+        let arr = raw_points
+            .as_array()
+            .ok_or_else(|| "`points` must be an array of {x, y, radius?} objects".to_owned())?;
+        for (i, item) in arr.iter().enumerate() {
+            let x = item
+                .get("x")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| format!("points[{i}] missing non-negative integer `x`"))?;
+            let y = item
+                .get("y")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| format!("points[{i}] missing non-negative integer `y`"))?;
+            let radius = item
+                .get("radius")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .min(64) as u32;
+            points.push(SamplePointRequest { x, y, radius });
+        }
+    }
+
+    let session = store.get(session_id)?;
+    let report = sample_surface_colors(
+        session.current_surface(),
+        palette_size,
+        &points,
+        include_histogram,
+    )?;
+
+    let mut payload = serde_json::to_value(&report)
+        .map_err(|err| format!("failed to serialize color report: {err}"))?;
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("session_id".to_owned(), json!(session_id));
+    }
+    Ok(ToolResult::ok_json(&payload))
 }
 
 fn handle_export_image(store: &mut SessionStore, args: &Value) -> Result<ToolResult, String> {
@@ -1059,10 +1742,15 @@ fn handle_export_image(store: &mut SessionStore, args: &Value) -> Result<ToolRes
     write_atomic_image(&doc, &output_path).map_err(|err| err.to_string())?;
 
     let mut written_recipe: Option<String> = None;
+    let non_recipe_ops: Vec<String> = session
+        .non_recipe_ops()
+        .into_iter()
+        .map(ToOwned::to_owned)
+        .collect();
     if let Some(rpath) = recipe_path {
-        if session.checkpoints.is_empty() {
+        if session.applied_steps().is_empty() {
             return Err(
-                "cannot write recipe_path when 0 steps have been applied (vpaint --headless requires at least 1 effect)"
+                "cannot write recipe_path when 0 effect steps have been applied (vpaint --headless requires at least 1 effect)"
                     .to_owned(),
             );
         }
@@ -1072,14 +1760,23 @@ fn handle_export_image(store: &mut SessionStore, args: &Value) -> Result<ToolRes
     }
 
     let elapsed_ms = (started.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
-    let payload = json!({
+    let mut payload = json!({
         "session_id": session_id,
         "output_path": output_path.display().to_string(),
         "recipe_path": written_recipe,
         "width": doc.width(),
         "height": doc.height(),
         "applied_steps": session.checkpoints.len(),
+        "recipe_steps": session.applied_steps().len(),
         "millis": elapsed_ms,
     });
+    if !non_recipe_ops.is_empty() {
+        payload["non_recipe_ops"] = json!(non_recipe_ops);
+        if written_recipe.is_some() {
+            payload["recipe_note"] = json!(
+                "Session includes non-recipe geometry/composite ops (baked into output_path, not represented in vpaint --headless recipe JSON)."
+            );
+        }
+    }
     Ok(ToolResult::ok_json(&payload))
 }

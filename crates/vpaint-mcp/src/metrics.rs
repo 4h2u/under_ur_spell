@@ -167,6 +167,179 @@ pub fn compute_metrics(surface: &Surface, base: Option<&Surface>) -> ImageMetric
     }
 }
 
+/// One dominant color bucket extracted from a [`Surface`].
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ColorPaletteEntry {
+    pub hex: String,
+    pub rgb: [u8; 3],
+    pub pct: f32,
+}
+
+/// Request to sample a pixel or square neighborhood from a [`Surface`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SamplePointRequest {
+    pub x: u32,
+    pub y: u32,
+    pub radius: u32,
+}
+
+/// Sampled RGBA + hex + luminance at a requested coordinate.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct SampledPoint {
+    pub x: u32,
+    pub y: u32,
+    pub radius: u32,
+    pub rgba: [u8; 4],
+    pub hex: String,
+    pub luma: f32,
+}
+
+/// Output payload for `sample_colors`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ColorSampleReport {
+    pub width: u32,
+    pub height: u32,
+    pub visible_pixels: u64,
+    pub palette: Vec<ColorPaletteEntry>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub points: Vec<SampledPoint>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub luma_histogram_16: Option<[f32; 16]>,
+}
+
+/// Extracts dominant RGB palette (quantized 5-bit buckets, skipping fully transparent pixels),
+/// samples requested points/neighborhoods, and optionally computes a 16-bin normalized
+/// BT.709 luminance histogram.
+pub fn sample_surface_colors(
+    surface: &Surface,
+    palette_size: usize,
+    points: &[SamplePointRequest],
+    include_histogram: bool,
+) -> Result<ColorSampleReport, String> {
+    let width = surface.width();
+    let height = surface.height();
+    let pixels = surface.pixels();
+    let palette_size = palette_size.clamp(1, 16);
+
+    // Validate all requested points upfront.
+    for pt in points {
+        if pt.x >= width || pt.y >= height {
+            return Err(format!(
+                "sample point ({}, {}) is outside image bounds ({width}x{height})",
+                pt.x, pt.y
+            ));
+        }
+    }
+
+    // Quantize visible pixels (a > 0) into 5-bit/channel buckets (32^3 = 32768 max buckets).
+    let mut buckets: std::collections::HashMap<u16, (u64, u64, u64, u64)> =
+        std::collections::HashMap::new();
+    let mut hist_counts = [0u64; 16];
+    let mut visible_pixels: u64 = 0;
+
+    for px in pixels {
+        if px.a == 0 {
+            continue;
+        }
+        visible_pixels += 1;
+        let key = (u16::from(px.r >> 3) << 10) | (u16::from(px.g >> 3) << 5) | u16::from(px.b >> 3);
+        let entry = buckets.entry(key).or_insert((0, 0, 0, 0));
+        entry.0 += 1;
+        entry.1 += u64::from(px.r);
+        entry.2 += u64::from(px.g);
+        entry.3 += u64::from(px.b);
+
+        if include_histogram {
+            let luma = pixel_luma(px.r, px.g, px.b);
+            let bin = ((luma * 16.0).floor() as usize).min(15);
+            hist_counts[bin] += 1;
+        }
+    }
+
+    let mut sorted: Vec<(u16, (u64, u64, u64, u64))> = buckets.into_iter().collect();
+    sorted.sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| a.0.cmp(&b.0)));
+
+    let palette: Vec<ColorPaletteEntry> = if visible_pixels == 0 {
+        Vec::new()
+    } else {
+        sorted
+            .into_iter()
+            .take(palette_size)
+            .map(|(_, (count, sr, sg, sb))| {
+                let r = ((sr + count / 2) / count).min(255) as u8;
+                let g = ((sg + count / 2) / count).min(255) as u8;
+                let b = ((sb + count / 2) / count).min(255) as u8;
+                let pct = round2((count as f64 / visible_pixels as f64) * 100.0);
+                ColorPaletteEntry {
+                    hex: format!("#{r:02X}{g:02X}{b:02X}"),
+                    rgb: [r, g, b],
+                    pct,
+                }
+            })
+            .collect()
+    };
+
+    let mut sampled_points = Vec::with_capacity(points.len());
+    let w = width as usize;
+    for pt in points {
+        let radius = pt.radius.min(64);
+        let x0 = pt.x.saturating_sub(radius);
+        let y0 = pt.y.saturating_sub(radius);
+        let x1 = pt.x.saturating_add(radius).min(width - 1);
+        let y1 = pt.y.saturating_add(radius).min(height - 1);
+        let mut sr: u64 = 0;
+        let mut sg: u64 = 0;
+        let mut sb: u64 = 0;
+        let mut sa: u64 = 0;
+        let mut count: u64 = 0;
+        for py in y0..=y1 {
+            let row = py as usize * w;
+            for px in x0..=x1 {
+                let c = pixels[row + px as usize];
+                sr += u64::from(c.r);
+                sg += u64::from(c.g);
+                sb += u64::from(c.b);
+                sa += u64::from(c.a);
+                count += 1;
+            }
+        }
+        let r = ((sr + count / 2) / count).min(255) as u8;
+        let g = ((sg + count / 2) / count).min(255) as u8;
+        let b = ((sb + count / 2) / count).min(255) as u8;
+        let a = ((sa + count / 2) / count).min(255) as u8;
+        sampled_points.push(SampledPoint {
+            x: pt.x,
+            y: pt.y,
+            radius,
+            rgba: [r, g, b, a],
+            hex: format!("#{r:02X}{g:02X}{b:02X}"),
+            luma: round4(pixel_luma(r, g, b)),
+        });
+    }
+
+    let luma_histogram_16 = if include_histogram {
+        let mut bins = [0.0f32; 16];
+        if visible_pixels > 0 {
+            let denom = visible_pixels as f64;
+            for (slot, &c) in bins.iter_mut().zip(hist_counts.iter()) {
+                *slot = round4(c as f64 / denom);
+            }
+        }
+        Some(bins)
+    } else {
+        None
+    };
+
+    Ok(ColorSampleReport {
+        width,
+        height,
+        visible_pixels,
+        palette,
+        points: sampled_points,
+        luma_histogram_16,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -221,5 +394,73 @@ mod tests {
         assert!(m_check.sharpness > 0.9);
         assert_eq!(m_flat.sharpness, 0.0);
         assert!(m_check.contrast_std > 0.45);
+    }
+
+    #[test]
+    fn sample_colors_palette_points_and_histogram() {
+        // 8x4 image: left 4 cols red (16px), next 2 cols blue (8px), right 2 cols transparent (8px).
+        let mut pixels = Vec::with_capacity(32);
+        for _y in 0..4 {
+            for x in 0..8 {
+                if x < 4 {
+                    pixels.push(Rgba8::new(240, 20, 20, 255));
+                } else if x < 6 {
+                    pixels.push(Rgba8::new(20, 40, 240, 255));
+                } else {
+                    pixels.push(Rgba8::TRANSPARENT);
+                }
+            }
+        }
+        let surf = Surface::from_pixels(8, 4, pixels).unwrap();
+        let report = sample_surface_colors(
+            &surf,
+            4,
+            &[
+                SamplePointRequest {
+                    x: 1,
+                    y: 1,
+                    radius: 0,
+                },
+                SamplePointRequest {
+                    x: 4,
+                    y: 1,
+                    radius: 1,
+                },
+            ],
+            true,
+        )
+        .unwrap();
+
+        assert_eq!(report.visible_pixels, 24);
+        assert_eq!(report.palette.len(), 2);
+        assert_eq!(report.palette[0].hex, "#F01414");
+        assert!((report.palette[0].pct - 66.67).abs() < 0.05);
+        assert_eq!(report.palette[1].hex, "#1428F0");
+        assert!((report.palette[1].pct - 33.33).abs() < 0.05);
+
+        assert_eq!(report.points.len(), 2);
+        assert_eq!(report.points[0].rgba, [240, 20, 20, 255]);
+        assert_eq!(report.points[0].hex, "#F01414");
+        // Point (4,1) with radius=1 averages x=3 (red, 3px) and x=4,5 (blue, 6px).
+        assert!(report.points[1].rgba[2] > report.points[1].rgba[0]);
+
+        let hist = report.luma_histogram_16.unwrap();
+        let sum: f32 = hist.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-2);
+
+        // Out-of-bounds point returns Err.
+        assert!(
+            sample_surface_colors(
+                &surf,
+                4,
+                &[SamplePointRequest {
+                    x: 8,
+                    y: 0,
+                    radius: 0,
+                }],
+                false
+            )
+            .is_err()
+        );
     }
 }
