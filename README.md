@@ -19,7 +19,7 @@ Vulkan Paint (`vpaint`) is a Paint.NET-inspired raster editor with an egui inter
 
 ![Vulkan Paint editor](assets/vpaint-screenshot.jpg)
 
-**Current Linux release:** [v0.3.0](https://github.com/4h2u/vulkan-paint/releases/tag/v0.3.0) — Linux x86_64 tarball and unified AI sidecar. Windows portable builds are published by the release workflow when available.
+**Current Linux release:** [v0.4.0](https://github.com/4h2u/vulkan-paint/releases/tag/v0.4.0) — Linux x86_64 tarball and unified AI sidecar. Windows portable builds are published by the release workflow when available.
 
 ## Install & run
 

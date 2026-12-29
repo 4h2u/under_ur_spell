@@ -7935,7 +7935,7 @@ mod tests {
                 .iter()
                 .filter(|rect| (rect.left() - columns[1]).abs() < 0.01)
                 .count();
-            assert_eq!((left_count, right_count), (17, 16));
+            assert_eq!((left_count, right_count), (17, 17));
             assert!((columns[1] - columns[0] - 32.0 * scale).abs() <= 1.0);
             assert!(
                 widths.iter().all(|width| (*width - expected).abs() <= 1.0),

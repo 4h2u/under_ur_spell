@@ -48,6 +48,15 @@
   </categories>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.4.0" date="2026-12-29">
+      <description>
+        <p>Live GUI MCP bridge, AI Work Zone co-editing sandbox with hard
+        clipping, user-editable Workchains, headless effect chains and AI
+        sidecar stages, MCP gallery coverage of all 99 classical effects,
+        interactive canvas/selection/transform tools, and AI/MCP workflow
+        hardening.</p>
+      </description>
+    </release>
     <release version="0.3.0" date="2026-12-28">
       <description>
         <p>Reference-based DACoN anime colorization with a persistent CPU
