@@ -1077,6 +1077,10 @@ fn map_invoke_error(
             "step {index} (ai:{}) sidecar finished but its output image could not be loaded: {detail}",
             effect.as_str(),
         )),
+        InvokeError::Cancelled { .. } => HeadlessError::Effect(format!(
+            "step {index} (ai:{}) was cancelled and the sidecar process was stopped.",
+            effect.as_str(),
+        )),
         InvokeError::InvalidConfig(detail) | InvokeError::Io(detail) => {
             HeadlessError::Effect(format!("step {index} (ai:{}): {detail}", effect.as_str()))
         }

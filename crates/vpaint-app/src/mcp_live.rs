@@ -588,33 +588,10 @@ impl EditorApp {
         Ok(self.active_ai_zone())
     }
 
-    /// Rejects mutating Live MCP requests while an interactive GUI edit is in progress.
+    /// Rejects mutating Live MCP requests while an interactive GUI edit or
+    /// background AI job holds the unified edit lock on the active tab.
     fn ensure_no_active_gui_interaction(&self) -> Result<(), String> {
-        if self.live_effect_preview.is_some() {
-            return Err(
-                "An interactive Effect Preview dialog is currently open in the GUI; retry after the user applies or cancels it."
-                    .to_owned(),
-            );
-        }
-        if self.stroke.is_some()
-            || self.drag.is_some()
-            || self.clone_stroke.is_some()
-            || self.recolor_stroke.is_some()
-            || self.pencil_last.is_some()
-        {
-            return Err(
-                "The user is currently drawing or dragging on the canvas; retry once they finish."
-                    .to_owned(),
-            );
-        }
-        if self.paste_transform.is_some() || self.floating_shape.is_some() || self.show_text_dialog
-        {
-            return Err(
-                "The user has an active floating paste, shape, or text edit; retry after they commit or cancel it."
-                    .to_owned(),
-            );
-        }
-        Ok(())
+        self.ensure_can_mutate_via_mcp()
     }
 
     /// Computes the hard-enforced effective mask for Live MCP mutations.
@@ -689,6 +666,7 @@ impl EditorApp {
             compute_mask_stats(self.doc.selection(), self.doc.width(), self.doc.height());
         let undo_count = self.history.undo_labels().count();
         let redo_count = self.history.redo_labels().count();
+        let edit_lock = self.ensure_can_mutate_via_mcp().err();
         let payload = json!({
             "document_name": self.active_document_name(),
             "path": self.path.as_ref().map(|p| p.display().to_string()),
@@ -700,6 +678,8 @@ impl EditorApp {
             "layers": self.live_layers_json(),
             "selection": sel_stats,
             "ai_zone": self.ai_zone_status_json(),
+            "ai_job_running": self.active_ai_lock_on_current_session(),
+            "edit_lock": edit_lock,
             "undo_count": undo_count,
             "redo_count": redo_count,
             "can_undo": self.history.can_undo(),

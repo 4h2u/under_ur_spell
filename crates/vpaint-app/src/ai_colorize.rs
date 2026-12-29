@@ -188,12 +188,12 @@ impl Drop for AiJob {
 }
 
 pub(crate) fn colorize_target_current(
-    captured_session: usize,
+    captured_session_id: u64,
     captured_layer: u64,
-    current_session: usize,
+    current_session_id: u64,
     current_layer: u64,
 ) -> bool {
-    captured_session == current_session && captured_layer == current_layer
+    captured_session_id == current_session_id && captured_layer == current_layer
 }
 
 impl crate::app::EditorApp {
@@ -455,7 +455,7 @@ impl crate::app::EditorApp {
                         });
                     });
                 ui.label(&self.ai_colorize_status);
-                let busy = self.ai_job.is_some();
+                let busy = self.is_ai_job_running();
                 if busy && crate::theme::button(ui, "Cancel job").clicked() {
                     cancel_job = true;
                 }
@@ -492,10 +492,7 @@ impl crate::app::EditorApp {
             self.start_ai_colorize();
         }
         if cancel_job {
-            if let Some(job) = &self.ai_job {
-                job.cancel();
-            }
-            self.ai_colorize_status = "Cancelling…".to_owned();
+            self.cancel_active_ai_job();
         }
         if close {
             self.show_ai_colorize_dialog = false;
@@ -509,16 +506,24 @@ impl crate::app::EditorApp {
         match job.poll() {
             None => {
                 self.ai_job = Some(job);
-                ctx.request_repaint_after(Duration::from_millis(200));
+                ctx.request_repaint_after(Duration::from_millis(120));
             }
             Some(Ok(outcome)) => {
+                self.ai_colorize_started = None;
                 self.finish_ai_colorize(&outcome.output, outcome.note.as_deref());
                 ctx.request_repaint();
             }
             Some(Err(error)) => {
+                self.ai_colorize_started = None;
                 self.cleanup_ai_dir();
-                self.error = Some(error);
-                self.ai_colorize_status = "External colorizer failed.".to_owned();
+                if error.to_ascii_lowercase().contains("cancel") {
+                    self.error = None;
+                    self.ai_colorize_status = format!("{} cancelled.", self.ai_colorize_job_label);
+                    self.status = self.ai_colorize_status.clone();
+                } else {
+                    self.error = Some(error);
+                    self.ai_colorize_status = "External colorizer failed.".to_owned();
+                }
                 ctx.request_repaint();
             }
         }
@@ -528,6 +533,7 @@ impl crate::app::EditorApp {
         if let Some(job) = self.ai_job.take() {
             job.shutdown();
         }
+        self.ai_colorize_started = None;
         if let Ok(mut guard) = self.dacon_daemon.lock() {
             guard.take();
         }
@@ -542,9 +548,9 @@ impl crate::app::EditorApp {
 
     fn ai_target_current(&self) -> bool {
         colorize_target_current(
-            self.ai_target_session,
+            self.ai_target_session_id,
             self.ai_target_layer,
-            self.active_session,
+            self.active_session_id,
             self.doc.active_layer().id,
         )
     }
@@ -628,16 +634,15 @@ impl crate::app::EditorApp {
                     ),
                 };
                 ui.label("Target: active line-art layer.");
-                if let Some(job) = &self.ai_job {
+                if self.is_ai_job_running() {
                     ui.label(format!("Running: {}", self.ai_colorize_status));
                     if crate::theme::button(ui, "Cancel job").clicked() {
-                        job.cancel();
                         cancel_job = true;
                     }
                 } else {
                     ui.label(&self.ai_colorize_status);
                 }
-                let busy = self.ai_job.is_some();
+                let busy = self.is_ai_job_running();
                 match crate::effects::effect_dialog_buttons_with_apply(
                     ui,
                     ready_pack && has_reference && !busy,
@@ -653,7 +658,7 @@ impl crate::app::EditorApp {
             },
         );
         if cancel_job {
-            self.ai_colorize_status = "Cancelling reference colorizer…".to_owned();
+            self.cancel_active_ai_job();
         }
         if open_models {
             self.show_reference_colorize_dialog = false;
@@ -669,7 +674,9 @@ impl crate::app::EditorApp {
     }
 
     fn start_reference_colorize(&mut self) {
-        if self.ai_job.is_some() {
+        if let Err(msg) = self.ensure_can_start_ai_job() {
+            self.error = Some(msg.clone());
+            self.status = msg;
             return;
         }
         if self.active_is_group() {
@@ -723,8 +730,9 @@ impl crate::app::EditorApp {
             return;
         }
         self.ai_colorize_dir = Some(dir);
-        self.ai_target_session = self.active_session;
+        self.ai_target_session_id = self.active_session_id;
         self.ai_target_layer = self.doc.active_layer().id;
+        self.ai_colorize_job_label = "Reference Colorize (DACoN)".to_owned();
         let warm = self
             .dacon_daemon
             .lock()
@@ -744,7 +752,10 @@ impl crate::app::EditorApp {
             output,
             std::time::Duration::from_secs(600),
         ) {
-            Ok(job) => self.ai_job = Some(job),
+            Ok(job) => {
+                self.ai_job = Some(job);
+                self.ai_colorize_started = Some(std::time::Instant::now());
+            }
             Err(error) => {
                 self.cleanup_ai_dir();
                 self.error = Some(error);
@@ -754,7 +765,9 @@ impl crate::app::EditorApp {
     }
 
     fn start_ai_colorize(&mut self) {
-        if self.ai_job.is_some() {
+        if let Err(msg) = self.ensure_can_start_ai_job() {
+            self.error = Some(msg.clone());
+            self.status = msg;
             return;
         }
         if self.active_is_group() {
@@ -822,12 +835,16 @@ impl crate::app::EditorApp {
             }
         };
         self.ai_colorize_dir = Some(dir);
-        self.ai_target_session = self.active_session;
+        self.ai_target_session_id = self.active_session_id;
         self.ai_target_layer = self.doc.active_layer().id;
+        self.ai_colorize_job_label = "AI Colorize".to_owned();
         self.ai_colorize_status = "Running external colorizer…".to_owned();
         self.error = None;
         match AiJob::spawn(spec.program, args, output, spec.timeout) {
-            Ok(job) => self.ai_job = Some(job),
+            Ok(job) => {
+                self.ai_job = Some(job);
+                self.ai_colorize_started = Some(std::time::Instant::now());
+            }
             Err(error) => {
                 self.cleanup_ai_dir();
                 self.error = Some(error);

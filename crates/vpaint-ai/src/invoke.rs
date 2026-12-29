@@ -12,7 +12,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use vpaint_core::{Point, Rgba8, Selection, Surface};
@@ -323,6 +323,9 @@ pub struct SidecarJob<'a> {
     pub focus: Option<f32>,
     pub timestep: Option<f32>,
     pub timeout: Duration,
+    /// Optional cooperative cancellation flag checked before and during
+    /// execution. When set to `true`, the child process is killed immediately.
+    pub cancel: Option<&'a AtomicBool>,
 }
 
 impl<'a> SidecarJob<'a> {
@@ -349,6 +352,7 @@ impl<'a> SidecarJob<'a> {
             focus: None,
             timestep: None,
             timeout,
+            cancel: None,
         }
     }
 }
@@ -371,6 +375,8 @@ pub enum InvokeError {
     Io(String),
     #[error("Could not start sidecar `{program}`: {detail}")]
     SpawnFailed { program: String, detail: String },
+    #[error("Sidecar for `{effect}` was cancelled.")]
+    Cancelled { effect: String },
     #[error("Sidecar for `{effect}` timed out after {timeout_secs}s; the process was stopped.")]
     Timeout { effect: String, timeout_secs: f64 },
     #[error("Sidecar for `{effect}` failed ({status}){}", format_stderr_suffix(.stderr))]
@@ -395,15 +401,21 @@ fn format_stderr_suffix(stderr: &str) -> String {
 
 /// Runs the sidecar for `job` and returns the output image's first layer.
 ///
-/// The child is killed when `job.timeout` elapses; all temporary files are
-/// removed whether the run succeeds, fails or times out. The output size is
-/// not checked here (upscale changes it); callers compare as they need.
+/// The child is killed when `job.timeout` elapses or `job.cancel` becomes
+/// `true`; all temporary files are removed whether the run succeeds, fails,
+/// cancels or times out. The output size is not checked here (upscale changes
+/// it); callers compare as they need.
 pub fn run_sidecar_job(job: &SidecarJob<'_>) -> Result<Surface, String> {
     run_sidecar_job_detailed(job).map_err(|err| err.to_string())
 }
 
 /// Same as [`run_sidecar_job`], returning a structured [`InvokeError`].
 pub fn run_sidecar_job_detailed(job: &SidecarJob<'_>) -> Result<Surface, InvokeError> {
+    if job.cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Err(InvokeError::Cancelled {
+            effect: job.effect.to_owned(),
+        });
+    }
     let program = job.program.trim();
     validate_sidecar(program, job.model).map_err(InvokeError::InvalidConfig)?;
     if let Some(dec) = job.decoder {
@@ -475,7 +487,12 @@ pub fn run_sidecar_job_detailed(job: &SidecarJob<'_>) -> Result<Surface, InvokeE
             "{effect}: the sidecar arguments are incomplete."
         )));
     }
-    run_program_detailed(program, effect, &args, job.timeout)?;
+    run_program_detailed_cancellable(program, effect, &args, job.timeout, job.cancel)?;
+    if job.cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Err(InvokeError::Cancelled {
+            effect: effect.to_owned(),
+        });
+    }
     vpaint_io::load_image(&output)
         .map_err(|err| InvokeError::OutputLoad(format!("{err}")))
         .map(|doc| doc.active_layer().surface.clone())
@@ -494,6 +511,23 @@ pub fn run_program_detailed(
     args: &[String],
     timeout: Duration,
 ) -> Result<(), InvokeError> {
+    run_program_detailed_cancellable(program, effect, args, timeout, None)
+}
+
+/// Same as [`run_program_detailed`], killing the child promptly if `cancel`
+/// transitions to `true`.
+pub fn run_program_detailed_cancellable(
+    program: &str,
+    effect: &str,
+    args: &[String],
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), InvokeError> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Err(InvokeError::Cancelled {
+            effect: effect.to_owned(),
+        });
+    }
     let mut cmd = Command::new(program);
     cmd.args(args)
         .stdin(Stdio::null())
@@ -518,6 +552,13 @@ pub fn run_program_detailed(
     });
     let started = Instant::now();
     let status = loop {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(InvokeError::Cancelled {
+                effect: effect.to_owned(),
+            });
+        }
         if started.elapsed() > timeout {
             let _ = child.kill();
             let _ = child.wait();
@@ -655,6 +696,76 @@ mod tests {
                     .unwrap_or(true),
             "child {pid} is still running"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancel_kills_the_child_promptly() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+        let dir = std::env::temp_dir().join(format!(
+            "vpaint-ai-cancel-test-{}-{}",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("pid");
+        let script = dir.join("sleepy-cancel");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&cancel);
+        let pid_check = pid_file.clone();
+        let trigger = std::thread::spawn(move || {
+            for _ in 0..100 {
+                if pid_check.is_file() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            cancel_trigger.store(true, Ordering::Relaxed);
+        });
+
+        let source = Surface::new(2, 2, Rgba8::new(1, 2, 3, 255));
+        let program = script.display().to_string();
+        let mut job = SidecarJob::new(
+            &program,
+            "deblur",
+            "/tmp/model.bin",
+            "cpu",
+            &source,
+            Duration::from_secs(30),
+        );
+        job.cancel = Some(&cancel);
+        let started = Instant::now();
+        let err = run_sidecar_job_detailed(&job).unwrap_err();
+        trigger.join().unwrap();
+        assert!(
+            matches!(err, InvokeError::Cancelled { .. }),
+            "expected Cancelled, got {err:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        if let Ok(pid) = std::fs::read_to_string(&pid_file) {
+            let pid = pid.trim();
+            assert!(
+                !Path::new(&format!("/proc/{pid}")).exists()
+                    || std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                        .map(|stat| stat.contains(") Z"))
+                        .unwrap_or(true),
+                "cancelled child {pid} is still running"
+            );
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 }

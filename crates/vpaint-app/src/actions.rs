@@ -458,6 +458,11 @@ impl EditorApp {
     }
 
     pub(crate) fn undo(&mut self) {
+        if let Some(lock_label) = self.active_ai_lock_on_current_session() {
+            self.status =
+                format!("AI job running ({lock_label}) — cancel in the top bar before Undo.");
+            return;
+        }
         self.cancel_selection_preview();
         self.recolor_live = None;
         self.magic_wand_live = None;
@@ -465,11 +470,24 @@ impl EditorApp {
         self.paste_drag = None;
         self.paste_move_pending = false;
         let label = self.history.undo_label().map(str::to_owned);
+        let anim_tag = self.history.undo_tag();
         self.clear_partial_upload();
         let old_size = (self.doc.width(), self.doc.height());
         match self.history.undo(&self.doc) {
             Some(snapshot) => {
                 self.doc.restore(snapshot);
+                if let Some(tag) = anim_tag
+                    && let Some(tr) = self.animation_history.get(&tag).cloned()
+                {
+                    self.animation_frames = tr.before_frames;
+                    self.animation_index = tr
+                        .before_index
+                        .min(self.animation_frames.len().saturating_sub(1));
+                    if let Some(frame) = self.animation_frames.get_mut(self.animation_index) {
+                        frame.document = self.doc.clone();
+                    }
+                }
+                self.prune_animation_history();
                 self.collapsed_groups.clear();
                 self.dirty = true;
                 self.gpu_dirty = true;
@@ -483,6 +501,11 @@ impl EditorApp {
     }
 
     pub(crate) fn redo(&mut self) {
+        if let Some(lock_label) = self.active_ai_lock_on_current_session() {
+            self.status =
+                format!("AI job running ({lock_label}) — cancel in the top bar before Redo.");
+            return;
+        }
         self.cancel_selection_preview();
         self.recolor_live = None;
         self.magic_wand_live = None;
@@ -490,11 +513,24 @@ impl EditorApp {
         self.paste_drag = None;
         self.paste_move_pending = false;
         let label = self.history.redo_label().map(str::to_owned);
+        let anim_tag = self.history.redo_tag();
         self.clear_partial_upload();
         let old_size = (self.doc.width(), self.doc.height());
         match self.history.redo(&self.doc) {
             Some(snapshot) => {
                 self.doc.restore(snapshot);
+                if let Some(tag) = anim_tag
+                    && let Some(tr) = self.animation_history.get(&tag).cloned()
+                {
+                    self.animation_frames = tr.after_frames;
+                    self.animation_index = tr
+                        .after_index
+                        .min(self.animation_frames.len().saturating_sub(1));
+                    if let Some(frame) = self.animation_frames.get_mut(self.animation_index) {
+                        frame.document = self.doc.clone();
+                    }
+                }
+                self.prune_animation_history();
                 self.collapsed_groups.clear();
                 self.dirty = true;
                 self.gpu_dirty = true;
@@ -5114,6 +5150,12 @@ impl EditorApp {
         if index >= self.animation_frames.len() || index == self.animation_index {
             return;
         }
+        if let Some(lock_label) = self.active_ai_lock_on_current_session() {
+            self.status = format!(
+                "AI job running ({lock_label}) — cancel in the top bar before switching frames."
+            );
+            return;
+        }
         self.commit_paste_transform();
         self.cancel_canvas_transients();
         self.sync_animation_frame();
@@ -5122,11 +5164,18 @@ impl EditorApp {
         self.history = History::new(self.undo_limit.max(1));
         self.history
             .set_memory_limit(crate::app::undo_memory_limit_bytes(self.undo_memory_mb));
+        self.animation_history.clear();
         self.gpu_dirty = true;
         self.status = format!("Frame {}/{}", index + 1, self.animation_frames.len());
     }
 
     pub(crate) fn add_animation_frame(&mut self) {
+        if let Some(lock_label) = self.active_ai_lock_on_current_session() {
+            self.status = format!(
+                "AI job running ({lock_label}) — cancel in the top bar before editing frames."
+            );
+            return;
+        }
         self.sync_animation_frame();
         let document = Document::new(self.doc.width(), self.doc.height());
         self.animation_frames.insert(
@@ -5141,6 +5190,12 @@ impl EditorApp {
     }
 
     pub(crate) fn duplicate_animation_frame(&mut self) {
+        if let Some(lock_label) = self.active_ai_lock_on_current_session() {
+            self.status = format!(
+                "AI job running ({lock_label}) — cancel in the top bar before editing frames."
+            );
+            return;
+        }
         self.sync_animation_frame();
         let frame = self.animation_frames[self.animation_index].clone();
         self.animation_frames
@@ -5153,12 +5208,19 @@ impl EditorApp {
         if self.animation_frames.len() <= 1 {
             return;
         }
+        if let Some(lock_label) = self.active_ai_lock_on_current_session() {
+            self.status = format!(
+                "AI job running ({lock_label}) — cancel in the top bar before editing frames."
+            );
+            return;
+        }
         self.commit_paste_transform();
         self.cancel_canvas_transients();
         self.animation_frames.remove(self.animation_index);
         self.animation_index = self.animation_index.min(self.animation_frames.len() - 1);
         self.doc = self.animation_frames[self.animation_index].document.clone();
         self.history = History::new(self.undo_limit.max(1));
+        self.animation_history.clear();
         self.gpu_dirty = true;
     }
 

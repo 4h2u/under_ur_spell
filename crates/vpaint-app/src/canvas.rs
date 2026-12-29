@@ -1268,6 +1268,24 @@ impl EditorApp {
         let primary = egui::PointerButton::Primary;
         let secondary = egui::PointerButton::Secondary;
 
+        if let Some(lock_label) = self.active_ai_lock_on_current_session()
+            && !matches!(
+                self.tool,
+                Tool::Pan | Tool::Zoom | Tool::Measure | Tool::Eyedropper
+            )
+        {
+            if response.drag_started_by(primary)
+                || response.clicked_by(primary)
+                || response.drag_started_by(secondary)
+                || response.clicked_by(secondary)
+            {
+                self.status = format!(
+                    "AI job running ({lock_label}) — cancel in the top bar to edit this tab."
+                );
+            }
+            return;
+        }
+
         let ruler = crate::app::RULER_THICKNESS;
         if matches!(self.drag, Some(DragState::Guide { .. })) && response.dragged_by(primary) {
             let vertical = matches!(self.drag, Some(DragState::Guide { vertical: true }));

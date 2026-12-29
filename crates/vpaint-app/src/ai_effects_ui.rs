@@ -123,6 +123,11 @@ impl Default for AiToolState {
 
 impl EditorApp {
     pub(crate) fn apply_ai_restore(&mut self, kind: AiRestoreKind) {
+        if let Err(msg) = self.ensure_can_start_ai_job() {
+            self.error = Some(msg.clone());
+            self.status = msg;
+            return;
+        }
         let strength = crate::ai_effects_ui::sanitize(kind, self.ai_tool_state.strength);
         let scope = self.ai_tool_state.scope;
         if scope == AiUpscaleScope::ActiveLayer && self.active_is_group() {
@@ -186,12 +191,14 @@ impl EditorApp {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn apply_ai_sidecar(&mut self, effect: &str, model: &str) {
         let program = self.ai_tool_state.program.trim().to_owned();
-        self.apply_ai_sidecar_with_runtime(&program, effect, model);
+        self.start_ai_sidecar_with_runtime(&program, effect, model);
+        self.wait_for_ai_sidecar();
     }
 
-    pub(crate) fn apply_ai_sidecar_with_runtime(
+    pub(crate) fn start_ai_sidecar_with_runtime(
         &mut self,
         program: &str,
         effect: &str,
@@ -208,45 +215,58 @@ impl EditorApp {
             self.error = Some(format!("{effect} needs a bitmap layer."));
             return;
         }
-        let program = program.trim();
-        if let Err(err) = validate_sidecar(program, model) {
+        let program = program.trim().to_owned();
+        let model = model.to_owned();
+        if let Err(err) = validate_sidecar(&program, &model) {
             self.error = Some(err.clone());
             self.status = err;
             return;
         }
-        let before = self.doc.snapshot();
+        let label = match effect {
+            "inpaint" => "Object Eraser",
+            "matte" => "Remove Background",
+            other => other,
+        };
+        let target = crate::ai_sidecar_job::AiSidecarTarget::for_active_layer(self);
         let source = self.doc.active_layer().surface.clone();
         let selection = self.doc.selection().cloned();
         let device = self.ai_tool_state.device.clone();
-        match run_sidecar(
-            program,
-            effect,
-            model,
-            &source,
-            selection.as_ref(),
-            &device,
-            Duration::from_secs(120),
-        ) {
-            Ok(output) => {
-                let Some(masked) =
-                    crate::effects::compose_masked_effect(&source, &output, selection.as_ref())
-                else {
-                    self.error = Some(format!("{effect} output size did not match the layer."));
-                    return;
-                };
-                let layer = self.doc.active_layer_mut();
-                layer.surface = masked;
-                self.history.begin_transition_labeled(before, effect);
-                self.dirty = true;
-                self.gpu_dirty = true;
-                self.status = format!("{effect} applied via local sidecar. No download.");
-                self.error = None;
+        let effect_owned = effect.to_owned();
+
+        self.spawn_ai_sidecar_job(label, target, 1, move |cancel, _progress| {
+            let mut job = vpaint_ai::invoke::SidecarJob::new(
+                &program,
+                &effect_owned,
+                &model,
+                &device,
+                &source,
+                Duration::from_secs(120),
+            );
+            if effect_owned == "inpaint" {
+                job.erase = selection.as_ref();
             }
-            Err(err) => {
-                self.error = Some(err.clone());
-                self.status = err;
+            job.cancel = Some(cancel);
+            let output = vpaint_ai::invoke::run_sidecar_job_detailed(&job)
+                .map_err(crate::ai_sidecar_job::map_sidecar_invoke_error)?;
+            if output.width() != source.width() || output.height() != source.height() {
+                return Err(crate::ai_sidecar_job::AiSidecarError::Failed(format!(
+                    "{effect_owned} output size did not match the layer."
+                )));
             }
-        }
+            let Some(masked) =
+                crate::effects::compose_masked_effect(&source, &output, selection.as_ref())
+            else {
+                return Err(crate::ai_sidecar_job::AiSidecarError::Failed(format!(
+                    "{effect_owned} output size did not match the layer."
+                )));
+            };
+            Ok(crate::ai_sidecar_job::AiSidecarResult::LayerEffect {
+                history_label: effect_owned.clone(),
+                surface: masked,
+                new_layer_name: None,
+                status_msg: format!("{effect_owned} applied via local sidecar. No download."),
+            })
+        });
     }
 
     pub(crate) fn ai_denoise_dialog(&mut self, ctx: &egui::Context) {
@@ -765,7 +785,9 @@ impl EditorApp {
                     self.ai_tool_state.matte_model.clear();
                 }
             }
-            let ready = resolved_ready.is_some() && (!eraser || self.doc.selection().is_some());
+            let busy = self.is_ai_job_running();
+            let ready =
+                resolved_ready.is_some() && (!eraser || self.doc.selection().is_some()) && !busy;
             ui.horizontal(|ui| {
                 ui.label("Device:");
                 crate::theme::selectable_value(
@@ -788,8 +810,29 @@ impl EditorApp {
                 );
             });
             ui.label(
-                "The sidecar is a separate process; the editor does not link ONNX Runtime. Device Auto prefers GPU when available.",
+                "Runs in the background via the local sidecar process (non-blocking). Device Auto prefers GPU when available.",
             );
+            let mut cancel_running = false;
+            if let Some(lock) = self.active_ai_job_lock() {
+                ui.horizontal(|ui| {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(220, 170, 70),
+                        match &lock {
+                            crate::edit_lock::EditLock::AiSidecarJob { label, .. }
+                            | crate::edit_lock::EditLock::AiColorizeJob { label, .. } => {
+                                format!("Running: {label}…")
+                            }
+                            _ => "An AI job is currently running…".to_owned(),
+                        },
+                    );
+                    if crate::theme::button(ui, "Cancel job").clicked() {
+                        cancel_running = true;
+                    }
+                });
+            }
+            if cancel_running {
+                self.cancel_active_ai_job();
+            }
             if ui
                 .add_enabled(ready, crate::theme::CornerButton::new("Apply"))
                 .clicked()
@@ -815,7 +858,7 @@ impl EditorApp {
             self.show_ai_eraser_dialog = false;
             self.show_ai_matte_dialog = false;
             if let Some((runtime, model)) = resolved_ready {
-                self.apply_ai_sidecar_with_runtime(
+                self.start_ai_sidecar_with_runtime(
                     &runtime.display().to_string(),
                     effect,
                     &model.display().to_string(),
@@ -2006,31 +2049,6 @@ fn apply_to_layers(
 }
 
 pub(crate) use vpaint_ai::invoke::{sidecar_args_with_device, validate_sidecar};
-
-fn run_sidecar(
-    program: &str,
-    effect: &str,
-    model: &str,
-    source: &Surface,
-    selection: Option<&vpaint_core::Selection>,
-    device: &str,
-    timeout: Duration,
-) -> Result<Surface, String> {
-    validate_sidecar(program, model)?;
-    if effect == "inpaint" && selection.is_none() {
-        return Err("Object Eraser needs a selection. Nothing was erased.".into());
-    }
-    let mut job =
-        vpaint_ai::invoke::SidecarJob::new(program, effect, model, device, source, timeout);
-    if effect == "inpaint" {
-        job.erase = selection;
-    }
-    let loaded = vpaint_ai::invoke::run_sidecar_job(&job)?;
-    if loaded.width() != source.width() || loaded.height() != source.height() {
-        return Err("Sidecar output size does not match the layer.".into());
-    }
-    Ok(loaded)
-}
 
 pub(crate) fn sidecar_args(
     effect: &str,

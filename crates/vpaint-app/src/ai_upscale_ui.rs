@@ -63,6 +63,11 @@ impl EditorApp {
     /// Applies Anime4K 2×/4×. One history step, only after a successful resize.
     /// GPU failure falls back to the CPU reference and is reported, not hidden.
     pub(crate) fn apply_ai_upscale(&mut self, spec: AiUpscaleSpec) {
+        if let Err(msg) = self.ensure_can_start_ai_job() {
+            self.error = Some(msg.clone());
+            self.status = msg;
+            return;
+        }
         let spec = spec.sanitized();
         if let Err(err) = ai_upscale_output_size(self.doc.width(), self.doc.height(), spec.factor) {
             self.error = Some(err.to_string());

@@ -1135,6 +1135,86 @@ impl super::app::EditorApp {
                 job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
             }
             self.status = "Cancelling Model Installer download…".to_owned();
+            return;
+        }
+        if self.ai_install_job.is_some() {
+            return;
+        }
+
+        let mut cancel_running_ai = false;
+        if let Some(job) = &self.ai_sidecar_job {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            let snap = job.progress.lock().map(|g| g.clone()).unwrap_or_default();
+            let elapsed = job.started.elapsed().as_secs();
+            let accent = self.accent_color();
+            let step_suffix = if snap.step_total > 1 {
+                format!(
+                    " ({}/{})",
+                    snap.step_done.min(snap.step_total),
+                    snap.step_total
+                )
+            } else {
+                String::new()
+            };
+            let label_text = if job.is_cancelling() {
+                format!("Cancelling {}…", job.label)
+            } else {
+                format!("AI: {}{step_suffix} · {elapsed}s", job.label)
+            };
+            let tooltip = if snap.stage.is_empty() {
+                format!("Running {} ({elapsed}s) — click × to cancel", job.label)
+            } else {
+                format!("{} ({elapsed}s) — click × to cancel", snap.stage)
+            };
+            let bar_fraction = snap.fraction().unwrap_or_else(|| {
+                let t = (job.started.elapsed().as_secs_f32() * 0.45) % 1.0;
+                0.15 + 0.75 * (0.5 - 0.5 * (t * std::f32::consts::TAU).cos())
+            });
+            ui.add_space(14.0);
+            ui.label(egui::RichText::new(label_text).small().color(accent))
+                .on_hover_text(&tooltip);
+            crate::theme::thin_progress_bar(ui, bar_fraction, 110.0, 4.0).on_hover_text(&tooltip);
+            if !job.is_cancelling()
+                && ui
+                    .add(egui::Button::new(egui::RichText::new("×").small().weak()).frame(false))
+                    .on_hover_text(format!("Cancel {}", job.label))
+                    .clicked()
+            {
+                cancel_running_ai = true;
+            }
+        } else if self.ai_job.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            let elapsed = self
+                .ai_colorize_started
+                .map(|t| t.elapsed().as_secs())
+                .unwrap_or(0);
+            let accent = self.accent_color();
+            let label = if self.ai_colorize_job_label.is_empty() {
+                "AI Colorize"
+            } else {
+                self.ai_colorize_job_label.as_str()
+            };
+            let label_text = format!("AI: {label} · {elapsed}s");
+            let tooltip = format!("{} — click × to cancel", self.ai_colorize_status);
+            let t = self
+                .ai_colorize_started
+                .map(|s| (s.elapsed().as_secs_f32() * 0.45) % 1.0)
+                .unwrap_or(0.5);
+            let bar_fraction = 0.15 + 0.75 * (0.5 - 0.5 * (t * std::f32::consts::TAU).cos());
+            ui.add_space(14.0);
+            ui.label(egui::RichText::new(label_text).small().color(accent))
+                .on_hover_text(&tooltip);
+            crate::theme::thin_progress_bar(ui, bar_fraction, 110.0, 4.0).on_hover_text(&tooltip);
+            if ui
+                .add(egui::Button::new(egui::RichText::new("×").small().weak()).frame(false))
+                .on_hover_text(format!("Cancel {label}"))
+                .clicked()
+            {
+                cancel_running_ai = true;
+            }
+        }
+        if cancel_running_ai {
+            self.cancel_active_ai_job();
         }
     }
 

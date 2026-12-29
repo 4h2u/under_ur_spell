@@ -793,6 +793,7 @@ impl PanelKind {
 /// One document tab: document, history and view/file metadata.
 #[derive(Clone)]
 pub(crate) struct DocumentSession {
+    pub(crate) id: u64,
     pub(crate) doc: Document,
     pub(crate) history: History,
     pub(crate) path: Option<PathBuf>,
@@ -2636,6 +2637,9 @@ pub(crate) struct EditorApp {
     pub(crate) show_timeline: bool,
     pub(crate) animation_frames: Vec<AnimationFrame>,
     pub(crate) animation_index: usize,
+    pub(crate) animation_history:
+        std::collections::HashMap<u64, crate::ai_sidecar_job::AnimationHistoryTransition>,
+    pub(crate) next_animation_history_tag: u64,
     pub(crate) animation_fps: u32,
     pub(crate) animation_looped: bool,
     pub(crate) onion_skin: bool,
@@ -2675,9 +2679,12 @@ pub(crate) struct EditorApp {
     pub(crate) ai_colorize_status: String,
     pub(crate) ai_colorize_dir: Option<std::path::PathBuf>,
     pub(crate) ai_job: Option<crate::ai_colorize::AiJob>,
+    pub(crate) ai_sidecar_job: Option<crate::ai_sidecar_job::AiSidecarJob>,
     pub(crate) dacon_daemon: crate::ai_colorize::DaconDaemonSlot,
-    pub(crate) ai_target_session: usize,
+    pub(crate) ai_target_session_id: u64,
     pub(crate) ai_target_layer: u64,
+    pub(crate) ai_colorize_job_label: String,
+    pub(crate) ai_colorize_started: Option<Instant>,
     pub(crate) pending: Option<PendingAction>,
     pub(crate) show_about: bool,
     pub(crate) show_shortcuts: bool,
@@ -2964,6 +2971,8 @@ pub(crate) struct EditorApp {
     /// session `active_session`.
     pub(crate) sessions: Vec<DocumentSession>,
     pub(crate) active_session: usize,
+    pub(crate) active_session_id: u64,
+    pub(crate) next_session_id: u64,
     /// Path batches from further instances (single-instance socket).
     pub(crate) instance_rx: Option<std::sync::mpsc::Receiver<Vec<PathBuf>>>,
     /// Portable mode: paths next to the executable.
@@ -3266,6 +3275,8 @@ impl EditorApp {
             show_timeline: false,
             animation_frames,
             animation_index: 0,
+            animation_history: std::collections::HashMap::new(),
+            next_animation_history_tag: 1,
             animation_fps: 10,
             animation_looped: true,
             onion_skin: false,
@@ -3305,9 +3316,12 @@ impl EditorApp {
             ai_colorize_status: "Idle. No model is downloaded.".to_owned(),
             ai_colorize_dir: None,
             ai_job: None,
+            ai_sidecar_job: None,
             dacon_daemon: crate::ai_colorize::new_dacon_daemon_slot(),
-            ai_target_session: 0,
+            ai_target_session_id: 0,
             ai_target_layer: 0,
+            ai_colorize_job_label: String::new(),
+            ai_colorize_started: None,
             pending: None,
             show_about: false,
             show_shortcuts: false,
@@ -3535,6 +3549,8 @@ impl EditorApp {
             window_title: String::new(),
             sessions: Vec::new(),
             active_session: 0,
+            active_session_id: 1,
+            next_session_id: 2,
             instance_rx: None,
             portable: None,
             update_notice: None,
@@ -5485,9 +5501,16 @@ impl EditorApp {
         history
     }
 
+    pub(crate) fn alloc_session_id(&mut self) -> u64 {
+        let id = self.next_session_id;
+        self.next_session_id = self.next_session_id.wrapping_add(1).max(1);
+        id
+    }
+
     /// Copy of the active working fields as a session.
     pub(crate) fn snapshot_active_session(&self) -> DocumentSession {
         DocumentSession {
+            id: self.active_session_id,
             doc: self.doc.clone(),
             history: self.history.clone(),
             path: self.path.clone(),
@@ -5523,8 +5546,10 @@ impl EditorApp {
         let Some(session) = self.sessions.get_mut(self.active_session) else {
             return;
         };
+        self.active_session_id = session.id;
         self.doc = std::mem::replace(&mut session.doc, Document::new(1, 1));
         self.history = std::mem::replace(&mut session.history, History::new(undo_limit));
+        self.animation_history.clear();
         self.path = session.path.clone();
         self.dirty = session.dirty;
         self.zoom = session.zoom;
@@ -5619,6 +5644,7 @@ impl EditorApp {
             && self.doc.total_layer_count() <= 1
             && self.ai_zone.is_none()
             && !self.ai_zone_lock_layer
+            && !self.is_session_locked_by_ai(self.active_session_id)
     }
 
     /// Opens `doc` as a new tab; an unused empty active session is replaced.
@@ -5638,7 +5664,9 @@ impl EditorApp {
             .unwrap_or_else(|| doc.name.clone());
         doc.name = name.clone();
         let history = self.fresh_history();
+        let session_id = self.alloc_session_id();
         let session = DocumentSession {
+            id: session_id,
             doc,
             history,
             path,
@@ -5719,6 +5747,12 @@ impl EditorApp {
         if index >= self.sessions.len() {
             return;
         }
+        let closing_session_id = if index == self.active_session {
+            self.active_session_id
+        } else {
+            self.sessions[index].id
+        };
+        self.cancel_ai_jobs_for_session(closing_session_id);
         self.discard_live_effect_preview();
         self.close_transient_dialogs();
         if index == self.active_session {
@@ -5731,7 +5765,9 @@ impl EditorApp {
             if self.sessions.is_empty() {
                 let mut doc = Document::new(1280, 800);
                 doc.name = "Unnamed".to_owned();
+                let new_id = self.alloc_session_id();
                 self.sessions.push(DocumentSession {
+                    id: new_id,
                     doc,
                     history: self.fresh_history(),
                     path: None,
@@ -6138,6 +6174,7 @@ impl eframe::App for EditorApp {
         self.poll_ai_install(ctx);
         self.poll_ai_scan(ctx);
         self.poll_ai_colorize(ctx);
+        self.poll_ai_sidecar(ctx);
         self.tick_animation();
         self.apply_theme(ctx);
         self.drain_instance_messages();
@@ -6213,6 +6250,7 @@ impl eframe::App for EditorApp {
             job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         self.stop_mcp_live_bridge();
+        self.shutdown_ai_sidecar();
         self.shutdown_ai_colorize();
         self.audio.stop();
         crate::settings::save_in(&self.current_settings(), self.portable_root());

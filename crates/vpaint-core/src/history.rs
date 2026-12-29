@@ -33,6 +33,7 @@ enum EntryData {
 struct Entry {
     data: EntryData,
     label: String,
+    tag: Option<u64>,
 }
 
 impl Entry {
@@ -40,6 +41,7 @@ impl Entry {
         Self {
             data: EntryData::Plain(snapshot),
             label,
+            tag: None,
         }
     }
 
@@ -47,6 +49,7 @@ impl Entry {
         Self {
             data: EntryData::Pending(snapshot),
             label,
+            tag: None,
         }
     }
 
@@ -54,6 +57,7 @@ impl Entry {
         Self {
             data: EntryData::Delta(delta),
             label: label.into(),
+            tag: None,
         }
     }
 
@@ -273,8 +277,9 @@ impl History {
         if matches!(entry.data, EntryData::Delta(_)) {
             self.redo.push(entry);
         } else {
-            self.redo
-                .push(Entry::plain(current.snapshot(), entry.label));
+            let mut plain = Entry::plain(current.snapshot(), entry.label);
+            plain.tag = entry.tag;
+            self.redo.push(plain);
         }
         self.trim_undo();
         Some(snapshot)
@@ -292,8 +297,9 @@ impl History {
         if matches!(entry.data, EntryData::Delta(_)) {
             self.undo.push(entry);
         } else {
-            self.undo
-                .push(Entry::plain(current.snapshot(), entry.label));
+            let mut plain = Entry::plain(current.snapshot(), entry.label);
+            plain.tag = entry.tag;
+            self.undo.push(plain);
         }
         self.trim_undo();
         Some(snapshot)
@@ -315,6 +321,34 @@ impl History {
     /// Label of the next redo step.
     pub fn redo_label(&self) -> Option<&str> {
         self.redo.last().map(|entry| entry.label.as_str())
+    }
+
+    /// Attach an opaque application-defined tag to the most recent undo entry.
+    /// The tag travels with the entry across undo/redo and vanishes if the
+    /// entry is evicted or cleared.
+    pub fn set_last_undo_tag(&mut self, tag: u64) {
+        if let Some(entry) = self.undo.last_mut() {
+            entry.tag = Some(tag);
+        }
+    }
+
+    /// Tag of the next undo step, if one was attached.
+    pub fn undo_tag(&self) -> Option<u64> {
+        self.undo.last().and_then(|entry| entry.tag)
+    }
+
+    /// Tag of the next redo step, if one was attached.
+    pub fn redo_tag(&self) -> Option<u64> {
+        self.redo.last().and_then(|entry| entry.tag)
+    }
+
+    /// Returns `true` if `tag` is still referenced by any entry on the undo or
+    /// redo stack (useful for pruning companion metadata after eviction).
+    pub fn has_tag(&self, tag: u64) -> bool {
+        self.undo
+            .iter()
+            .chain(self.redo.iter())
+            .any(|entry| entry.tag == Some(tag))
     }
 
     /// Labels of the undo stack, newest first.
@@ -1068,6 +1102,7 @@ mod tests {
                 data: vec![1, 2, 3],
             },
             label: "broken".to_owned(),
+            tag: None,
         });
         assert!(history.undo(&doc).is_none());
         assert_eq!(history.undo_len(), 1);
@@ -1078,6 +1113,7 @@ mod tests {
                 data: vec![4, 5, 6],
             },
             label: "broken redo".to_owned(),
+            tag: None,
         });
         assert!(history.redo(&doc).is_none());
         assert_eq!(history.redo_len(), 1);
@@ -1258,5 +1294,38 @@ mod tests {
             "delta={delta_bytes} full={full_bytes}"
         );
         assert_eq!(history.undo_len(), 1);
+    }
+
+    #[test]
+    fn entry_tags_follow_undo_redo_and_eviction() {
+        let mut doc = Document::new(2, 2);
+        let mut history = History::new(2);
+
+        let before = doc.snapshot();
+        doc.active_layer_mut().surface.fill(Rgba8::RED);
+        history.record_transition_labeled(before, doc.snapshot(), "AI Frame Interpolation");
+        history.set_last_undo_tag(42);
+        assert_eq!(history.undo_tag(), Some(42));
+        assert_eq!(history.redo_tag(), None);
+        assert!(history.has_tag(42));
+
+        // Undo moves the tag to the redo stack.
+        doc.restore(history.undo(&doc).expect("undo"));
+        assert_eq!(history.undo_tag(), None);
+        assert_eq!(history.redo_tag(), Some(42));
+        assert!(history.has_tag(42));
+
+        // Redo moves it back to the undo stack.
+        doc.restore(history.redo(&doc).expect("redo"));
+        assert_eq!(history.undo_tag(), Some(42));
+        assert_eq!(history.redo_tag(), None);
+
+        // Two more edits evict the tagged entry (limit = 2).
+        for color in [Rgba8::GREEN, Rgba8::BLUE] {
+            let b = doc.snapshot();
+            doc.active_layer_mut().surface.fill(color);
+            history.record_transition_labeled(b, doc.snapshot(), "Paint");
+        }
+        assert!(!history.has_tag(42));
     }
 }

@@ -91,34 +91,6 @@ pub(crate) use vpaint_ai::invoke::{
     mask_surface_to_selection as sam_mask_to_selection,
 };
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_extra_sidecar(
-    program: &str,
-    effect: &str,
-    model: &str,
-    device: &str,
-    source: &Surface,
-    source2: Option<&Surface>,
-    scale: Option<u32>,
-    decoder: Option<&Path>,
-    points: Option<&str>,
-    depth_blur: Option<f32>,
-    focus: Option<f32>,
-    timestep: Option<f32>,
-    timeout: Duration,
-) -> Result<Surface, String> {
-    let mut job =
-        vpaint_ai::invoke::SidecarJob::new(program, effect, model, device, source, timeout);
-    job.source2 = source2;
-    job.scale = scale;
-    job.decoder = decoder;
-    job.points = points;
-    job.depth_blur = depth_blur;
-    job.focus = focus;
-    job.timestep = timestep;
-    vpaint_ai::invoke::run_sidecar_job(&job)
-}
-
 fn layer_preview_key(surface: &Surface) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mix = |h: &mut u64, byte: u8| {
@@ -186,31 +158,56 @@ fn not_installed_warning(ui: &mut egui::Ui, label: &str) {
     ui.label("Open Model Installer and install the pack; then come back here.");
 }
 
-fn dialog_footer(
-    ui: &mut egui::Ui,
-    ready: bool,
-    apply_label: &str,
-    open_models: &mut bool,
-) -> (bool, bool) {
-    if ui
-        .add_enabled(ready, crate::theme::CornerButton::new(apply_label))
-        .clicked()
-    {
-        return (true, false);
-    }
-    ui.horizontal(|ui| {
-        if crate::theme::button(ui, "Model Installer…").clicked() {
-            *open_models = true;
-        }
-        if crate::theme::button(ui, "Cancel").clicked() {
-            return (false, true);
-        }
-        (false, false)
-    })
-    .inner
-}
-
 impl EditorApp {
+    fn ai_extra_dialog_footer(
+        &mut self,
+        ui: &mut egui::Ui,
+        ready: bool,
+        apply_label: &str,
+        open_models: &mut bool,
+    ) -> (bool, bool) {
+        let mut cancel_running = false;
+        let busy = if let Some(lock) = self.active_ai_job_lock() {
+            ui.horizontal(|ui| {
+                ui.colored_label(
+                    egui::Color32::from_rgb(220, 170, 70),
+                    match &lock {
+                        crate::edit_lock::EditLock::AiSidecarJob { label, .. }
+                        | crate::edit_lock::EditLock::AiColorizeJob { label, .. } => {
+                            format!("Running: {label}…")
+                        }
+                        _ => "An AI job is currently running…".to_owned(),
+                    },
+                );
+                if crate::theme::button(ui, "Cancel job").clicked() {
+                    cancel_running = true;
+                }
+            });
+            true
+        } else {
+            false
+        };
+        if cancel_running {
+            self.cancel_active_ai_job();
+        }
+        if ui
+            .add_enabled(ready && !busy, crate::theme::CornerButton::new(apply_label))
+            .clicked()
+        {
+            return (true, false);
+        }
+        ui.horizontal(|ui| {
+            if crate::theme::button(ui, "Model Installer…").clicked() {
+                *open_models = true;
+            }
+            if crate::theme::button(ui, "Cancel").clicked() {
+                return (false, true);
+            }
+            (false, false)
+        })
+        .inner
+    }
+
     pub(crate) fn open_ai_superres_dialog(&mut self) {
         self.show_ai_superres_dialog = true;
     }
@@ -295,7 +292,7 @@ impl EditorApp {
                 );
                 let ready = resolved.is_some() && size_ok && !group_blocked;
                 device_selector(ui, &mut self.ai_tool_state.device);
-                dialog_footer(ui, ready, "Apply", &mut open_models)
+                self.ai_extra_dialog_footer(ui, ready, "Apply", &mut open_models)
             },
         );
         if open_models {
@@ -305,7 +302,7 @@ impl EditorApp {
             self.show_ai_superres_dialog = false;
             if let Some((id, runtime, model)) = resolved {
                 let factor = infer_upscale_factor(&id, &model);
-                self.apply_ai_superres_with(
+                self.start_ai_superres_with(
                     &runtime.display().to_string(),
                     &model.display().to_string(),
                     factor,
@@ -422,7 +419,7 @@ impl EditorApp {
                     && !runtime_outdated
                     && !self.ai_extra_state.sam_points.is_empty();
                 device_selector(ui, &mut self.ai_tool_state.device);
-                dialog_footer(ui, ready, "Apply", &mut open_models)
+                self.ai_extra_dialog_footer(ui, ready, "Apply", &mut open_models)
             },
         );
         if open_models {
@@ -431,7 +428,7 @@ impl EditorApp {
         } else if apply {
             self.show_ai_sam_dialog = false;
             if let Some((runtime, enc, dec)) = resolved {
-                self.apply_ai_sam_with(
+                self.start_ai_sam_with(
                     &runtime.display().to_string(),
                     &enc.display().to_string(),
                     &dec,
@@ -471,7 +468,7 @@ impl EditorApp {
                 resolved = picker.ready_model;
                 let ready = resolved.is_some();
                 device_selector(ui, &mut self.ai_tool_state.device);
-                dialog_footer(ui, ready, "Apply", &mut open_models)
+                self.ai_extra_dialog_footer(ui, ready, "Apply", &mut open_models)
             },
         );
         if open_models {
@@ -480,7 +477,7 @@ impl EditorApp {
         } else if apply {
             self.show_ai_lineart_dialog = false;
             if let Some((_, runtime, model)) = resolved {
-                self.apply_ai_lineart_with(
+                self.start_ai_lineart_with(
                     &runtime.display().to_string(),
                     &model.display().to_string(),
                 );
@@ -531,7 +528,7 @@ impl EditorApp {
                 resolved = picker.ready_model;
                 let ready = resolved.is_some();
                 device_selector(ui, &mut self.ai_tool_state.device);
-                dialog_footer(ui, ready, "Apply", &mut open_models)
+                self.ai_extra_dialog_footer(ui, ready, "Apply", &mut open_models)
             },
         );
         if open_models {
@@ -540,7 +537,7 @@ impl EditorApp {
         } else if apply {
             self.show_ai_depth_dialog = false;
             if let Some((_, runtime, model)) = resolved {
-                self.apply_ai_depth_with(
+                self.start_ai_depth_with(
                     &runtime.display().to_string(),
                     &model.display().to_string(),
                 );
@@ -572,7 +569,7 @@ impl EditorApp {
                 resolved = picker.ready_model;
                 let ready = resolved.is_some();
                 device_selector(ui, &mut self.ai_tool_state.device);
-                dialog_footer(ui, ready, "Apply", &mut open_models)
+                self.ai_extra_dialog_footer(ui, ready, "Apply", &mut open_models)
             },
         );
         if open_models {
@@ -581,7 +578,7 @@ impl EditorApp {
         } else if apply {
             self.show_ai_deblur_dialog = false;
             if let Some((_, runtime, model)) = resolved {
-                self.apply_ai_deblur_with(
+                self.start_ai_deblur_with(
                     &runtime.display().to_string(),
                     &model.display().to_string(),
                 );
@@ -619,7 +616,7 @@ impl EditorApp {
                 resolved = picker.ready_model;
                 let ready = resolved.is_some();
                 device_selector(ui, &mut self.ai_tool_state.device);
-                dialog_footer(ui, ready, "Apply", &mut open_models)
+                self.ai_extra_dialog_footer(ui, ready, "Apply", &mut open_models)
             },
         );
         if open_models {
@@ -628,7 +625,7 @@ impl EditorApp {
         } else if apply {
             self.show_ai_face_dialog = false;
             if let Some((_, runtime, model)) = resolved {
-                self.apply_ai_face_with(
+                self.start_ai_face_with(
                     &runtime.display().to_string(),
                     &model.display().to_string(),
                 );
@@ -694,7 +691,7 @@ impl EditorApp {
                 resolved = picker.ready_model;
                 let ready = resolved.is_some() && self.animation_frames.len() >= 2;
                 device_selector(ui, &mut self.ai_tool_state.device);
-                dialog_footer(ui, ready, "Apply", &mut open_models)
+                self.ai_extra_dialog_footer(ui, ready, "Apply", &mut open_models)
             },
         );
         if open_models {
@@ -703,7 +700,7 @@ impl EditorApp {
         } else if apply {
             self.show_ai_interpolate_dialog = false;
             if let Some((_, runtime, model)) = resolved {
-                self.apply_ai_interpolate_with(
+                self.start_ai_interpolate_with(
                     &runtime.display().to_string(),
                     &model.display().to_string(),
                 );
@@ -713,82 +710,92 @@ impl EditorApp {
         }
     }
 
-    // --------------------------------------------------------- Apply methods
+    // --------------------------------------------------------- Async launchers
 
-    pub(crate) fn apply_ai_superres_with(&mut self, program: &str, model: &str, scale: u32) {
+    pub(crate) fn start_ai_superres_with(&mut self, program: &str, model: &str, scale: u32) {
         let factor = if scale == 2 { 2 } else { 4 };
         let scope = self.ai_extra_state.superres_scope;
         if scope == AiUpscaleScope::ActiveLayer && self.active_is_group() {
             self.error = Some("AI Super-Resolution needs a bitmap layer, not a group.".into());
             return;
         }
-        let spec = AiUpscaleSpec { factor, scope }.sanitized();
-        let before = self.doc.snapshot();
-        let mut working = self.doc.clone();
-        let device = self.ai_tool_state.device.clone();
-        let mut sidecar_err: Option<String> = None;
-        let result = working.ai_upscale_with(spec, |surface, f| {
-            match run_extra_sidecar(
-                program,
-                "upscale",
-                model,
-                &device,
-                surface,
-                None,
-                Some(f),
-                None,
-                None,
-                None,
-                None,
-                None,
-                Duration::from_secs(180),
-            ) {
-                Ok(out) => Ok(out),
-                Err(err) => {
-                    sidecar_err = Some(err);
-                    Err(AiUpscaleError::Empty)
-                }
-            }
-        });
-        if let Some(err) = sidecar_err {
+        let program = program.trim().to_owned();
+        let model = model.to_owned();
+        if let Err(err) = vpaint_ai::invoke::validate_sidecar(&program, &model) {
             self.error = Some(err.clone());
             self.status = err;
             return;
         }
-        match result {
-            Ok(report) => {
-                self.history
-                    .begin_transition_labeled(before, "AI Super-Resolution");
-                self.doc = working;
-                self.ai_zone = self.ai_zone.as_ref().and_then(|z| {
-                    if z.width() == report.input_width && z.height() == report.input_height {
-                        Some(vpaint_core::ai_upscale::scale_selection(z, factor))
-                    } else {
-                        None
+        let spec = AiUpscaleSpec { factor, scope }.sanitized();
+        let target = crate::ai_sidecar_job::AiSidecarTarget::for_document(self);
+        let mut working = self.doc.clone();
+        let total_layers = crate::ai_sidecar_job::count_target_bitmap_layers(&working, spec.scope);
+        let device = self.ai_tool_state.device.clone();
+
+        self.spawn_ai_sidecar_job(
+            format!("AI Super-Resolution {factor}×"),
+            target,
+            total_layers,
+            move |cancel, progress| {
+                let mut sidecar_err: Option<crate::ai_sidecar_job::AiSidecarError> = None;
+                let mut done_layers = 0usize;
+                let result = working.ai_upscale_with(spec, |surface, f| {
+                    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        sidecar_err = Some(crate::ai_sidecar_job::AiSidecarError::Cancelled);
+                        return Err(AiUpscaleError::Empty);
+                    }
+                    if total_layers > 1
+                        && let Ok(mut guard) = progress.lock()
+                    {
+                        guard.stage = format!(
+                            "AI Super-Resolution {factor}× — layer {}/{total_layers}",
+                            done_layers + 1
+                        );
+                        guard.step_done = done_layers;
+                    }
+                    let mut job = vpaint_ai::invoke::SidecarJob::new(
+                        &program,
+                        "upscale",
+                        &model,
+                        &device,
+                        surface,
+                        Duration::from_secs(180),
+                    );
+                    job.scale = Some(f);
+                    job.cancel = Some(cancel);
+                    match vpaint_ai::invoke::run_sidecar_job_detailed(&job) {
+                        Ok(out) => {
+                            done_layers += 1;
+                            if let Ok(mut guard) = progress.lock() {
+                                guard.step_done = done_layers;
+                            }
+                            Ok(out)
+                        }
+                        Err(err) => {
+                            sidecar_err =
+                                Some(crate::ai_sidecar_job::map_sidecar_invoke_error(err));
+                            Err(AiUpscaleError::Empty)
+                        }
                     }
                 });
-                self.dirty = true;
-                self.gpu_dirty = true;
-                self.fit_pending = true;
-                self.clear_partial_upload();
-                self.error = None;
-                self.status = format!(
-                    "AI Super-Resolution {factor}× applied: {}×{} → {}×{}.",
-                    report.input_width,
-                    report.input_height,
-                    report.output_width,
-                    report.output_height
-                );
-            }
-            Err(err) => {
-                let message = err.to_string();
-                self.error = Some(message.clone());
-                self.status = message;
-            }
-        }
+                if let Some(err) = sidecar_err {
+                    return Err(err);
+                }
+                match result {
+                    Ok(report) => Ok(crate::ai_sidecar_job::AiSidecarResult::SuperRes {
+                        factor,
+                        working_doc: working,
+                        report,
+                    }),
+                    Err(err) => Err(crate::ai_sidecar_job::AiSidecarError::Failed(
+                        err.to_string(),
+                    )),
+                }
+            },
+        );
     }
 
-    pub(crate) fn apply_ai_sam_with(&mut self, program: &str, encoder: &str, decoder: &Path) {
+    pub(crate) fn start_ai_sam_with(&mut self, program: &str, encoder: &str, decoder: &Path) {
         if self.active_is_group() {
             self.error = Some("Smart Select needs a bitmap layer, not a group.".into());
             return;
@@ -797,120 +804,126 @@ impl EditorApp {
             self.error = Some("Smart Select needs at least one point.".into());
             return;
         }
+        let program = program.trim().to_owned();
+        let encoder = encoder.to_owned();
+        if let Err(err) = vpaint_ai::invoke::validate_sidecar(&program, &encoder) {
+            self.error = Some(err.clone());
+            self.status = err;
+            return;
+        }
+        let decoder = decoder.to_path_buf();
+        let point_count = self.ai_extra_state.sam_points.len();
         let points_str = format_sam_points(&self.ai_extra_state.sam_points);
+        let target = crate::ai_sidecar_job::AiSidecarTarget::for_active_layer(self);
         let source = self.doc.active_layer().surface.clone();
         let device = self.ai_tool_state.device.clone();
-        match run_extra_sidecar(
-            program,
-            "segment",
-            encoder,
-            &device,
-            &source,
-            None,
-            None,
-            Some(decoder),
-            Some(&points_str),
-            None,
-            None,
-            None,
-            Duration::from_secs(180),
-        ) {
-            Ok(mask_surface) => {
-                let Some(sel) = sam_mask_to_selection(&mask_surface) else {
-                    let msg = "Smart Select returned an invalid mask.".to_owned();
-                    self.error = Some(msg.clone());
-                    self.status = msg;
-                    return;
-                };
-                if sel.width() != self.doc.width() || sel.height() != self.doc.height() {
-                    let msg = "Smart Select mask size did not match the document.".to_owned();
-                    self.error = Some(msg.clone());
-                    self.status = msg;
-                    return;
-                }
-                let before = self.doc.snapshot();
-                self.doc.set_selection(Some(sel));
-                self.history
-                    .begin_transition_labeled(before, "AI Smart Select");
-                self.dirty = true;
-                self.gpu_dirty = true;
-                self.error = None;
-                self.status = format!(
-                    "Smart Select applied ({} point(s)).",
-                    self.ai_extra_state.sam_points.len()
-                );
-            }
-            Err(err) => {
-                self.error = Some(err.clone());
-                self.status = err;
-            }
-        }
+
+        self.spawn_ai_sidecar_job("AI Smart Select", target, 1, move |cancel, _progress| {
+            let mut job = vpaint_ai::invoke::SidecarJob::new(
+                &program,
+                "segment",
+                &encoder,
+                &device,
+                &source,
+                Duration::from_secs(180),
+            );
+            job.decoder = Some(&decoder);
+            job.points = Some(&points_str);
+            job.cancel = Some(cancel);
+            let mask_surface = vpaint_ai::invoke::run_sidecar_job_detailed(&job)
+                .map_err(crate::ai_sidecar_job::map_sidecar_invoke_error)?;
+            let Some(selection) = sam_mask_to_selection(&mask_surface) else {
+                return Err(crate::ai_sidecar_job::AiSidecarError::Failed(
+                    "Smart Select returned an invalid mask.".to_owned(),
+                ));
+            };
+            Ok(crate::ai_sidecar_job::AiSidecarResult::SmartSelect {
+                selection,
+                point_count,
+            })
+        });
     }
 
-    pub(crate) fn apply_ai_lineart_with(&mut self, program: &str, model: &str) {
+    pub(crate) fn start_ai_lineart_with(&mut self, program: &str, model: &str) {
         if self.active_is_group() {
             self.error = Some("AI Line-Art Extraction needs a bitmap layer.".into());
             return;
         }
+        let program = program.trim().to_owned();
+        let model = model.to_owned();
+        if let Err(err) = vpaint_ai::invoke::validate_sidecar(&program, &model) {
+            self.error = Some(err.clone());
+            self.status = err;
+            return;
+        }
+        let target = crate::ai_sidecar_job::AiSidecarTarget::for_active_layer(self);
         let source = self.doc.active_layer().surface.clone();
         let selection = self.doc.selection().cloned();
         let device = self.ai_tool_state.device.clone();
-        match run_extra_sidecar(
-            program,
-            "lineart",
-            model,
-            &device,
-            &source,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Duration::from_secs(180),
-        ) {
-            Ok(output) => {
+        let as_new_layer = self.ai_extra_state.lineart_as_new_layer;
+
+        self.spawn_ai_sidecar_job(
+            "AI Line-Art Extraction",
+            target,
+            1,
+            move |cancel, _progress| {
+                let mut job = vpaint_ai::invoke::SidecarJob::new(
+                    &program,
+                    "lineart",
+                    &model,
+                    &device,
+                    &source,
+                    Duration::from_secs(180),
+                );
+                job.cancel = Some(cancel);
+                let output = vpaint_ai::invoke::run_sidecar_job_detailed(&job)
+                    .map_err(crate::ai_sidecar_job::map_sidecar_invoke_error)?;
                 if output.width() != source.width() || output.height() != source.height() {
-                    self.error = Some("Line-Art output size did not match the layer.".into());
-                    return;
+                    return Err(crate::ai_sidecar_job::AiSidecarError::Failed(
+                        "Line-Art output size did not match the layer.".to_owned(),
+                    ));
                 }
-                let before = self.doc.snapshot();
-                if self.ai_extra_state.lineart_as_new_layer {
-                    self.doc.add_layer("Line Art");
-                    self.doc.active_layer_mut().surface = output;
+                let (surface, new_layer_name) = if as_new_layer {
+                    (output, Some("Line Art".to_owned()))
                 } else {
                     let Some(masked) =
                         crate::effects::compose_masked_effect(&source, &output, selection.as_ref())
                     else {
-                        self.error = Some("Line-Art output size did not match the layer.".into());
-                        return;
+                        return Err(crate::ai_sidecar_job::AiSidecarError::Failed(
+                            "Line-Art output size did not match the layer.".to_owned(),
+                        ));
                     };
-                    self.doc.active_layer_mut().surface = masked;
-                }
-                self.history
-                    .begin_transition_labeled(before, "AI Line-Art Extraction");
-                self.dirty = true;
-                self.gpu_dirty = true;
-                self.error = None;
-                self.status = "AI Line-Art Extraction applied.".to_owned();
-            }
-            Err(err) => {
-                self.error = Some(err.clone());
-                self.status = err;
-            }
-        }
+                    (masked, None)
+                };
+                Ok(crate::ai_sidecar_job::AiSidecarResult::LayerEffect {
+                    history_label: "AI Line-Art Extraction".to_owned(),
+                    surface,
+                    new_layer_name,
+                    status_msg: "AI Line-Art Extraction applied.".to_owned(),
+                })
+            },
+        );
     }
 
-    pub(crate) fn apply_ai_depth_with(&mut self, program: &str, model: &str) {
+    pub(crate) fn start_ai_depth_with(&mut self, program: &str, model: &str) {
         if self.active_is_group() {
             self.error = Some("AI Depth / Bokeh needs a bitmap layer.".into());
             return;
         }
+        let program = program.trim().to_owned();
+        let model = model.to_owned();
+        if let Err(err) = vpaint_ai::invoke::validate_sidecar(&program, &model) {
+            self.error = Some(err.clone());
+            self.status = err;
+            return;
+        }
+        let target = crate::ai_sidecar_job::AiSidecarTarget::for_active_layer(self);
         let source = self.doc.active_layer().surface.clone();
         let selection = self.doc.selection().cloned();
         let device = self.ai_tool_state.device.clone();
-        let (depth_blur, focus) = if self.ai_extra_state.depth_bokeh_mode {
+        let bokeh_mode = self.ai_extra_state.depth_bokeh_mode;
+        let as_new_layer = self.ai_extra_state.depth_as_new_layer;
+        let (depth_blur, focus) = if bokeh_mode {
             (
                 Some(self.ai_extra_state.depth_blur.clamp(0.0, 64.0)),
                 Some(self.ai_extra_state.depth_focus.clamp(0.0, 1.0)),
@@ -918,275 +931,304 @@ impl EditorApp {
         } else {
             (None, None)
         };
-        match run_extra_sidecar(
-            program,
-            "depth",
-            model,
-            &device,
-            &source,
-            None,
-            None,
-            None,
-            None,
-            depth_blur,
-            focus,
-            None,
-            Duration::from_secs(180),
-        ) {
-            Ok(output) => {
-                if output.width() != source.width() || output.height() != source.height() {
-                    self.error = Some("Depth output size did not match the layer.".into());
-                    return;
-                }
-                let before = self.doc.snapshot();
-                if !self.ai_extra_state.depth_bokeh_mode && self.ai_extra_state.depth_as_new_layer {
-                    self.doc.add_layer("Depth Map");
-                    self.doc.active_layer_mut().surface = output;
-                } else {
-                    let Some(masked) =
-                        crate::effects::compose_masked_effect(&source, &output, selection.as_ref())
-                    else {
-                        self.error = Some("Depth output size did not match the layer.".into());
-                        return;
-                    };
-                    self.doc.active_layer_mut().surface = masked;
-                }
-                let label = if self.ai_extra_state.depth_bokeh_mode {
-                    "AI Depth Bokeh"
-                } else {
-                    "AI Depth Map"
+        let label = if bokeh_mode {
+            "AI Depth Bokeh"
+        } else {
+            "AI Depth Map"
+        };
+
+        self.spawn_ai_sidecar_job(label, target, 1, move |cancel, _progress| {
+            let mut job = vpaint_ai::invoke::SidecarJob::new(
+                &program,
+                "depth",
+                &model,
+                &device,
+                &source,
+                Duration::from_secs(180),
+            );
+            job.depth_blur = depth_blur;
+            job.focus = focus;
+            job.cancel = Some(cancel);
+            let output = vpaint_ai::invoke::run_sidecar_job_detailed(&job)
+                .map_err(crate::ai_sidecar_job::map_sidecar_invoke_error)?;
+            if output.width() != source.width() || output.height() != source.height() {
+                return Err(crate::ai_sidecar_job::AiSidecarError::Failed(
+                    "Depth output size did not match the layer.".to_owned(),
+                ));
+            }
+            let (surface, new_layer_name) = if !bokeh_mode && as_new_layer {
+                (output, Some("Depth Map".to_owned()))
+            } else {
+                let Some(masked) =
+                    crate::effects::compose_masked_effect(&source, &output, selection.as_ref())
+                else {
+                    return Err(crate::ai_sidecar_job::AiSidecarError::Failed(
+                        "Depth output size did not match the layer.".to_owned(),
+                    ));
                 };
-                self.history.begin_transition_labeled(before, label);
-                self.dirty = true;
-                self.gpu_dirty = true;
-                self.error = None;
-                self.status = format!("{label} applied.");
-            }
-            Err(err) => {
-                self.error = Some(err.clone());
-                self.status = err;
-            }
-        }
+                (masked, None)
+            };
+            Ok(crate::ai_sidecar_job::AiSidecarResult::LayerEffect {
+                history_label: label.to_owned(),
+                surface,
+                new_layer_name,
+                status_msg: format!("{label} applied."),
+            })
+        });
     }
 
-    pub(crate) fn apply_ai_deblur_with(&mut self, program: &str, model: &str) {
+    pub(crate) fn start_ai_deblur_with(&mut self, program: &str, model: &str) {
         if self.active_is_group() {
             self.error = Some("AI Neural Deblur needs a bitmap layer.".into());
             return;
         }
+        let program = program.trim().to_owned();
+        let model = model.to_owned();
+        if let Err(err) = vpaint_ai::invoke::validate_sidecar(&program, &model) {
+            self.error = Some(err.clone());
+            self.status = err;
+            return;
+        }
+        let target = crate::ai_sidecar_job::AiSidecarTarget::for_active_layer(self);
         let source = self.doc.active_layer().surface.clone();
         let selection = self.doc.selection().cloned();
         let device = self.ai_tool_state.device.clone();
-        match run_extra_sidecar(
-            program,
-            "deblur",
-            model,
-            &device,
-            &source,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Duration::from_secs(180),
-        ) {
-            Ok(output) => {
-                let Some(masked) =
-                    crate::effects::compose_masked_effect(&source, &output, selection.as_ref())
-                else {
-                    self.error = Some("Deblur output size did not match the layer.".into());
-                    return;
-                };
-                let before = self.doc.snapshot();
-                self.doc.active_layer_mut().surface = masked;
-                self.history
-                    .begin_transition_labeled(before, "AI Neural Deblur");
-                self.dirty = true;
-                self.gpu_dirty = true;
-                self.error = None;
-                self.status = "AI Neural Deblur applied.".to_owned();
-            }
-            Err(err) => {
-                self.error = Some(err.clone());
-                self.status = err;
-            }
-        }
+
+        self.spawn_ai_sidecar_job("AI Neural Deblur", target, 1, move |cancel, _progress| {
+            let mut job = vpaint_ai::invoke::SidecarJob::new(
+                &program,
+                "deblur",
+                &model,
+                &device,
+                &source,
+                Duration::from_secs(180),
+            );
+            job.cancel = Some(cancel);
+            let output = vpaint_ai::invoke::run_sidecar_job_detailed(&job)
+                .map_err(crate::ai_sidecar_job::map_sidecar_invoke_error)?;
+            let Some(masked) =
+                crate::effects::compose_masked_effect(&source, &output, selection.as_ref())
+            else {
+                return Err(crate::ai_sidecar_job::AiSidecarError::Failed(
+                    "Deblur output size did not match the layer.".to_owned(),
+                ));
+            };
+            Ok(crate::ai_sidecar_job::AiSidecarResult::LayerEffect {
+                history_label: "AI Neural Deblur".to_owned(),
+                surface: masked,
+                new_layer_name: None,
+                status_msg: "AI Neural Deblur applied.".to_owned(),
+            })
+        });
     }
 
-    pub(crate) fn apply_ai_face_with(&mut self, program: &str, model: &str) {
+    pub(crate) fn start_ai_face_with(&mut self, program: &str, model: &str) {
         if self.active_is_group() {
             self.error = Some("AI Face Restore needs a bitmap layer.".into());
             return;
         }
+        let program = program.trim().to_owned();
+        let model = model.to_owned();
+        if let Err(err) = vpaint_ai::invoke::validate_sidecar(&program, &model) {
+            self.error = Some(err.clone());
+            self.status = err;
+            return;
+        }
+        let target = crate::ai_sidecar_job::AiSidecarTarget::for_active_layer(self);
         let source = self.doc.active_layer().surface.clone();
         let selection = self.doc.selection().cloned();
         let device = self.ai_tool_state.device.clone();
         let blend = self.ai_extra_state.face_blend.clamp(0.0, 1.0);
-        match run_extra_sidecar(
-            program,
-            "face-restore",
-            model,
-            &device,
-            &source,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Duration::from_secs(180),
-        ) {
-            Ok(output) => {
-                let Some(blended) = blend_surfaces(&source, &output, blend) else {
-                    self.error = Some("Face Restore output size did not match the layer.".into());
-                    return;
-                };
-                let Some(masked) =
-                    crate::effects::compose_masked_effect(&source, &blended, selection.as_ref())
-                else {
-                    self.error = Some("Face Restore output size did not match the layer.".into());
-                    return;
-                };
-                let before = self.doc.snapshot();
-                self.doc.active_layer_mut().surface = masked;
-                self.history
-                    .begin_transition_labeled(before, "AI Face Restore");
-                self.dirty = true;
-                self.gpu_dirty = true;
-                self.error = None;
-                self.status = "AI Face Restore applied.".to_owned();
-            }
-            Err(err) => {
-                self.error = Some(err.clone());
-                self.status = err;
-            }
-        }
+
+        self.spawn_ai_sidecar_job("AI Face Restore", target, 1, move |cancel, _progress| {
+            let mut job = vpaint_ai::invoke::SidecarJob::new(
+                &program,
+                "face-restore",
+                &model,
+                &device,
+                &source,
+                Duration::from_secs(180),
+            );
+            job.cancel = Some(cancel);
+            let output = vpaint_ai::invoke::run_sidecar_job_detailed(&job)
+                .map_err(crate::ai_sidecar_job::map_sidecar_invoke_error)?;
+            let Some(blended) = blend_surfaces(&source, &output, blend) else {
+                return Err(crate::ai_sidecar_job::AiSidecarError::Failed(
+                    "Face Restore output size did not match the layer.".to_owned(),
+                ));
+            };
+            let Some(masked) =
+                crate::effects::compose_masked_effect(&source, &blended, selection.as_ref())
+            else {
+                return Err(crate::ai_sidecar_job::AiSidecarError::Failed(
+                    "Face Restore output size did not match the layer.".to_owned(),
+                ));
+            };
+            Ok(crate::ai_sidecar_job::AiSidecarResult::LayerEffect {
+                history_label: "AI Face Restore".to_owned(),
+                surface: masked,
+                new_layer_name: None,
+                status_msg: "AI Face Restore applied.".to_owned(),
+            })
+        });
     }
 
-    pub(crate) fn apply_ai_interpolate_with(&mut self, program: &str, model: &str) {
+    pub(crate) fn start_ai_interpolate_with(&mut self, program: &str, model: &str) {
         if self.animation_frames.len() < 2 {
             let msg = "AI Frame Interpolation needs at least 2 animation frames.".to_owned();
             self.error = Some(msg.clone());
             self.status = msg;
             return;
         }
+        let program = program.trim().to_owned();
+        let model = model.to_owned();
+        if let Err(err) = vpaint_ai::invoke::validate_sidecar(&program, &model) {
+            self.error = Some(err.clone());
+            self.status = err;
+            return;
+        }
         if let Some(frame) = self.animation_frames.get_mut(self.animation_index) {
             frame.document = self.doc.clone();
         }
+        let target = crate::ai_sidecar_job::AiSidecarTarget::for_animation(self);
+        let frames = self.animation_frames.clone();
+        let current_index = self.animation_index;
         let device = self.ai_tool_state.device.clone();
         let timestep = self.ai_extra_state.interp_timestep.clamp(0.05, 0.95);
         let default_delay = (1000 / self.animation_fps.max(1)).max(10);
+        let interp_all = self.ai_extra_state.interp_all_frames;
+        let step_total = if interp_all {
+            frames.len().saturating_sub(1)
+        } else {
+            1
+        };
 
-        if self.ai_extra_state.interp_all_frames {
-            let mut next_frames = Vec::with_capacity(self.animation_frames.len() * 2 - 1);
-            let mut inserted = 0usize;
-            for i in 0..self.animation_frames.len() {
-                let mut frame_a = self.animation_frames[i].clone();
-                if i + 1 < self.animation_frames.len() {
-                    let frame_b = &self.animation_frames[i + 1];
-                    let surf_a = frame_a.document.composite();
-                    let surf_b = frame_b.document.composite();
-                    let mid = match run_extra_sidecar(
-                        program,
+        self.spawn_ai_sidecar_job(
+            "AI Frame Interpolation",
+            target,
+            step_total,
+            move |cancel, progress| {
+                if interp_all {
+                    let mut next_frames = Vec::with_capacity(frames.len() * 2 - 1);
+                    let mut inserted = 0usize;
+                    let total_pairs = frames.len().saturating_sub(1);
+                    for i in 0..frames.len() {
+                        let mut frame_a = frames[i].clone();
+                        if i + 1 < frames.len() {
+                            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                                return Err(crate::ai_sidecar_job::AiSidecarError::Cancelled);
+                            }
+                            if let Ok(mut guard) = progress.lock() {
+                                guard.stage =
+                                    format!("RIFE interpolating pair {}/{total_pairs}", i + 1);
+                                guard.step_done = i;
+                            }
+                            let frame_b = &frames[i + 1];
+                            let surf_a = frame_a.document.composite();
+                            let surf_b = frame_b.document.composite();
+                            let mut job = vpaint_ai::invoke::SidecarJob::new(
+                                &program,
+                                "interpolate",
+                                &model,
+                                &device,
+                                &surf_a,
+                                Duration::from_secs(180),
+                            );
+                            job.source2 = Some(&surf_b);
+                            job.timestep = Some(0.5);
+                            job.cancel = Some(cancel);
+                            let mid = vpaint_ai::invoke::run_sidecar_job_detailed(&job)
+                                .map_err(crate::ai_sidecar_job::map_sidecar_invoke_error)?;
+                            let half_delay = (frame_a.delay_ms / 2).max(10);
+                            frame_a.delay_ms = half_delay;
+                            next_frames.push(frame_a);
+                            let mut mid_doc = Document::new(mid.width(), mid.height());
+                            mid_doc.active_layer_mut().surface = mid;
+                            next_frames.push(AnimationFrame {
+                                document: mid_doc,
+                                delay_ms: half_delay.max(default_delay / 2).max(10),
+                            });
+                            inserted += 1;
+                            if let Ok(mut guard) = progress.lock() {
+                                guard.step_done = inserted;
+                            }
+                        } else {
+                            next_frames.push(frame_a);
+                        }
+                    }
+                    let next_index = (current_index * 2).min(next_frames.len().saturating_sub(1));
+                    let total_len = next_frames.len();
+                    Ok(crate::ai_sidecar_job::AiSidecarResult::Interpolate {
+                        next_frames,
+                        next_index,
+                        status_msg: format!(
+                            "RIFE interpolated {inserted} frame(s) ({total_len} total)."
+                        ),
+                    })
+                } else {
+                    let pair_start = if current_index + 1 < frames.len() {
+                        current_index
+                    } else {
+                        current_index - 1
+                    };
+                    let surf_a = frames[pair_start].document.composite();
+                    let surf_b = frames[pair_start + 1].document.composite();
+                    let mut job = vpaint_ai::invoke::SidecarJob::new(
+                        &program,
                         "interpolate",
-                        model,
+                        &model,
                         &device,
                         &surf_a,
-                        Some(&surf_b),
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        Some(0.5),
                         Duration::from_secs(180),
-                    ) {
-                        Ok(out) => out,
-                        Err(err) => {
-                            self.error = Some(err.clone());
-                            self.status = err;
-                            return;
-                        }
-                    };
-                    let half_delay = (frame_a.delay_ms / 2).max(10);
-                    frame_a.delay_ms = half_delay;
-                    next_frames.push(frame_a);
+                    );
+                    job.source2 = Some(&surf_b);
+                    job.timestep = Some(timestep);
+                    job.cancel = Some(cancel);
+                    let mid = vpaint_ai::invoke::run_sidecar_job_detailed(&job)
+                        .map_err(crate::ai_sidecar_job::map_sidecar_invoke_error)?;
+                    let mut next_frames = frames;
+                    let half_delay = (next_frames[pair_start].delay_ms / 2).max(10);
+                    next_frames[pair_start].delay_ms = half_delay;
                     let mut mid_doc = Document::new(mid.width(), mid.height());
                     mid_doc.active_layer_mut().surface = mid;
-                    next_frames.push(AnimationFrame {
-                        document: mid_doc,
-                        delay_ms: half_delay.max(default_delay / 2).max(10),
-                    });
-                    inserted += 1;
-                } else {
-                    next_frames.push(frame_a);
-                }
-            }
-            self.animation_frames = next_frames;
-            self.animation_index = (self.animation_index * 2).min(self.animation_frames.len() - 1);
-            self.doc = self.animation_frames[self.animation_index].document.clone();
-            self.dirty = true;
-            self.gpu_dirty = true;
-            self.error = None;
-            self.status = format!(
-                "RIFE interpolated {inserted} frame(s) ({} total).",
-                self.animation_frames.len()
-            );
-        } else {
-            let pair_start = if self.animation_index + 1 < self.animation_frames.len() {
-                self.animation_index
-            } else {
-                self.animation_index - 1
-            };
-            let surf_a = self.animation_frames[pair_start].document.composite();
-            let surf_b = self.animation_frames[pair_start + 1].document.composite();
-            match run_extra_sidecar(
-                program,
-                "interpolate",
-                model,
-                &device,
-                &surf_a,
-                Some(&surf_b),
-                None,
-                None,
-                None,
-                None,
-                None,
-                Some(timestep),
-                Duration::from_secs(180),
-            ) {
-                Ok(mid) => {
-                    let half_delay = (self.animation_frames[pair_start].delay_ms / 2).max(10);
-                    self.animation_frames[pair_start].delay_ms = half_delay;
-                    let mut mid_doc = Document::new(mid.width(), mid.height());
-                    mid_doc.active_layer_mut().surface = mid;
-                    self.animation_frames.insert(
+                    next_frames.insert(
                         pair_start + 1,
                         AnimationFrame {
                             document: mid_doc,
                             delay_ms: half_delay,
                         },
                     );
-                    self.animation_index = pair_start + 1;
-                    self.doc = self.animation_frames[self.animation_index].document.clone();
-                    self.dirty = true;
-                    self.gpu_dirty = true;
-                    self.error = None;
-                    self.status = format!(
-                        "RIFE inserted interpolated frame at {} ({} total).",
-                        pair_start + 2,
-                        self.animation_frames.len()
-                    );
+                    let next_index = pair_start + 1;
+                    let total_len = next_frames.len();
+                    Ok(crate::ai_sidecar_job::AiSidecarResult::Interpolate {
+                        next_frames,
+                        next_index,
+                        status_msg: format!(
+                            "RIFE inserted interpolated frame at {} ({total_len} total).",
+                            pair_start + 2
+                        ),
+                    })
                 }
-                Err(err) => {
-                    self.error = Some(err.clone());
-                    self.status = err;
-                }
-            }
-        }
+            },
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_ai_sam_with(&mut self, program: &str, encoder: &str, decoder: &Path) {
+        self.start_ai_sam_with(program, encoder, decoder);
+        self.wait_for_ai_sidecar();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_ai_lineart_with(&mut self, program: &str, model: &str) {
+        self.start_ai_lineart_with(program, model);
+        self.wait_for_ai_sidecar();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_ai_interpolate_with(&mut self, program: &str, model: &str) {
+        self.start_ai_interpolate_with(program, model);
+        self.wait_for_ai_sidecar();
     }
 }
 
