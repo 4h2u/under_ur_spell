@@ -1,0 +1,1632 @@
+//! Live GUI MCP Bridge (`MCP → Live MCP Bridge`).
+//!
+//! Listens on a local Unix domain socket (`vpaint_mcp::live::default_live_socket_path()`)
+//! with mode `0600` and forwards incoming `live_*` MCP tool calls to `EditorApp::update`
+//! on the UI thread, pushing real GUI undo steps and updating the GPU canvas immediately.
+
+#![cfg_attr(not(unix), allow(dead_code))]
+
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+#[cfg(unix)]
+use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(unix)]
+use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
+use std::sync::mpsc;
+#[cfg(unix)]
+use std::time::Duration;
+
+use eframe::egui;
+use serde_json::{Value, json};
+use vpaint_core::geom::{Point, Rect};
+use vpaint_core::{BlendMode, EffectSpec, Rgba8, Selection, Surface, apply_effect, apply_masked};
+use vpaint_headless::{
+    ChainStep, default_workflows_dir, effect_name, list_workflows, load_workflow, parse_step_value,
+    write_atomic_image,
+};
+use vpaint_mcp::contact_sheet::{
+    CheckerboardMode, ContactTile, CropRect, DEFAULT_TILE_SIZE, apply_crop, compose_contact_sheet,
+    encode_surface_png_base64, prepare_preview_surface_with_grid,
+};
+use vpaint_mcp::draw_ops::{execute_draw_batch, parse_points_array};
+use vpaint_mcp::mask_ops::{
+    HoleFillMode, clear_masked, compute_mask_stats, extract_cutout, fill_masked_color,
+    fill_masked_content_aware, mask_ellipse, mask_from_alpha, mask_magic_wand, mask_polygon,
+    mask_rect, move_selection, render_mask_preview,
+};
+use vpaint_mcp::metrics::compute_metrics;
+use vpaint_mcp::tools::ToolResult;
+
+use crate::app::EditorApp;
+
+/// Ready-to-paste Live GUI MCP client config JSON for Claude Desktop / Cursor / Codex / Antigravity.
+pub(crate) const MCP_LIVE_CLIENT_CONFIG_JSON: &str =
+    r#"{"mcpServers":{"vpaint-live":{"command":"vpaint","args":["--mcp-live"]}}}"#;
+
+const MAX_SWEEP_VARIANTS: usize = 16;
+
+#[cfg(unix)]
+pub(crate) struct LiveRequest {
+    pub(crate) tool: String,
+    pub(crate) arguments: Value,
+    pub(crate) reply: mpsc::SyncSender<Value>,
+}
+
+/// Active Live MCP Bridge listener state owned by [`EditorApp`].
+pub(crate) struct McpLiveBridge {
+    #[cfg(unix)]
+    stop: Arc<AtomicBool>,
+    socket_path: PathBuf,
+    #[cfg(unix)]
+    receiver: mpsc::Receiver<LiveRequest>,
+    pub(crate) requests_handled: u64,
+    pub(crate) last_tool: Option<String>,
+}
+
+impl McpLiveBridge {
+    pub(crate) fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+}
+
+impl Drop for McpLiveBridge {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            self.stop.store(true, Ordering::Release);
+            // Wake the blocking `accept()` call on the listener thread.
+            let _ = UnixStream::connect(&self.socket_path);
+            let _ = std::fs::remove_file(&self.socket_path);
+        }
+    }
+}
+
+impl EditorApp {
+    /// Returns `true` when the Live MCP Bridge is actively listening.
+    pub(crate) fn is_mcp_live_active(&self) -> bool {
+        self.mcp_live.is_some()
+    }
+
+    /// Copies the ready-to-paste `vpaint --mcp-live` client JSON snippet to the clipboard.
+    pub(crate) fn copy_mcp_live_client_config(&mut self, ctx: &egui::Context) {
+        ctx.copy_text(MCP_LIVE_CLIENT_CONFIG_JSON.to_owned());
+        self.status = "Copied Live MCP client config JSON to clipboard.".to_owned();
+        self.error = None;
+    }
+
+    /// Toggles the Live MCP Bridge on or off.
+    pub(crate) fn toggle_mcp_live_bridge(&mut self, ctx: &egui::Context) {
+        if self.mcp_live.is_some() {
+            self.stop_mcp_live_bridge();
+        } else {
+            self.start_mcp_live_bridge(ctx);
+        }
+    }
+
+    /// Starts the Live MCP Bridge Unix socket listener.
+    #[cfg(unix)]
+    pub(crate) fn start_mcp_live_bridge(&mut self, ctx: &egui::Context) {
+        if self.mcp_live.is_some() {
+            return;
+        }
+        let socket_path = vpaint_mcp::live::default_live_socket_path();
+        if let Some(parent) = socket_path.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(err) = std::fs::create_dir_all(parent)
+        {
+            self.error = Some(format!(
+                "Live MCP Bridge: failed to create socket directory `{}`: {err}",
+                parent.display()
+            ));
+            return;
+        }
+
+        if socket_path.exists() {
+            if UnixStream::connect(&socket_path).is_ok() {
+                self.error = Some(format!(
+                    "Live MCP Bridge: another instance is already listening at {}",
+                    socket_path.display()
+                ));
+                return;
+            }
+            if let Err(err) = std::fs::remove_file(&socket_path) {
+                self.error = Some(format!(
+                    "Live MCP Bridge: failed to remove stale socket `{}`: {err}",
+                    socket_path.display()
+                ));
+                return;
+            }
+        }
+
+        let listener = match UnixListener::bind(&socket_path) {
+            Ok(l) => l,
+            Err(err) => {
+                self.error = Some(format!(
+                    "Live MCP Bridge: failed to bind `{}`: {err}",
+                    socket_path.display()
+                ));
+                return;
+            }
+        };
+
+        if let Err(err) =
+            std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))
+        {
+            drop(listener);
+            let _ = std::fs::remove_file(&socket_path);
+            self.error = Some(format!(
+                "Live MCP Bridge: failed to set 0600 permissions on `{}`: {err}",
+                socket_path.display()
+            ));
+            return;
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let (tx, rx) = mpsc::channel::<LiveRequest>();
+        let ctx_clone = ctx.clone();
+        let sock_display = socket_path.display().to_string();
+
+        if let Err(err) = std::thread::Builder::new()
+            .name("vpaint-mcp-live".to_owned())
+            .spawn(move || {
+                run_live_listener_loop(listener, stop_thread, tx, ctx_clone);
+            })
+        {
+            let _ = std::fs::remove_file(&socket_path);
+            self.error = Some(format!(
+                "Live MCP Bridge: failed to spawn listener thread: {err}"
+            ));
+            return;
+        }
+
+        self.mcp_live = Some(McpLiveBridge {
+            stop,
+            socket_path,
+            receiver: rx,
+            requests_handled: 0,
+            last_tool: None,
+        });
+        self.error = None;
+        self.status = format!("Live MCP Bridge active at {sock_display}");
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn start_mcp_live_bridge(&mut self, _ctx: &egui::Context) {
+        self.error = Some(
+            "Live MCP Bridge currently requires Linux/Unix domain sockets and is not available on this platform."
+                .to_owned(),
+        );
+    }
+
+    /// Stops the Live MCP Bridge and removes its socket file.
+    pub(crate) fn stop_mcp_live_bridge(&mut self) {
+        if let Some(bridge) = self.mcp_live.take() {
+            let path = bridge.socket_path.display().to_string();
+            drop(bridge);
+            self.status = format!("Live MCP Bridge stopped ({path}).");
+            self.error = None;
+        }
+    }
+
+    /// Drains pending Live MCP requests from the listener thread and executes them
+    /// directly against the active document on the UI thread.
+    #[cfg(unix)]
+    pub(crate) fn poll_mcp_live(&mut self, ctx: &egui::Context) {
+        let mut pending = Vec::new();
+        if let Some(bridge) = &self.mcp_live {
+            while let Ok(req) = bridge.receiver.try_recv() {
+                pending.push(req);
+            }
+        }
+        if pending.is_empty() {
+            return;
+        }
+        for req in pending {
+            let tool_name = req.tool.clone();
+            let result = self.execute_live_tool(&req.tool, &req.arguments);
+            let value = serde_json::to_value(&result).unwrap_or_else(|_| {
+                json!({
+                    "content": [{ "type": "text", "text": "internal serialization error" }],
+                    "isError": true
+                })
+            });
+            if let Some(bridge) = &mut self.mcp_live {
+                bridge.requests_handled = bridge.requests_handled.saturating_add(1);
+                bridge.last_tool = Some(tool_name);
+            }
+            let _ = req.reply.send(value);
+        }
+        ctx.request_repaint();
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn poll_mcp_live(&mut self, _ctx: &egui::Context) {}
+
+    /// Executes one of the 10 Live GUI MCP tools directly against `self.doc` / `self.history`.
+    pub(crate) fn execute_live_tool(&mut self, tool: &str, args: &Value) -> ToolResult {
+        let res = match tool {
+            "live_status" => self.live_tool_status(),
+            "live_screenshot" => self.live_tool_screenshot(args),
+            "live_layers" => self.live_tool_layers(args),
+            "live_draw" => self.live_tool_draw(args),
+            "live_apply_effect" => self.live_tool_apply_effect(args),
+            "live_sweep_preview" => self.live_tool_sweep_preview(args),
+            "live_selection" => self.live_tool_selection(args),
+            "live_selection_edit" => self.live_tool_selection_edit(args),
+            "live_undo_redo" => self.live_tool_undo_redo(args),
+            "live_export" => self.live_tool_export(args),
+            other => Err(format!("unknown live tool `{other}`")),
+        };
+        res.unwrap_or_else(ToolResult::error)
+    }
+
+    fn active_document_name(&self) -> String {
+        self.path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Untitled".to_owned())
+    }
+
+    fn live_layers_json(&self) -> Vec<Value> {
+        let active_idx = self.doc.active_index();
+        self.doc
+            .layers()
+            .iter()
+            .enumerate()
+            .map(|(index, layer)| {
+                json!({
+                    "index": index,
+                    "id": layer.id,
+                    "name": layer.name,
+                    "visible": layer.visible,
+                    "opacity": layer.opacity,
+                    "blend_mode": serde_json::to_value(layer.blend_mode).unwrap_or_else(|_| json!("normal")),
+                    "active": index == active_idx,
+                    "is_group": layer.is_group(),
+                })
+            })
+            .collect()
+    }
+
+    fn live_tool_status(&self) -> Result<ToolResult, String> {
+        let sel_stats =
+            compute_mask_stats(self.doc.selection(), self.doc.width(), self.doc.height());
+        let undo_count = self.history.undo_labels().count();
+        let redo_count = self.history.redo_labels().count();
+        let payload = json!({
+            "document_name": self.active_document_name(),
+            "path": self.path.as_ref().map(|p| p.display().to_string()),
+            "width": self.doc.width(),
+            "height": self.doc.height(),
+            "dirty": self.dirty,
+            "active_layer_index": self.doc.active_index(),
+            "layer_count": self.doc.layer_count(),
+            "layers": self.live_layers_json(),
+            "selection": sel_stats,
+            "undo_count": undo_count,
+            "redo_count": redo_count,
+            "can_undo": self.history.can_undo(),
+            "can_redo": self.history.can_redo(),
+        });
+        Ok(ToolResult::ok_json(&payload))
+    }
+
+    fn live_tool_screenshot(&self, args: &Value) -> Result<ToolResult, String> {
+        let target = args
+            .get("target")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_else(|| "composite".to_owned());
+        let max_dim = args
+            .get("max_dim")
+            .and_then(Value::as_u64)
+            .unwrap_or(768)
+            .clamp(64, 1536) as u32;
+        let checkerboard = parse_checkerboard(args)?;
+        let grid_overlay = parse_grid_overlay(args);
+        let crop = parse_optional_crop(args)?;
+
+        let source = match target.as_str() {
+            "composite" => self.doc.composite(),
+            "active_layer" => self.doc.active_layer().surface.clone(),
+            other => {
+                return Err(format!(
+                    "invalid `target` `{other}` (expected \"composite\" or \"active_layer\")"
+                ));
+            }
+        };
+
+        let effective = match crop {
+            Some(rect) => apply_crop(&source, rect)?,
+            None => source,
+        };
+        let metrics = compute_metrics(&effective, None);
+        let preview =
+            prepare_preview_surface_with_grid(&effective, max_dim, checkerboard, grid_overlay);
+        let png_b64 = encode_surface_png_base64(&preview)?;
+
+        let payload = json!({
+            "target": target,
+            "document_name": self.active_document_name(),
+            "width": effective.width(),
+            "height": effective.height(),
+            "cropped": crop.is_some(),
+            "grid_overlay": grid_overlay,
+            "metrics": metrics,
+        });
+        Ok(ToolResult::ok_image_and_json(png_b64, &payload))
+    }
+
+    fn live_tool_layers(&mut self, args: &Value) -> Result<ToolResult, String> {
+        let action = require_string(args, "action")?.trim().to_ascii_lowercase();
+        let layer_count = self.doc.layer_count();
+        let active_idx = self.doc.active_index();
+
+        let resolve_index = |required: bool| -> Result<usize, String> {
+            match args.get("index").filter(|v| !v.is_null()) {
+                Some(v) => {
+                    let idx = v
+                        .as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .ok_or_else(|| "`index` must be a non-negative integer".to_owned())?;
+                    if idx >= layer_count {
+                        return Err(format!(
+                            "layer `index` {idx} out of range (layer_count = {layer_count})"
+                        ));
+                    }
+                    Ok(idx)
+                }
+                None if required => Err("missing required integer parameter `index`".to_owned()),
+                None => Ok(active_idx),
+            }
+        };
+
+        match action.as_str() {
+            "list" => {}
+            "select" => {
+                let idx = resolve_index(true)?;
+                self.doc.set_active_index(idx);
+                self.gpu_dirty = true;
+            }
+            "add" => {
+                let name = args
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("Layer {}", layer_count + 1));
+                let fill = parse_optional_rgba(args, "fill")?;
+                self.record_before_labeled(format!("Live MCP: Add Layer \"{name}\""));
+                let new_idx = self.doc.add_layer(name);
+                if let Some(color) = fill
+                    && let Some(layer) = self.doc.layer_mut(new_idx)
+                {
+                    layer.surface.pixels_mut().fill(color);
+                }
+                self.thumbnails_dirty = true;
+            }
+            "duplicate" => {
+                let idx = resolve_index(false)?;
+                self.record_before_labeled("Live MCP: Duplicate Layer");
+                self.doc
+                    .duplicate_layer(idx)
+                    .ok_or_else(|| format!("failed to duplicate layer {idx}"))?;
+                self.thumbnails_dirty = true;
+            }
+            "delete" => {
+                if layer_count <= 1 {
+                    return Err("cannot delete the only remaining layer".to_owned());
+                }
+                let idx = resolve_index(false)?;
+                self.record_before_labeled("Live MCP: Delete Layer");
+                if !self.doc.remove_layer(idx) {
+                    return Err(format!("failed to delete layer {idx}"));
+                }
+                self.thumbnails_dirty = true;
+            }
+            "rename" => {
+                let idx = resolve_index(false)?;
+                let name = require_string(args, "name")?.trim().to_owned();
+                if name.is_empty() {
+                    return Err("rename `name` must not be empty".to_owned());
+                }
+                self.record_before_labeled(format!("Live MCP: Rename Layer \"{name}\""));
+                if let Some(layer) = self.doc.layer_mut(idx) {
+                    layer.name = name;
+                }
+            }
+            "set_visibility" => {
+                let idx = resolve_index(false)?;
+                let visible = args
+                    .get("visible")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| "missing required boolean parameter `visible`".to_owned())?;
+                self.record_before_labeled("Live MCP: Layer Visibility");
+                self.doc.set_layer_visible(idx, visible);
+                self.thumbnails_dirty = true;
+            }
+            "set_opacity" => {
+                let idx = resolve_index(false)?;
+                let opacity = require_f32(args, "opacity")?;
+                if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
+                    return Err(format!("`opacity` must be in 0.0..=1.0 (got {opacity})"));
+                }
+                self.record_before_labeled("Live MCP: Layer Opacity");
+                self.doc.set_layer_opacity(idx, opacity);
+                self.thumbnails_dirty = true;
+            }
+            "set_blend_mode" => {
+                let idx = resolve_index(false)?;
+                let raw_mode = require_string(args, "blend_mode")?
+                    .trim()
+                    .to_ascii_lowercase();
+                let mode: BlendMode =
+                    serde_json::from_value(Value::String(raw_mode.clone())).map_err(|_| {
+                        format!(
+                            "invalid `blend_mode` `{raw_mode}` (expected snake_case BlendMode such as normal, multiply, screen, overlay, soft_light, etc.)"
+                        )
+                    })?;
+                self.record_before_labeled(format!("Live MCP: Blend Mode {}", mode.label()));
+                self.doc.set_blend_mode(idx, mode);
+                self.thumbnails_dirty = true;
+            }
+            "move" => {
+                let idx = resolve_index(false)?;
+                let target_idx = args
+                    .get("target_index")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| {
+                        "missing required non-negative integer parameter `target_index`".to_owned()
+                    })?;
+                if target_idx >= layer_count {
+                    return Err(format!(
+                        "`target_index` {target_idx} out of range (layer_count = {layer_count})"
+                    ));
+                }
+                if idx != target_idx {
+                    self.record_before_labeled("Live MCP: Move Layer");
+                    if !self.doc.move_layer(idx, target_idx) {
+                        return Err(format!("failed to move layer {idx} -> {target_idx}"));
+                    }
+                    self.thumbnails_dirty = true;
+                }
+            }
+            other => {
+                return Err(format!(
+                    "invalid live_layers `action` `{other}` (expected list, select, add, duplicate, delete, rename, set_visibility, set_opacity, set_blend_mode, or move)"
+                ));
+            }
+        }
+
+        let payload = json!({
+            "action": action,
+            "active_layer_index": self.doc.active_index(),
+            "layer_count": self.doc.layer_count(),
+            "layers": self.live_layers_json(),
+            "undo_count": self.history.undo_labels().count(),
+            "redo_count": self.history.redo_labels().count(),
+        });
+        Ok(ToolResult::ok_json(&payload))
+    }
+
+    fn live_tool_draw(&mut self, args: &Value) -> Result<ToolResult, String> {
+        if self.doc.active_layer().is_group() {
+            return Err("active layer is a group; select a bitmap layer first".to_owned());
+        }
+        let raw_ops = args
+            .get("ops")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "missing required array parameter `ops`".to_owned())?;
+        let ignore_mask = args
+            .get("ignore_mask")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let preview_max_dim = parse_preview_max_dim(args, 512);
+        let grid_overlay = parse_grid_overlay(args);
+
+        let base = self.doc.active_layer().surface.clone();
+        let effective_mask = if ignore_mask {
+            None
+        } else {
+            self.doc
+                .selection()
+                .filter(|m| m.width() == base.width() && m.height() == base.height())
+                .cloned()
+        };
+        let mask_used = effective_mask.is_some();
+
+        let (drawn, op_names) = execute_draw_batch(&base, raw_ops, effective_mask.as_ref())?;
+        let label = if op_names.len() == 1 {
+            format!("Live MCP: draw {}", op_names[0])
+        } else {
+            format!("Live MCP: draw {} ops", op_names.len())
+        };
+
+        self.record_before_labeled(label.clone());
+        self.doc.active_layer_mut().surface = drawn;
+        self.thumbnails_dirty = true;
+        self.status = label;
+        self.error = None;
+
+        let composite = self.doc.composite();
+        let metrics = compute_metrics(&composite, None);
+        let preview = prepare_preview_surface_with_grid(
+            &composite,
+            preview_max_dim,
+            CheckerboardMode::Auto,
+            grid_overlay,
+        );
+        let png_b64 = encode_surface_png_base64(&preview)?;
+
+        let payload = json!({
+            "ops_applied": op_names.len(),
+            "ops": op_names,
+            "mask_used": mask_used,
+            "active_layer_index": self.doc.active_index(),
+            "width": composite.width(),
+            "height": composite.height(),
+            "undo_count": self.history.undo_labels().count(),
+            "metrics": metrics,
+            "grid_overlay": grid_overlay,
+        });
+        Ok(ToolResult::ok_image_and_json(png_b64, &payload))
+    }
+
+    fn apply_classical_spec(&mut self, input: &Surface, spec: &EffectSpec) -> Surface {
+        let sanitized = spec.sanitized();
+        if !sanitized.runs_on_cpu_only()
+            && let Some(Ok(gpu_surf)) = self.gpu.apply_effect(input, &sanitized)
+        {
+            return gpu_surf;
+        }
+        apply_effect(input, &sanitized)
+    }
+
+    fn live_tool_apply_effect(&mut self, args: &Value) -> Result<ToolResult, String> {
+        if self.doc.active_layer().is_group() {
+            return Err("active layer is a group; select a bitmap layer first".to_owned());
+        }
+        let step_val = args.get("step").filter(|v| !v.is_null());
+        let workflow_name = args
+            .get("workflow")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if step_val.is_some() && workflow_name.is_some() {
+            return Err("provide either `step` or `workflow`, not both".to_owned());
+        }
+
+        let (specs, label): (Vec<EffectSpec>, String) = if let Some(sv) = step_val {
+            match parse_step_value(0, sv.clone()).map_err(|e| e.to_string())? {
+                ChainStep::Classical(spec) => {
+                    let name = effect_name(&spec);
+                    (vec![spec], format!("Live MCP: {name}"))
+                }
+                ChainStep::Ai(_) => {
+                    return Err(
+                        "live_apply_effect only supports classical EffectSpec steps synchronously; use headless `vpaint --mcp` for AI sidecar models"
+                            .to_owned(),
+                    );
+                }
+            }
+        } else if let Some(wf_query) = workflow_name {
+            let dir = default_workflows_dir()
+                .ok_or_else(|| "could not determine workflows directory".to_owned())?;
+            let wf = load_workflow(&dir, wf_query).or_else(|_| {
+                let needle = wf_query.to_ascii_lowercase();
+                list_workflows(&dir)
+                    .into_iter()
+                    .find(|w| {
+                        w.id.to_ascii_lowercase() == needle || w.name.to_ascii_lowercase() == needle
+                    })
+                    .ok_or_else(|| format!("workflow `{wf_query}` not found in {}", dir.display()))
+            })?;
+            let mut classical = Vec::new();
+            for (i, raw_step) in wf.effects.iter().enumerate() {
+                match parse_step_value(i, raw_step.clone()).map_err(|e| e.to_string())? {
+                    ChainStep::Classical(spec) => classical.push(spec),
+                    ChainStep::Ai(_) => {
+                        return Err(format!(
+                            "workflow `{}` step #{} is an AI step; live_apply_effect supports classical steps only",
+                            wf.id,
+                            i + 1
+                        ));
+                    }
+                }
+            }
+            if classical.is_empty() {
+                return Err(format!("workflow `{}` has no steps", wf.id));
+            }
+            (classical, format!("Live MCP: Workchain {}", wf.name))
+        } else {
+            return Err("live_apply_effect requires either `step` or `workflow`".to_owned());
+        };
+
+        let ignore_mask = args
+            .get("ignore_mask")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let preview_max_dim = parse_preview_max_dim(args, 512);
+        let grid_overlay = parse_grid_overlay(args);
+
+        let base = self.doc.active_layer().surface.clone();
+        let effective_mask = if ignore_mask {
+            None
+        } else {
+            self.doc
+                .selection()
+                .filter(|m| m.width() == base.width() && m.height() == base.height())
+                .cloned()
+        };
+        let mask_used = effective_mask.is_some();
+
+        let mut working = base.clone();
+        let mut applied_names = Vec::with_capacity(specs.len());
+        for spec in &specs {
+            applied_names.push(effect_name(spec));
+            working = self.apply_classical_spec(&working, spec);
+        }
+        let final_layer = apply_masked(&base, &working, effective_mask.as_ref());
+
+        self.record_before_labeled(label.clone());
+        self.doc.active_layer_mut().surface = final_layer;
+        self.thumbnails_dirty = true;
+        self.status = label;
+        self.error = None;
+
+        let composite = self.doc.composite();
+        let metrics = compute_metrics(&composite, None);
+        let preview = prepare_preview_surface_with_grid(
+            &composite,
+            preview_max_dim,
+            CheckerboardMode::Auto,
+            grid_overlay,
+        );
+        let png_b64 = encode_surface_png_base64(&preview)?;
+
+        let payload = json!({
+            "effects_applied": applied_names,
+            "mask_used": mask_used,
+            "active_layer_index": self.doc.active_index(),
+            "width": composite.width(),
+            "height": composite.height(),
+            "undo_count": self.history.undo_labels().count(),
+            "metrics": metrics,
+            "grid_overlay": grid_overlay,
+        });
+        Ok(ToolResult::ok_image_and_json(png_b64, &payload))
+    }
+
+    fn live_tool_sweep_preview(&mut self, args: &Value) -> Result<ToolResult, String> {
+        if self.doc.active_layer().is_group() {
+            return Err("active layer is a group; select a bitmap layer first".to_owned());
+        }
+        let variants_arr = args
+            .get("variants")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "missing required array parameter `variants`".to_owned())?;
+        if variants_arr.is_empty() || variants_arr.len() > MAX_SWEEP_VARIANTS {
+            return Err(format!(
+                "`variants` must contain between 1 and {MAX_SWEEP_VARIANTS} entries (got {})",
+                variants_arr.len()
+            ));
+        }
+
+        let custom_labels: Vec<Option<String>> = args
+            .get("labels")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .map(|v| v.as_str().map(|s| s.trim().to_owned()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let include_original = args
+            .get("include_original")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let crop = parse_optional_crop(args)?;
+        let tile_size = args
+            .get("tile_size")
+            .and_then(Value::as_u64)
+            .unwrap_or(u64::from(DEFAULT_TILE_SIZE)) as u32;
+        let columns = args
+            .get("columns")
+            .and_then(Value::as_u64)
+            .map(|c| c.clamp(1, 8) as u32);
+        let checkerboard = parse_checkerboard(args)?;
+        let ignore_mask = args
+            .get("ignore_mask")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let base = self.doc.active_layer().surface.clone();
+        let effective_mask = if ignore_mask {
+            None
+        } else {
+            self.doc
+                .selection()
+                .filter(|m| m.width() == base.width() && m.height() == base.height())
+                .cloned()
+        };
+        let mask_used = effective_mask.is_some();
+
+        let mut specs = Vec::with_capacity(variants_arr.len());
+        for (i, val) in variants_arr.iter().enumerate() {
+            match parse_step_value(i, val.clone()).map_err(|e| format!("variants[{i}]: {e}"))? {
+                ChainStep::Classical(spec) => specs.push(spec),
+                ChainStep::Ai(_) => {
+                    return Err(format!(
+                        "variants[{i}]: live_sweep_preview supports classical EffectSpec variants only"
+                    ));
+                }
+            }
+        }
+
+        let orig_for_tile = match crop {
+            Some(rect) => apply_crop(&base, rect)?,
+            None => base.clone(),
+        };
+
+        let mut variant_surfaces: Vec<Surface> = Vec::with_capacity(specs.len());
+        let mut variant_reports = Vec::with_capacity(specs.len());
+
+        for (i, spec) in specs.iter().enumerate() {
+            let vid = format!("V{}", i + 1);
+            let label = custom_labels
+                .get(i)
+                .and_then(|o| o.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| effect_name(spec));
+
+            let started = Instant::now();
+            let effected = self.apply_classical_spec(&base, spec);
+            let masked = apply_masked(&base, &effected, effective_mask.as_ref());
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+
+            let tile_surf = match crop {
+                Some(rect) => apply_crop(&masked, rect)?,
+                None => masked,
+            };
+            let metrics = compute_metrics(&tile_surf, Some(&orig_for_tile));
+            variant_reports.push(json!({
+                "variant_id": vid,
+                "label": label,
+                "effect": effect_name(spec),
+                "elapsed_ms": elapsed_ms,
+                "metrics": metrics,
+            }));
+            variant_surfaces.push(tile_surf);
+        }
+
+        let mut tiles: Vec<ContactTile<'_>> = Vec::with_capacity(specs.len() + 1);
+        if include_original {
+            tiles.push(ContactTile {
+                id: "ORIG".to_owned(),
+                label: "Original".to_owned(),
+                surface: Some(&orig_for_tile),
+                error: None,
+            });
+        }
+        for (i, surf) in variant_surfaces.iter().enumerate() {
+            let vid = variant_reports[i]["variant_id"]
+                .as_str()
+                .unwrap_or("V?")
+                .to_owned();
+            let label = variant_reports[i]["label"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned();
+            tiles.push(ContactTile {
+                id: vid,
+                label,
+                surface: Some(surf),
+                error: None,
+            });
+        }
+
+        let sheet = compose_contact_sheet(&tiles, tile_size, columns, checkerboard);
+        let png_b64 = encode_surface_png_base64(&sheet)?;
+
+        let payload = json!({
+            "non_destructive": true,
+            "mask_used": mask_used,
+            "include_original": include_original,
+            "cropped": crop.is_some(),
+            "variant_count": variant_reports.len(),
+            "variants": variant_reports,
+        });
+        Ok(ToolResult::ok_image_and_json(png_b64, &payload))
+    }
+
+    fn live_tool_selection(&mut self, args: &Value) -> Result<ToolResult, String> {
+        let mode = require_string(args, "mode")?.trim().to_ascii_lowercase();
+        let preview_max_dim = parse_preview_max_dim(args, 512);
+        let grid_overlay = parse_grid_overlay(args);
+        let invert = args.get("invert").and_then(Value::as_bool).unwrap_or(false);
+        let feather = args.get("feather").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+
+        let surf = self.doc.active_layer().surface.clone();
+        let (w, h) = (self.doc.width(), self.doc.height());
+
+        let new_mask: Option<Selection> = match mode.as_str() {
+            "rect" => {
+                let x = require_i32(args, "x")?;
+                let y = require_i32(args, "y")?;
+                let width = require_u32(args, "width")?;
+                let height = require_u32(args, "height")?;
+                Some(mask_rect(w, h, x, y, width, height, feather, invert)?)
+            }
+            "ellipse" => {
+                let cx = require_f32(args, "cx")?;
+                let cy = require_f32(args, "cy")?;
+                let rx = require_f32(args, "rx")?;
+                let ry = require_f32(args, "ry")?;
+                Some(mask_ellipse(w, h, cx, cy, rx, ry, feather, invert)?)
+            }
+            "polygon" => {
+                let points = parse_points_array(args, "points", 3)?;
+                Some(mask_polygon(w, h, &points, feather, invert)?)
+            }
+            "magic_wand" => {
+                let x = require_u32(args, "x")?;
+                let y = require_u32(args, "y")?;
+                let tolerance = match args.get("tolerance").filter(|v| !v.is_null()) {
+                    None => 24u8,
+                    Some(v) => v
+                        .as_u64()
+                        .and_then(|n| u8::try_from(n).ok())
+                        .ok_or_else(|| {
+                            "magic_wand `tolerance` must be an integer in 0..=255".to_owned()
+                        })?,
+                };
+                let contiguous = args
+                    .get("contiguous")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                Some(mask_magic_wand(
+                    &surf, x, y, tolerance, contiguous, feather, invert,
+                )?)
+            }
+            "from_alpha" => Some(mask_from_alpha(&surf, feather, invert)?),
+            "invert" => {
+                let current = self
+                    .doc
+                    .selection()
+                    .ok_or_else(|| "cannot invert selection: no active selection".to_owned())?;
+                Some(current.inverted())
+            }
+            "feather" => {
+                let radius = require_f32(args, "radius")?;
+                if !radius.is_finite() || radius < 0.0 {
+                    return Err(format!("feather `radius` must be >= 0.0 (got {radius})"));
+                }
+                let current = self
+                    .doc
+                    .selection()
+                    .ok_or_else(|| "cannot feather selection: no active selection".to_owned())?;
+                Some(current.feather(radius))
+            }
+            "clear" => None,
+            other => {
+                return Err(format!(
+                    "invalid live_selection `mode` `{other}` (expected rect, ellipse, polygon, magic_wand, from_alpha, invert, feather, or clear)"
+                ));
+            }
+        };
+
+        self.doc.set_selection(new_mask);
+        self.gpu_dirty = true;
+        self.status = format!("Live MCP: selection ({mode})");
+        self.error = None;
+
+        let stats = compute_mask_stats(self.doc.selection(), w, h);
+        let composite = self.doc.composite();
+        let preview = render_mask_preview(
+            &composite,
+            self.doc.selection(),
+            preview_max_dim,
+            grid_overlay,
+        );
+        let png_b64 = encode_surface_png_base64(&preview)?;
+
+        let payload = json!({
+            "mode": mode,
+            "has_mask": stats.has_mask,
+            "masked_pct": stats.masked_pct,
+            "unmasked_pct": stats.unmasked_pct,
+            "width": stats.width,
+            "height": stats.height,
+            "grid_overlay": grid_overlay,
+        });
+        Ok(ToolResult::ok_image_and_json(png_b64, &payload))
+    }
+
+    fn live_tool_selection_edit(&mut self, args: &Value) -> Result<ToolResult, String> {
+        if self.doc.active_layer().is_group() {
+            return Err("active layer is a group; select a bitmap layer first".to_owned());
+        }
+        let op = require_string(args, "op")?.trim().to_ascii_lowercase();
+        let preview_max_dim = parse_preview_max_dim(args, 512);
+        let grid_overlay = parse_grid_overlay(args);
+
+        let base = self.doc.active_layer().surface.clone();
+        let mask = self
+            .doc
+            .selection()
+            .filter(|m| m.width() == base.width() && m.height() == base.height())
+            .cloned()
+            .ok_or_else(|| {
+                "live_selection_edit requires an active selection; call live_selection first"
+                    .to_owned()
+            })?;
+
+        let mut next_selection_override: Option<Option<Selection>> = None;
+        let mut extra_fields = serde_json::Map::new();
+        let mut trim_crop: Option<(CropRect, u32)> = None;
+
+        let (edited, label) = match op.as_str() {
+            "extract_cutout" => {
+                let trim_transparent = args
+                    .get("trim_transparent")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let padding = args
+                    .get("padding")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    .min(1024) as u32;
+                let (full_cutout, _, _) = extract_cutout(&base, &mask, false, 0)?;
+                if trim_transparent {
+                    let (_, crop_box, _) = extract_cutout(&base, &mask, true, padding)?;
+                    if let Some(crop) = crop_box {
+                        extra_fields.insert("crop_box".to_owned(), json!(crop));
+                        trim_crop = Some((crop, padding));
+                    }
+                    next_selection_override = Some(None);
+                }
+                extra_fields.insert("trimmed".to_owned(), json!(trim_transparent));
+                extra_fields.insert("padding".to_owned(), json!(padding));
+                (full_cutout, "Live MCP: Extract Cutout".to_owned())
+            }
+            "clear_masked" => (
+                clear_masked(&base, &mask),
+                "Live MCP: Clear Selection".to_owned(),
+            ),
+            "fill_masked" => {
+                let color = parse_optional_rgba(args, "color")?;
+                let content_aware = args
+                    .get("content_aware")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if color.is_some() && content_aware {
+                    return Err(
+                        "fill_masked accepts either `color` or `content_aware: true`, not both"
+                            .to_owned(),
+                    );
+                }
+                if content_aware {
+                    let sample_radius = args
+                        .get("sample_radius")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(32)
+                        .clamp(1, 256) as u32;
+                    let patch_size = args
+                        .get("patch_size")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(2)
+                        .clamp(1, 32) as u32;
+                    let seed = args.get("seed").and_then(Value::as_u64).unwrap_or(0);
+                    extra_fields.insert("content_aware".to_owned(), json!(true));
+                    (
+                        fill_masked_content_aware(&base, &mask, sample_radius, patch_size, seed),
+                        "Live MCP: Content-Aware Fill".to_owned(),
+                    )
+                } else if let Some(c) = color {
+                    extra_fields.insert("color".to_owned(), json!([c.r, c.g, c.b, c.a]));
+                    (
+                        fill_masked_color(&base, &mask, c),
+                        "Live MCP: Fill Selection".to_owned(),
+                    )
+                } else {
+                    return Err(
+                        "fill_masked requires either `color: [r, g, b, a]` or `content_aware: true`"
+                            .to_owned(),
+                    );
+                }
+            }
+            "move_selection" => {
+                let dx = require_i32(args, "dx")?;
+                let dy = require_i32(args, "dy")?;
+                let keep_original = args
+                    .get("keep_original")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let fill_hole_str = args
+                    .get("fill_hole")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .unwrap_or_else(|| "transparent".to_owned());
+                let fill_hole = match fill_hole_str.as_str() {
+                    "transparent" => HoleFillMode::Transparent,
+                    "content_aware" => HoleFillMode::ContentAware,
+                    "color" => {
+                        let hc = parse_optional_rgba(args, "hole_color")?.ok_or_else(|| {
+                            "move_selection with `fill_hole: \"color\"` requires `hole_color: [r, g, b, a]`"
+                                .to_owned()
+                        })?;
+                        HoleFillMode::Color(hc)
+                    }
+                    other => {
+                        return Err(format!(
+                            "invalid move_selection `fill_hole` `{other}` (expected \"transparent\", \"content_aware\", or \"color\")"
+                        ));
+                    }
+                };
+                let (out, shifted_mask) =
+                    move_selection(&base, &mask, dx, dy, fill_hole, keep_original);
+                next_selection_override = Some(Some(shifted_mask));
+                extra_fields.insert("dx".to_owned(), json!(dx));
+                extra_fields.insert("dy".to_owned(), json!(dy));
+                extra_fields.insert("fill_hole".to_owned(), json!(fill_hole_str));
+                extra_fields.insert("keep_original".to_owned(), json!(keep_original));
+                (out, format!("Live MCP: Move Selection ({dx}, {dy})"))
+            }
+            other => {
+                return Err(format!(
+                    "invalid live_selection_edit `op` `{other}` (expected extract_cutout, clear_masked, fill_masked, or move_selection)"
+                ));
+            }
+        };
+
+        self.record_before_labeled(label.clone());
+        self.doc.active_layer_mut().surface = edited;
+        if let Some((crop, padding)) = trim_crop {
+            let rect = Rect::new(crop.x as i32, crop.y as i32, crop.width, crop.height);
+            self.doc.crop(rect);
+            if padding > 0 {
+                let new_w = self.doc.width().saturating_add(padding.saturating_mul(2));
+                let new_h = self.doc.height().saturating_add(padding.saturating_mul(2));
+                self.doc
+                    .resize_canvas(new_w, new_h, Point::new(padding as i32, padding as i32));
+            }
+            self.fit_pending = true;
+        }
+        if let Some(next_sel) = next_selection_override {
+            self.doc.set_selection(next_sel);
+        }
+        self.thumbnails_dirty = true;
+        self.status = label;
+        self.error = None;
+
+        let composite = self.doc.composite();
+        let metrics = compute_metrics(&composite, None);
+        let preview = prepare_preview_surface_with_grid(
+            &composite,
+            preview_max_dim,
+            CheckerboardMode::Auto,
+            grid_overlay,
+        );
+        let png_b64 = encode_surface_png_base64(&preview)?;
+
+        let mut payload = json!({
+            "op": op,
+            "width": composite.width(),
+            "height": composite.height(),
+            "has_selection": self.doc.has_selection(),
+            "undo_count": self.history.undo_labels().count(),
+            "metrics": metrics,
+            "grid_overlay": grid_overlay,
+        });
+        if let Some(obj) = payload.as_object_mut() {
+            for (k, v) in extra_fields {
+                obj.insert(k, v);
+            }
+        }
+        Ok(ToolResult::ok_image_and_json(png_b64, &payload))
+    }
+
+    fn live_tool_undo_redo(&mut self, args: &Value) -> Result<ToolResult, String> {
+        let action = require_string(args, "action")?.trim().to_ascii_lowercase();
+        let steps = args
+            .get("steps")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .clamp(1, 64) as usize;
+        let preview_max_dim = parse_preview_max_dim(args, 512);
+        let grid_overlay = parse_grid_overlay(args);
+
+        let mut performed = 0usize;
+        match action.as_str() {
+            "undo" => {
+                for _ in 0..steps {
+                    if !self.history.can_undo() {
+                        break;
+                    }
+                    self.undo();
+                    performed += 1;
+                }
+            }
+            "redo" => {
+                for _ in 0..steps {
+                    if !self.history.can_redo() {
+                        break;
+                    }
+                    self.redo();
+                    performed += 1;
+                }
+            }
+            other => {
+                return Err(format!(
+                    "invalid live_undo_redo `action` `{other}` (expected \"undo\" or \"redo\")"
+                ));
+            }
+        }
+
+        if performed > 0 {
+            self.thumbnails_dirty = true;
+        }
+
+        let composite = self.doc.composite();
+        let metrics = compute_metrics(&composite, None);
+        let preview = prepare_preview_surface_with_grid(
+            &composite,
+            preview_max_dim,
+            CheckerboardMode::Auto,
+            grid_overlay,
+        );
+        let png_b64 = encode_surface_png_base64(&preview)?;
+
+        let payload = json!({
+            "action": action,
+            "requested_steps": steps,
+            "performed_steps": performed,
+            "undo_count": self.history.undo_labels().count(),
+            "redo_count": self.history.redo_labels().count(),
+            "can_undo": self.history.can_undo(),
+            "can_redo": self.history.can_redo(),
+            "width": composite.width(),
+            "height": composite.height(),
+            "metrics": metrics,
+            "grid_overlay": grid_overlay,
+        });
+        Ok(ToolResult::ok_image_and_json(png_b64, &payload))
+    }
+
+    fn live_tool_export(&self, args: &Value) -> Result<ToolResult, String> {
+        let output_str = require_string(args, "output_path")?.trim();
+        if output_str.is_empty() {
+            return Err("`output_path` must not be empty".to_owned());
+        }
+        let overwrite = args
+            .get("overwrite")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let output_path = Path::new(output_str);
+        if !overwrite && output_path.exists() {
+            return Err(format!(
+                "refusing to overwrite existing file `{}` (pass `overwrite: true` to replace it)",
+                output_path.display()
+            ));
+        }
+
+        write_atomic_image(&self.doc, output_path).map_err(|err| err.to_string())?;
+        let bytes_written = std::fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
+
+        let payload = json!({
+            "output_path": output_path.display().to_string(),
+            "width": self.doc.width(),
+            "height": self.doc.height(),
+            "bytes_written": bytes_written,
+            "document_modified": false,
+        });
+        Ok(ToolResult::ok_json(&payload))
+    }
+}
+
+#[cfg(unix)]
+fn run_live_listener_loop(
+    listener: UnixListener,
+    stop: Arc<AtomicBool>,
+    tx: mpsc::Sender<LiveRequest>,
+    ctx: egui::Context,
+) {
+    for stream in listener.incoming() {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        let Ok(mut stream) = stream else {
+            continue;
+        };
+        let timeout = Some(Duration::from_secs(60));
+        let _ = stream.set_read_timeout(timeout);
+        let _ = stream.set_write_timeout(timeout);
+
+        let Ok(read_stream) = stream.try_clone() else {
+            continue;
+        };
+        let mut reader = BufReader::new(read_stream);
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => continue,
+            Ok(_) => {}
+        }
+
+        let parsed: Value = match serde_json::from_str(line.trim()) {
+            Ok(v) => v,
+            Err(err) => {
+                let err_val = serde_json::to_value(ToolResult::error(format!(
+                    "Invalid live IPC request JSON: {err}"
+                )))
+                .unwrap_or_else(|_| json!({"content": [], "isError": true}));
+                let _ = write_json_line(&mut stream, &err_val);
+                continue;
+            }
+        };
+
+        let Some(tool) = parsed
+            .get("tool")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        else {
+            let err_val = serde_json::to_value(ToolResult::error(
+                "Live IPC request missing string `tool` field",
+            ))
+            .unwrap_or_else(|_| json!({"content": [], "isError": true}));
+            let _ = write_json_line(&mut stream, &err_val);
+            continue;
+        };
+        let arguments = parsed
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+
+        let (reply_tx, reply_rx) = mpsc::sync_channel::<Value>(1);
+        if tx
+            .send(LiveRequest {
+                tool,
+                arguments,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            break;
+        }
+        ctx.request_repaint();
+
+        match reply_rx.recv_timeout(Duration::from_secs(55)) {
+            Ok(reply_val) => {
+                let _ = write_json_line(&mut stream, &reply_val);
+            }
+            Err(_) => {
+                let err_val = serde_json::to_value(ToolResult::error(
+                    "Timed out waiting for Vulkan Paint UI thread to process live MCP request.",
+                ))
+                .unwrap_or_else(|_| json!({"content": [], "isError": true}));
+                let _ = write_json_line(&mut stream, &err_val);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn write_json_line(stream: &mut UnixStream, value: &Value) -> std::io::Result<()> {
+    let encoded = value.to_string();
+    stream.write_all(encoded.as_bytes())?;
+    stream.write_all(b"\n")?;
+    stream.flush()
+}
+
+// ---------------------------------------------------------------------------
+// Small JSON argument parsing helpers
+// ---------------------------------------------------------------------------
+
+fn require_string<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("missing required string parameter `{key}`"))
+}
+
+fn require_i32(args: &Value, key: &str) -> Result<i32, String> {
+    args.get(key)
+        .and_then(Value::as_i64)
+        .and_then(|v| i32::try_from(v).ok())
+        .ok_or_else(|| format!("missing or invalid integer parameter `{key}`"))
+}
+
+fn require_u32(args: &Value, key: &str) -> Result<u32, String> {
+    args.get(key)
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| format!("missing or invalid non-negative integer parameter `{key}`"))
+}
+
+fn require_f32(args: &Value, key: &str) -> Result<f32, String> {
+    args.get(key)
+        .and_then(Value::as_f64)
+        .map(|v| v as f32)
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| format!("missing or invalid numeric parameter `{key}`"))
+}
+
+fn parse_grid_overlay(args: &Value) -> bool {
+    args.get("grid_overlay")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn parse_preview_max_dim(args: &Value, default_dim: u32) -> u32 {
+    args.get("preview_max_dim")
+        .and_then(Value::as_u64)
+        .unwrap_or(u64::from(default_dim))
+        .clamp(64, 1536) as u32
+}
+
+fn parse_checkerboard(args: &Value) -> Result<CheckerboardMode, String> {
+    match args.get("checkerboard").and_then(Value::as_str) {
+        Some(s) => CheckerboardMode::parse(s),
+        None => Ok(CheckerboardMode::Auto),
+    }
+}
+
+fn parse_optional_crop(args: &Value) -> Result<Option<CropRect>, String> {
+    let Some(val) = args.get("crop").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let crop: CropRect =
+        serde_json::from_value(val.clone()).map_err(|err| format!("invalid `crop`: {err}"))?;
+    Ok(Some(crop))
+}
+
+fn parse_optional_rgba(args: &Value, key: &str) -> Result<Option<Rgba8>, String> {
+    let Some(val) = args.get(key).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let arr = val
+        .as_array()
+        .filter(|a| a.len() == 4)
+        .ok_or_else(|| format!("`{key}` must be an [r, g, b, a] array of 4 integers 0..=255"))?;
+    let mut ch = [0u8; 4];
+    for (i, v) in arr.iter().enumerate() {
+        ch[i] = v
+            .as_u64()
+            .and_then(|n| u8::try_from(n).ok())
+            .ok_or_else(|| format!("`{key}[{i}]` must be an integer in 0..=255"))?;
+    }
+    Ok(Some(Rgba8::new(ch[0], ch[1], ch[2], ch[3])))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vpaint_core::Document;
+    use vpaint_mcp::tools::ContentBlock;
+
+    fn extract_json(result: &ToolResult) -> Value {
+        assert!(!result.is_error, "expected ok ToolResult, got: {result:?}");
+        for block in &result.content {
+            if let ContentBlock::Text { text } = block {
+                return serde_json::from_str(text).expect("valid tool json");
+            }
+        }
+        panic!("missing text block in ToolResult");
+    }
+
+    fn has_image(result: &ToolResult) -> bool {
+        result
+            .content
+            .iter()
+            .any(|b| matches!(b, ContentBlock::Image { .. }))
+    }
+
+    #[test]
+    fn mcp_live_end_to_end_tools_on_editor_app() {
+        let mut app = EditorApp::test_new(Document::new(64, 64));
+
+        // 1. live_status
+        let status = extract_json(&app.execute_live_tool("live_status", &json!({})));
+        assert_eq!(status["width"], 64);
+        assert_eq!(status["height"], 64);
+        assert_eq!(status["layer_count"], 1);
+        assert_eq!(status["undo_count"], 0);
+        assert_eq!(status["selection"]["has_mask"], false);
+
+        // 2. live_layers (add, rename, select)
+        let added = extract_json(&app.execute_live_tool(
+            "live_layers",
+            &json!({ "action": "add", "name": "Paint", "fill": [255, 255, 255, 255] }),
+        ));
+        assert_eq!(added["layer_count"], 2);
+        assert_eq!(added["active_layer_index"], 1);
+        assert_eq!(added["layers"][1]["name"], "Paint");
+
+        let renamed = extract_json(&app.execute_live_tool(
+            "live_layers",
+            &json!({ "action": "rename", "index": 1, "name": "Foreground" }),
+        ));
+        assert_eq!(renamed["layers"][1]["name"], "Foreground");
+
+        let selected = extract_json(
+            &app.execute_live_tool("live_layers", &json!({ "action": "select", "index": 1 })),
+        );
+        assert_eq!(selected["active_layer_index"], 1);
+
+        // 3. live_draw
+        let draw_res = app.execute_live_tool(
+            "live_draw",
+            &json!({
+                "ops": [
+                    {
+                        "op": "rect",
+                        "x": 8,
+                        "y": 8,
+                        "width": 24,
+                        "height": 24,
+                        "fill": [220, 40, 60, 255]
+                    }
+                ],
+                "grid_overlay": true
+            }),
+        );
+        assert!(has_image(&draw_res));
+        let draw_json = extract_json(&draw_res);
+        assert_eq!(draw_json["ops_applied"], 1);
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(16, 16)),
+            Some(Rgba8::new(220, 40, 60, 255))
+        );
+
+        // 4. live_screenshot
+        let shot_res = app.execute_live_tool(
+            "live_screenshot",
+            &json!({
+                "target": "composite",
+                "crop": { "x": 8, "y": 8, "width": 24, "height": 24 },
+                "max_dim": 128
+            }),
+        );
+        assert!(has_image(&shot_res));
+        let shot_json = extract_json(&shot_res);
+        assert_eq!(shot_json["width"], 24);
+        assert_eq!(shot_json["height"], 24);
+        assert_eq!(shot_json["cropped"], true);
+
+        // 5. live_selection
+        let sel_res = app.execute_live_tool(
+            "live_selection",
+            &json!({
+                "mode": "rect",
+                "x": 8,
+                "y": 8,
+                "width": 16,
+                "height": 16
+            }),
+        );
+        assert!(has_image(&sel_res));
+        let sel_json = extract_json(&sel_res);
+        assert_eq!(sel_json["has_mask"], true);
+        assert!(app.doc.has_selection());
+
+        // 6. live_selection_edit (fill_masked)
+        let edit_res = app.execute_live_tool(
+            "live_selection_edit",
+            &json!({
+                "op": "fill_masked",
+                "color": [20, 180, 90, 255]
+            }),
+        );
+        assert!(has_image(&edit_res));
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(12, 12)),
+            Some(Rgba8::new(20, 180, 90, 255))
+        );
+        // Outside selection stays red.
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(28, 28)),
+            Some(Rgba8::new(220, 40, 60, 255))
+        );
+
+        // 7. live_sweep_preview (non-destructive!)
+        let undo_before_sweep = app.history.undo_labels().count();
+        let pixel_before_sweep = app.doc.active_layer().surface.get(Point::new(12, 12));
+        let sweep_res = app.execute_live_tool(
+            "live_sweep_preview",
+            &json!({
+                "variants": [
+                    "invert",
+                    "grayscale"
+                ],
+                "labels": ["Invert", "Gray"],
+                "tile_size": 128
+            }),
+        );
+        assert!(has_image(&sweep_res));
+        let sweep_json = extract_json(&sweep_res);
+        assert_eq!(sweep_json["non_destructive"], true);
+        assert_eq!(sweep_json["variant_count"], 2);
+        assert_eq!(app.history.undo_labels().count(), undo_before_sweep);
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(12, 12)),
+            pixel_before_sweep
+        );
+
+        // 8. live_apply_effect (invert inside selection)
+        let eff_res = app.execute_live_tool(
+            "live_apply_effect",
+            &json!({
+                "step": "invert"
+            }),
+        );
+        assert!(has_image(&eff_res));
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(12, 12)),
+            Some(Rgba8::new(235, 75, 165, 255))
+        );
+
+        // 9. live_undo_redo (undo then redo)
+        let undo_res =
+            app.execute_live_tool("live_undo_redo", &json!({ "action": "undo", "steps": 1 }));
+        assert!(has_image(&undo_res));
+        let undo_json = extract_json(&undo_res);
+        assert_eq!(undo_json["performed_steps"], 1);
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(12, 12)),
+            Some(Rgba8::new(20, 180, 90, 255))
+        );
+
+        let redo_res =
+            app.execute_live_tool("live_undo_redo", &json!({ "action": "redo", "steps": 1 }));
+        assert!(has_image(&redo_res));
+        let redo_json = extract_json(&redo_res);
+        assert_eq!(redo_json["performed_steps"], 1);
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(12, 12)),
+            Some(Rgba8::new(235, 75, 165, 255))
+        );
+
+        // 10. live_export (atomic write + overwrite guard)
+        let out_path = std::env::temp_dir().join(format!(
+            "vpaint-mcp-live-export-test-{}.png",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&out_path);
+        let export_res = app.execute_live_tool(
+            "live_export",
+            &json!({ "output_path": out_path.display().to_string() }),
+        );
+        let export_json = extract_json(&export_res);
+        assert_eq!(export_json["width"], 64);
+        assert_eq!(export_json["height"], 64);
+        assert!(export_json["bytes_written"].as_u64().unwrap() > 0);
+        assert!(out_path.is_file());
+
+        // Refuses overwrite by default.
+        let overwrite_blocked = app.execute_live_tool(
+            "live_export",
+            &json!({ "output_path": out_path.display().to_string() }),
+        );
+        assert!(overwrite_blocked.is_error);
+
+        // Allows overwrite when requested.
+        let overwrite_ok = app.execute_live_tool(
+            "live_export",
+            &json!({ "output_path": out_path.display().to_string(), "overwrite": true }),
+        );
+        assert!(!overwrite_ok.is_error);
+
+        let _ = std::fs::remove_file(&out_path);
+    }
+}

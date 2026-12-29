@@ -10,16 +10,25 @@ Built for Vision-LLMs, it provides:
 - **Undoable Geometry & Compositing (`transform`, `composite`)**: Lanczos3 `resize`, `crop`, `rotate`, `flip`, `pad`, and `over`/`under` compositing (with image overlays or solid RGBA fills, blend modes, and opacity) on the same undo stack.
 - **Zero-Image-Token Color & Histogram Inspection (`sample_colors`)**: fast deterministic dominant palette extraction, exact/neighborhood RGBA point sampling, and a 16-bin normalized luminance histogram as pure JSON.
 
-## Client configuration
+## Two Separate MCP Servers: Headless vs. Live GUI
 
-Works with Claude Desktop, Cursor, Antigravity, Codex, or any stdio MCP client.
+Vulkan Paint ships **two independent MCP servers** so you can load only what you need in your MCP client without cluttering the tool list:
 
-Using the main `vpaint` binary:
+| Mode | Command / Standalone Binary | Tools | Use case |
+|---|---|---|---|
+| **Headless MCP** | `vpaint --mcp` / `vpaint-mcp` | 18 tools (`session_*`, `draw`, `sweep_effect`, `batch_apply`, AI sidecars, …) | Zero-window batch automation, headless pipelines, AI upscaling/matting/inpainting, contact-sheet sweeps on files. |
+| **Live GUI MCP** | `vpaint --mcp-live` / `vpaint-mcp-live` | 10 `live_*` tools | Interactive co-editing directly inside an open Vulkan Paint desktop window (real GUI undo/redo, live layers, marching-ants selections, instant canvas updates). |
+
+### Client configuration
+
+Works with Claude Desktop, Cursor, Antigravity, Codex, or any stdio MCP client. Enable either server independently, or both side-by-side:
+
+**Headless MCP (`vpaint --mcp` or `vpaint-mcp`):**
 
 ```json
 {
   "mcpServers": {
-    "vulkan-paint": {
+    "vpaint": {
       "command": "vpaint",
       "args": ["--mcp"]
     }
@@ -27,19 +36,42 @@ Using the main `vpaint` binary:
 }
 ```
 
-Or using the standalone `vpaint-mcp` binary (`cargo build --release -p vpaint-mcp`):
+**Live GUI MCP (`vpaint --mcp-live` or `vpaint-mcp-live`):**
 
 ```json
 {
   "mcpServers": {
-    "vulkan-paint": {
-      "command": "vpaint-mcp"
+    "vpaint-live": {
+      "command": "vpaint",
+      "args": ["--mcp-live"]
     }
   }
 }
 ```
 
-## Tools (18)
+### Enabling the Live MCP Bridge in the Editor
+
+1. Open Vulkan Paint and load or create a document.
+2. In the top menu bar, click **MCP → Start Live MCP Bridge** (a green `LIVE MCP` indicator appears in the menu bar while active).
+3. The editor listens on a private (`0600`) local Unix domain socket (`$VPAINT_LIVE_SOCKET`, or `$XDG_RUNTIME_DIR/vpaint-mcp-live.sock`, fallback `/tmp/vpaint-mcp-live-<uid>.sock`).
+4. Click **MCP → Live MCP Bridge: On (click to stop)** at any time to disconnect and remove the socket cleanly.
+
+### Live GUI MCP Tools (10)
+
+| Tool | Key parameters | What it does |
+|---|---|---|
+| `live_status` | *(none)* | Returns active document name, dimensions, full layer list (`index`, `id`, `name`, `visible`, `opacity`, `blend_mode`, `active`), selection coverage, and undo/redo counts. |
+| `live_screenshot` | `target?` (`composite\|active_layer`), `crop?`, `max_dim?` (`768`), `checkerboard?` (`auto\|always\|never`), `grid_overlay?` (`false`) | Captures a PNG preview + `ImageMetrics` of the live canvas or active layer without mutating the document. |
+| `live_layers` | `action` (`list\|select\|add\|duplicate\|delete\|rename\|set_visibility\|set_opacity\|set_blend_mode\|move`), `index?`, `name?`, `visible?`, `opacity?`, `blend_mode?`, `target_index?`, `fill?` | Inspects or mutates layers in the open document (pushing real GUI undo steps on mutations). |
+| `live_draw` | `ops` (`1..=128` drawing primitives), `ignore_mask?` (`false`), `preview_max_dim?` (`512`), `grid_overlay?` (`false`) | Draws directly onto the active layer using `vpaint-core` rasterizers with a real GUI undo step; returns updated preview + metrics. |
+| `live_apply_effect` | `step` (classical `EffectSpec` JSON) **or** `workflow` (saved Workchain id/name), `ignore_mask?`, `preview_max_dim?`, `grid_overlay?` | Applies classical effects or a saved Workchain's classical steps onto the active layer with a real GUI undo step. |
+| `live_sweep_preview` | `variants` (`1..=16` classical `EffectSpec`s), `labels?`, `include_original?` (`true`), `crop?`, `tile_size?` (`384`), `columns?`, `checkerboard?`, `ignore_mask?` | Non-destructive labeled contact sheet (`ORIG`, `V1`..`Vn`) against the active live layer — does **not** mutate the open canvas or push an undo step. |
+| `live_selection` | `mode` (`rect\|ellipse\|polygon\|magic_wand\|from_alpha\|invert\|feather\|clear`), mode params, `feather?`, `invert?`, `preview_max_dim?`, `grid_overlay?` | Updates the live GUI selection immediately (marching ants update in real time) and returns a sakura mask overlay preview. |
+| `live_selection_edit` | `op` (`extract_cutout\|clear_masked\|fill_masked\|move_selection`), op params, `preview_max_dim?`, `grid_overlay?` | Edits pixels inside the active GUI selection on the active layer with a real GUI undo step. |
+| `live_undo_redo` | `action` (`undo\|redo`), `steps?` (`1`, max `64`), `preview_max_dim?`, `grid_overlay?` | Steps through the editor's real undo/redo history and returns the updated canvas preview. |
+| `live_export` | `output_path`, `overwrite?` (`false`) | Atomically writes the current live composite to disk without modifying the open document or its dirty state. |
+
+## Headless Tools (18)
 
 | Tool | Key parameters | What it returns |
 |---|---|---|
@@ -73,12 +105,14 @@ Or using the standalone `vpaint-mcp` binary (`cargo build --release -p vpaint-mc
   - `product_clean_background` — product cutout + studio backdrop compositing + contrast/sharpness polish.
 - **Dynamic user Workchains (`workflow:<id>`)**: on every `prompts/list` and `prompts/get`, the server loads saved Workchains from the shared workflows directory (`$VPAINT_WORKFLOWS_DIR`, `$XDG_CONFIG_HOME/vpaint/workflows`, `$HOME/.config/vpaint/workflows`, or `%APPDATA%\vpaint\workflows` on Windows). Calling `prompts/get` on `workflow:<id>` returns the exact ordered JSON steps and instructions to run them via `batch_apply` or step-by-step via `apply_step`.
 
-## Editor Integration (`MCP` Menu → `Workchains…`)
+## Editor Integration (`MCP` Menu)
 
 Inside the Vulkan Paint desktop editor, the top menu bar includes an **MCP** menu next to **Help**:
 
-- **Workchains…** — opens the Workchain builder dialog where you can create, duplicate, reorder, edit, live-validate, save, delete, and test-run (`Run on Active Layer`) reusable classical + AI effect chains. Saved Workchains are written atomically to the shared workflows directory and are immediately available to `vpaint --mcp`.
+- **Start Live MCP Bridge / Live MCP Bridge: On (click to stop)** — toggles the local Unix socket bridge for `vpaint --mcp-live` (shows a green `LIVE MCP` indicator in the menu bar while listening).
+- **Workchains…** — opens the Workchain builder dialog where you can create, duplicate, reorder, edit, live-validate, save, delete, and test-run (`Run on Active Layer`) reusable classical + AI effect chains. Saved Workchains are written atomically to the shared workflows directory and are immediately available to `vpaint --mcp` and `live_apply_effect`.
 - **Copy MCP Client Config** — copies the ready-to-paste `{"mcpServers":{"vpaint":{"command":"vpaint","args":["--mcp"]}}}` snippet to your clipboard.
+- **Copy Live MCP Client Config** — copies the ready-to-paste `{"mcpServers":{"vpaint-live":{"command":"vpaint","args":["--mcp-live"]}}}` snippet to your clipboard.
 - **Open Workflows Folder** — creates (if needed) and opens the shared workflows directory in your OS file manager.
 
 ## Recommended Vision-LLM workflow

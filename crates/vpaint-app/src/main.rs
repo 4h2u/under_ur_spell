@@ -47,6 +47,7 @@ mod image_zoom;
 mod instance;
 mod lineart_ui;
 mod mcp_effect_params;
+mod mcp_live;
 mod mcp_ui;
 mod ops;
 mod panels;
@@ -109,6 +110,8 @@ enum CliAction {
     Headless(vpaint_headless::HeadlessCommand),
     /// `--mcp`: headless MCP (Model Context Protocol) JSON-RPC 2.0 server on stdio (see `docs/MCP.md`).
     Mcp,
+    /// `--mcp-live`: live GUI MCP JSON-RPC 2.0 server on stdio connecting to a running editor (see `docs/MCP.md`).
+    McpLive,
 }
 
 fn main() -> ExitCode {
@@ -140,6 +143,10 @@ fn main() -> ExitCode {
             action: Some(CliAction::Mcp),
             ..
         } => return ExitCode::from(vpaint_mcp::run_stdio()),
+        Cli {
+            action: Some(CliAction::McpLive),
+            ..
+        } => return ExitCode::from(vpaint_mcp::live::run_live_stdio()),
         other => other,
     };
     let portable = portable::current(cli.portable);
@@ -173,6 +180,7 @@ fn main() -> ExitCode {
         }
         Some(CliAction::Headless(_)) => unreachable!("--headless is dispatched before GUI setup"),
         Some(CliAction::Mcp) => unreachable!("--mcp is dispatched before GUI setup"),
+        Some(CliAction::McpLive) => unreachable!("--mcp-live is dispatched before GUI setup"),
         None => Vec::new(),
     };
 
@@ -429,6 +437,21 @@ where
     I: IntoIterator<Item = String>,
 {
     let args: Vec<String> = args.into_iter().collect();
+    // `--mcp-live` starts the live GUI MCP server on stdio; it cannot be
+    // combined with `--mcp`, `--headless`, `--thumbnail`, GUI flags, or paths.
+    if args.iter().any(|arg| arg == "--mcp-live") {
+        if args.len() != 1 {
+            return Err(
+                "--mcp-live cannot be combined with other arguments (such as --mcp, --headless, --thumbnail, or paths)"
+                    .to_owned(),
+            );
+        }
+        return Ok(Cli {
+            action: Some(CliAction::McpLive),
+            portable: false,
+            no_detach: false,
+        });
+    }
     // `--mcp` starts the headless JSON-RPC 2.0 MCP server on stdio; it cannot
     // be combined with `--headless`, `--thumbnail`, GUI flags, or paths.
     if args.iter().any(|arg| arg == "--mcp") {
@@ -551,6 +574,8 @@ fn print_help() {
     println!(
         "                        server over stdio (labeled contact-sheet sweeps; docs/MCP.md)"
     );
+    println!("  --mcp-live            start live GUI MCP JSON-RPC 2.0 server over stdio");
+    println!("                        (connects to a running editor via MCP -> Live MCP Bridge)");
     println!();
     println!("In the editor: File menu, drag & drop, B/E/M/F/I, Ctrl+Z/Ctrl+Shift+Z,");
     println!("Ctrl+S, Del; mouse wheel = pan, Ctrl+mouse wheel = zoom.");
@@ -782,5 +807,18 @@ mod tests {
         assert!(parse_args(args(&["--mcp", "picture.png"])).is_err());
         assert!(parse_args(args(&["--mcp", "--thumbnail", "a.png", "b.png", "64"])).is_err());
         assert!(parse_args(args(&["--portable", "--mcp"])).is_err());
+    }
+
+    #[test]
+    fn mcp_live_mode_parses_and_rejects_conflicts() {
+        assert_eq!(
+            parse_args(args(&["--mcp-live"])).unwrap().action,
+            Some(CliAction::McpLive)
+        );
+        assert!(parse_args(args(&["--mcp-live", "--mcp"])).is_err());
+        assert!(parse_args(args(&["--mcp-live", "--headless"])).is_err());
+        assert!(parse_args(args(&["--mcp-live", "picture.png"])).is_err());
+        assert!(parse_args(args(&["--mcp-live", "--thumbnail", "a.png", "b.png", "64"])).is_err());
+        assert!(parse_args(args(&["--portable", "--mcp-live"])).is_err());
     }
 }

@@ -943,6 +943,34 @@ impl super::app::EditorApp {
                         }
                     });
                     ui.menu_button("MCP", |ui| {
+                        let live_active = self.is_mcp_live_active();
+                        let toggle_label = if live_active {
+                            egui::RichText::new("Live MCP Bridge: On (click to stop)")
+                                .color(egui::Color32::from_rgb(92, 214, 134))
+                        } else {
+                            egui::RichText::new("Start Live MCP Bridge")
+                        };
+                        let toggle_resp = ui.button(toggle_label);
+                        let toggle_resp = if let Some(bridge) = &self.mcp_live {
+                            let last = bridge
+                                .last_tool
+                                .as_deref()
+                                .unwrap_or("none yet");
+                            toggle_resp.on_hover_text(format!(
+                                "Listening on {}\nRequests handled: {} (last: {last})",
+                                bridge.socket_path().display(),
+                                bridge.requests_handled
+                            ))
+                        } else {
+                            toggle_resp.on_hover_text(
+                                "Start local Unix socket bridge for `vpaint --mcp-live`.",
+                            )
+                        };
+                        if toggle_resp.clicked() {
+                            self.toggle_mcp_live_bridge(ctx);
+                            ui.close_menu();
+                        }
+                        ui.separator();
                         if crate::theme::button(ui, "Workchains…").clicked() {
                             self.open_mcp_workchains_dialog();
                             ui.close_menu();
@@ -952,11 +980,30 @@ impl super::app::EditorApp {
                             self.copy_mcp_client_config(ctx);
                             ui.close_menu();
                         }
+                        if crate::theme::button(ui, "Copy Live MCP Client Config").clicked() {
+                            self.copy_mcp_live_client_config(ctx);
+                            ui.close_menu();
+                        }
                         if crate::theme::button(ui, "Open Workflows Folder").clicked() {
                             self.open_mcp_workflows_folder();
                             ui.close_menu();
                         }
                     });
+                    if let Some(bridge) = &self.mcp_live {
+                        let last = bridge.last_tool.as_deref().unwrap_or("none yet");
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new("LIVE MCP")
+                                .small()
+                                .strong()
+                                .color(egui::Color32::from_rgb(92, 214, 134)),
+                        )
+                        .on_hover_text(format!(
+                            "Live MCP Bridge active at {}\nRequests handled: {} (last: {last})",
+                            bridge.socket_path().display(),
+                            bridge.requests_handled
+                        ));
+                    }
                     self.menu_bar_installer_progress(ui, ctx);
                 });
                 // Washi chrome: brand mark on the right, rose hairline at the bottom.

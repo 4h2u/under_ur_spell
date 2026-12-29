@@ -2545,6 +2545,7 @@ pub(crate) struct EditorApp {
     pub(crate) show_image_info_dialog: bool,
     pub(crate) show_mcp_workchains_dialog: bool,
     pub(crate) mcp_workchains: crate::mcp_ui::McpWorkchainState,
+    pub(crate) mcp_live: Option<crate::mcp_live::McpLiveBridge>,
     pub(crate) drag: Option<DragState>,
     /// Last internally copied image, including the original selection geometry.
     pub(crate) copied_from: Option<crate::clipboard::ClipboardCopy>,
@@ -3186,6 +3187,7 @@ impl EditorApp {
             show_image_info_dialog: false,
             show_mcp_workchains_dialog: false,
             mcp_workchains: crate::mcp_ui::McpWorkchainState::default(),
+            mcp_live: None,
             drag: None,
             copied_from: None,
             clipboard_image_override: None,
@@ -6061,6 +6063,7 @@ impl eframe::App for EditorApp {
         self.tick_animation();
         self.apply_theme(ctx);
         self.drain_instance_messages();
+        self.poll_mcp_live(ctx);
         self.handle_shortcuts(ctx);
         self.refresh_floating_shape();
         self.handle_close_request(ctx);

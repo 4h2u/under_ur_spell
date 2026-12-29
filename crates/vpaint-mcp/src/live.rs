@@ -1,0 +1,1007 @@
+//! Dedicated **Live GUI MCP** server (`vpaint --mcp-live` / `vpaint-mcp-live`)
+//! and Unix-socket IPC client protocol.
+//!
+//! Unlike the headless `vpaint --mcp` server, this server exposes 10 focused
+//! `live_*` tools that forward `tools/call` requests over a local Unix domain
+//! socket to a running Vulkan Paint desktop window (when `MCP → Live MCP Bridge`
+//! is enabled). All protocol traffic stays on `stdout` and diagnostics on
+//! `stderr`, with zero GUI dependencies in `vpaint-mcp`.
+
+use std::ffi::OsStr;
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+
+use crate::protocol::PROTOCOL_VERSION;
+use crate::tools::ToolResult;
+
+/// Environment variable overriding the Live MCP Unix socket path.
+pub const LIVE_SOCKET_ENV: &str = "VPAINT_LIVE_SOCKET";
+
+/// Server name advertised in `initialize.result.serverInfo.name`.
+pub const LIVE_SERVER_NAME: &str = "vpaint-mcp-live";
+
+const SUPPORTED_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
+
+const ERR_PARSE: i64 = -32700;
+const ERR_INVALID_REQUEST: i64 = -32600;
+const ERR_METHOD_NOT_FOUND: i64 = -32601;
+const ERR_INVALID_PARAMS: i64 = -32602;
+
+#[cfg(unix)]
+const LIVE_IO_TIMEOUT_SECS: u64 = 60;
+
+/// Ordered names of all 10 Live GUI MCP tools.
+pub const LIVE_TOOL_NAMES: &[&str] = &[
+    "live_status",
+    "live_screenshot",
+    "live_layers",
+    "live_draw",
+    "live_apply_effect",
+    "live_sweep_preview",
+    "live_selection",
+    "live_selection_edit",
+    "live_undo_redo",
+    "live_export",
+];
+
+const LIVE_SERVER_INSTRUCTIONS: &str = "Vulkan Paint Live GUI MCP server. \
+Connects to an open Vulkan Paint window when `MCP -> Live MCP Bridge` is enabled. \
+Recommended workflow: \
+1) live_status to inspect document size, layers, active layer, selection, and undo/redo counts; \
+2) live_screenshot (optionally with grid_overlay=true) to see the current canvas and pixel coordinates; \
+3) live_layers to add/select/rename/reorder layers or adjust visibility, opacity, and blend mode; \
+4) live_selection to set or modify marching-ants selections live; \
+5) live_draw / live_selection_edit / live_apply_effect to edit the active layer with real GUI undo steps; \
+6) live_sweep_preview to compare classical effect variants non-destructively in a contact sheet before applying; \
+7) live_undo_redo to step through the editor's undo/redo history; \
+8) live_export to write the current composite atomically to disk without modifying the open document.";
+
+/// Returns the default Unix socket path for the Live MCP Bridge.
+///
+/// Precedence:
+/// 1. `VPAINT_LIVE_SOCKET` env var (if set and non-empty).
+/// 2. `$XDG_RUNTIME_DIR/vpaint-mcp-live.sock` (if set and non-empty).
+/// 3. `/tmp/vpaint-mcp-live-<uid>.sock` on Unix, or `/tmp/vpaint-mcp-live.sock` on non-Unix.
+pub fn default_live_socket_path() -> PathBuf {
+    let override_env = std::env::var_os(LIVE_SOCKET_ENV);
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR");
+    #[cfg(unix)]
+    let uid = current_uid();
+    #[cfg(not(unix))]
+    let uid = None;
+    default_live_socket_path_from(override_env.as_deref(), runtime_dir.as_deref(), uid)
+}
+
+fn default_live_socket_path_from(
+    override_env: Option<&OsStr>,
+    runtime_dir: Option<&OsStr>,
+    uid: Option<u32>,
+) -> PathBuf {
+    if let Some(custom) = override_env
+        && !custom.is_empty()
+    {
+        return PathBuf::from(custom);
+    }
+    if let Some(dir) = runtime_dir
+        && !dir.is_empty()
+    {
+        return PathBuf::from(dir).join("vpaint-mcp-live.sock");
+    }
+    #[cfg(unix)]
+    {
+        let suffix = uid
+            .map(|u| u.to_string())
+            .unwrap_or_else(|| std::process::id().to_string());
+        PathBuf::from("/tmp").join(format!("vpaint-mcp-live-{suffix}.sock"))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = uid;
+        PathBuf::from("/tmp/vpaint-mcp-live.sock")
+    }
+}
+
+#[cfg(unix)]
+fn current_uid() -> Option<u32> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    status.lines().find_map(|line| {
+        let rest = line.strip_prefix("Uid:")?;
+        rest.split_whitespace().next()?.parse::<u32>().ok()
+    })
+}
+
+/// JSON Schema definitions for all 10 Live GUI MCP tools (`tools/list`).
+pub fn live_tool_definitions() -> Vec<Value> {
+    let crop_schema = json!({
+        "type": "object",
+        "description": "Optional 1:1 pixel region of interest (clamped to image bounds).",
+        "properties": {
+            "x": { "type": "integer", "minimum": 0 },
+            "y": { "type": "integer", "minimum": 0 },
+            "width": { "type": "integer", "minimum": 1 },
+            "height": { "type": "integer", "minimum": 1 }
+        },
+        "required": ["x", "y", "width", "height"]
+    });
+
+    let grid_overlay_schema = json!({
+        "type": "boolean",
+        "description": "Overlay subtle coordinate grid lines and original pixel coordinate labels along top & left edges (default: false)."
+    });
+
+    let rgba_array_schema = json!({
+        "type": "array",
+        "items": { "type": "integer", "minimum": 0, "maximum": 255 },
+        "minItems": 4,
+        "maxItems": 4,
+        "description": "RGBA color as [r, g, b, a] with 0..=255 channels."
+    });
+
+    let point_schema = json!({
+        "type": "array",
+        "items": { "type": "number" },
+        "minItems": 2,
+        "maxItems": 2,
+        "description": "[x, y] pixel coordinate."
+    });
+
+    vec![
+        json!({
+            "name": "live_status",
+            "description": "Inspect the active document in the running Vulkan Paint window: document name, dimensions, full layer list (index, id, name, visible, opacity, blend_mode, active), selection coverage, and undo/redo counts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        }),
+        json!({
+            "name": "live_screenshot",
+            "description": "Capture a PNG preview and numerical ImageMetrics of the open canvas (either the full composite or just the active layer), with optional 1:1 crop, checkerboard mode, and original-pixel coordinate grid overlay.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "enum": ["composite", "active_layer"],
+                        "default": "composite",
+                        "description": "Render either the full composited canvas or only the active layer."
+                    },
+                    "crop": crop_schema,
+                    "max_dim": {
+                        "type": "integer",
+                        "minimum": 64,
+                        "maximum": 1536,
+                        "default": 768,
+                        "description": "Maximum preview side length in pixels."
+                    },
+                    "checkerboard": {
+                        "type": "string",
+                        "enum": ["auto", "always", "never"],
+                        "default": "auto"
+                    },
+                    "grid_overlay": grid_overlay_schema
+                }
+            }
+        }),
+        json!({
+            "name": "live_layers",
+            "description": "Inspect or mutate layers in the active Vulkan Paint document (list, select, add, duplicate, delete, rename, set_visibility, set_opacity, set_blend_mode, move). Mutating actions push a real GUI undo step.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "list",
+                            "select",
+                            "add",
+                            "duplicate",
+                            "delete",
+                            "rename",
+                            "set_visibility",
+                            "set_opacity",
+                            "set_blend_mode",
+                            "move"
+                        ]
+                    },
+                    "index": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "0-based layer index (bottom to top). Defaults to the active layer where applicable."
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "Layer name for `add` or `rename`."
+                    },
+                    "visible": {
+                        "type": "boolean",
+                        "description": "Target visibility for `set_visibility`."
+                    },
+                    "opacity": {
+                        "type": "number",
+                        "minimum": 0.0,
+                        "maximum": 1.0,
+                        "description": "Target opacity in 0.0..=1.0 for `set_opacity`."
+                    },
+                    "blend_mode": {
+                        "type": "string",
+                        "description": "Snake-case BlendMode for `set_blend_mode` (e.g. normal, multiply, screen, overlay, darken, lighten, difference, add, soft_light, hard_light, color_burn, color_dodge, exclusion, hue, saturation, color, luminosity)."
+                    },
+                    "target_index": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Destination 0-based layer index for `move`."
+                    },
+                    "fill": rgba_array_schema
+                },
+                "required": ["action"]
+            }
+        }),
+        json!({
+            "name": "live_draw",
+            "description": "Execute an ordered batch of 1..=128 drawing operations (`brush_stroke`, `eraser_stroke`, `line`, `curve`, `rect`, `rounded_rect`, `ellipse`, `polygon`, `gradient`, `flood_fill`) directly onto the active layer in the open GUI window, pushing one real GUI undo step.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ops": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 128,
+                        "description": "Ordered drawing operations (same schema as headless `draw`).",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "op": {
+                                    "type": "string",
+                                    "enum": [
+                                        "brush_stroke",
+                                        "eraser_stroke",
+                                        "line",
+                                        "curve",
+                                        "rect",
+                                        "rounded_rect",
+                                        "ellipse",
+                                        "polygon",
+                                        "gradient",
+                                        "flood_fill"
+                                    ]
+                                }
+                            },
+                            "required": ["op"]
+                        }
+                    },
+                    "ignore_mask": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Ignore the active GUI selection mask for this batch."
+                    },
+                    "preview_max_dim": {
+                        "type": "integer",
+                        "minimum": 64,
+                        "maximum": 1536,
+                        "default": 512
+                    },
+                    "grid_overlay": grid_overlay_schema
+                },
+                "required": ["ops"]
+            }
+        }),
+        json!({
+            "name": "live_apply_effect",
+            "description": "Apply a classical `EffectSpec` JSON step or a saved Workchain's classical steps onto the active layer in the open GUI window with a real GUI undo step, respecting the active selection unless `ignore_mask: true`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "step": {
+                        "description": "Single classical EffectSpec JSON value (e.g. \"invert\" or {\"gaussian_blur\": {\"radius\": 4.0}})."
+                    },
+                    "workflow": {
+                        "type": "string",
+                        "description": "Saved Workchain id or name from the shared workflows directory (classical steps)."
+                    },
+                    "ignore_mask": {
+                        "type": "boolean",
+                        "default": false
+                    },
+                    "preview_max_dim": {
+                        "type": "integer",
+                        "minimum": 64,
+                        "maximum": 1536,
+                        "default": 512
+                    },
+                    "grid_overlay": grid_overlay_schema
+                }
+            }
+        }),
+        json!({
+            "name": "live_sweep_preview",
+            "description": "Non-destructively preview 1..=16 classical EffectSpec variants against the active live layer in one labeled contact sheet (ORIG, V1..Vn) with per-variant metrics. Does NOT mutate the open canvas or push an undo step.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "variants": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 16,
+                        "description": "List of classical EffectSpec JSON values to compare (e.g. \"invert\" or {\"gaussian_blur\": {\"radius\": 4.0}})."
+                    },
+                    "labels": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional human-readable labels for each variant."
+                    },
+                    "include_original": {
+                        "type": "boolean",
+                        "default": true
+                    },
+                    "crop": crop_schema,
+                    "tile_size": {
+                        "type": "integer",
+                        "minimum": 128,
+                        "maximum": 768,
+                        "default": 384
+                    },
+                    "columns": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 8
+                    },
+                    "checkerboard": {
+                        "type": "string",
+                        "enum": ["auto", "always", "never"],
+                        "default": "auto"
+                    },
+                    "ignore_mask": {
+                        "type": "boolean",
+                        "default": false
+                    }
+                },
+                "required": ["variants"]
+            }
+        }),
+        json!({
+            "name": "live_selection",
+            "description": "Create, modify, or clear the live GUI selection mask (`rect`, `ellipse`, `polygon`, `magic_wand`, `from_alpha`, `invert`, `feather`, `clear`). Updates marching ants immediately in the open editor and returns a sakura-tinted mask preview.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": {
+                        "type": "string",
+                        "enum": [
+                            "rect",
+                            "ellipse",
+                            "polygon",
+                            "magic_wand",
+                            "from_alpha",
+                            "invert",
+                            "feather",
+                            "clear"
+                        ]
+                    },
+                    "x": { "type": "integer", "description": "X coordinate for `rect` or `magic_wand`." },
+                    "y": { "type": "integer", "description": "Y coordinate for `rect` or `magic_wand`." },
+                    "width": { "type": "integer", "minimum": 1, "description": "Width for `rect`." },
+                    "height": { "type": "integer", "minimum": 1, "description": "Height for `rect`." },
+                    "cx": { "type": "number", "description": "Center X for `ellipse`." },
+                    "cy": { "type": "number", "description": "Center Y for `ellipse`." },
+                    "rx": { "type": "number", "minimum": 0.1, "description": "X radius for `ellipse`." },
+                    "ry": { "type": "number", "minimum": 0.1, "description": "Y radius for `ellipse`." },
+                    "points": {
+                        "type": "array",
+                        "minItems": 3,
+                        "items": point_schema,
+                        "description": "Polygon vertices [[x, y], ...] for `polygon`."
+                    },
+                    "tolerance": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 255,
+                        "default": 24,
+                        "description": "Color tolerance for `magic_wand`."
+                    },
+                    "contiguous": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "Contiguous flood selection for `magic_wand`."
+                    },
+                    "radius": {
+                        "type": "number",
+                        "minimum": 0.0,
+                        "description": "Feather radius in pixels for `mode: \"feather\"`."
+                    },
+                    "feather": {
+                        "type": "number",
+                        "minimum": 0.0,
+                        "default": 0.0,
+                        "description": "Optional post-feather radius in pixels."
+                    },
+                    "invert": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Invert the newly created mask."
+                    },
+                    "preview_max_dim": {
+                        "type": "integer",
+                        "minimum": 64,
+                        "maximum": 1536,
+                        "default": 512
+                    },
+                    "grid_overlay": grid_overlay_schema
+                },
+                "required": ["mode"]
+            }
+        }),
+        json!({
+            "name": "live_selection_edit",
+            "description": "Edit pixels inside the active GUI selection on the active layer (`extract_cutout`, `clear_masked`, `fill_masked`, `move_selection`) with a real GUI undo step.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "op": {
+                        "type": "string",
+                        "enum": [
+                            "extract_cutout",
+                            "clear_masked",
+                            "fill_masked",
+                            "move_selection"
+                        ]
+                    },
+                    "trim_transparent": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "For `extract_cutout`: crop document tightly around opaque cutout bounds."
+                    },
+                    "padding": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 1024,
+                        "default": 0,
+                        "description": "Transparent border padding when `trim_transparent: true`."
+                    },
+                    "color": rgba_array_schema,
+                    "content_aware": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "For `fill_masked`: use patch-based content-aware fill."
+                    },
+                    "sample_radius": { "type": "integer", "minimum": 1, "maximum": 256, "default": 32 },
+                    "patch_size": { "type": "integer", "minimum": 1, "maximum": 32, "default": 2 },
+                    "seed": { "type": "integer", "minimum": 0, "default": 0 },
+                    "dx": { "type": "integer", "description": "Horizontal pixel offset for `move_selection`." },
+                    "dy": { "type": "integer", "description": "Vertical pixel offset for `move_selection`." },
+                    "fill_hole": {
+                        "type": "string",
+                        "enum": ["transparent", "content_aware", "color"],
+                        "default": "transparent"
+                    },
+                    "hole_color": rgba_array_schema,
+                    "keep_original": {
+                        "type": "boolean",
+                        "default": false
+                    },
+                    "preview_max_dim": {
+                        "type": "integer",
+                        "minimum": 64,
+                        "maximum": 1536,
+                        "default": 512
+                    },
+                    "grid_overlay": grid_overlay_schema
+                },
+                "required": ["op"]
+            }
+        }),
+        json!({
+            "name": "live_undo_redo",
+            "description": "Perform one or more real GUI `undo` or `redo` steps in the open Vulkan Paint window and return the updated canvas preview.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["undo", "redo"]
+                    },
+                    "steps": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 64,
+                        "default": 1
+                    },
+                    "preview_max_dim": {
+                        "type": "integer",
+                        "minimum": 64,
+                        "maximum": 1536,
+                        "default": 512
+                    },
+                    "grid_overlay": grid_overlay_schema
+                },
+                "required": ["action"]
+            }
+        }),
+        json!({
+            "name": "live_export",
+            "description": "Atomically export the current live composited image to `output_path` without modifying the open document or its dirty state.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "output_path": {
+                        "type": "string",
+                        "description": "Destination image path (e.g. .png, .jpg, .webp)."
+                    },
+                    "overwrite": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Set true to allow overwriting an existing file."
+                    }
+                },
+                "required": ["output_path"]
+            }
+        }),
+    ]
+}
+
+/// Stateless MCP JSON-RPC 2.0 server forwarding `live_*` tool calls to the
+/// running Vulkan Paint GUI window over a Unix domain socket.
+pub struct LiveMcpServer {
+    socket_path: PathBuf,
+}
+
+impl Default for LiveMcpServer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LiveMcpServer {
+    pub fn new() -> Self {
+        Self {
+            socket_path: default_live_socket_path(),
+        }
+    }
+
+    /// Creates a `LiveMcpServer` bound to an explicit socket path (useful for tests).
+    pub fn with_socket_path(socket_path: PathBuf) -> Self {
+        Self { socket_path }
+    }
+
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    /// Processes one newline-delimited JSON-RPC 2.0 message.
+    /// Returns `None` for notifications or blank lines, or `Some(json_line)`.
+    pub fn handle_line(&self, line: &str) -> Option<String> {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let value: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(err) => {
+                return Some(error_response(
+                    Value::Null,
+                    ERR_PARSE,
+                    &format!("parse error: {err}"),
+                ));
+            }
+        };
+        self.handle_value(value).map(|resp| resp.to_string())
+    }
+
+    /// Processes a parsed JSON-RPC 2.0 request/notification value.
+    pub fn handle_value(&self, value: Value) -> Option<Value> {
+        let Some(obj) = value.as_object() else {
+            return Some(error_value(
+                Value::Null,
+                ERR_INVALID_REQUEST,
+                "JSON-RPC message must be an object",
+            ));
+        };
+
+        let id = obj.get("id").cloned();
+        let is_notification = id.is_none();
+
+        let jsonrpc = obj.get("jsonrpc").and_then(Value::as_str);
+        if jsonrpc != Some("2.0") {
+            return if is_notification {
+                None
+            } else {
+                Some(error_value(
+                    id.unwrap_or(Value::Null),
+                    ERR_INVALID_REQUEST,
+                    "invalid or missing `jsonrpc` (expected \"2.0\")",
+                ))
+            };
+        }
+
+        let Some(method) = obj.get("method").and_then(Value::as_str) else {
+            return if is_notification {
+                None
+            } else {
+                Some(error_value(
+                    id.unwrap_or(Value::Null),
+                    ERR_INVALID_REQUEST,
+                    "missing string `method`",
+                ))
+            };
+        };
+
+        let params = obj
+            .get("params")
+            .cloned()
+            .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+
+        if is_notification || method.starts_with("notifications/") {
+            return None;
+        }
+
+        let req_id = id.unwrap_or(Value::Null);
+        match method {
+            "initialize" => {
+                let negotiated = params
+                    .get("protocolVersion")
+                    .and_then(Value::as_str)
+                    .filter(|v| SUPPORTED_VERSIONS.contains(v))
+                    .unwrap_or(PROTOCOL_VERSION);
+                Some(ok_value(
+                    req_id,
+                    json!({
+                        "protocolVersion": negotiated,
+                        "capabilities": {
+                            "tools": {}
+                        },
+                        "serverInfo": {
+                            "name": LIVE_SERVER_NAME,
+                            "version": env!("CARGO_PKG_VERSION")
+                        },
+                        "instructions": LIVE_SERVER_INSTRUCTIONS
+                    }),
+                ))
+            }
+            "ping" => Some(ok_value(req_id, json!({}))),
+            "tools/list" => Some(ok_value(
+                req_id,
+                json!({
+                    "tools": live_tool_definitions()
+                }),
+            )),
+            "tools/call" => {
+                let Some(tool_name) = params.get("name").and_then(Value::as_str) else {
+                    return Some(error_value(
+                        req_id,
+                        ERR_INVALID_PARAMS,
+                        "tools/call requires string `params.name`",
+                    ));
+                };
+                if !LIVE_TOOL_NAMES.contains(&tool_name) {
+                    return Some(error_value(
+                        req_id,
+                        ERR_INVALID_PARAMS,
+                        &format!("unknown live tool `{tool_name}`"),
+                    ));
+                }
+                let arguments = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+                if !arguments.is_object() {
+                    return Some(error_value(
+                        req_id,
+                        ERR_INVALID_PARAMS,
+                        "tools/call `params.arguments` must be a JSON object",
+                    ));
+                }
+                let result_val = send_live_ipc_request(&self.socket_path, tool_name, &arguments);
+                Some(ok_value(req_id, result_val))
+            }
+            other => Some(error_value(
+                req_id,
+                ERR_METHOD_NOT_FOUND,
+                &format!("method not found: `{other}`"),
+            )),
+        }
+    }
+
+    /// Serves newline-delimited JSON-RPC 2.0 requests from `reader` to `writer`
+    /// until EOF.
+    pub fn serve_io<R: BufRead, W: Write>(&self, mut reader: R, mut writer: W) -> io::Result<()> {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let read = reader.read_line(&mut line)?;
+            if read == 0 {
+                break;
+            }
+            if let Some(response) = self.handle_line(&line) {
+                writer.write_all(response.as_bytes())?;
+                writer.write_all(b"\n")?;
+                writer.flush()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Runs the Live GUI MCP server on process `stdin` / `stdout`.
+/// Returns `0` on clean EOF or `1` on an unrecoverable I/O error.
+pub fn run_live_stdio() -> u8 {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let server = LiveMcpServer::new();
+    match server.serve_io(BufReader::new(stdin.lock()), BufWriter::new(stdout.lock())) {
+        Ok(()) => 0,
+        Err(err) => {
+            eprintln!("vpaint-mcp-live: I/O error: {err}");
+            1
+        }
+    }
+}
+
+#[cfg(unix)]
+fn send_live_ipc_request(socket_path: &Path, tool: &str, arguments: &Value) -> Value {
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    let mut stream = match UnixStream::connect(socket_path) {
+        Ok(s) => s,
+        Err(_) => {
+            return tool_error_value(format!(
+                "Could not connect to a running Vulkan Paint window at {}. Open Vulkan Paint and enable MCP -> Live MCP Bridge, then retry.",
+                socket_path.display()
+            ));
+        }
+    };
+
+    let timeout = Some(Duration::from_secs(LIVE_IO_TIMEOUT_SECS));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+
+    let req_line = json!({
+        "tool": tool,
+        "arguments": arguments,
+    })
+    .to_string();
+
+    if let Err(err) = stream
+        .write_all(req_line.as_bytes())
+        .and_then(|()| stream.write_all(b"\n"))
+        .and_then(|()| stream.flush())
+    {
+        return tool_error_value(format!(
+            "Failed to send live MCP request to {}: {err}",
+            socket_path.display()
+        ));
+    }
+
+    let mut reader = BufReader::new(stream);
+    let mut resp_line = String::new();
+    match reader.read_line(&mut resp_line) {
+        Ok(0) => tool_error_value(format!(
+            "Vulkan Paint Live MCP Bridge at {} closed the connection without replying.",
+            socket_path.display()
+        )),
+        Ok(_) => match serde_json::from_str::<Value>(resp_line.trim()) {
+            Ok(val) if val.is_object() => val,
+            Ok(_) => tool_error_value("Live MCP Bridge returned a non-object JSON payload."),
+            Err(err) => {
+                tool_error_value(format!("Failed to parse Live MCP Bridge response: {err}"))
+            }
+        },
+        Err(err) => tool_error_value(format!(
+            "Timed out or failed reading Live MCP Bridge response from {}: {err}",
+            socket_path.display()
+        )),
+    }
+}
+
+#[cfg(not(unix))]
+fn send_live_ipc_request(_socket_path: &Path, _tool: &str, _arguments: &Value) -> Value {
+    tool_error_value(
+        "Live MCP Bridge currently requires Linux/Unix domain sockets and is not supported on this platform.",
+    )
+}
+
+fn tool_error_value(message: impl Into<String>) -> Value {
+    serde_json::to_value(ToolResult::error(message)).unwrap_or_else(|_| {
+        json!({
+            "content": [{ "type": "text", "text": "internal error" }],
+            "isError": true
+        })
+    })
+}
+
+fn ok_value(id: Value, result: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result
+    })
+}
+
+fn error_value(id: Value, code: i64, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message
+        }
+    })
+}
+
+fn error_response(id: Value, code: i64, message: &str) -> String {
+    error_value(id, code, message).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_tool_definitions_lists_all_10_tools() {
+        let defs = live_tool_definitions();
+        assert_eq!(defs.len(), 10);
+        let names: Vec<&str> = defs
+            .iter()
+            .map(|d| d["name"].as_str().expect("tool name"))
+            .collect();
+        assert_eq!(names, LIVE_TOOL_NAMES);
+        for def in &defs {
+            assert!(def["description"].as_str().is_some_and(|s| !s.is_empty()));
+            assert_eq!(def["inputSchema"]["type"], "object");
+        }
+    }
+
+    #[test]
+    fn default_live_socket_path_respects_override_and_xdg() {
+        let custom = default_live_socket_path_from(
+            Some(OsStr::new("/tmp/custom-live.sock")),
+            Some(OsStr::new("/run/user/1000")),
+            Some(1000),
+        );
+        assert_eq!(custom, PathBuf::from("/tmp/custom-live.sock"));
+
+        let xdg = default_live_socket_path_from(
+            Some(OsStr::new("")),
+            Some(OsStr::new("/run/user/1000")),
+            Some(1000),
+        );
+        assert_eq!(xdg, PathBuf::from("/run/user/1000/vpaint-mcp-live.sock"));
+
+        let fallback = default_live_socket_path_from(None, None, Some(4242));
+        #[cfg(unix)]
+        assert_eq!(fallback, PathBuf::from("/tmp/vpaint-mcp-live-4242.sock"));
+        #[cfg(not(unix))]
+        assert_eq!(fallback, PathBuf::from("/tmp/vpaint-mcp-live.sock"));
+    }
+
+    #[test]
+    fn live_server_handshake_and_missing_socket_error() {
+        let missing = PathBuf::from("/tmp/vpaint-live-nonexistent-test-socket.sock");
+        let _ = std::fs::remove_file(&missing);
+        let server = LiveMcpServer::with_socket_path(missing.clone());
+
+        let input = format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2024-11-05" }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized"
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "ping"
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/list"
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "live_status",
+                    "arguments": {}
+                }
+            })
+        );
+
+        let mut out = Vec::new();
+        server
+            .serve_io(io::Cursor::new(input.as_bytes()), &mut out)
+            .expect("serve_io");
+
+        let text = String::from_utf8(out).expect("utf8");
+        let lines: Vec<Value> = text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).expect("valid json"))
+            .collect();
+        assert_eq!(lines.len(), 4);
+
+        assert_eq!(lines[0]["id"], 1);
+        assert_eq!(lines[0]["result"]["serverInfo"]["name"], "vpaint-mcp-live");
+        assert!(lines[0]["result"]["capabilities"]["tools"].is_object());
+
+        assert_eq!(lines[1]["id"], 2);
+        assert_eq!(lines[1]["result"], json!({}));
+
+        assert_eq!(lines[2]["id"], 3);
+        assert_eq!(lines[2]["result"]["tools"].as_array().unwrap().len(), 10);
+
+        assert_eq!(lines[3]["id"], 4);
+        assert_eq!(lines[3]["result"]["isError"], true);
+        let msg = lines[3]["result"]["content"][0]["text"].as_str().unwrap();
+        #[cfg(unix)]
+        assert!(
+            msg.contains("Live MCP Bridge") && msg.contains(&missing.display().to_string()),
+            "unexpected error message: {msg}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_server_unix_socket_loopback_roundtrip() {
+        use std::os::unix::net::UnixListener;
+
+        let sock_path = std::env::temp_dir().join(format!(
+            "vpaint-live-loopback-test-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+
+        let listener = UnixListener::bind(&sock_path).expect("bind test unix socket");
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).expect("read req");
+            let req: Value = serde_json::from_str(req_line.trim()).expect("parse req");
+            assert_eq!(req["tool"], "live_status");
+            assert_eq!(req["arguments"], json!({}));
+
+            let reply = ToolResult::ok_json(&json!({
+                "document_name": "canvas.png",
+                "width": 640,
+                "height": 480
+            }));
+            let line = serde_json::to_string(&reply).expect("serialize reply");
+            stream.write_all(line.as_bytes()).expect("write reply");
+            stream.write_all(b"\n").expect("write newline");
+            stream.flush().expect("flush");
+        });
+
+        let server = LiveMcpServer::with_socket_path(sock_path.clone());
+        let resp = server
+            .handle_value(json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {
+                    "name": "live_status",
+                    "arguments": {}
+                }
+            }))
+            .expect("response");
+
+        handle.join().expect("mock server thread");
+        let _ = std::fs::remove_file(&sock_path);
+
+        assert_eq!(resp["id"], 9);
+        assert!(resp["result"].get("isError").is_none());
+        let payload_text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        let payload: Value = serde_json::from_str(payload_text).unwrap();
+        assert_eq!(payload["document_name"], "canvas.png");
+        assert_eq!(payload["width"], 640);
+        assert_eq!(payload["height"], 480);
+    }
+}

@@ -14,6 +14,10 @@ path = "src/lib.rs"
 name = "vpaint-mcp"
 path = "src/main.rs"
 
+[[bin]]
+name = "vpaint-mcp-live"
+path = "src/bin/vpaint_mcp_live.rs"
+
 # No egui/eframe/vpaint-app dependency: MCP server runs headlessly over stdio.
 [dependencies]
 base64 = { workspace = true }

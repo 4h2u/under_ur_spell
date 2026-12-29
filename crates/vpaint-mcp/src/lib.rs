@@ -11,6 +11,7 @@ pub mod contact_sheet;
 pub mod draw_ops;
 pub mod gallery;
 pub mod image_ops;
+pub mod live;
 pub mod mask_ops;
 pub mod metrics;
 pub mod prompts;
