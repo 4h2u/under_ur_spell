@@ -686,10 +686,20 @@ fn looks_like_file_path(spec: &str) -> bool {
 
 fn find_on_path(binary_name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
+    #[cfg(target_os = "windows")]
+    let exe_name =
+        (!binary_name.to_ascii_lowercase().ends_with(".exe")).then(|| format!("{binary_name}.exe"));
     for dir in std::env::split_paths(&path_var) {
         let candidate = dir.join(binary_name);
         if candidate.is_file() {
             return Some(candidate);
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(ref with_exe) = exe_name {
+            let candidate = dir.join(with_exe);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
         }
     }
     None
@@ -997,7 +1007,14 @@ fn resolve_sidecar_program(
 
     // 4. PATH lookup.
     let bin_name = if effect == AiEffectKind::ReferenceColorize {
-        "dacon-sidecar"
+        #[cfg(target_os = "windows")]
+        {
+            "dacon-sidecar.exe"
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            "dacon-sidecar"
+        }
     } else if cfg!(target_os = "windows") {
         "vpaint-ai-sidecar.exe"
     } else {

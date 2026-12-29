@@ -856,6 +856,43 @@ pub(crate) fn load_in(portable_root: Option<&Path>) -> PersistedSettings {
     settings_path_in(portable_root).map_or_else(PersistedSettings::default, |path| load_from(&path))
 }
 
+static SETTINGS_TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        for attempt in 0..5 {
+            match std::fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied && attempt < 4 => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        unreachable!()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::fs::rename(from, to)
+    }
+}
+
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(s) = path.to_str() {
+            if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{rest}"));
+            }
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path
+}
+
 /// Saves atomically: temp file first, then rename in the same directory.
 pub(crate) fn save_to(path: &Path, settings: &PersistedSettings) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
@@ -863,9 +900,17 @@ pub(crate) fn save_to(path: &Path, settings: &PersistedSettings) -> std::io::Res
     }
     let settings = settings.clone().sanitized();
     let json = serde_json::to_vec_pretty(&settings).map_err(std::io::Error::other)?;
-    let temp_path = path.with_extension("json.tmp");
+    let seq = SETTINGS_TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_else(|| "settings.json".into());
+    let temp_path = path.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
     std::fs::write(&temp_path, &json)?;
-    std::fs::rename(&temp_path, path)?;
+    if let Err(err) = rename_with_retry(&temp_path, path) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -890,7 +935,8 @@ pub(crate) fn push_recent(recent: &mut Vec<PathBuf>, path: &Path) {
 /// Normalizes a folder path for the history (symlinks/`..`/slash
 /// variants should not appear as separate entries).
 pub(crate) fn normalize_dir(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    strip_windows_verbatim_prefix(resolved)
 }
 
 /// Remembers a folder opened in vkpaint (max 6, deduplicated).

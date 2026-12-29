@@ -25,6 +25,12 @@ use crate::mcp_effect_params::{
 };
 
 /// Ready-to-paste MCP client configuration JSON for Claude Desktop / Cursor / Codex / Antigravity.
+#[cfg(target_os = "windows")]
+pub(crate) const MCP_CLIENT_CONFIG_JSON: &str =
+    r#"{"mcpServers":{"vpaint":{"command":"vpaint-mcp.exe","args":[]}}}"#;
+
+/// Ready-to-paste MCP client configuration JSON for Claude Desktop / Cursor / Codex / Antigravity.
+#[cfg(not(target_os = "windows"))]
 pub(crate) const MCP_CLIENT_CONFIG_JSON: &str =
     r#"{"mcpServers":{"vpaint":{"command":"vpaint","args":["--mcp"]}}}"#;
 

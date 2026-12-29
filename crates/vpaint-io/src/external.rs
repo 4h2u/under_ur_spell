@@ -40,24 +40,28 @@ pub(crate) fn target_directory(path: &Path) -> &Path {
 /// `path` is the user-visible file being imported/exported and is only used for
 /// error context.
 pub(crate) fn run_tool(program: &str, args: &[&OsStr], path: &Path) -> Result<(), IoError> {
-    let output = Command::new(program)
-        .args(args)
-        .output()
-        .map_err(|source| {
-            if source.kind() == std::io::ErrorKind::NotFound {
-                IoError::ExternalToolNotFound {
-                    tool: program.to_owned(),
-                    source,
-                }
-            } else {
-                IoError::ExternalToolFailed {
-                    tool: program.to_owned(),
-                    path: path.to_path_buf(),
-                    status: "could not be started".to_owned(),
-                    stderr: source.to_string(),
-                }
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let output = cmd.output().map_err(|source| {
+        if source.kind() == std::io::ErrorKind::NotFound {
+            IoError::ExternalToolNotFound {
+                tool: program.to_owned(),
+                source,
             }
-        })?;
+        } else {
+            IoError::ExternalToolFailed {
+                tool: program.to_owned(),
+                path: path.to_path_buf(),
+                status: "could not be started".to_owned(),
+                stderr: source.to_string(),
+            }
+        }
+    })?;
 
     if output.status.success() {
         return Ok(());

@@ -29,19 +29,20 @@ Vulkan Paint (`vpaint`) is a Paint.NET-inspired raster editor with an egui inter
 
 The zip contains:
 
-- `vpaint.exe` — the editor
-- `vpaint-ai-sidecar.exe` — bundled AI runtime for Object Eraser / Remove Background (models are downloaded on demand via **Model Installer…**)
+- `vpaint.exe` — the editor (CLI modes like `--headless`, `--help`, `--version` attach to the parent console on Windows)
+- `vpaint-mcp.exe` & `vpaint-mcp-live.exe` — dedicated console-subsystem stdio MCP servers (Headless & Live GUI)
+- `vpaint-ai-sidecar.exe` — bundled unified AI runtime (`0.7.0`) for Object Eraser, Remove Background (`U²-Net`, `ISNet-anime`, `BiRefNet Lite`), Real-ESRGAN (`x4-anime`, `x4v3`, `x2plus`), MobileSAM, Depth, Deblur, Face Restore & RIFE (models are downloaded on demand via **Model Installer…**)
 - `plugins\` — example plugins (`.dll`)
 - `README.md`, `THIRD-PARTY.md`
 
-Settings live in `%APPDATA%\vpaint`, AI models and runtime caches in `%LOCALAPPDATA%\vpaint`. To update, download the new zip and replace the folder; settings and models are kept.
+Settings live in `%APPDATA%\vpaint` (saved Workchains in `%APPDATA%\vpaint\workflows`), AI models and runtime caches in `%LOCALAPPDATA%\vpaint`. To update, download the new zip and replace the folder; settings and models are kept.
 
 **From source on Windows** (Rust 1.98.1 via `rustup`, MSVC Build Tools, and `nasm` for the pure-Rust AVIF decoder via `winget install NASM.NASM`):
 
 ```powershell
 git clone https://github.com/4h2u/vulkan-paint.git
 cd vulkan-paint
-.\install.ps1          # builds release + plugins and installs to %LOCALAPPDATA%\Programs\vpaint
+.\install.ps1          # builds release, MCP servers & plugins and installs to %LOCALAPPDATA%\Programs\vpaint
 .\install.ps1 -Run     # install, then start
 ```
 
@@ -181,18 +182,19 @@ vpaint --thumbnail in.png out.png 256    # desktop thumbnailer, no GUI
 vpaint --headless --input in.png --output out.png \
   --effect '{"gaussian_blur":{"radius":2.0}}' --effect '"invert"' [--mask mask.png] [--device auto|gpu|cpu] [--ai-timeout 300]
 vpaint --headless --input in.png --output out.png --recipe chain.json --report json
-vpaint --mcp                             # headless MCP server over stdio (18 tools + prompts)
-vpaint --mcp-live                        # live GUI MCP server over stdio (10 tools for an open window)
+vpaint --headless --input in.png --output out.png --workflow my-workchain --report json
+vpaint --mcp                             # headless MCP server over stdio (18 tools + prompts; Windows: vpaint-mcp.exe)
+vpaint --mcp-live                        # live GUI MCP server over stdio (10 tools; Windows: vpaint-mcp-live.exe)
 ```
 
-`--headless` runs the same classical `EffectSpec` effects (GPU via a window-less Vulkan engine, or CPU) and installed AI sidecar effects as the editor, in order, optionally inside a soft mask, logs a concise summary with total elapsed time to stderr, and writes the result atomically. Recipe schema, classical & AI effects, mask semantics, devices and exit codes: [`docs/HEADLESS.md`](docs/HEADLESS.md).
+`--headless` runs the same classical `EffectSpec` effects (GPU via a window-less Vulkan engine, or CPU) and installed AI sidecar effects as the editor, in order, optionally inside a soft mask, logs a concise summary with total elapsed time to stderr, and writes the result atomically. Saved Workchains from **MCP → Workchains…** can be passed directly via `--workflow <id|name>` or `--recipe <file.json>`. Recipe schema, classical & AI effects, mask semantics, devices and exit codes: [`docs/HEADLESS.md`](docs/HEADLESS.md).
 
 Two separate MCP JSON-RPC 2.0 servers let you load only what you need ([`docs/MCP.md`](docs/MCP.md)):
 
-- **Headless MCP (`vpaint --mcp` / `vpaint-mcp`):** 18 tools — labeled contact-sheet sweeps (`sweep_effect`), on-demand effect galleries (`preview_gallery` covering all 99 classical presets across 12 categories on the session image or a built-in synthetic reference), blank canvas creation (`session_create`), batch drawing (`draw`), soft masks (`set_mask` incl. `polygon`, `magic_wand`, `from_alpha`), cutouts & selection editing (`selection_edit`), geometry/compositing (`transform`, `composite`), color/histogram inspection (`sample_colors`), coordinate grids (`grid_overlay`), saved Workchains (`list_workflows`), folder batch processing (`batch_apply`), plus MCP `prompts/list` & `prompts/get`.
-- **Live GUI MCP (`vpaint --mcp-live` / `vpaint-mcp-live`):** 10 focused tools (`live_status`, `live_screenshot` incl. `crop: "ai_zone"`, `live_layers`, `live_draw`, `live_apply_effect`, `live_sweep_preview`, `live_selection`, `live_selection_edit`, `live_undo_redo`, `live_export`) that connect over an owner-only Unix socket when **MCP → Start Live MCP Bridge** is enabled in the editor.
+- **Headless MCP (`vpaint --mcp` / `vpaint-mcp` / Windows `vpaint-mcp.exe`):** 18 tools — labeled contact-sheet sweeps (`sweep_effect`), on-demand effect galleries (`preview_gallery` covering all 99 classical presets across 12 categories on the session image or a built-in synthetic reference), blank canvas creation (`session_create`), batch drawing (`draw`), soft masks (`set_mask` incl. `polygon`, `magic_wand`, `from_alpha`), cutouts & selection editing (`selection_edit`), geometry/compositing (`transform`, `composite`), color/histogram inspection (`sample_colors`), coordinate grids (`grid_overlay`), saved Workchains (`list_workflows`), folder batch processing (`batch_apply`), plus MCP `prompts/list` & `prompts/get`.
+- **Live GUI MCP (`vpaint --mcp-live` / `vpaint-mcp-live` / Windows `vpaint-mcp-live.exe`):** 10 focused tools (`live_status`, `live_screenshot` incl. `crop: "ai_zone"`, `live_layers`, `live_draw`, `live_apply_effect`, `live_sweep_preview`, `live_selection`, `live_selection_edit`, `live_undo_redo`, `live_export`) that connect to an open editor window when **MCP → Start Live MCP Bridge** is enabled — over an owner-only `0600` Unix socket on Linux, or authenticated `127.0.0.1` loopback TCP (with a per-session random token in `%LOCALAPPDATA%\vpaint\mcp-live.json`) on Windows.
 
-`vpaint --help` lists all options.
+`vpaint --help` lists all options (use `--` before filenames starting with `-`).
 
 ## Features
 

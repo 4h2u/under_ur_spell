@@ -237,6 +237,26 @@ pub fn load_workflow(dir: &Path, id_or_name: &str) -> Result<Workflow, String> {
     }
 }
 
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        for attempt in 0..5 {
+            match fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied && attempt < 4 => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        unreachable!()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        fs::rename(from, to)
+    }
+}
+
 /// Validates and atomically saves `wf` to `<dir>/<id>.json` via temp file + rename.
 pub fn save_workflow(dir: &Path, wf: &Workflow) -> Result<PathBuf, String> {
     validate_workflow(wf)?;
@@ -296,7 +316,7 @@ pub fn save_workflow(dir: &Path, wf: &Workflow) -> Result<PathBuf, String> {
             dir.display()
         )
     })?;
-    if let Err(err) = fs::rename(&tmp, &target) {
+    if let Err(err) = rename_with_retry(&tmp, &target) {
         let _ = fs::remove_file(&tmp);
         return Err(format!(
             "failed to move workflow into `{}`: {err}",

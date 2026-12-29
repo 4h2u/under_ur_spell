@@ -1943,6 +1943,7 @@ fn install_remote_pack(
         .as_deref()
         .ok_or_else(|| format!("{} has no verified HTTPS source.", pack.id))?;
     let temp = root.join(format!(".download-{}", pack.id));
+    let mut added_unsized_len = false;
     let result = (|| {
         let downloaded = crate::ai_download::download_https_with_progress(
             url,
@@ -1953,11 +1954,13 @@ fn install_remote_pack(
             |bytes, content_len| {
                 if let Ok(mut guard) = progress.lock() {
                     guard.downloaded_bytes = completed_bytes.saturating_add(bytes);
-                    if guard.total_bytes == 0
-                        && guard.pack_count <= 1
+                    if pack.size == 0
+                        && !added_unsized_len
                         && let Some(len) = content_len
+                        && len > 0
                     {
-                        guard.total_bytes = len;
+                        guard.total_bytes = guard.total_bytes.saturating_add(len);
+                        added_unsized_len = true;
                     }
                 }
             },

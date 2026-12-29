@@ -9,7 +9,29 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        for attempt in 0..5 {
+            match fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied && attempt < 4 => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        unreachable!()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        fs::rename(from, to)
+    }
+}
 
 pub const MAX_PACK_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -839,7 +861,7 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             id: "ai-sidecar",
             kind: PackKind::Runtime,
             task: None,
-            version: "0.6.0",
+            version: "0.7.0",
             platform: "windows",
             arch: "x86_64",
             license: PackLicense::Gpl2OrLater,
@@ -1251,13 +1273,25 @@ pub fn install_bytes(
         let _ = fs::remove_dir_all(&temp);
         return Err(ModelError::Cancelled);
     }
-    if final_dir.exists() {
-        let _ = fs::remove_dir_all(&final_dir);
+    if final_dir.exists()
+        && let Err(err) = fs::remove_dir_all(&final_dir)
+    {
+        let _ = fs::remove_dir_all(&temp);
+        return Err(ModelError::Io(format!(
+            "could not replace existing pack at {}: {err}. Close any running AI effects or sidecar processes and retry.",
+            final_dir.display()
+        )));
     }
     if let Some(parent) = final_dir.parent() {
-        fs::create_dir_all(parent).map_err(|err| ModelError::Io(err.to_string()))?;
+        fs::create_dir_all(parent).map_err(|err| {
+            let _ = fs::remove_dir_all(&temp);
+            ModelError::Io(err.to_string())
+        })?;
     }
-    fs::rename(&temp, &final_dir).map_err(|err| ModelError::Io(err.to_string()))?;
+    rename_with_retry(&temp, &final_dir).map_err(|err| {
+        let _ = fs::remove_dir_all(&temp);
+        ModelError::Io(err.to_string())
+    })?;
     let installed = InstalledPack {
         id: manifest.id.to_owned(),
         version: manifest.version.to_owned(),
@@ -1732,7 +1766,8 @@ fn save_record(root: &Path, pack: &InstalledPack) -> Result<(), ModelError> {
 
 fn write_records(root: &Path, packs: &[InstalledPack]) -> Result<(), ModelError> {
     fs::create_dir_all(root).map_err(|err| ModelError::Io(err.to_string()))?;
-    let temp = root.join(".installed.txt.partial");
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp = root.join(format!(".installed.{}.{seq}.partial", std::process::id()));
     let mut text = String::new();
     for pack in packs {
         let kind = if pack.kind == PackKind::Runtime {
@@ -1753,7 +1788,10 @@ fn write_records(root: &Path, packs: &[InstalledPack]) -> Result<(), ModelError>
         ));
     }
     fs::write(&temp, text).map_err(|err| ModelError::Io(err.to_string()))?;
-    fs::rename(temp, root.join("installed.txt")).map_err(|err| ModelError::Io(err.to_string()))
+    rename_with_retry(&temp, &root.join("installed.txt")).map_err(|err| {
+        let _ = fs::remove_file(&temp);
+        ModelError::Io(err.to_string())
+    })
 }
 
 pub fn sha256(bytes: &[u8]) -> [u8; 32] {

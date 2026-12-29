@@ -72,6 +72,7 @@ pub(crate) fn download_https_with_progress(
         on_progress(0, content_len);
         loop {
             if cancel.load(Ordering::Relaxed) {
+                drop(file);
                 let _ = std::fs::remove_file(dest);
                 return Err(ModelError::Cancelled.to_string());
             }
@@ -81,6 +82,7 @@ pub(crate) fn download_https_with_progress(
             }
             total += n as u64;
             if total > cap {
+                drop(file);
                 let _ = std::fs::remove_file(dest);
                 return Err(format!("download exceeded {cap} bytes"));
             }

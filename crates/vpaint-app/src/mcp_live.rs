@@ -1,28 +1,24 @@
 //! Live GUI MCP Bridge (`MCP → Live MCP Bridge`).
 //!
 //! Listens on a local Unix domain socket (`vpaint_mcp::live::default_live_socket_path()`)
-//! with mode `0600` and forwards incoming `live_*` MCP tool calls to `EditorApp::update`
-//! on the UI thread, pushing real GUI undo steps and updating the GPU canvas immediately.
+//! with mode `0600` on Linux/macOS, or an authenticated `127.0.0.1` loopback TCP
+//! listener on Windows, and forwards incoming `live_*` MCP tool calls to
+//! `EditorApp::update` on the UI thread, pushing real GUI undo steps and
+//! updating the GPU canvas immediately.
 
-#![cfg_attr(not(unix), allow(dead_code))]
-
-use std::path::{Path, PathBuf};
-use std::time::Instant;
-
-#[cfg(unix)]
 use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+#[cfg(not(unix))]
+use std::net::{SocketAddr, TcpListener, TcpStream};
 #[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
-#[cfg(unix)]
-use std::sync::Arc;
-#[cfg(unix)]
-use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(unix)]
-use std::sync::mpsc;
-#[cfg(unix)]
-use std::time::Duration;
 
 use eframe::egui;
 use serde_json::{Value, json};
@@ -51,12 +47,17 @@ use vpaint_mcp::tools::ToolResult;
 use crate::app::{DragState, EditorApp};
 
 /// Ready-to-paste Live GUI MCP client config JSON for Claude Desktop / Cursor / Codex / Antigravity.
+#[cfg(target_os = "windows")]
+pub(crate) const MCP_LIVE_CLIENT_CONFIG_JSON: &str =
+    r#"{"mcpServers":{"vpaint-live":{"command":"vpaint-mcp-live.exe","args":[]}}}"#;
+
+/// Ready-to-paste Live GUI MCP client config JSON for Claude Desktop / Cursor / Codex / Antigravity.
+#[cfg(not(target_os = "windows"))]
 pub(crate) const MCP_LIVE_CLIENT_CONFIG_JSON: &str =
     r#"{"mcpServers":{"vpaint-live":{"command":"vpaint","args":["--mcp-live"]}}}"#;
 
 const MAX_SWEEP_VARIANTS: usize = 16;
 
-#[cfg(unix)]
 pub(crate) struct LiveRequest {
     pub(crate) tool: String,
     pub(crate) arguments: Value,
@@ -65,10 +66,10 @@ pub(crate) struct LiveRequest {
 
 /// Active Live MCP Bridge listener state owned by [`EditorApp`].
 pub(crate) struct McpLiveBridge {
-    #[cfg(unix)]
     stop: Arc<AtomicBool>,
     socket_path: PathBuf,
-    #[cfg(unix)]
+    #[cfg(not(unix))]
+    tcp_port: u16,
     receiver: mpsc::Receiver<LiveRequest>,
     pub(crate) requests_handled: u64,
     pub(crate) last_tool: Option<String>,
@@ -82,13 +83,19 @@ impl McpLiveBridge {
 
 impl Drop for McpLiveBridge {
     fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
         #[cfg(unix)]
         {
-            self.stop.store(true, Ordering::Release);
             // Wake the blocking `accept()` call on the listener thread.
             let _ = UnixStream::connect(&self.socket_path);
-            let _ = std::fs::remove_file(&self.socket_path);
         }
+        #[cfg(not(unix))]
+        {
+            // Wake the blocking `accept()` call on the TCP listener thread.
+            let addr = SocketAddr::from(([127, 0, 0, 1], self.tcp_port));
+            let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(150));
+        }
+        let _ = std::fs::remove_file(&self.socket_path);
     }
 }
 
@@ -209,15 +216,128 @@ impl EditorApp {
         self.status = format!("Live MCP Bridge active at {sock_display}");
     }
 
+    /// Starts the Live MCP Bridge authenticated `127.0.0.1` loopback TCP listener.
     #[cfg(not(unix))]
-    pub(crate) fn start_mcp_live_bridge(&mut self, _ctx: &egui::Context) {
-        self.error = Some(
-            "Live MCP Bridge currently requires Linux/Unix domain sockets and is not available on this platform."
-                .to_owned(),
+    pub(crate) fn start_mcp_live_bridge(&mut self, ctx: &egui::Context) {
+        if self.mcp_live.is_some() {
+            return;
+        }
+        let socket_path = vpaint_mcp::live::default_live_socket_path();
+        if let Some(parent) = socket_path.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(err) = std::fs::create_dir_all(parent)
+        {
+            self.error = Some(format!(
+                "Live MCP Bridge: failed to create endpoint directory `{}`: {err}",
+                parent.display()
+            ));
+            return;
+        }
+
+        if let Ok(raw) = std::fs::read_to_string(&socket_path)
+            && let Ok(parsed) = serde_json::from_str::<Value>(raw.trim())
+            && let Some(existing_port) = parsed
+                .get("port")
+                .and_then(Value::as_u64)
+                .and_then(|p| u16::try_from(p).ok())
+                .filter(|&p| p > 0)
+        {
+            let existing_addr = SocketAddr::from(([127, 0, 0, 1], existing_port));
+            if TcpStream::connect_timeout(&existing_addr, Duration::from_millis(150)).is_ok() {
+                self.error = Some(format!(
+                    "Live MCP Bridge: another instance is already listening at {}",
+                    socket_path.display()
+                ));
+                return;
+            }
+        }
+
+        let listener = match TcpListener::bind(("127.0.0.1", 0)) {
+            Ok(l) => l,
+            Err(err) => {
+                self.error = Some(format!(
+                    "Live MCP Bridge: failed to bind 127.0.0.1 loopback TCP listener: {err}"
+                ));
+                return;
+            }
+        };
+
+        let port = match listener.local_addr() {
+            Ok(addr) => addr.port(),
+            Err(err) => {
+                self.error = Some(format!(
+                    "Live MCP Bridge: failed to read local listener address: {err}"
+                ));
+                return;
+            }
+        };
+
+        let auth_token = generate_live_auth_token();
+        let pid = std::process::id();
+        let descriptor = json!({
+            "host": "127.0.0.1",
+            "port": port,
+            "token": auth_token,
+            "pid": pid,
+        })
+        .to_string();
+
+        let tmp_name = format!(
+            "{}.{pid}.tmp",
+            socket_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("mcp-live.json")
         );
+        let tmp_path = socket_path.with_file_name(tmp_name);
+        if let Err(err) = std::fs::write(&tmp_path, descriptor.as_bytes()) {
+            self.error = Some(format!(
+                "Live MCP Bridge: failed to write endpoint file `{}`: {err}",
+                tmp_path.display()
+            ));
+            return;
+        }
+        if let Err(err) = std::fs::rename(&tmp_path, &socket_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            self.error = Some(format!(
+                "Live MCP Bridge: failed to publish endpoint file `{}`: {err}",
+                socket_path.display()
+            ));
+            return;
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let (tx, rx) = mpsc::channel::<LiveRequest>();
+        let ctx_clone = ctx.clone();
+        let sock_display = socket_path.display().to_string();
+
+        if let Err(err) = std::thread::Builder::new()
+            .name("vpaint-mcp-live".to_owned())
+            .spawn(move || {
+                run_live_tcp_listener_loop(listener, auth_token, stop_thread, tx, ctx_clone);
+            })
+        {
+            let _ = std::fs::remove_file(&socket_path);
+            self.error = Some(format!(
+                "Live MCP Bridge: failed to spawn listener thread: {err}"
+            ));
+            return;
+        }
+
+        self.mcp_live = Some(McpLiveBridge {
+            stop,
+            socket_path,
+            tcp_port: port,
+            receiver: rx,
+            requests_handled: 0,
+            last_tool: None,
+        });
+        self.error = None;
+        self.status = format!("Live MCP Bridge active at 127.0.0.1:{port} ({sock_display})");
     }
 
-    /// Stops the Live MCP Bridge and removes its socket file.
+    /// Stops the Live MCP Bridge and removes its socket / endpoint file.
     pub(crate) fn stop_mcp_live_bridge(&mut self) {
         if let Some(bridge) = self.mcp_live.take() {
             let path = bridge.socket_path.display().to_string();
@@ -229,7 +349,6 @@ impl EditorApp {
 
     /// Drains pending Live MCP requests from the listener thread and executes them
     /// directly against the active document on the UI thread.
-    #[cfg(unix)]
     pub(crate) fn poll_mcp_live(&mut self, ctx: &egui::Context) {
         let mut pending = Vec::new();
         if let Some(bridge) = &self.mcp_live {
@@ -257,9 +376,6 @@ impl EditorApp {
         }
         ctx.request_repaint();
     }
-
-    #[cfg(not(unix))]
-    pub(crate) fn poll_mcp_live(&mut self, _ctx: &egui::Context) {}
 
     /// Executes one of the 10 Live GUI MCP tools directly against `self.doc` / `self.history`.
     pub(crate) fn execute_live_tool(&mut self, tool: &str, args: &Value) -> ToolResult {
@@ -1764,8 +1880,144 @@ fn run_live_listener_loop(
     }
 }
 
-#[cfg(unix)]
-fn write_json_line(stream: &mut UnixStream, value: &Value) -> std::io::Result<()> {
+#[cfg(not(unix))]
+fn generate_live_auth_token() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::fmt::Write as _;
+    use std::hash::BuildHasher;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut token = String::with_capacity(64);
+    for counter in 0u64..4 {
+        let state = RandomState::new();
+        let word = state.hash_one((counter, nanos, pid));
+        let _ = write!(&mut token, "{word:016x}");
+    }
+    token
+}
+
+#[cfg(not(unix))]
+fn run_live_tcp_listener_loop(
+    listener: TcpListener,
+    expected_token: String,
+    stop: Arc<AtomicBool>,
+    tx: mpsc::Sender<LiveRequest>,
+    ctx: egui::Context,
+) {
+    for stream in listener.incoming() {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        let Ok(mut stream) = stream else {
+            continue;
+        };
+        let timeout = Some(Duration::from_secs(60));
+        let _ = stream.set_read_timeout(timeout);
+        let _ = stream.set_write_timeout(timeout);
+
+        let Ok(read_stream) = stream.try_clone() else {
+            continue;
+        };
+        const MAX_LIVE_IPC_LINE_BYTES: u64 = 4 * 1024 * 1024;
+        let mut reader = BufReader::new(read_stream);
+        let mut line = String::new();
+        match reader
+            .by_ref()
+            .take(MAX_LIVE_IPC_LINE_BYTES)
+            .read_line(&mut line)
+        {
+            Ok(0) | Err(_) => continue,
+            Ok(n) if n as u64 >= MAX_LIVE_IPC_LINE_BYTES && !line.ends_with('\n') => {
+                let err_val = serde_json::to_value(ToolResult::error(
+                    "Live IPC request exceeded maximum allowed size (4 MiB).",
+                ))
+                .unwrap_or_else(|_| json!({"content": [], "isError": true}));
+                let _ = write_json_line(&mut stream, &err_val);
+                continue;
+            }
+            Ok(_) => {}
+        }
+
+        let parsed: Value = match serde_json::from_str(line.trim()) {
+            Ok(v) => v,
+            Err(err) => {
+                let err_val = serde_json::to_value(ToolResult::error(format!(
+                    "Invalid live IPC request JSON: {err}"
+                )))
+                .unwrap_or_else(|_| json!({"content": [], "isError": true}));
+                let _ = write_json_line(&mut stream, &err_val);
+                continue;
+            }
+        };
+
+        if parsed.get("auth_token").and_then(Value::as_str) != Some(expected_token.as_str()) {
+            let err_val = serde_json::to_value(ToolResult::error(
+                "Unauthorized live MCP request: invalid or missing auth token.",
+            ))
+            .unwrap_or_else(|_| json!({"content": [], "isError": true}));
+            let _ = write_json_line(&mut stream, &err_val);
+            continue;
+        }
+
+        let Some(tool) = parsed
+            .get("tool")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        else {
+            let err_val = serde_json::to_value(ToolResult::error(
+                "Live IPC request missing string `tool` field",
+            ))
+            .unwrap_or_else(|_| json!({"content": [], "isError": true}));
+            let _ = write_json_line(&mut stream, &err_val);
+            continue;
+        };
+        let arguments = parsed
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+
+        let (reply_tx, reply_rx) = mpsc::sync_channel::<Value>(1);
+        if tx
+            .send(LiveRequest {
+                tool,
+                arguments,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            break;
+        }
+        ctx.request_repaint();
+
+        match reply_rx.recv_timeout(Duration::from_secs(55)) {
+            Ok(reply_val) => {
+                let _ = write_json_line(&mut stream, &reply_val);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let err_val = serde_json::to_value(ToolResult::error(
+                    "Timed out waiting for Vulkan Paint UI thread to process live MCP request.",
+                ))
+                .unwrap_or_else(|_| json!({"content": [], "isError": true}));
+                let _ = write_json_line(&mut stream, &err_val);
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let err_val = serde_json::to_value(ToolResult::error(
+                    "Vulkan Paint UI thread disconnected while processing live MCP request.",
+                ))
+                .unwrap_or_else(|_| json!({"content": [], "isError": true}));
+                let _ = write_json_line(&mut stream, &err_val);
+                break;
+            }
+        }
+    }
+}
+
+fn write_json_line<W: Write>(stream: &mut W, value: &Value) -> std::io::Result<()> {
     let encoded = value.to_string();
     stream.write_all(encoded.as_bytes())?;
     stream.write_all(b"\n")?;

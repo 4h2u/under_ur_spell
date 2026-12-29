@@ -46,6 +46,21 @@ pub(crate) fn enabled(cli_flag: bool, env: Option<&OsStr>) -> bool {
     cli_flag || env_enabled(env)
 }
 
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(s) = path.to_str() {
+            if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{rest}"));
+            }
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path
+}
+
 /// Current portable paths (executable path canonicalized, fallback raw).
 pub(crate) fn current(cli_flag: bool) -> Option<PortablePaths> {
     let env = std::env::var_os(PORTABLE_ENV);
@@ -53,7 +68,7 @@ pub(crate) fn current(cli_flag: bool) -> Option<PortablePaths> {
         return None;
     }
     let exe = std::env::current_exe().ok()?;
-    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+    let exe = strip_windows_verbatim_prefix(std::fs::canonicalize(&exe).unwrap_or(exe));
     Some(portable_paths(&exe))
 }
 

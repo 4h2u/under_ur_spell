@@ -519,6 +519,26 @@ pub fn compact_step_label(step: &ChainStep) -> String {
 
 static RECIPE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        for attempt in 0..5 {
+            match fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied && attempt < 4 => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        unreachable!()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        fs::rename(from, to)
+    }
+}
+
 /// Atomically writes a pretty-printed JSON file via temp file + rename.
 pub fn write_atomic_json(path: &Path, value: &Value) -> Result<(), String> {
     let parent = match path.parent() {
@@ -579,7 +599,7 @@ pub fn write_atomic_json(path: &Path, value: &Value) -> Result<(), String> {
             parent.display()
         )
     })?;
-    if let Err(err) = fs::rename(&tmp, path) {
+    if let Err(err) = rename_with_retry(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(format!(
             "failed to move recipe into `{}`: {err}",

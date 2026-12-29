@@ -337,10 +337,25 @@ fn write_if_needed(path: &std::path::Path, bytes: &[u8]) -> Result<(), SidecarEr
     if path.exists() {
         let _ = std::fs::remove_file(path);
     }
-    std::fs::rename(&tmp, path).map_err(|err| {
-        let _ = std::fs::remove_file(&tmp);
-        SidecarError::Runtime(format!("could not publish ONNX Runtime library: {err}"))
-    })
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            #[cfg(target_os = "windows")]
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::AlreadyExists
+            ) && std::fs::metadata(path)
+                .is_ok_and(|meta| meta.is_file() && meta.len() == bytes.len() as u64)
+            {
+                let _ = std::fs::remove_file(&tmp);
+                return Ok(());
+            }
+            let _ = std::fs::remove_file(&tmp);
+            Err(SidecarError::Runtime(format!(
+                "could not publish ONNX Runtime library: {err}"
+            )))
+        }
+    }
 }
 
 #[repr(C)]

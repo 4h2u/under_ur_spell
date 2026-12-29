@@ -2857,6 +2857,9 @@ fn handle_batch_apply(store: &mut SessionStore, args: &Value) -> Result<ToolResu
     })?;
 
     let mut results = Vec::with_capacity(jobs.len());
+    #[cfg(target_os = "windows")]
+    let mut claimed_outputs: HashSet<String> = HashSet::with_capacity(jobs.len());
+    #[cfg(not(target_os = "windows"))]
     let mut claimed_outputs: HashSet<PathBuf> = HashSet::with_capacity(jobs.len());
     let mut succeeded = 0usize;
     let mut failed = 0usize;
@@ -2874,11 +2877,15 @@ fn handle_batch_apply(store: &mut SessionStore, args: &Value) -> Result<ToolResu
                     )
                 })?;
             }
-            let claim_key = out_path
+            let claim_path = out_path
                 .parent()
                 .and_then(|p| fs::canonicalize(p).ok())
                 .and_then(|cp| out_path.file_name().map(|n| cp.join(n)))
                 .unwrap_or_else(|| out_path.clone());
+            #[cfg(target_os = "windows")]
+            let claim_key = claim_path.to_string_lossy().to_lowercase();
+            #[cfg(not(target_os = "windows"))]
+            let claim_key = claim_path;
             if !claimed_outputs.insert(claim_key) {
                 return Err(format!(
                     "output path collision: `{}` was already claimed by an earlier input in this batch",

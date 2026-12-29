@@ -93,6 +93,11 @@ pub fn save_webp_animation(
     )?;
     let result = (|| -> anyhow::Result<()> {
         let mut command = std::process::Command::new("img2webp");
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000);
+        }
         command.arg("-loop").arg(if looped { "0" } else { "1" });
         for (index, (surface, delay)) in frames.iter().zip(delays_ms).enumerate() {
             let png = dir.join(format!("frame-{index:04}.png"));

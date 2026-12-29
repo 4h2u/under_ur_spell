@@ -376,12 +376,23 @@ fn canonical_target(path: &Path) -> Option<PathBuf> {
     Some(parent.join(path.file_name()?))
 }
 
+fn paths_equal(a: &Path, b: &Path) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        a == b
+    }
+}
+
 /// `true` when `input` and `output` name the same file (canonicalized where
 /// possible, otherwise compared literally).
 pub fn same_file(input: &Path, output: &Path) -> bool {
     match (canonical_target(input), canonical_target(output)) {
-        (Some(a), Some(b)) => a == b,
-        _ => input == output,
+        (Some(a), Some(b)) => paths_equal(&a, &b),
+        _ => paths_equal(input, output),
     }
 }
 
@@ -438,6 +449,26 @@ impl Drop for TempGuard {
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        for attempt in 0..5 {
+            match fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied && attempt < 4 => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        unreachable!()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        fs::rename(from, to)
+    }
+}
+
 /// Writes `doc` to `output` via a temporary file in the destination directory
 /// (same extension, so `save_image` picks the same format) and an atomic
 /// rename. On any failure neither the output nor the temp file is left.
@@ -490,9 +521,16 @@ pub fn write_atomic_image(doc: &Document, output: &Path) -> Result<(), HeadlessE
     vpaint_io::save_image(doc, &guard.path)
         .map_err(|error| HeadlessError::Output(format!("{}: {error:#}", output.display())))?;
     if let Some(permissions) = existing_permissions {
-        let _ = fs::set_permissions(&guard.path, permissions);
+        #[cfg(target_os = "windows")]
+        if !permissions.readonly() {
+            let _ = fs::set_permissions(&guard.path, permissions);
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = fs::set_permissions(&guard.path, permissions);
+        }
     }
-    fs::rename(&guard.path, output).map_err(|error| {
+    rename_with_retry(&guard.path, output).map_err(|error| {
         HeadlessError::Output(format!(
             "cannot move the result into place at {}: {error}",
             output.display()

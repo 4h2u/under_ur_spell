@@ -127,7 +127,7 @@ jobs:
       - name: Build Windows release binary, plugins, and AI sidecars
         shell: pwsh
         run: |
-          cargo build --release --locked -p vpaint-app -p vpaint-plugin-sepia -p vpaint-plugin-ascii-wake
+          cargo build --release --locked -p vpaint-app -p vpaint-mcp -p vpaint-plugin-sepia -p vpaint-plugin-ascii-wake
           ./packaging/ai/build-windows-sidecar.ps1 -Ncnn
           ./packaging/ai/build-windows-sidecar.ps1
 
@@ -139,6 +139,8 @@ jobs:
           $stage = Join-Path "dist" $pkg
           New-Item -ItemType Directory -Force -Path (Join-Path $stage "plugins") | Out-Null
           Copy-Item "target/release/vpaint.exe" $stage
+          Copy-Item "target/release/vpaint-mcp.exe" $stage
+          Copy-Item "target/release/vpaint-mcp-live.exe" $stage
           Copy-Item "target/release/vpaint-ai-sidecar.exe" $stage
           Copy-Item "target/release/vpaint_plugin_sepia.dll" (Join-Path $stage "plugins")
           Copy-Item "target/release/vpaint_plugin_ascii_wake.dll" (Join-Path $stage "plugins")

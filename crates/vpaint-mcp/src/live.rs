@@ -1,11 +1,12 @@
 //! Dedicated **Live GUI MCP** server (`vpaint --mcp-live` / `vpaint-mcp-live`)
-//! and Unix-socket IPC client protocol.
+//! and local IPC client protocol.
 //!
 //! Unlike the headless `vpaint --mcp` server, this server exposes 10 focused
 //! `live_*` tools that forward `tools/call` requests over a local Unix domain
-//! socket to a running Vulkan Paint desktop window (when `MCP → Live MCP Bridge`
-//! is enabled). All protocol traffic stays on `stdout` and diagnostics on
-//! `stderr`, with zero GUI dependencies in `vpaint-mcp`.
+//! socket (Linux/macOS) or an authenticated `127.0.0.1` loopback TCP endpoint
+//! (Windows) to a running Vulkan Paint desktop window (when
+//! `MCP → Live MCP Bridge` is enabled). All protocol traffic stays on `stdout`
+//! and diagnostics on `stderr`, with zero GUI dependencies in `vpaint-mcp`.
 
 use std::ffi::OsStr;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
@@ -16,7 +17,7 @@ use serde_json::{Value, json};
 use crate::protocol::PROTOCOL_VERSION;
 use crate::tools::ToolResult;
 
-/// Environment variable overriding the Live MCP Unix socket path.
+/// Environment variable overriding the Live MCP socket / endpoint file path.
 pub const LIVE_SOCKET_ENV: &str = "VPAINT_LIVE_SOCKET";
 
 /// Server name advertised in `initialize.result.serverInfo.name`.
@@ -29,7 +30,6 @@ const ERR_INVALID_REQUEST: i64 = -32600;
 const ERR_METHOD_NOT_FOUND: i64 = -32601;
 const ERR_INVALID_PARAMS: i64 = -32602;
 
-#[cfg(unix)]
 const LIVE_IO_TIMEOUT_SECS: u64 = 60;
 
 /// Ordered names of all 10 Live GUI MCP tools.
@@ -58,22 +58,26 @@ Recommended workflow: \
 7) live_undo_redo to step through the editor's undo/redo history; \
 8) live_export to write the current composite atomically to disk without modifying the open document.";
 
-/// Returns the default Unix socket path for the Live MCP Bridge.
+/// Returns the default IPC endpoint path for the Live MCP Bridge.
 ///
-/// Precedence:
+/// Precedence on Unix (domain socket):
 /// 1. `VPAINT_LIVE_SOCKET` env var (if set and non-empty).
 /// 2. `$XDG_RUNTIME_DIR/vpaint-mcp-live.sock` (if set and non-empty).
-/// 3. `/tmp/vpaint-mcp-live-<uid>.sock` on Unix, or `/tmp/vpaint-mcp-live.sock` on non-Unix.
+/// 3. `/tmp/vpaint-mcp-live-<uid>.sock`.
+///
+/// Precedence on Windows / non-Unix (JSON loopback endpoint descriptor):
+/// 1. `VPAINT_LIVE_SOCKET` env var (if set and non-empty).
+/// 2. `%LOCALAPPDATA%/vpaint/mcp-live.json` (if set and non-empty).
+/// 3. `<temp_dir>/vpaint-mcp-live.json`.
+#[cfg(unix)]
 pub fn default_live_socket_path() -> PathBuf {
     let override_env = std::env::var_os(LIVE_SOCKET_ENV);
     let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR");
-    #[cfg(unix)]
     let uid = current_uid();
-    #[cfg(not(unix))]
-    let uid = None;
     default_live_socket_path_from(override_env.as_deref(), runtime_dir.as_deref(), uid)
 }
 
+#[cfg(unix)]
 fn default_live_socket_path_from(
     override_env: Option<&OsStr>,
     runtime_dir: Option<&OsStr>,
@@ -89,18 +93,41 @@ fn default_live_socket_path_from(
     {
         return PathBuf::from(dir).join("vpaint-mcp-live.sock");
     }
-    #[cfg(unix)]
+    let suffix = uid
+        .map(|u| u.to_string())
+        .unwrap_or_else(|| std::process::id().to_string());
+    PathBuf::from("/tmp").join(format!("vpaint-mcp-live-{suffix}.sock"))
+}
+
+/// Returns the default IPC endpoint path for the Live MCP Bridge.
+///
+/// Precedence on Windows / non-Unix (JSON loopback endpoint descriptor):
+/// 1. `VPAINT_LIVE_SOCKET` env var (if set and non-empty).
+/// 2. `%LOCALAPPDATA%/vpaint/mcp-live.json` (if set and non-empty).
+/// 3. `<temp_dir>/vpaint-mcp-live.json`.
+#[cfg(not(unix))]
+pub fn default_live_socket_path() -> PathBuf {
+    let override_env = std::env::var_os(LIVE_SOCKET_ENV);
+    let local_app_data = std::env::var_os("LOCALAPPDATA");
+    default_live_socket_path_from_non_unix(override_env.as_deref(), local_app_data.as_deref())
+}
+
+#[cfg(not(unix))]
+fn default_live_socket_path_from_non_unix(
+    override_env: Option<&OsStr>,
+    local_app_data: Option<&OsStr>,
+) -> PathBuf {
+    if let Some(custom) = override_env
+        && !custom.is_empty()
     {
-        let suffix = uid
-            .map(|u| u.to_string())
-            .unwrap_or_else(|| std::process::id().to_string());
-        PathBuf::from("/tmp").join(format!("vpaint-mcp-live-{suffix}.sock"))
+        return PathBuf::from(custom);
     }
-    #[cfg(not(unix))]
+    if let Some(dir) = local_app_data
+        && !dir.is_empty()
     {
-        let _ = uid;
-        PathBuf::from("/tmp/vpaint-mcp-live.sock")
+        return PathBuf::from(dir).join("vpaint").join("mcp-live.json");
     }
+    std::env::temp_dir().join("vpaint-mcp-live.json")
 }
 
 #[cfg(unix)]
@@ -566,7 +593,8 @@ pub fn live_tool_definitions() -> Vec<Value> {
 }
 
 /// Stateless MCP JSON-RPC 2.0 server forwarding `live_*` tool calls to the
-/// running Vulkan Paint GUI window over a Unix domain socket.
+/// running Vulkan Paint GUI window over a local IPC channel (Unix domain
+/// socket on Linux/macOS, authenticated `127.0.0.1` loopback TCP on Windows).
 pub struct LiveMcpServer {
     socket_path: PathBuf,
 }
@@ -760,7 +788,6 @@ impl LiveMcpServer {
 }
 
 const MAX_STDIN_LINE_BYTES: u64 = 4 * 1024 * 1024;
-#[cfg(unix)]
 const MAX_IPC_RESPONSE_BYTES: u64 = 32 * 1024 * 1024;
 
 enum BoundedRead {
@@ -879,10 +906,100 @@ fn send_live_ipc_request(socket_path: &Path, tool: &str, arguments: &Value) -> V
 }
 
 #[cfg(not(unix))]
-fn send_live_ipc_request(_socket_path: &Path, _tool: &str, _arguments: &Value) -> Value {
-    tool_error_value(
-        "Live MCP Bridge currently requires Linux/Unix domain sockets and is not supported on this platform.",
-    )
+fn send_live_ipc_request(socket_path: &Path, tool: &str, arguments: &Value) -> Value {
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
+
+    let raw = match std::fs::read_to_string(socket_path) {
+        Ok(content) => content,
+        Err(_) => {
+            return tool_error_value(format!(
+                "Could not connect to a running Vulkan Paint window (endpoint file {} not found). Open Vulkan Paint and enable MCP -> Start Live MCP Bridge, then retry.",
+                socket_path.display()
+            ));
+        }
+    };
+
+    let endpoint: Value = match serde_json::from_str(raw.trim()) {
+        Ok(val) => val,
+        Err(err) => {
+            return tool_error_value(format!(
+                "Invalid Live MCP Bridge endpoint file {}: {err}. Restart MCP -> Start Live MCP Bridge in Vulkan Paint.",
+                socket_path.display()
+            ));
+        }
+    };
+
+    let host = endpoint
+        .get("host")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let port = endpoint
+        .get("port")
+        .and_then(Value::as_u64)
+        .and_then(|p| u16::try_from(p).ok())
+        .unwrap_or(0);
+    let token = endpoint
+        .get("token")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+
+    if host != "127.0.0.1" || port == 0 || token.is_empty() {
+        return tool_error_value(format!(
+            "Invalid Live MCP Bridge endpoint metadata in {} (expected host 127.0.0.1, non-zero port, and non-empty token).",
+            socket_path.display()
+        ));
+    }
+
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = match TcpStream::connect_timeout(&addr, Duration::from_secs(5)) {
+        Ok(s) => s,
+        Err(_) => {
+            return tool_error_value(format!(
+                "Could not connect to a running Vulkan Paint window at {addr} (from {}). Open Vulkan Paint and enable MCP -> Start Live MCP Bridge, then retry.",
+                socket_path.display()
+            ));
+        }
+    };
+
+    let timeout = Some(Duration::from_secs(LIVE_IO_TIMEOUT_SECS));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+
+    let req_line = json!({
+        "tool": tool,
+        "arguments": arguments,
+        "auth_token": token,
+    })
+    .to_string();
+
+    if let Err(err) = stream
+        .write_all(req_line.as_bytes())
+        .and_then(|()| stream.write_all(b"\n"))
+        .and_then(|()| stream.flush())
+    {
+        return tool_error_value(format!("Failed to send live MCP request to {addr}: {err}"));
+    }
+
+    let mut reader = BufReader::new(stream);
+    match read_bounded_line(&mut reader, MAX_IPC_RESPONSE_BYTES, false) {
+        Ok(BoundedRead::Eof) => tool_error_value(format!(
+            "Vulkan Paint Live MCP Bridge at {addr} closed the connection without replying."
+        )),
+        Ok(BoundedRead::TooLong) => tool_error_value(format!(
+            "Vulkan Paint Live MCP Bridge response exceeded maximum size of {MAX_IPC_RESPONSE_BYTES} bytes."
+        )),
+        Ok(BoundedRead::Line(resp_line)) => match serde_json::from_str::<Value>(resp_line.trim()) {
+            Ok(val) if val.is_object() => val,
+            Ok(_) => tool_error_value("Live MCP Bridge returned a non-object JSON payload."),
+            Err(err) => {
+                tool_error_value(format!("Failed to parse Live MCP Bridge response: {err}"))
+            }
+        },
+        Err(err) => tool_error_value(format!(
+            "Timed out or failed reading Live MCP Bridge response from {addr}: {err}"
+        )),
+    }
 }
 
 fn tool_error_value(message: impl Into<String>) -> Value {
@@ -936,6 +1053,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn default_live_socket_path_respects_override_and_xdg() {
         let custom = default_live_socket_path_from(
@@ -953,10 +1071,31 @@ mod tests {
         assert_eq!(xdg, PathBuf::from("/run/user/1000/vpaint-mcp-live.sock"));
 
         let fallback = default_live_socket_path_from(None, None, Some(4242));
-        #[cfg(unix)]
         assert_eq!(fallback, PathBuf::from("/tmp/vpaint-mcp-live-4242.sock"));
-        #[cfg(not(unix))]
-        assert_eq!(fallback, PathBuf::from("/tmp/vpaint-mcp-live.sock"));
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn default_live_socket_path_respects_override_and_localappdata() {
+        let custom = default_live_socket_path_from_non_unix(
+            Some(OsStr::new("C:\\temp\\custom-live.json")),
+            Some(OsStr::new("C:\\Users\\test\\AppData\\Local")),
+        );
+        assert_eq!(custom, PathBuf::from("C:\\temp\\custom-live.json"));
+
+        let local = default_live_socket_path_from_non_unix(
+            Some(OsStr::new("")),
+            Some(OsStr::new("C:\\Users\\test\\AppData\\Local")),
+        );
+        assert_eq!(
+            local,
+            PathBuf::from("C:\\Users\\test\\AppData\\Local")
+                .join("vpaint")
+                .join("mcp-live.json")
+        );
+
+        let fallback = default_live_socket_path_from_non_unix(None, None);
+        assert_eq!(fallback, std::env::temp_dir().join("vpaint-mcp-live.json"));
     }
 
     #[test]
@@ -1024,7 +1163,6 @@ mod tests {
         assert_eq!(lines[3]["id"], 4);
         assert_eq!(lines[3]["result"]["isError"], true);
         let msg = lines[3]["result"]["content"][0]["text"].as_str().unwrap();
-        #[cfg(unix)]
         assert!(
             msg.contains("Live MCP Bridge") && msg.contains(&missing.display().to_string()),
             "unexpected error message: {msg}"

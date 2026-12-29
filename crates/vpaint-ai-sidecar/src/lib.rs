@@ -884,12 +884,15 @@ fn reject_remote(path: &Path) -> Result<(), SidecarError> {
     Ok(())
 }
 
+static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn write_png_atomic(path: &Path, image: &RgbaImage) -> Result<(), SidecarError> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty());
+    let seq = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = match path.file_name().and_then(|name| name.to_str()) {
-        Some(name) => path.with_file_name(format!(".{name}.partial")),
+        Some(name) => path.with_file_name(format!(".{name}.{}.{seq}.partial", std::process::id())),
         None => return Err(SidecarError::Usage("output path has no file name".into())),
     };
     if let Some(parent) = parent {

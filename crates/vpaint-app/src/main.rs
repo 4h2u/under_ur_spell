@@ -114,11 +114,45 @@ enum CliAction {
     McpLive,
 }
 
+/// Reattaches the parent terminal console on Windows (`windows_subsystem = "windows"`)
+/// when invoked with CLI-only flags so stdout/stderr appear in PowerShell / `cmd.exe`.
+/// Skips `--mcp` / `--mcp-live` so redirected JSON-RPC stdio pipes remain untouched.
+#[cfg(target_os = "windows")]
+fn attach_parent_console_for_cli(args: &[String]) {
+    const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AttachConsole(dwProcessId: u32) -> i32;
+    }
+
+    let is_mcp = args.iter().any(|arg| arg == "--mcp" || arg == "--mcp-live");
+    if is_mcp {
+        return;
+    }
+    let is_cli = args.iter().any(|arg| {
+        matches!(
+            arg.as_str(),
+            "--headless" | "--help" | "-h" | "--version" | "-V" | "--thumbnail"
+        )
+    });
+    if is_cli {
+        // SAFETY: Win32 `AttachConsole(ATTACH_PARENT_PROCESS)` is safe to invoke at
+        // startup; failure merely means no parent console exists.
+        unsafe {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
 fn main() -> ExitCode {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(target_os = "windows")]
+    attach_parent_console_for_cli(&raw_args);
+
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,vpaint=info"))
         .init();
 
-    let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let is_headless = raw_args.iter().any(|arg| arg == "--headless");
     let cli = match parse_args(raw_args) {
         Ok(cli) => cli,

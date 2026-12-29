@@ -60,6 +60,26 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }))
 }
 
+fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        for attempt in 0..5 {
+            match fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied && attempt < 4 => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        unreachable!()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        fs::rename(from, to)
+    }
+}
+
 fn finish(
     temp_path: PathBuf,
     target: &Path,
@@ -70,11 +90,18 @@ fn finish(
     let result = (|| {
         file.write_all(bytes)?;
         if let Some(permissions) = target_permissions {
-            fs::set_permissions(&temp_path, permissions)?;
+            #[cfg(target_os = "windows")]
+            if !permissions.readonly() {
+                fs::set_permissions(&temp_path, permissions)?;
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                fs::set_permissions(&temp_path, permissions)?;
+            }
         }
         file.sync_all()?;
         drop(file);
-        fs::rename(&temp_path, target)
+        rename_with_retry(&temp_path, target)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temp_path);

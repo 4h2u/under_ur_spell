@@ -337,7 +337,7 @@ if (-not $NoBuild) {
     Write-Output '[install] Building release binary and plugins...'
     Push-Location $RepoRoot
     try {
-        & cargo build --release -p vpaint-app -p vpaint-plugin-sepia -p vpaint-plugin-ascii-wake
+        & cargo build --release -p vpaint-app -p vpaint-mcp -p vpaint-plugin-sepia -p vpaint-plugin-ascii-wake
         $buildExit = $LASTEXITCODE
     } finally {
         Pop-Location
@@ -365,6 +365,14 @@ $SourceSidecar = Join-Path $ReleaseDir 'vpaint-ai-sidecar.exe'
 if (Test-Path -LiteralPath $SourceSidecar -PathType Leaf) {
     Install-FileSafe -Source $SourceSidecar -Destination (Join-Path $ResolvedPrefix 'vpaint-ai-sidecar.exe')
     Write-Output '[install] Installed vpaint-ai-sidecar.exe.'
+}
+
+foreach ($mcpExe in @('vpaint-mcp.exe', 'vpaint-mcp-live.exe')) {
+    $sourceMcp = Join-Path $ReleaseDir $mcpExe
+    if (Test-Path -LiteralPath $sourceMcp -PathType Leaf) {
+        Install-FileSafe -Source $sourceMcp -Destination (Join-Path $ResolvedPrefix $mcpExe)
+        Write-Output "[install] Installed $mcpExe."
+    }
 }
 
 $pluginDlls = @(Get-ChildItem -LiteralPath $ReleaseDir -Filter 'vpaint_plugin_*.dll' -File -ErrorAction SilentlyContinue)
