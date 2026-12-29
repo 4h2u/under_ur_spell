@@ -101,11 +101,28 @@ jobs:
         uses: ilammy/setup-nasm@v1
 
       - name: Setup Vulkan SDK (headers & loader)
-        uses: humbletim/setup-vulkan-sdk@v1.2.1
-        with:
-          vulkan-query-version: 1.3.296.0
-          vulkan-components: Vulkan-Headers, Vulkan-Loader
-          vulkan-use-cache: true
+        shell: pwsh
+        run: |
+          $version = '1.4.341.1'
+          $installer = Join-Path $env:RUNNER_TEMP "VulkanSDK-$version.exe"
+          $url = "https://sdk.lunarg.com/sdk/download/$version/windows/vulkansdk-windows-X64-$version.exe"
+          Write-Host "Downloading Vulkan SDK $version from $url"
+          Invoke-WebRequest -Uri $url -OutFile $installer
+          & $installer --accept-licenses --default-answer --confirm-command install
+          if ($LASTEXITCODE -ne 0) { throw "Vulkan SDK installer exited with $LASTEXITCODE" }
+          $sdk = "C:\VulkanSDK\$version"
+          if (!(Test-Path (Join-Path $sdk 'Include\vulkan\vulkan.h'))) {
+            $found = Get-ChildItem 'C:\VulkanSDK' -Directory -ErrorAction SilentlyContinue |
+              Where-Object { Test-Path (Join-Path $_.FullName 'Include\vulkan\vulkan.h') } |
+              Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            if ($null -eq $found) { throw "Vulkan SDK headers not found under C:\VulkanSDK" }
+            $sdk = $found.FullName
+          }
+          "VULKAN_SDK=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "VK_SDK_PATH=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "VULKAN_SDK_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          (Join-Path $sdk 'Bin') | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          Write-Host "Vulkan SDK ready at $sdk"
 
       - name: Build Windows release binary, plugins, and AI sidecars
         shell: pwsh
