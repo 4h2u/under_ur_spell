@@ -336,13 +336,13 @@ mod tests {
         );
         assert_eq!(ping["result"], json!({}));
 
-        // 4. tools/list -> all 12 tools
+        // 4. tools/list -> all 13 tools
         let list = call(
             &mut server,
             json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
         );
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 12);
+        assert_eq!(tools.len(), 13);
 
         // 5. list_effects
         let effects = call(
@@ -1007,6 +1007,74 @@ mod tests {
         assert!(ej["recipe_note"].as_str().is_some());
         let parsed = parse_recipe(&fs::read_to_string(&recipe_json).unwrap()).unwrap();
         assert_eq!(parsed.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preview_gallery_works_with_synthetic_and_session() {
+        let mut server = McpServer::new();
+
+        // 1. Standalone synthetic reference gallery (no session required).
+        let synth = call_tool(
+            &mut server,
+            1,
+            "preview_gallery",
+            json!({ "category": "dither", "device": "cpu", "tile_size": 128 }),
+        );
+        assert!(synth["result"].get("isError").is_none());
+        let content = synth["result"]["content"].as_array().unwrap();
+        assert_eq!(content[0]["type"], "image");
+        let sj = tool_json(&synth);
+        assert_eq!(sj["source"], "synthetic_reference");
+        assert_eq!(sj["category"], "dither");
+        assert_eq!(sj["variants"].as_array().unwrap().len(), 6);
+
+        // 2. Unknown category returns isError listing valid categories.
+        let bad = call_tool(
+            &mut server,
+            2,
+            "preview_gallery",
+            json!({ "category": "unknown_cat" }),
+        );
+        assert_eq!(bad["result"]["isError"], true);
+
+        // 3. Session gallery populates last_sweep so apply_step(variant_id) works immediately.
+        let dir = temp_dir("gallery_session");
+        let in_png = dir.join("in.png");
+        let s = Surface::new(32, 24, Rgba8::new(160, 100, 70, 255));
+        vpaint_io::save_image(&Document::from_surface(s, "g"), &in_png).unwrap();
+
+        let opened = call_tool(
+            &mut server,
+            3,
+            "session_open",
+            json!({ "path": in_png.to_string_lossy(), "device": "cpu" }),
+        );
+        let sid = tool_json(&opened)["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let sess_gal = call_tool(
+            &mut server,
+            4,
+            "preview_gallery",
+            json!({ "category": "color", "session_id": sid, "tile_size": 128 }),
+        );
+        assert!(sess_gal["result"].get("isError").is_none());
+        let gj = tool_json(&sess_gal);
+        assert_eq!(gj["source"], "session");
+        assert_eq!(gj["variants"].as_array().unwrap().len(), 8);
+
+        let applied = call_tool(
+            &mut server,
+            5,
+            "apply_step",
+            json!({ "session_id": sid, "variant_id": "V1" }),
+        );
+        assert!(applied["result"].get("isError").is_none());
+        assert_eq!(tool_json(&applied)["applied_steps"], 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -114,6 +114,7 @@ pub fn dispatch_tool(
         "transform" => handle_transform(store, args),
         "composite" => handle_composite(store, args),
         "sample_colors" => handle_sample_colors(store, args),
+        "preview_gallery" => handle_preview_gallery(store, args),
         "export_image" => handle_export_image(store, args),
         other => return Err(format!("unknown tool `{other}`")),
     };
@@ -522,6 +523,56 @@ pub fn tool_definitions() -> Vec<Value> {
                     }
                 },
                 "required": ["session_id"]
+            }
+        }),
+        json!({
+            "name": "preview_gallery",
+            "description": "Render an on-demand visual effect gallery contact sheet for a curated category (`stylize`, `dither`, `color`, `distort`, `retro`, `glitch`, `blur`). When `session_id` is given, renders directly on the active session image (and caches `V1..Vn` in `last_sweep` so `apply_step(variant_id)` works immediately); when omitted, renders on a built-in procedural reference image (zero repo bloat).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "category": {
+                        "type": "string",
+                        "enum": crate::gallery::GALLERY_CATEGORIES,
+                        "description": "Effect category to preview."
+                    },
+                    "session_id": {
+                        "type": "string",
+                        "description": "Optional open session ID. If omitted, uses the built-in synthetic 256x256 reference image."
+                    },
+                    "device": {
+                        "type": "string",
+                        "enum": ["auto", "gpu", "cpu"],
+                        "description": "Execution backend when no session_id is given (default: auto)."
+                    },
+                    "include_original": {
+                        "type": "boolean",
+                        "description": "Include an ORIG reference tile first (default: true)."
+                    },
+                    "crop": crop_schema,
+                    "tile_size": {
+                        "type": "integer",
+                        "minimum": 128,
+                        "maximum": 512,
+                        "description": "Max tile width/height in pixels (default: 256)."
+                    },
+                    "columns": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 6,
+                        "description": "Optional explicit grid column count."
+                    },
+                    "checkerboard": {
+                        "type": "string",
+                        "enum": ["auto", "always", "never"],
+                        "description": "Checkerboard compositing for alpha tiles (default: auto)."
+                    },
+                    "ignore_mask": {
+                        "type": "boolean",
+                        "description": "Ignore session.active_mask for this gallery (default: false)."
+                    }
+                },
+                "required": ["category"]
             }
         }),
         json!({
@@ -1779,4 +1830,206 @@ fn handle_export_image(store: &mut SessionStore, args: &Value) -> Result<ToolRes
         }
     }
     Ok(ToolResult::ok_json(&payload))
+}
+
+fn handle_preview_gallery(store: &mut SessionStore, args: &Value) -> Result<ToolResult, String> {
+    let started = Instant::now();
+    let category = args
+        .get("category")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "missing required string `category`; valid categories are: {}",
+                crate::gallery::GALLERY_CATEGORIES.join(", ")
+            )
+        })?;
+    let presets = crate::gallery::category_presets(category)?;
+    let include_original = args
+        .get("include_original")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let tile_size = args
+        .get("tile_size")
+        .and_then(Value::as_u64)
+        .map(|v| (v as u32).clamp(128, 512))
+        .unwrap_or(256);
+    let columns = args
+        .get("columns")
+        .and_then(Value::as_u64)
+        .map(|v| (v as u32).clamp(1, 6));
+    let checkerboard = parse_checkerboard(args)?;
+    let crop = parse_crop(args)?;
+    let ignore_mask = args
+        .get("ignore_mask")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let session_id = args
+        .get("session_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let (base_surface, device, mask_selection, source_kind) = if let Some(sid) = session_id {
+        let session = store.get(sid)?;
+        let mask = if ignore_mask {
+            None
+        } else {
+            session.active_mask.clone()
+        };
+        (
+            session.current_surface().clone(),
+            session.device,
+            mask,
+            "session",
+        )
+    } else {
+        let device = parse_device(args)?;
+        (
+            crate::gallery::synthetic_reference_surface(256, 256),
+            device,
+            None,
+            "synthetic_reference",
+        )
+    };
+    let mask_used = mask_selection.is_some();
+
+    let base_crop_surface = match crop {
+        Some(rect) => Some(apply_crop(&base_surface, rect)?),
+        None => None,
+    };
+
+    struct RenderedGalleryItem {
+        variant_id: String,
+        label: String,
+        step: ChainStep,
+        full_surface: Option<Surface>,
+        tile_surface: Option<Surface>,
+        backend: Option<String>,
+        millis: f64,
+        error: Option<String>,
+    }
+
+    let mut rendered = Vec::with_capacity(presets.len());
+    let mut cached_sweep = Vec::with_capacity(presets.len());
+
+    for (idx, (label, spec)) in presets.into_iter().enumerate() {
+        let variant_id = format!("V{}", idx + 1);
+        let step = ChainStep::Classical(spec);
+        let step_started = Instant::now();
+        match store.run_step(
+            device,
+            &base_surface,
+            &step,
+            mask_selection.as_ref(),
+            Some(vpaint_headless::DEFAULT_AI_TIMEOUT_SECS),
+        ) {
+            Ok((out_surface, record)) => {
+                let tile_surface = match crop {
+                    Some(rect) => {
+                        Some(apply_crop(&out_surface, rect).unwrap_or_else(|_| out_surface.clone()))
+                    }
+                    None => Some(out_surface.clone()),
+                };
+                cached_sweep.push(SweepVariant {
+                    variant_id: variant_id.clone(),
+                    step: step.clone(),
+                    surface: out_surface.clone(),
+                    mask_used,
+                });
+                rendered.push(RenderedGalleryItem {
+                    variant_id,
+                    label,
+                    step,
+                    full_surface: Some(out_surface),
+                    tile_surface,
+                    backend: Some(record.backend.as_str().to_owned()),
+                    millis: record.millis,
+                    error: None,
+                });
+            }
+            Err(err) => {
+                rendered.push(RenderedGalleryItem {
+                    variant_id,
+                    label,
+                    step,
+                    full_surface: None,
+                    tile_surface: None,
+                    backend: None,
+                    millis: step_started.elapsed().as_secs_f64() * 1000.0,
+                    error: Some(err.to_string()),
+                });
+            }
+        }
+    }
+
+    if let Some(sid) = session_id
+        && let Ok(session) = store.get_mut(sid)
+    {
+        session.last_sweep = cached_sweep;
+    }
+
+    let mut tiles: Vec<ContactTile<'_>> =
+        Vec::with_capacity(rendered.len() + usize::from(include_original));
+    if include_original {
+        let orig_surf = base_crop_surface.as_ref().unwrap_or(&base_surface);
+        tiles.push(ContactTile {
+            id: "ORIG".to_owned(),
+            label: format!("{}x{}", base_surface.width(), base_surface.height()),
+            surface: Some(orig_surf),
+            error: None,
+        });
+    }
+    for rv in &rendered {
+        tiles.push(ContactTile {
+            id: rv.variant_id.clone(),
+            label: rv.label.clone(),
+            surface: rv.tile_surface.as_ref(),
+            error: rv.error.clone(),
+        });
+    }
+
+    let sheet = compose_contact_sheet(&tiles, tile_size, columns, checkerboard);
+    let png_b64 = encode_surface_png_base64(&sheet)?;
+
+    let variant_reports: Vec<Value> = rendered
+        .iter()
+        .map(|rv| {
+            let metrics = rv
+                .full_surface
+                .as_ref()
+                .map(|s| compute_metrics(s, Some(&base_surface)));
+            let mut obj = json!({
+                "variant_id": rv.variant_id,
+                "label": rv.label,
+                "step": step_to_json(&rv.step),
+                "millis": (rv.millis * 100.0).round() / 100.0,
+            });
+            if let Some(backend) = &rv.backend {
+                obj["backend"] = json!(backend);
+            }
+            if let Some(m) = metrics {
+                obj["metrics"] = json!(m);
+            }
+            if let Some(err) = &rv.error {
+                obj["error"] = json!(err);
+            }
+            obj
+        })
+        .collect();
+
+    let total_millis = (started.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+    let payload = json!({
+        "category": category,
+        "categories": crate::gallery::GALLERY_CATEGORIES,
+        "source": source_kind,
+        "session_id": session_id,
+        "mask_used": mask_used,
+        "contact_sheet_width": sheet.width(),
+        "contact_sheet_height": sheet.height(),
+        "variants": variant_reports,
+        "total_millis": total_millis,
+    });
+    Ok(ToolResult::ok_image_and_json(png_b64, &payload))
 }
