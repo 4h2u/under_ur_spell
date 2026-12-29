@@ -184,7 +184,7 @@ vpaint --headless --input in.png --output out.png --recipe chain.json --report j
 vpaint --mcp                             # headless MCP server over stdio (Vision-LLM contact-sheet sweeps)
 ```
 
-`--headless` runs the same classical `EffectSpec` effects (GPU via a window-less Vulkan engine, or CPU) and installed AI sidecar effects as the editor, in order, optionally inside a soft mask, logs a concise summary with total elapsed time to stderr, and writes the result atomically. Recipe schema, classical & AI effects, mask semantics, devices and exit codes: [`docs/HEADLESS.md`](docs/HEADLESS.md). `--mcp` (or standalone `vpaint-mcp`) exposes a headless MCP JSON-RPC 2.0 server with labeled contact-sheet sweeps for Vision-LLMs: [`docs/MCP.md`](docs/MCP.md). `vpaint --help` lists all options.
+`--headless` runs the same classical `EffectSpec` effects (GPU via a window-less Vulkan engine, or CPU) and installed AI sidecar effects as the editor, in order, optionally inside a soft mask, logs a concise summary with total elapsed time to stderr, and writes the result atomically. Recipe schema, classical & AI effects, mask semantics, devices and exit codes: [`docs/HEADLESS.md`](docs/HEADLESS.md). `--mcp` (or standalone `vpaint-mcp`) exposes a headless MCP JSON-RPC 2.0 server with labeled contact-sheet sweeps for Vision-LLMs: [`docs/MCP.md`](docs/MCP.md). Its `preview_gallery` tool renders on-demand effect galleries for `stylize`, `dither`, `color`, `distort`, `retro`, `glitch`, `blur`, `tone`, `photo`, `lineart`, `render` and `all` — covering all 99 classical effect presets — on the active session image or a built-in synthetic reference. `vpaint --help` lists all options.
 
 ## Features
 
