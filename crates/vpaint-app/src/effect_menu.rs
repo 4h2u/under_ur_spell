@@ -158,6 +158,19 @@ pub(crate) enum EffectMenuId {
     FloydSteinberg,
     PaletteDither,
     BlueNoise,
+    UnsharpMask,
+    HighPass,
+    Clarity,
+    Dehaze,
+    InnerShadow,
+    InnerGlow,
+    TiltShift,
+    LensBlur,
+    ChannelMixer,
+    FilmGrain,
+    Halation,
+    PolarCoordinates,
+    DisplacementMap,
     AiUpscale,
     AiDenoise,
     AiSharpen,
@@ -175,7 +188,7 @@ pub(crate) enum EffectMenuId {
 }
 
 impl EffectMenuId {
-    pub(crate) const ALL: [Self; 111] = [
+    pub(crate) const ALL: [Self; 124] = [
         Self::Invert,
         Self::Grayscale,
         Self::BrightnessContrast,
@@ -273,6 +286,19 @@ impl EffectMenuId {
         Self::FloydSteinberg,
         Self::PaletteDither,
         Self::BlueNoise,
+        Self::UnsharpMask,
+        Self::HighPass,
+        Self::Clarity,
+        Self::Dehaze,
+        Self::InnerShadow,
+        Self::InnerGlow,
+        Self::TiltShift,
+        Self::LensBlur,
+        Self::ChannelMixer,
+        Self::FilmGrain,
+        Self::Halation,
+        Self::PolarCoordinates,
+        Self::DisplacementMap,
         Self::AiUpscale,
         Self::AiDenoise,
         Self::AiSharpen,
@@ -322,7 +348,8 @@ impl EffectMenuId {
             | Self::Thermal
             | Self::SplitTone
             | Self::Cyanotype
-            | Self::NightVision => EffectCategory::Color,
+            | Self::NightVision
+            | Self::ChannelMixer => EffectCategory::Color,
             Self::Blur
             | Self::MotionBlur
             | Self::RadialBlur
@@ -330,10 +357,19 @@ impl EffectMenuId {
             | Self::Median
             | Self::SurfaceBlur
             | Self::Fragment
-            | Self::Soften => EffectCategory::Blur,
-            Self::RedEye | Self::ReduceNoise | Self::Sharpen | Self::BleachBypass => {
-                EffectCategory::Photo
-            }
+            | Self::Soften
+            | Self::TiltShift
+            | Self::LensBlur => EffectCategory::Blur,
+            Self::RedEye
+            | Self::ReduceNoise
+            | Self::Sharpen
+            | Self::BleachBypass
+            | Self::UnsharpMask
+            | Self::HighPass
+            | Self::Clarity
+            | Self::Dehaze
+            | Self::FilmGrain
+            | Self::Halation => EffectCategory::Photo,
             Self::Glow
             | Self::OilPaint
             | Self::Vignette
@@ -346,7 +382,9 @@ impl EffectMenuId {
             | Self::Noise
             | Self::FrostedGlass
             | Self::Halftone
-            | Self::Neonfy => EffectCategory::Stylize,
+            | Self::Neonfy
+            | Self::InnerShadow
+            | Self::InnerGlow => EffectCategory::Stylize,
             Self::Scanlines
             | Self::Slice
             | Self::BlockShift
@@ -383,7 +421,9 @@ impl EffectMenuId {
             | Self::Mirror
             | Self::Offset
             | Self::Shear
-            | Self::Ripple => EffectCategory::Distort,
+            | Self::Ripple
+            | Self::PolarCoordinates
+            | Self::DisplacementMap => EffectCategory::Distort,
             Self::Clouds | Self::Julia | Self::Mandelbrot => EffectCategory::Render,
             Self::AiUpscale
             | Self::AiDenoise
@@ -496,6 +536,19 @@ impl EffectMenuId {
             Self::FloydSteinberg => "Floyd–Steinberg Dither…",
             Self::PaletteDither => "Palette Dither…",
             Self::BlueNoise => "Blue-Noise Dither…",
+            Self::UnsharpMask => "Unsharp Mask…",
+            Self::HighPass => "High-Pass…",
+            Self::Clarity => "Clarity…",
+            Self::Dehaze => "Dehaze…",
+            Self::InnerShadow => "Inner Shadow…",
+            Self::InnerGlow => "Inner Glow…",
+            Self::TiltShift => "Tilt-Shift…",
+            Self::LensBlur => "Lens Blur…",
+            Self::ChannelMixer => "Channel Mixer…",
+            Self::FilmGrain => "Film Grain…",
+            Self::Halation => "Halation…",
+            Self::PolarCoordinates => "Polar Coordinates…",
+            Self::DisplacementMap => "Displacement Map…",
             Self::AiUpscale => "AI Upscale…",
             Self::AiDenoise => "AI Denoise…",
             Self::AiSharpen => "AI Sharpen…",
@@ -617,6 +670,19 @@ impl EffectMenuId {
             Self::FloydSteinberg => "floyd_steinberg",
             Self::PaletteDither => "palette_dither",
             Self::BlueNoise => "blue_noise",
+            Self::UnsharpMask => "unsharp_mask",
+            Self::HighPass => "high_pass",
+            Self::Clarity => "clarity",
+            Self::Dehaze => "dehaze",
+            Self::InnerShadow => "inner_shadow",
+            Self::InnerGlow => "inner_glow",
+            Self::TiltShift => "tilt_shift",
+            Self::LensBlur => "lens_blur",
+            Self::ChannelMixer => "channel_mixer",
+            Self::FilmGrain => "film_grain",
+            Self::Halation => "halation",
+            Self::PolarCoordinates => "polar_coordinates",
+            Self::DisplacementMap => "displacement_map",
             Self::AiUpscale => "ai_upscale",
             Self::AiDenoise => "ai_denoise",
             Self::AiSharpen => "ai_sharpen",
@@ -742,6 +808,19 @@ impl EffectMenuId {
             EffectSpec::FloydSteinberg { .. } => Self::FloydSteinberg,
             EffectSpec::PaletteDither { .. } => Self::PaletteDither,
             EffectSpec::BlueNoise { .. } => Self::BlueNoise,
+            EffectSpec::UnsharpMask { .. } => Self::UnsharpMask,
+            EffectSpec::HighPass { .. } => Self::HighPass,
+            EffectSpec::Clarity { .. } => Self::Clarity,
+            EffectSpec::Dehaze { .. } => Self::Dehaze,
+            EffectSpec::InnerShadow { .. } => Self::InnerShadow,
+            EffectSpec::InnerGlow { .. } => Self::InnerGlow,
+            EffectSpec::TiltShift { .. } => Self::TiltShift,
+            EffectSpec::LensBlur { .. } => Self::LensBlur,
+            EffectSpec::ChannelMixer { .. } => Self::ChannelMixer,
+            EffectSpec::FilmGrain { .. } => Self::FilmGrain,
+            EffectSpec::Halation { .. } => Self::Halation,
+            EffectSpec::PolarCoordinates { .. } => Self::PolarCoordinates,
+            EffectSpec::DisplacementMap { .. } => Self::DisplacementMap,
         })
     }
 
@@ -894,6 +973,19 @@ impl EditorApp {
             EffectMenuId::FloydSteinberg => self.open_floyd_steinberg_dialog(),
             EffectMenuId::PaletteDither => self.open_palette_dither_dialog(),
             EffectMenuId::BlueNoise => self.open_blue_noise_dialog(),
+            EffectMenuId::UnsharpMask => self.open_unsharp_mask_dialog(),
+            EffectMenuId::HighPass => self.open_high_pass_dialog(),
+            EffectMenuId::Clarity => self.open_clarity_dialog(),
+            EffectMenuId::Dehaze => self.open_dehaze_dialog(),
+            EffectMenuId::InnerShadow => self.open_inner_shadow_dialog(),
+            EffectMenuId::InnerGlow => self.open_inner_glow_dialog(),
+            EffectMenuId::TiltShift => self.open_tilt_shift_dialog(),
+            EffectMenuId::LensBlur => self.open_lens_blur_dialog(),
+            EffectMenuId::ChannelMixer => self.open_channel_mixer_dialog(),
+            EffectMenuId::FilmGrain => self.open_film_grain_dialog(),
+            EffectMenuId::Halation => self.open_halation_dialog(),
+            EffectMenuId::PolarCoordinates => self.open_polar_coordinates_dialog(),
+            EffectMenuId::DisplacementMap => self.open_displacement_map_dialog(),
             EffectMenuId::AiUpscale => self.open_ai_upscale_dialog(),
             EffectMenuId::AiDenoise => self.show_ai_denoise_dialog = true,
             EffectMenuId::AiSharpen => self.show_ai_sharpen_dialog = true,
@@ -1113,5 +1205,32 @@ mod tests {
             "noise".to_owned(),
         ]);
         assert_eq!(cleaned, vec!["invert", "blur", "sepia", "clouds", "emboss"]);
+    }
+
+    #[test]
+    fn photo_effects_map_to_expected_categories() {
+        for id in [
+            EffectMenuId::UnsharpMask,
+            EffectMenuId::HighPass,
+            EffectMenuId::Clarity,
+            EffectMenuId::Dehaze,
+            EffectMenuId::FilmGrain,
+            EffectMenuId::Halation,
+        ] {
+            assert_eq!(id.category(), EffectCategory::Photo);
+        }
+        for id in [EffectMenuId::TiltShift, EffectMenuId::LensBlur] {
+            assert_eq!(id.category(), EffectCategory::Blur);
+        }
+        assert_eq!(EffectMenuId::ChannelMixer.category(), EffectCategory::Color);
+        for id in [EffectMenuId::InnerShadow, EffectMenuId::InnerGlow] {
+            assert_eq!(id.category(), EffectCategory::Stylize);
+        }
+        for id in [
+            EffectMenuId::PolarCoordinates,
+            EffectMenuId::DisplacementMap,
+        ] {
+            assert_eq!(id.category(), EffectCategory::Distort);
+        }
     }
 }

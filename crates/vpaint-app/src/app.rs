@@ -36,6 +36,11 @@ use crate::{
     },
     glitch_ui::GlitchDialogs,
     gpu::GpuBridge,
+    photo_effects_ui::{
+        ChannelMixerParams, ClarityParams, DehazeParams, DisplacementMapParams, FilmGrainParams,
+        HalationParams, HighPassParams, InnerGlowParams, InnerShadowParams, LensBlurParams,
+        PolarCoordinatesParams, TiltShiftParams, UnsharpMaskParams,
+    },
     selection_ui::DEFAULT_FEATHER_RADIUS,
     settings::PersistedSettings,
 };
@@ -2920,6 +2925,32 @@ pub(crate) struct EditorApp {
     pub(crate) night_params: NightParams,
     pub(crate) show_neonfy_dialog: bool,
     pub(crate) neonfy_params: NeonfyParams,
+    pub(crate) show_unsharp_mask_dialog: bool,
+    pub(crate) unsharp_mask_params: UnsharpMaskParams,
+    pub(crate) show_high_pass_dialog: bool,
+    pub(crate) high_pass_params: HighPassParams,
+    pub(crate) show_clarity_dialog: bool,
+    pub(crate) clarity_params: ClarityParams,
+    pub(crate) show_dehaze_dialog: bool,
+    pub(crate) dehaze_params: DehazeParams,
+    pub(crate) show_inner_shadow_dialog: bool,
+    pub(crate) inner_shadow_params: InnerShadowParams,
+    pub(crate) show_inner_glow_dialog: bool,
+    pub(crate) inner_glow_params: InnerGlowParams,
+    pub(crate) show_tilt_shift_dialog: bool,
+    pub(crate) tilt_shift_params: TiltShiftParams,
+    pub(crate) show_lens_blur_dialog: bool,
+    pub(crate) lens_blur_params: LensBlurParams,
+    pub(crate) show_channel_mixer_dialog: bool,
+    pub(crate) channel_mixer_params: ChannelMixerParams,
+    pub(crate) show_film_grain_dialog: bool,
+    pub(crate) film_grain_params: FilmGrainParams,
+    pub(crate) show_halation_dialog: bool,
+    pub(crate) halation_params: HalationParams,
+    pub(crate) show_polar_coordinates_dialog: bool,
+    pub(crate) polar_coordinates_params: PolarCoordinatesParams,
+    pub(crate) show_displacement_map_dialog: bool,
+    pub(crate) displacement_map_params: DisplacementMapParams,
     /// Exposure/temperature/desaturate (Effects menu).
     pub(crate) show_exposure_dialog: bool,
     pub(crate) exposure_params: ExposureParams,
@@ -3519,6 +3550,32 @@ impl EditorApp {
             night_params: NightParams::default(),
             show_neonfy_dialog: false,
             neonfy_params: NeonfyParams::default(),
+            show_unsharp_mask_dialog: false,
+            unsharp_mask_params: UnsharpMaskParams::default(),
+            show_high_pass_dialog: false,
+            high_pass_params: HighPassParams::default(),
+            show_clarity_dialog: false,
+            clarity_params: ClarityParams::default(),
+            show_dehaze_dialog: false,
+            dehaze_params: DehazeParams::default(),
+            show_inner_shadow_dialog: false,
+            inner_shadow_params: InnerShadowParams::default(),
+            show_inner_glow_dialog: false,
+            inner_glow_params: InnerGlowParams::default(),
+            show_tilt_shift_dialog: false,
+            tilt_shift_params: TiltShiftParams::default(),
+            show_lens_blur_dialog: false,
+            lens_blur_params: LensBlurParams::default(),
+            show_channel_mixer_dialog: false,
+            channel_mixer_params: ChannelMixerParams::default(),
+            show_film_grain_dialog: false,
+            film_grain_params: FilmGrainParams::default(),
+            show_halation_dialog: false,
+            halation_params: HalationParams::default(),
+            show_polar_coordinates_dialog: false,
+            polar_coordinates_params: PolarCoordinatesParams::default(),
+            show_displacement_map_dialog: false,
+            displacement_map_params: DisplacementMapParams::default(),
             show_exposure_dialog: false,
             exposure_params: ExposureParams::default(),
             show_temperature_tint_dialog: false,
@@ -4618,6 +4675,19 @@ impl EditorApp {
             || self.show_cyanotype_dialog
             || self.show_night_dialog
             || self.show_neonfy_dialog
+            || self.show_unsharp_mask_dialog
+            || self.show_high_pass_dialog
+            || self.show_clarity_dialog
+            || self.show_dehaze_dialog
+            || self.show_inner_shadow_dialog
+            || self.show_inner_glow_dialog
+            || self.show_tilt_shift_dialog
+            || self.show_lens_blur_dialog
+            || self.show_channel_mixer_dialog
+            || self.show_film_grain_dialog
+            || self.show_halation_dialog
+            || self.show_polar_coordinates_dialog
+            || self.show_displacement_map_dialog
             || self.show_exposure_dialog
             || self.show_temperature_tint_dialog
             || self.show_desaturate_dialog
@@ -4862,6 +4932,19 @@ impl EditorApp {
             self.show_cyanotype_dialog = false;
             self.show_night_dialog = false;
             self.show_neonfy_dialog = false;
+            self.show_unsharp_mask_dialog = false;
+            self.show_high_pass_dialog = false;
+            self.show_clarity_dialog = false;
+            self.show_dehaze_dialog = false;
+            self.show_inner_shadow_dialog = false;
+            self.show_inner_glow_dialog = false;
+            self.show_tilt_shift_dialog = false;
+            self.show_lens_blur_dialog = false;
+            self.show_channel_mixer_dialog = false;
+            self.show_film_grain_dialog = false;
+            self.show_halation_dialog = false;
+            self.show_polar_coordinates_dialog = false;
+            self.show_displacement_map_dialog = false;
             self.show_exposure_dialog = false;
             self.show_temperature_tint_dialog = false;
             self.show_desaturate_dialog = false;

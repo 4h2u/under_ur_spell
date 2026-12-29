@@ -11,6 +11,16 @@ use vpaint_core::glitch_effects::{
     RGB_SPLIT_MAX, TRACKING_MAX_AMOUNT, TRACKING_MAX_BAND, TRACKING_MAX_BAR, TRACKING_MAX_SKEW,
     TRACKING_MIN_BAND,
 };
+use vpaint_core::photo_effects::{
+    CHANNEL_MIXER_MAX_WEIGHT, CHANNEL_MIXER_MIN_WEIGHT, CLARITY_MAX_RADIUS, CLARITY_MIN_RADIUS,
+    DEHAZE_MAX_RADIUS, DEHAZE_MIN_RADIUS, DISPLACE_MAX_FREQ, DISPLACE_MAX_SCALE, DISPLACE_MIN_FREQ,
+    FILM_GRAIN_MAX_SIZE, FILM_GRAIN_MIN_SIZE, HALATION_MAX_INTENSITY, HALATION_MAX_RADIUS,
+    HALATION_MIN_RADIUS, HIGH_PASS_MAX_RADIUS, HIGH_PASS_MAX_STRENGTH, INNER_GLOW_MAX_RADIUS,
+    INNER_SHADOW_MAX_OFFSET, INNER_SHADOW_MAX_RADIUS, LENS_BLUR_MAX_BLADES,
+    LENS_BLUR_MAX_HIGHLIGHT_BOOST, LENS_BLUR_MAX_RADIUS, LENS_BLUR_MIN_BLADES,
+    POLAR_COORDS_POLAR_TO_RECT, POLAR_COORDS_RECT_TO_POLAR, TILT_SHIFT_MAX_RADIUS,
+    UNSHARP_MASK_MAX_AMOUNT, UNSHARP_MASK_MAX_RADIUS,
+};
 use vpaint_core::{EffectSpec, Rgba8};
 use vpaint_headless::AiEffectKind;
 
@@ -156,6 +166,12 @@ pub(crate) fn initial_workchain_spec(spec: EffectSpec) -> EffectSpec {
             chroma_scale,
             neutral_threshold,
             strength: 0.6,
+        },
+        EffectSpec::ChannelMixer { .. } => EffectSpec::ChannelMixer {
+            red: [0.2, 0.8, 0.0],
+            green: [0.0, 0.9, 0.1],
+            blue: [0.15, 0.0, 0.85],
+            monochrome: false,
         },
         other => other,
     }
@@ -394,6 +410,70 @@ pub(crate) fn effect_spec_summary(spec: &EffectSpec) -> String {
             let mode = if color { "color" } else { "mono" };
             format!("{levels} lvl, {amount:.2}, {mode}")
         }
+        EffectSpec::UnsharpMask {
+            radius,
+            amount,
+            threshold,
+        } => format!("r {radius:.1}, {amount:.2}, thr {threshold}"),
+        EffectSpec::HighPass { radius, strength } => format!("r {radius:.1}, {strength:.2}"),
+        EffectSpec::Clarity { amount, radius } => format!("{amount:+.2}, r {radius:.1}"),
+        EffectSpec::Dehaze { amount, radius } => format!("{amount:.2}, r {radius}"),
+        EffectSpec::InnerShadow {
+            offset_x,
+            offset_y,
+            radius,
+            ..
+        } => format!("({offset_x}, {offset_y}), r {radius:.1}"),
+        EffectSpec::InnerGlow {
+            radius, opacity, ..
+        } => format!("r {radius:.1}, {opacity:.2}"),
+        EffectSpec::TiltShift {
+            focus_y,
+            angle_degrees,
+            radius,
+            ..
+        } => format!("y {focus_y:.2}, {angle_degrees:+.0}°, r {radius:.1}"),
+        EffectSpec::LensBlur { radius, blades, .. } => format!("r {radius:.1}, {blades} blades"),
+        EffectSpec::ChannelMixer {
+            red,
+            green,
+            blue,
+            monochrome,
+        } => {
+            if monochrome {
+                format!("mono R {:.2} G {:.2} B {:.2}", red[0], red[1], red[2])
+            } else {
+                format!("R {:.2} G {:.2} B {:.2}", red[0], green[1], blue[2])
+            }
+        }
+        EffectSpec::FilmGrain {
+            amount,
+            size,
+            monochrome,
+            ..
+        } => {
+            let mode = if monochrome { "mono" } else { "color" };
+            format!("{amount:.2}, sz {size:.1}, {mode}")
+        }
+        EffectSpec::Halation {
+            threshold,
+            radius,
+            intensity,
+        } => format!("thr {threshold:.2}, r {radius:.1}, {intensity:.2}"),
+        EffectSpec::PolarCoordinates { mode, amount } => {
+            let dir = if mode == POLAR_COORDS_RECT_TO_POLAR {
+                "Rect→Polar"
+            } else {
+                "Polar→Rect"
+            };
+            format!("{dir}, {amount:.2}")
+        }
+        EffectSpec::DisplacementMap {
+            scale_x,
+            scale_y,
+            frequency,
+            ..
+        } => format!("({scale_x:+.1}, {scale_y:+.1}), f {frequency:.1}"),
     }
 }
 
@@ -471,9 +551,27 @@ fn edit_rgba8(ui: &mut egui::Ui, label: &str, color: &mut Rgba8, with_alpha: boo
     changed
 }
 
+fn edit_channel_mixer_row(ui: &mut egui::Ui, label: &str, row: &mut [f32; 3]) -> bool {
+    let mut changed = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(label);
+        for (val, prefix) in row.iter_mut().zip(["R ", "G ", "B "]) {
+            changed |= ui
+                .add(
+                    egui::DragValue::new(val)
+                        .speed(0.02_f32)
+                        .range(CHANNEL_MIXER_MIN_WEIGHT..=CHANNEL_MIXER_MAX_WEIGHT)
+                        .prefix(prefix),
+                )
+                .changed();
+        }
+    });
+    changed
+}
+
 /// Renders typed egui parameter controls for every single [`EffectSpec`] variant.
 ///
-/// Exhaustively matches all 99 variants (compiler-checked). Calls
+/// Exhaustively matches all 112 variants (compiler-checked). Calls
 /// `*spec = spec.sanitized()` whenever modified and returns `true`.
 pub(crate) fn edit_effect_spec_ui(ui: &mut egui::Ui, spec: &mut EffectSpec) -> bool {
     let mut changed = false;
@@ -1714,6 +1812,240 @@ pub(crate) fn edit_effect_spec_ui(ui: &mut egui::Ui, spec: &mut EffectSpec) -> b
                 .changed();
             changed |= ui.checkbox(color, "Color dither").changed();
         }
+        EffectSpec::UnsharpMask {
+            radius,
+            amount,
+            threshold,
+        } => {
+            changed |= ui
+                .add(egui::Slider::new(radius, 0.0_f32..=UNSHARP_MASK_MAX_RADIUS).text("Radius"))
+                .changed();
+            changed |= ui
+                .add(egui::Slider::new(amount, 0.0_f32..=UNSHARP_MASK_MAX_AMOUNT).text("Amount"))
+                .changed();
+            changed |= ui
+                .add(egui::Slider::new(threshold, 0..=255).text("Threshold"))
+                .changed();
+        }
+        EffectSpec::HighPass { radius, strength } => {
+            changed |= ui
+                .add(egui::Slider::new(radius, 0.0_f32..=HIGH_PASS_MAX_RADIUS).text("Radius"))
+                .changed();
+            changed |= ui
+                .add(egui::Slider::new(strength, 0.0_f32..=HIGH_PASS_MAX_STRENGTH).text("Strength"))
+                .changed();
+        }
+        EffectSpec::Clarity { amount, radius } => {
+            changed |= ui
+                .add(egui::Slider::new(amount, -1.0_f32..=1.0_f32).text("Amount"))
+                .changed();
+            changed |= ui
+                .add(
+                    egui::Slider::new(radius, CLARITY_MIN_RADIUS..=CLARITY_MAX_RADIUS)
+                        .text("Radius"),
+                )
+                .changed();
+        }
+        EffectSpec::Dehaze { amount, radius } => {
+            changed |= ui
+                .add(egui::Slider::new(amount, 0.0_f32..=1.0_f32).text("Amount"))
+                .changed();
+            changed |= ui
+                .add(
+                    egui::Slider::new(radius, DEHAZE_MIN_RADIUS..=DEHAZE_MAX_RADIUS).text("Radius"),
+                )
+                .changed();
+        }
+        EffectSpec::InnerShadow {
+            offset_x,
+            offset_y,
+            radius,
+            opacity,
+            color,
+        } => {
+            changed |= ui
+                .add(
+                    egui::Slider::new(offset_x, -INNER_SHADOW_MAX_OFFSET..=INNER_SHADOW_MAX_OFFSET)
+                        .text("Offset X"),
+                )
+                .changed();
+            changed |= ui
+                .add(
+                    egui::Slider::new(offset_y, -INNER_SHADOW_MAX_OFFSET..=INNER_SHADOW_MAX_OFFSET)
+                        .text("Offset Y"),
+                )
+                .changed();
+            changed |= ui
+                .add(
+                    egui::Slider::new(radius, 0.0_f32..=INNER_SHADOW_MAX_RADIUS)
+                        .text("Blur radius"),
+                )
+                .changed();
+            changed |= ui
+                .add(egui::Slider::new(opacity, 0.0_f32..=1.0_f32).text("Opacity"))
+                .changed();
+            changed |= edit_rgba8(ui, "Shadow color:", color, true);
+        }
+        EffectSpec::InnerGlow {
+            radius,
+            opacity,
+            color,
+        } => {
+            changed |= ui
+                .add(egui::Slider::new(radius, 0.0_f32..=INNER_GLOW_MAX_RADIUS).text("Blur radius"))
+                .changed();
+            changed |= ui
+                .add(egui::Slider::new(opacity, 0.0_f32..=1.0_f32).text("Opacity"))
+                .changed();
+            changed |= edit_rgba8(ui, "Glow color:", color, true);
+        }
+        EffectSpec::TiltShift {
+            focus_y,
+            band_width,
+            angle_degrees,
+            radius,
+        } => {
+            changed |= ui
+                .add(egui::Slider::new(focus_y, 0.0_f32..=1.0_f32).text("Focus Y"))
+                .changed();
+            changed |= ui
+                .add(egui::Slider::new(band_width, 0.0_f32..=1.0_f32).text("Band width"))
+                .changed();
+            changed |= ui
+                .add(
+                    egui::Slider::new(angle_degrees, -90.0_f32..=90.0_f32)
+                        .suffix("°")
+                        .text("Angle"),
+                )
+                .changed();
+            changed |= ui
+                .add(egui::Slider::new(radius, 0.0_f32..=TILT_SHIFT_MAX_RADIUS).text("Blur radius"))
+                .changed();
+        }
+        EffectSpec::LensBlur {
+            radius,
+            blades,
+            highlight_boost,
+        } => {
+            changed |= ui
+                .add(egui::Slider::new(radius, 0.0_f32..=LENS_BLUR_MAX_RADIUS).text("Radius"))
+                .changed();
+            changed |= ui
+                .add(
+                    egui::Slider::new(blades, LENS_BLUR_MIN_BLADES..=LENS_BLUR_MAX_BLADES)
+                        .text("Blades"),
+                )
+                .changed();
+            changed |= ui
+                .add(
+                    egui::Slider::new(highlight_boost, 0.0_f32..=LENS_BLUR_MAX_HIGHLIGHT_BOOST)
+                        .text("Highlight boost"),
+                )
+                .changed();
+        }
+        EffectSpec::ChannelMixer {
+            red,
+            green,
+            blue,
+            monochrome,
+        } => {
+            changed |= ui.checkbox(monochrome, "Monochrome").changed();
+            let red_label = if *monochrome {
+                "Gray out (R/G/B):"
+            } else {
+                "Red out (R/G/B):"
+            };
+            changed |= edit_channel_mixer_row(ui, red_label, red);
+            if !*monochrome {
+                changed |= edit_channel_mixer_row(ui, "Green out (R/G/B):", green);
+                changed |= edit_channel_mixer_row(ui, "Blue out (R/G/B):", blue);
+            }
+        }
+        EffectSpec::FilmGrain {
+            amount,
+            size,
+            seed,
+            monochrome,
+        } => {
+            changed |= ui
+                .add(egui::Slider::new(amount, 0.0_f32..=1.0_f32).text("Amount"))
+                .changed();
+            changed |= ui
+                .add(
+                    egui::Slider::new(size, FILM_GRAIN_MIN_SIZE..=FILM_GRAIN_MAX_SIZE)
+                        .text("Grain size"),
+                )
+                .changed();
+            ui.horizontal(|ui| {
+                ui.label("Seed:");
+                changed |= ui.add(egui::DragValue::new(seed)).changed();
+            });
+            changed |= ui.checkbox(monochrome, "Monochrome").changed();
+        }
+        EffectSpec::Halation {
+            threshold,
+            radius,
+            intensity,
+        } => {
+            changed |= ui
+                .add(egui::Slider::new(threshold, 0.0_f32..=1.0_f32).text("Threshold"))
+                .changed();
+            changed |= ui
+                .add(
+                    egui::Slider::new(radius, HALATION_MIN_RADIUS..=HALATION_MAX_RADIUS)
+                        .text("Radius"),
+                )
+                .changed();
+            changed |= ui
+                .add(
+                    egui::Slider::new(intensity, 0.0_f32..=HALATION_MAX_INTENSITY)
+                        .text("Intensity"),
+                )
+                .changed();
+        }
+        EffectSpec::PolarCoordinates { mode, amount } => {
+            ui.horizontal(|ui| {
+                ui.label("Mode:");
+                changed |= ui
+                    .selectable_value(mode, POLAR_COORDS_RECT_TO_POLAR, "Rect → Polar")
+                    .changed();
+                changed |= ui
+                    .selectable_value(mode, POLAR_COORDS_POLAR_TO_RECT, "Polar → Rect")
+                    .changed();
+            });
+            changed |= ui
+                .add(egui::Slider::new(amount, 0.0_f32..=1.0_f32).text("Amount"))
+                .changed();
+        }
+        EffectSpec::DisplacementMap {
+            scale_x,
+            scale_y,
+            frequency,
+            seed,
+        } => {
+            changed |= ui
+                .add(
+                    egui::Slider::new(scale_x, -DISPLACE_MAX_SCALE..=DISPLACE_MAX_SCALE)
+                        .text("Scale X"),
+                )
+                .changed();
+            changed |= ui
+                .add(
+                    egui::Slider::new(scale_y, -DISPLACE_MAX_SCALE..=DISPLACE_MAX_SCALE)
+                        .text("Scale Y"),
+                )
+                .changed();
+            changed |= ui
+                .add(
+                    egui::Slider::new(frequency, DISPLACE_MIN_FREQ..=DISPLACE_MAX_FREQ)
+                        .text("Frequency"),
+                )
+                .changed();
+            ui.horizontal(|ui| {
+                ui.label("Seed:");
+                changed |= ui.add(egui::DragValue::new(seed)).changed();
+            });
+        }
     }
 
     if changed {
@@ -2145,11 +2477,14 @@ fn parse_segment_points_text(text: &str) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vpaint_core::photo_effects::{
+        CHANNEL_MIXER_IDENTITY_BLUE, CHANNEL_MIXER_IDENTITY_GREEN, CHANNEL_MIXER_IDENTITY_RED,
+    };
     use vpaint_headless::ALL_AI_EFFECT_NAMES;
 
     #[test]
     fn mcp_all_effect_specs_have_category_and_display_name() {
-        assert_eq!(EffectSpec::ALL.len(), 99);
+        assert_eq!(EffectSpec::ALL.len(), 112);
         for spec in EffectSpec::ALL {
             let cat = effect_category(&spec);
             assert_ne!(
@@ -2166,6 +2501,19 @@ mod tests {
             );
             let init = initial_workchain_spec(spec);
             assert_eq!(init, init.sanitized());
+        }
+        for &spec in &EffectSpec::ALL[99..] {
+            let init = initial_workchain_spec(spec);
+            assert!(
+                !init.is_identity(),
+                "new photo effect {:?} should have a visible initial workchain spec",
+                spec
+            );
+            assert!(
+                !effect_spec_summary(&init).trim().is_empty(),
+                "new photo effect {:?} should produce a non-empty summary",
+                spec
+            );
         }
     }
 
@@ -2205,6 +2553,12 @@ mod tests {
                 gamma: 1.0,
             },
             EffectSpec::PolarInversion { amount: 0.0 },
+            EffectSpec::ChannelMixer {
+                red: CHANNEL_MIXER_IDENTITY_RED,
+                green: CHANNEL_MIXER_IDENTITY_GREEN,
+                blue: CHANNEL_MIXER_IDENTITY_BLUE,
+                monochrome: false,
+            },
         ];
         for spec in samples {
             let init = initial_workchain_spec(spec);

@@ -3942,6 +3942,7 @@ impl EditorApp {
         }
         self.show_glitch_dialogs(ctx);
         self.show_lineart_dialogs(ctx);
+        self.show_photo_effect_windows(ctx);
         if self.pending_direct_effect.is_some() {
             self.show_direct_effect_window(ctx);
         }
@@ -9187,7 +9188,7 @@ mod tests {
         assert!(app.show_neonfy_dialog && app.any_effect_dialog_open());
         app.close_transient_dialogs();
         assert!(!app.show_neonfy_dialog);
-        assert_eq!(EffectSpec::COUNT, 99);
+        assert_eq!(EffectSpec::COUNT, 112);
     }
 
     #[test]

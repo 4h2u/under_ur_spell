@@ -446,3 +446,16 @@ CPU reference, also with `--device gpu`.
 | Floyd–Steinberg | `{"floyd_steinberg":{"threshold":0.5,"amount":1.0,"color":false}}` | yes |
 | Palette Dither | `{"palette_dither":{"kernel":0,"amount":1.0,"palette":0}}` | yes |
 | Blue-Noise Dither | `{"blue_noise":{"levels":2,"amount":1.0,"color":false}}` |  |
+| Unsharp Mask | `{"unsharp_mask":{"radius":2.0,"amount":1.2,"threshold":4}}` | yes |
+| High-Pass | `{"high_pass":{"radius":4.0,"strength":1.0}}` | yes |
+| Clarity | `{"clarity":{"amount":0.45,"radius":18.0}}` | yes |
+| Dehaze | `{"dehaze":{"amount":0.55,"radius":12}}` | yes |
+| Inner Shadow | `{"inner_shadow":{"offset_x":4,"offset_y":4,"radius":8.0,"opacity":0.65,"color":{"r":0,"g":0,"b":0,"a":255}}}` | yes |
+| Inner Glow | `{"inner_glow":{"radius":12.0,"opacity":0.75,"color":{"r":255,"g":220,"b":120,"a":255}}}` | yes |
+| Tilt-Shift | `{"tilt_shift":{"focus_y":0.5,"band_width":0.22,"angle_degrees":0.0,"radius":12.0}}` | yes |
+| Lens Blur | `{"lens_blur":{"radius":6.0,"blades":6,"highlight_boost":0.5}}` | yes |
+| Channel Mixer | `{"channel_mixer":{"red":[1.0,0.0,0.0],"green":[0.0,1.0,0.0],"blue":[0.0,0.0,1.0],"monochrome":false}}` | yes |
+| Film Grain | `{"film_grain":{"amount":0.25,"size":1.8,"seed":1,"monochrome":true}}` | yes |
+| Halation | `{"halation":{"threshold":0.78,"radius":14.0,"intensity":0.85}}` | yes |
+| Polar Coordinates | `{"polar_coordinates":{"mode":0,"amount":1.0}}` | yes |
+| Displacement Map | `{"displacement_map":{"scale_x":18.0,"scale_y":18.0,"frequency":6.0,"seed":1}}` | yes |

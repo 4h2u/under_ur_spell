@@ -53,6 +53,7 @@ mod mcp_live;
 mod mcp_ui;
 mod ops;
 mod panels;
+mod photo_effects_ui;
 mod picker;
 mod plugins;
 mod portable;

@@ -1161,7 +1161,7 @@ mod tests {
         assert!(sess_gal["result"].get("isError").is_none());
         let gj = tool_json(&sess_gal);
         assert_eq!(gj["source"], "session");
-        assert_eq!(gj["variants"].as_array().unwrap().len(), 21);
+        assert_eq!(gj["variants"].as_array().unwrap().len(), 22);
 
         let applied = call_tool(
             &mut server,

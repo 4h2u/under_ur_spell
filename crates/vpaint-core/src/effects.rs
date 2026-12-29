@@ -3908,6 +3908,88 @@ pub enum EffectSpec {
         #[serde(default)]
         color: bool,
     },
+    /// Unsharp Mask sharpening (`radius` in `[0, 64]`, `amount` in `[0, 5]`, `threshold` in `0..=255`).
+    UnsharpMask {
+        radius: f32,
+        amount: f32,
+        threshold: u8,
+    },
+    /// High-Pass detail extraction centered at 50% gray (`radius` in `[0, 64]`, `strength` in `[0, 4]`).
+    HighPass {
+        radius: f32,
+        strength: f32,
+    },
+    /// Midtone-weighted local contrast (`amount` in `[-1, 1]`, `radius` in `[1, 64]`).
+    Clarity {
+        amount: f32,
+        radius: f32,
+    },
+    /// Atmospheric Dark-Channel-Prior dehaze (`amount` in `[0, 1]`, `radius` in `[4, 48]`).
+    Dehaze {
+        amount: f32,
+        radius: u32,
+    },
+    /// Interior shadow clipped inside the alpha silhouette.
+    InnerShadow {
+        offset_x: i32,
+        offset_y: i32,
+        radius: f32,
+        opacity: f32,
+        color: Rgba8,
+    },
+    /// Interior edge glow clipped inside the alpha silhouette.
+    InnerGlow {
+        radius: f32,
+        opacity: f32,
+        color: Rgba8,
+    },
+    /// Miniature Tilt-Shift depth-of-field blur across a tilted focus band.
+    TiltShift {
+        focus_y: f32,
+        band_width: f32,
+        angle_degrees: f32,
+        radius: f32,
+    },
+    /// Polygonal-aperture optical Lens Blur with specular highlight bloom.
+    LensBlur {
+        radius: f32,
+        blades: u32,
+        highlight_boost: f32,
+    },
+    /// 3×3 RGB Channel Mixer with optional monochrome output.
+    ChannelMixer {
+        red: [f32; 3],
+        green: [f32; 3],
+        blue: [f32; 3],
+        #[serde(default)]
+        monochrome: bool,
+    },
+    /// Organic midtone-weighted film grain (`amount` in `[0, 1]`, `size` in `[1, 6]`).
+    FilmGrain {
+        amount: f32,
+        size: f32,
+        seed: u32,
+        #[serde(default)]
+        monochrome: bool,
+    },
+    /// Film-base red/orange halation scatter around bright highlights.
+    Halation {
+        threshold: f32,
+        radius: f32,
+        intensity: f32,
+    },
+    /// Polar Coordinates warp (`mode`: 0 = Rect→Polar, 1 = Polar→Rect; `amount` in `[0, 1]`).
+    PolarCoordinates {
+        mode: u32,
+        amount: f32,
+    },
+    /// Procedural multi-octave heightfield displacement along X and Y.
+    DisplacementMap {
+        scale_x: f32,
+        scale_y: f32,
+        frequency: f32,
+        seed: u32,
+    },
 }
 
 impl Default for EffectSpec {
@@ -3924,7 +4006,7 @@ impl Default for EffectSpec {
 impl EffectSpec {
     /// All variants with neutral parameters. Handy for GPU/CPU parity tests and
     /// UI menus that iterate the available effects.
-    pub const ALL: [Self; 99] = [
+    pub const ALL: [Self; 112] = [
         Self::Invert,
         Self::Grayscale,
         Self::BrightnessContrast {
@@ -4345,6 +4427,73 @@ impl EffectSpec {
             amount: 1.0,
             color: false,
         },
+        Self::UnsharpMask {
+            radius: crate::photo_effects::UNSHARP_MASK_DEFAULT_RADIUS,
+            amount: crate::photo_effects::UNSHARP_MASK_DEFAULT_AMOUNT,
+            threshold: crate::photo_effects::UNSHARP_MASK_DEFAULT_THRESHOLD,
+        },
+        Self::HighPass {
+            radius: crate::photo_effects::HIGH_PASS_DEFAULT_RADIUS,
+            strength: crate::photo_effects::HIGH_PASS_DEFAULT_STRENGTH,
+        },
+        Self::Clarity {
+            amount: crate::photo_effects::CLARITY_DEFAULT_AMOUNT,
+            radius: crate::photo_effects::CLARITY_DEFAULT_RADIUS,
+        },
+        Self::Dehaze {
+            amount: crate::photo_effects::DEHAZE_DEFAULT_AMOUNT,
+            radius: crate::photo_effects::DEHAZE_DEFAULT_RADIUS,
+        },
+        Self::InnerShadow {
+            offset_x: crate::photo_effects::INNER_SHADOW_DEFAULT_OFFSET_X,
+            offset_y: crate::photo_effects::INNER_SHADOW_DEFAULT_OFFSET_Y,
+            radius: crate::photo_effects::INNER_SHADOW_DEFAULT_RADIUS,
+            opacity: crate::photo_effects::INNER_SHADOW_DEFAULT_OPACITY,
+            color: crate::photo_effects::INNER_SHADOW_DEFAULT_COLOR,
+        },
+        Self::InnerGlow {
+            radius: crate::photo_effects::INNER_GLOW_DEFAULT_RADIUS,
+            opacity: crate::photo_effects::INNER_GLOW_DEFAULT_OPACITY,
+            color: crate::photo_effects::INNER_GLOW_DEFAULT_COLOR,
+        },
+        Self::TiltShift {
+            focus_y: crate::photo_effects::TILT_SHIFT_DEFAULT_FOCUS_Y,
+            band_width: crate::photo_effects::TILT_SHIFT_DEFAULT_BAND_WIDTH,
+            angle_degrees: crate::photo_effects::TILT_SHIFT_DEFAULT_ANGLE,
+            radius: crate::photo_effects::TILT_SHIFT_DEFAULT_RADIUS,
+        },
+        Self::LensBlur {
+            radius: crate::photo_effects::LENS_BLUR_DEFAULT_RADIUS,
+            blades: crate::photo_effects::LENS_BLUR_DEFAULT_BLADES,
+            highlight_boost: crate::photo_effects::LENS_BLUR_DEFAULT_HIGHLIGHT_BOOST,
+        },
+        Self::ChannelMixer {
+            red: crate::photo_effects::CHANNEL_MIXER_IDENTITY_RED,
+            green: crate::photo_effects::CHANNEL_MIXER_IDENTITY_GREEN,
+            blue: crate::photo_effects::CHANNEL_MIXER_IDENTITY_BLUE,
+            monochrome: false,
+        },
+        Self::FilmGrain {
+            amount: crate::photo_effects::FILM_GRAIN_DEFAULT_AMOUNT,
+            size: crate::photo_effects::FILM_GRAIN_DEFAULT_SIZE,
+            seed: crate::photo_effects::FILM_GRAIN_DEFAULT_SEED,
+            monochrome: true,
+        },
+        Self::Halation {
+            threshold: crate::photo_effects::HALATION_DEFAULT_THRESHOLD,
+            radius: crate::photo_effects::HALATION_DEFAULT_RADIUS,
+            intensity: crate::photo_effects::HALATION_DEFAULT_INTENSITY,
+        },
+        Self::PolarCoordinates {
+            mode: crate::photo_effects::POLAR_COORDS_DEFAULT_MODE,
+            amount: crate::photo_effects::POLAR_COORDS_DEFAULT_AMOUNT,
+        },
+        Self::DisplacementMap {
+            scale_x: crate::photo_effects::DISPLACE_DEFAULT_SCALE_X,
+            scale_y: crate::photo_effects::DISPLACE_DEFAULT_SCALE_Y,
+            frequency: crate::photo_effects::DISPLACE_DEFAULT_FREQ,
+            seed: crate::photo_effects::DISPLACE_DEFAULT_SEED,
+        },
     ];
 
     pub const COUNT: usize = Self::ALL.len();
@@ -4372,7 +4521,10 @@ impl EffectSpec {
     /// 85 HighlightStreak, 86 PixelSort, 87 TrackingTear, 88 RgbSplit,
     /// 89 ChromaBleed, 90 EchoTrail, 91 EdgeDisplace, 92 MacroblockCopy,
     /// 93 BitCrush, 94 SignalDropout, 95 Atkinson, 96 FloydSteinberg,
-    /// 97 PaletteDither, 98 BlueNoise.
+    /// 97 PaletteDither, 98 BlueNoise, 99 UnsharpMask, 100 HighPass,
+    /// 101 Clarity, 102 Dehaze, 103 InnerShadow, 104 InnerGlow, 105 TiltShift,
+    /// 106 LensBlur, 107 ChannelMixer, 108 FilmGrain, 109 Halation,
+    /// 110 PolarCoordinates, 111 DisplacementMap.
     pub const fn mode_id(&self) -> u32 {
         match self {
             Self::Invert => 0,
@@ -4474,11 +4626,25 @@ impl EffectSpec {
             Self::FloydSteinberg { .. } => 96,
             Self::PaletteDither { .. } => 97,
             Self::BlueNoise { .. } => 98,
+            Self::UnsharpMask { .. } => 99,
+            Self::HighPass { .. } => 100,
+            Self::Clarity { .. } => 101,
+            Self::Dehaze { .. } => 102,
+            Self::InnerShadow { .. } => 103,
+            Self::InnerGlow { .. } => 104,
+            Self::TiltShift { .. } => 105,
+            Self::LensBlur { .. } => 106,
+            Self::ChannelMixer { .. } => 107,
+            Self::FilmGrain { .. } => 108,
+            Self::Halation { .. } => 109,
+            Self::PolarCoordinates { .. } => 110,
+            Self::DisplacementMap { .. } => 111,
         }
     }
 
-    /// Line-art modes are CPU-only until a matching shader exists. The GPU
-    /// pointwise pass treats unknown ids as identity, which would hide them.
+    /// Line-art and multi-pass photo/distort modes are CPU-only until a
+    /// matching shader exists. The GPU pointwise pass treats unknown ids as
+    /// identity, which would hide them.
     pub const fn runs_on_cpu_only(&self) -> bool {
         matches!(
             self,
@@ -4495,6 +4661,19 @@ impl EffectSpec {
                 | Self::Atkinson { .. }
                 | Self::FloydSteinberg { .. }
                 | Self::PaletteDither { .. }
+                | Self::UnsharpMask { .. }
+                | Self::HighPass { .. }
+                | Self::Clarity { .. }
+                | Self::Dehaze { .. }
+                | Self::InnerShadow { .. }
+                | Self::InnerGlow { .. }
+                | Self::TiltShift { .. }
+                | Self::LensBlur { .. }
+                | Self::ChannelMixer { .. }
+                | Self::FilmGrain { .. }
+                | Self::Halation { .. }
+                | Self::PolarCoordinates { .. }
+                | Self::DisplacementMap { .. }
         )
     }
 
@@ -4921,6 +5100,73 @@ impl EffectSpec {
                 amount: 1.0,
                 color: false,
             }),
+            99 => Some(Self::UnsharpMask {
+                radius: crate::photo_effects::UNSHARP_MASK_DEFAULT_RADIUS,
+                amount: crate::photo_effects::UNSHARP_MASK_DEFAULT_AMOUNT,
+                threshold: crate::photo_effects::UNSHARP_MASK_DEFAULT_THRESHOLD,
+            }),
+            100 => Some(Self::HighPass {
+                radius: crate::photo_effects::HIGH_PASS_DEFAULT_RADIUS,
+                strength: crate::photo_effects::HIGH_PASS_DEFAULT_STRENGTH,
+            }),
+            101 => Some(Self::Clarity {
+                amount: crate::photo_effects::CLARITY_DEFAULT_AMOUNT,
+                radius: crate::photo_effects::CLARITY_DEFAULT_RADIUS,
+            }),
+            102 => Some(Self::Dehaze {
+                amount: crate::photo_effects::DEHAZE_DEFAULT_AMOUNT,
+                radius: crate::photo_effects::DEHAZE_DEFAULT_RADIUS,
+            }),
+            103 => Some(Self::InnerShadow {
+                offset_x: crate::photo_effects::INNER_SHADOW_DEFAULT_OFFSET_X,
+                offset_y: crate::photo_effects::INNER_SHADOW_DEFAULT_OFFSET_Y,
+                radius: crate::photo_effects::INNER_SHADOW_DEFAULT_RADIUS,
+                opacity: crate::photo_effects::INNER_SHADOW_DEFAULT_OPACITY,
+                color: crate::photo_effects::INNER_SHADOW_DEFAULT_COLOR,
+            }),
+            104 => Some(Self::InnerGlow {
+                radius: crate::photo_effects::INNER_GLOW_DEFAULT_RADIUS,
+                opacity: crate::photo_effects::INNER_GLOW_DEFAULT_OPACITY,
+                color: crate::photo_effects::INNER_GLOW_DEFAULT_COLOR,
+            }),
+            105 => Some(Self::TiltShift {
+                focus_y: crate::photo_effects::TILT_SHIFT_DEFAULT_FOCUS_Y,
+                band_width: crate::photo_effects::TILT_SHIFT_DEFAULT_BAND_WIDTH,
+                angle_degrees: crate::photo_effects::TILT_SHIFT_DEFAULT_ANGLE,
+                radius: crate::photo_effects::TILT_SHIFT_DEFAULT_RADIUS,
+            }),
+            106 => Some(Self::LensBlur {
+                radius: crate::photo_effects::LENS_BLUR_DEFAULT_RADIUS,
+                blades: crate::photo_effects::LENS_BLUR_DEFAULT_BLADES,
+                highlight_boost: crate::photo_effects::LENS_BLUR_DEFAULT_HIGHLIGHT_BOOST,
+            }),
+            107 => Some(Self::ChannelMixer {
+                red: crate::photo_effects::CHANNEL_MIXER_IDENTITY_RED,
+                green: crate::photo_effects::CHANNEL_MIXER_IDENTITY_GREEN,
+                blue: crate::photo_effects::CHANNEL_MIXER_IDENTITY_BLUE,
+                monochrome: false,
+            }),
+            108 => Some(Self::FilmGrain {
+                amount: crate::photo_effects::FILM_GRAIN_DEFAULT_AMOUNT,
+                size: crate::photo_effects::FILM_GRAIN_DEFAULT_SIZE,
+                seed: crate::photo_effects::FILM_GRAIN_DEFAULT_SEED,
+                monochrome: true,
+            }),
+            109 => Some(Self::Halation {
+                threshold: crate::photo_effects::HALATION_DEFAULT_THRESHOLD,
+                radius: crate::photo_effects::HALATION_DEFAULT_RADIUS,
+                intensity: crate::photo_effects::HALATION_DEFAULT_INTENSITY,
+            }),
+            110 => Some(Self::PolarCoordinates {
+                mode: crate::photo_effects::POLAR_COORDS_DEFAULT_MODE,
+                amount: crate::photo_effects::POLAR_COORDS_DEFAULT_AMOUNT,
+            }),
+            111 => Some(Self::DisplacementMap {
+                scale_x: crate::photo_effects::DISPLACE_DEFAULT_SCALE_X,
+                scale_y: crate::photo_effects::DISPLACE_DEFAULT_SCALE_Y,
+                frequency: crate::photo_effects::DISPLACE_DEFAULT_FREQ,
+                seed: crate::photo_effects::DISPLACE_DEFAULT_SEED,
+            }),
             _ => None,
         }
     }
@@ -4932,6 +5178,19 @@ impl EffectSpec {
             Self::FloydSteinberg { .. } => "Floyd–Steinberg",
             Self::PaletteDither { .. } => "Palette Dither",
             Self::BlueNoise { .. } => "Blue-Noise Dither",
+            Self::UnsharpMask { .. } => "Unsharp Mask",
+            Self::HighPass { .. } => "High-Pass",
+            Self::Clarity { .. } => "Clarity",
+            Self::Dehaze { .. } => "Dehaze",
+            Self::InnerShadow { .. } => "Inner Shadow",
+            Self::InnerGlow { .. } => "Inner Glow",
+            Self::TiltShift { .. } => "Tilt-Shift",
+            Self::LensBlur { .. } => "Lens Blur",
+            Self::ChannelMixer { .. } => "Channel Mixer",
+            Self::FilmGrain { .. } => "Film Grain",
+            Self::Halation { .. } => "Halation",
+            Self::PolarCoordinates { .. } => "Polar Coordinates",
+            Self::DisplacementMap { .. } => "Displacement Map",
             Self::Grayscale => "Grayscale",
             Self::BrightnessContrast { .. } => "Brightness/Contrast",
             Self::Sepia => "Sepia",
@@ -5670,6 +5929,161 @@ impl EffectSpec {
                 },
                 color,
             },
+            Self::UnsharpMask {
+                radius,
+                amount,
+                threshold,
+            } => {
+                let (radius, amount, threshold) =
+                    crate::photo_effects::sanitize_unsharp_mask(radius, amount, threshold);
+                Self::UnsharpMask {
+                    radius,
+                    amount,
+                    threshold,
+                }
+            }
+            Self::HighPass { radius, strength } => {
+                let (radius, strength) = crate::photo_effects::sanitize_high_pass(radius, strength);
+                Self::HighPass { radius, strength }
+            }
+            Self::Clarity { amount, radius } => {
+                let (amount, radius) = crate::photo_effects::sanitize_clarity(amount, radius);
+                Self::Clarity { amount, radius }
+            }
+            Self::Dehaze { amount, radius } => {
+                let (amount, radius) = crate::photo_effects::sanitize_dehaze(amount, radius);
+                Self::Dehaze { amount, radius }
+            }
+            Self::InnerShadow {
+                offset_x,
+                offset_y,
+                radius,
+                opacity,
+                color,
+            } => {
+                let (offset_x, offset_y, radius, opacity) =
+                    crate::photo_effects::sanitize_inner_shadow(
+                        offset_x, offset_y, radius, opacity,
+                    );
+                Self::InnerShadow {
+                    offset_x,
+                    offset_y,
+                    radius,
+                    opacity,
+                    color,
+                }
+            }
+            Self::InnerGlow {
+                radius,
+                opacity,
+                color,
+            } => {
+                let (radius, opacity) = crate::photo_effects::sanitize_inner_glow(radius, opacity);
+                Self::InnerGlow {
+                    radius,
+                    opacity,
+                    color,
+                }
+            }
+            Self::TiltShift {
+                focus_y,
+                band_width,
+                angle_degrees,
+                radius,
+            } => {
+                let (focus_y, band_width, angle_degrees, radius) =
+                    crate::photo_effects::sanitize_tilt_shift(
+                        focus_y,
+                        band_width,
+                        angle_degrees,
+                        radius,
+                    );
+                Self::TiltShift {
+                    focus_y,
+                    band_width,
+                    angle_degrees,
+                    radius,
+                }
+            }
+            Self::LensBlur {
+                radius,
+                blades,
+                highlight_boost,
+            } => {
+                let (radius, blades, highlight_boost) =
+                    crate::photo_effects::sanitize_lens_blur(radius, blades, highlight_boost);
+                Self::LensBlur {
+                    radius,
+                    blades,
+                    highlight_boost,
+                }
+            }
+            Self::ChannelMixer {
+                red,
+                green,
+                blue,
+                monochrome,
+            } => Self::ChannelMixer {
+                red: crate::photo_effects::sanitize_channel_row(
+                    red,
+                    crate::photo_effects::CHANNEL_MIXER_IDENTITY_RED,
+                ),
+                green: crate::photo_effects::sanitize_channel_row(
+                    green,
+                    crate::photo_effects::CHANNEL_MIXER_IDENTITY_GREEN,
+                ),
+                blue: crate::photo_effects::sanitize_channel_row(
+                    blue,
+                    crate::photo_effects::CHANNEL_MIXER_IDENTITY_BLUE,
+                ),
+                monochrome,
+            },
+            Self::FilmGrain {
+                amount,
+                size,
+                seed,
+                monochrome,
+            } => {
+                let (amount, size) = crate::photo_effects::sanitize_film_grain(amount, size);
+                Self::FilmGrain {
+                    amount,
+                    size,
+                    seed,
+                    monochrome,
+                }
+            }
+            Self::Halation {
+                threshold,
+                radius,
+                intensity,
+            } => {
+                let (threshold, radius, intensity) =
+                    crate::photo_effects::sanitize_halation(threshold, radius, intensity);
+                Self::Halation {
+                    threshold,
+                    radius,
+                    intensity,
+                }
+            }
+            Self::PolarCoordinates { mode, amount } => {
+                let (mode, amount) = crate::photo_effects::sanitize_polar_coords(mode, amount);
+                Self::PolarCoordinates { mode, amount }
+            }
+            Self::DisplacementMap {
+                scale_x,
+                scale_y,
+                frequency,
+                seed,
+            } => {
+                let (scale_x, scale_y, frequency) =
+                    crate::photo_effects::sanitize_displacement_map(scale_x, scale_y, frequency);
+                Self::DisplacementMap {
+                    scale_x,
+                    scale_y,
+                    frequency,
+                    seed,
+                }
+            }
             Self::Levels {
                 black,
                 white,
@@ -5839,6 +6253,30 @@ impl EffectSpec {
             Self::Shear { amount } => amount == 0,
             Self::Ripple { amplitude, .. } => amplitude == 0,
             Self::BlockShift { amount, .. } => amount == 0,
+            Self::UnsharpMask { radius, amount, .. } => radius <= 0.0 || amount <= 0.0,
+            Self::HighPass { radius, strength } => radius <= 0.0 || strength <= 0.0,
+            Self::Clarity { amount, .. } => amount == 0.0,
+            Self::Dehaze { amount, .. } => amount <= 0.0,
+            Self::InnerShadow { opacity, color, .. } => opacity <= 0.0 || color.a == 0,
+            Self::InnerGlow {
+                radius,
+                opacity,
+                color,
+            } => radius <= 0.0 || opacity <= 0.0 || color.a == 0,
+            Self::TiltShift { radius, .. } => radius <= 0.0,
+            Self::LensBlur { radius, .. } => radius < 0.5,
+            Self::ChannelMixer {
+                red,
+                green,
+                blue,
+                monochrome,
+            } => crate::photo_effects::channel_mixer_is_identity(red, green, blue, monochrome),
+            Self::FilmGrain { amount, .. } => amount <= 0.0,
+            Self::Halation { intensity, .. } => intensity <= 0.0,
+            Self::PolarCoordinates { amount, .. } => blend_amount_byte(amount) == 0,
+            Self::DisplacementMap {
+                scale_x, scale_y, ..
+            } => scale_x == 0.0 && scale_y == 0.0,
             _ => false,
         }
     }
@@ -6168,6 +6606,19 @@ fn apply_effect_pixel_sanitized(pixel: Rgba8, spec: &EffectSpec) -> Rgba8 {
         | EffectSpec::Neonfy { .. }
         | EffectSpec::HighlightStreak { .. }
         | EffectSpec::PixelSort { .. }
+        | EffectSpec::UnsharpMask { .. }
+        | EffectSpec::HighPass { .. }
+        | EffectSpec::Clarity { .. }
+        | EffectSpec::Dehaze { .. }
+        | EffectSpec::InnerShadow { .. }
+        | EffectSpec::InnerGlow { .. }
+        | EffectSpec::TiltShift { .. }
+        | EffectSpec::LensBlur { .. }
+        | EffectSpec::ChannelMixer { .. }
+        | EffectSpec::FilmGrain { .. }
+        | EffectSpec::Halation { .. }
+        | EffectSpec::PolarCoordinates { .. }
+        | EffectSpec::DisplacementMap { .. }
         | EffectSpec::TrackingTear { .. }
         | EffectSpec::RgbSplit { .. }
         | EffectSpec::ChromaBleed { .. }
@@ -7846,6 +8297,85 @@ pub fn apply_effect(input: &Surface, spec: &EffectSpec) -> Surface {
             amount,
             color,
         } => return blue_noise_with_color(input, levels, amount, color),
+        EffectSpec::UnsharpMask {
+            radius,
+            amount,
+            threshold,
+        } => return crate::photo_effects::unsharp_mask(input, radius, amount, threshold),
+        EffectSpec::HighPass { radius, strength } => {
+            return crate::photo_effects::high_pass(input, radius, strength);
+        }
+        EffectSpec::Clarity { amount, radius } => {
+            return crate::photo_effects::clarity(input, amount, radius);
+        }
+        EffectSpec::Dehaze { amount, radius } => {
+            return crate::photo_effects::dehaze(input, amount, radius);
+        }
+        EffectSpec::InnerShadow {
+            offset_x,
+            offset_y,
+            radius,
+            opacity,
+            color,
+        } => {
+            return crate::photo_effects::inner_shadow(
+                input, offset_x, offset_y, radius, opacity, color,
+            );
+        }
+        EffectSpec::InnerGlow {
+            radius,
+            opacity,
+            color,
+        } => return crate::photo_effects::inner_glow(input, radius, opacity, color),
+        EffectSpec::TiltShift {
+            focus_y,
+            band_width,
+            angle_degrees,
+            radius,
+        } => {
+            return crate::photo_effects::tilt_shift(
+                input,
+                focus_y,
+                band_width,
+                angle_degrees,
+                radius,
+            );
+        }
+        EffectSpec::LensBlur {
+            radius,
+            blades,
+            highlight_boost,
+        } => return crate::photo_effects::lens_blur(input, radius, blades, highlight_boost),
+        EffectSpec::ChannelMixer {
+            red,
+            green,
+            blue,
+            monochrome,
+        } => return crate::photo_effects::channel_mixer(input, red, green, blue, monochrome),
+        EffectSpec::FilmGrain {
+            amount,
+            size,
+            seed,
+            monochrome,
+        } => return crate::photo_effects::film_grain(input, amount, size, seed, monochrome),
+        EffectSpec::Halation {
+            threshold,
+            radius,
+            intensity,
+        } => return crate::photo_effects::halation(input, threshold, radius, intensity),
+        EffectSpec::PolarCoordinates { mode, amount } => {
+            return crate::photo_effects::polar_coordinates(input, mode, amount);
+        }
+        EffectSpec::DisplacementMap {
+            scale_x,
+            scale_y,
+            frequency,
+            seed,
+        } => {
+            return crate::photo_effects::displacement_map(
+                input, scale_x, scale_y, frequency, seed,
+            );
+        }
         EffectSpec::Bayer { levels, amount } => return bayer(input, levels, amount),
         EffectSpec::BlockShift { cell, amount, seed } => {
             return block_shift(input, cell, amount, seed);
@@ -8218,7 +8748,7 @@ mod tests {
             assert_eq!(spec.mode_id(), index as u32);
             assert_eq!(EffectSpec::from_mode_id(index as u32), Some(spec));
         }
-        assert_eq!(EffectSpec::from_mode_id(99), None);
+        assert_eq!(EffectSpec::from_mode_id(112), None);
         // A BrightnessContrast spec keeps its id regardless of parameters.
         let bc = EffectSpec::BrightnessContrast {
             brightness: 0.4,
@@ -10282,12 +10812,12 @@ mod tests {
         assert_eq!(CURVE_KNOTS, [0, 64, 128, 192, 255]);
         assert_eq!(curves_spec(CURVES_IDENTITY).label(), "Curves");
         assert_eq!(curves_spec(CURVES_IDENTITY).mode_id(), 13);
-        assert_eq!(EffectSpec::COUNT, 99);
+        assert_eq!(EffectSpec::COUNT, 112);
         assert_eq!(
             EffectSpec::from_mode_id(13),
             Some(curves_spec(CURVES_IDENTITY))
         );
-        assert_eq!(EffectSpec::from_mode_id(99), None);
+        assert_eq!(EffectSpec::from_mode_id(112), None);
         assert!(curves_spec(CURVES_IDENTITY).is_identity());
         assert!(!curves_spec([0, 32, 128, 224, 255]).is_identity());
         // `sanitized` is a no-op: five u8 control points are always valid.
@@ -10454,7 +10984,7 @@ mod tests {
 
     #[test]
     fn glow_metadata_sanitizing_and_serde() {
-        assert_eq!(EffectSpec::COUNT, 99);
+        assert_eq!(EffectSpec::COUNT, 112);
         assert_eq!(
             EffectSpec::Glow {
                 radius: 4.0,
@@ -10478,7 +11008,7 @@ mod tests {
                 intensity: GLOW_INTENSITY_DEFAULT
             })
         );
-        assert_eq!(EffectSpec::from_mode_id(99), None);
+        assert_eq!(EffectSpec::from_mode_id(112), None);
 
         // Sanitizing: radius [0,64] NaN->0, intensity [0,4] NaN->1.
         assert_eq!(
@@ -10933,12 +11463,12 @@ mod tests {
         );
         assert_eq!(EffectSpec::ZoomBlur { amount: 0.1 }.label(), "Zoom Blur");
         assert_eq!(EffectSpec::OilPaint { brush_size: 3 }.mode_id(), 15);
-        assert_eq!(EffectSpec::COUNT, 99);
+        assert_eq!(EffectSpec::COUNT, 112);
         assert_eq!(
             EffectSpec::from_mode_id(15),
             Some(EffectSpec::OilPaint { brush_size: 3 })
         );
-        assert_eq!(EffectSpec::from_mode_id(99), None);
+        assert_eq!(EffectSpec::from_mode_id(112), None);
         assert_eq!(OIL_PAINT_MIN_BRUSH_SIZE, 1);
         assert_eq!(OIL_PAINT_MAX_BRUSH_SIZE, 8);
         assert_eq!(OIL_PAINT_DEFAULT_BRUSH_SIZE, 3);
@@ -11188,7 +11718,7 @@ mod tests {
         );
         assert_eq!(EffectSpec::ZoomBlur { amount: 0.1 }.label(), "Zoom Blur");
         assert_eq!(EffectSpec::PencilSketch { strength: 1.0 }.mode_id(), 17);
-        assert_eq!(EffectSpec::COUNT, 99);
+        assert_eq!(EffectSpec::COUNT, 112);
         assert_eq!(
             EffectSpec::from_mode_id(16),
             Some(EffectSpec::MotionBlur {
@@ -11202,7 +11732,7 @@ mod tests {
                 strength: PENCIL_SKETCH_DEFAULT_STRENGTH
             })
         );
-        assert_eq!(EffectSpec::from_mode_id(99), None);
+        assert_eq!(EffectSpec::from_mode_id(112), None);
 
         // Sanitizing: distance [0,64] NaN->0, angle finite as-is NaN/Inf->0,
         // strength [0,4] NaN->1.
@@ -11608,12 +12138,12 @@ mod tests {
     fn hue_saturation_metadata_mode_and_serde() {
         assert_eq!(hue_sat_spec(0.0, 0.0, 0.0).label(), "Hue/Saturation");
         assert_eq!(hue_sat_spec(0.0, 0.0, 0.0).mode_id(), 18);
-        assert_eq!(EffectSpec::COUNT, 99);
+        assert_eq!(EffectSpec::COUNT, 112);
         assert_eq!(
             EffectSpec::from_mode_id(18),
             Some(hue_sat_spec(0.0, 0.0, 0.0))
         );
-        assert_eq!(EffectSpec::from_mode_id(99), None);
+        assert_eq!(EffectSpec::from_mode_id(112), None);
         assert_eq!(HUE_SATURATION_HUE_LIMIT, 180.0);
 
         // Sanitizing: hue [-180,180] NaN->0; saturation/lightness [-1,1] NaN->0.
@@ -11926,7 +12456,7 @@ mod tests {
             "Radial Blur"
         );
         assert_eq!(EffectSpec::ZoomBlur { amount: 0.1 }.label(), "Zoom Blur");
-        assert_eq!(EffectSpec::COUNT, 99);
+        assert_eq!(EffectSpec::COUNT, 112);
         assert_eq!(EXPOSURE_AMOUNT_MAX, 5.0);
         assert_eq!(TEMPERATURE_TINT_MAX, 1.0);
 
@@ -11945,7 +12475,7 @@ mod tests {
             assert_eq!(spec.mode_id(), id);
             assert_eq!(EffectSpec::from_mode_id(id), Some(spec));
         }
-        assert_eq!(EffectSpec::from_mode_id(99), None);
+        assert_eq!(EffectSpec::from_mode_id(112), None);
 
         // Sanitizing / clamping.
         assert_eq!(sanitize_exposure_amount(f32::NAN), 0.0);
@@ -12343,9 +12873,9 @@ mod tests {
         );
         assert_eq!(EffectSpec::ZoomBlur { amount: 0.1 }.label(), "Zoom Blur");
         assert_eq!(EffectSpec::AutoLevel.mode_id(), 23);
-        assert_eq!(EffectSpec::COUNT, 99);
+        assert_eq!(EffectSpec::COUNT, 112);
         assert_eq!(EffectSpec::from_mode_id(23), Some(EffectSpec::AutoLevel));
-        assert_eq!(EffectSpec::from_mode_id(99), None);
+        assert_eq!(EffectSpec::from_mode_id(112), None);
         assert!(!EffectSpec::AutoLevel.is_identity());
         assert_eq!(EffectSpec::AutoLevel.sanitized(), EffectSpec::AutoLevel);
         assert_eq!(AUTO_LEVEL_MIN_SPAN, 1.0 / 255.0);
@@ -12527,7 +13057,7 @@ mod tests {
     fn vignette_metadata_mode_and_serde() {
         assert_eq!(vignette_spec(0.5, 0.5).label(), "Vignette");
         assert_eq!(vignette_spec(0.5, 0.5).mode_id(), 24);
-        assert_eq!(EffectSpec::COUNT, 99);
+        assert_eq!(EffectSpec::COUNT, 112);
         assert_eq!(
             EffectSpec::from_mode_id(24),
             Some(vignette_spec(
@@ -12535,7 +13065,7 @@ mod tests {
                 VIGNETTE_DEFAULT_RADIUS
             ))
         );
-        assert_eq!(EffectSpec::from_mode_id(99), None);
+        assert_eq!(EffectSpec::from_mode_id(112), None);
         assert_eq!(VIGNETTE_DEFAULT_AMOUNT, 0.5);
         assert_eq!(VIGNETTE_DEFAULT_RADIUS, 0.5);
 
@@ -12722,12 +13252,12 @@ mod tests {
     fn ink_sketch_metadata_mode_and_serde() {
         assert_eq!(ink_sketch_spec(1.0).label(), "Ink Sketch");
         assert_eq!(ink_sketch_spec(1.0).mode_id(), 25);
-        assert_eq!(EffectSpec::COUNT, 99);
+        assert_eq!(EffectSpec::COUNT, 112);
         assert_eq!(
             EffectSpec::from_mode_id(25),
             Some(ink_sketch_spec(INK_SKETCH_DEFAULT_STRENGTH))
         );
-        assert_eq!(EffectSpec::from_mode_id(99), None);
+        assert_eq!(EffectSpec::from_mode_id(112), None);
         assert_eq!(INK_SKETCH_DEFAULT_STRENGTH, 1.0);
         // Sanitizing: [0,4], NaN -> 1.
         assert_eq!(sanitize_ink_sketch_strength(f32::NAN), 1.0);
@@ -12819,7 +13349,7 @@ mod tests {
     fn clouds_metadata_scale_clamping_and_serde() {
         assert_eq!(clouds_spec(64.0, 0).label(), "Clouds");
         assert_eq!(clouds_spec(64.0, 0).mode_id(), 26);
-        assert_eq!(EffectSpec::COUNT, 99);
+        assert_eq!(EffectSpec::COUNT, 112);
         assert_eq!(
             EffectSpec::from_mode_id(26),
             Some(clouds_spec(CLOUDS_DEFAULT_SCALE, 0))
@@ -12939,7 +13469,7 @@ mod tests {
             "Drop Shadow"
         );
         assert_eq!(drop_shadow_spec(0, 0, 0.0, 0.0, Rgba8::BLACK).mode_id(), 27);
-        assert_eq!(EffectSpec::COUNT, 99);
+        assert_eq!(EffectSpec::COUNT, 112);
         let defaults = EffectSpec::DropShadow {
             offset_x: DROP_SHADOW_DEFAULT_OFFSET,
             offset_y: DROP_SHADOW_DEFAULT_OFFSET,
@@ -12948,7 +13478,7 @@ mod tests {
             color: Rgba8::BLACK,
         };
         assert_eq!(EffectSpec::from_mode_id(27), Some(defaults));
-        assert_eq!(EffectSpec::from_mode_id(99), None);
+        assert_eq!(EffectSpec::from_mode_id(112), None);
         assert_eq!(DROP_SHADOW_MAX_OFFSET, 4096);
 
         // Sanitizing: offsets [-4096,4096]; radius [0,64] NaN->0;
@@ -13175,12 +13705,12 @@ mod tests {
     fn outline_metadata_mode_and_serde() {
         assert_eq!(outline_spec(3, Rgba8::BLACK).label(), "Outline");
         assert_eq!(outline_spec(3, Rgba8::BLACK).mode_id(), 28);
-        assert_eq!(EffectSpec::COUNT, 99);
+        assert_eq!(EffectSpec::COUNT, 112);
         assert_eq!(
             EffectSpec::from_mode_id(28),
             Some(outline_spec(OUTLINE_DEFAULT_WIDTH, Rgba8::BLACK))
         );
-        assert_eq!(EffectSpec::from_mode_id(99), None);
+        assert_eq!(EffectSpec::from_mode_id(112), None);
         assert_eq!(OUTLINE_MIN_WIDTH, 1);
         assert_eq!(OUTLINE_MAX_WIDTH, 64);
         assert_eq!(OUTLINE_DEFAULT_WIDTH, 3);
@@ -13358,12 +13888,12 @@ mod tests {
     fn laplacian_sharpen_metadata_mode_and_serde() {
         assert_eq!(laplacian_spec(1.0).label(), "Sharpen (Laplacian)");
         assert_eq!(laplacian_spec(1.0).mode_id(), 29);
-        assert_eq!(EffectSpec::COUNT, 99);
+        assert_eq!(EffectSpec::COUNT, 112);
         assert_eq!(
             EffectSpec::from_mode_id(29),
             Some(laplacian_spec(LAPLACIAN_SHARPEN_DEFAULT_AMOUNT))
         );
-        assert_eq!(EffectSpec::from_mode_id(99), None);
+        assert_eq!(EffectSpec::from_mode_id(112), None);
         assert_eq!(LAPLACIAN_SHARPEN_AMOUNT_MAX, 10.0);
         // Sanitizing: [0,10], NaN -> 0.
         assert_eq!(sanitize_laplacian_sharpen_amount(f32::NAN), 0.0);
@@ -13467,7 +13997,7 @@ mod tests {
     fn directional_emboss_metadata_mode_and_serde() {
         assert_eq!(directional_spec(45.0, 1.0).label(), "Emboss (Directional)");
         assert_eq!(directional_spec(45.0, 1.0).mode_id(), 30);
-        assert_eq!(EffectSpec::COUNT, 99);
+        assert_eq!(EffectSpec::COUNT, 112);
         assert_eq!(
             EffectSpec::from_mode_id(30),
             Some(directional_spec(
@@ -13475,7 +14005,7 @@ mod tests {
                 DIRECTIONAL_EMBOSS_DEFAULT_STRENGTH
             ))
         );
-        assert_eq!(EffectSpec::from_mode_id(99), None);
+        assert_eq!(EffectSpec::from_mode_id(112), None);
         assert_eq!(DIRECTIONAL_EMBOSS_ANGLE_MAX, 360.0);
         assert_eq!(DIRECTIONAL_EMBOSS_STRENGTH_MAX, 10.0);
         // Sanitizing: angle [0,360] NaN->45; strength [0,10] NaN->1.
@@ -13659,7 +14189,7 @@ mod tests {
         assert_eq!(radial_spec(15.0).mode_id(), 31);
         assert_eq!(zoom_spec(0.1).label(), "Zoom Blur");
         assert_eq!(zoom_spec(0.1).mode_id(), 32);
-        assert_eq!(EffectSpec::COUNT, 99);
+        assert_eq!(EffectSpec::COUNT, 112);
         assert_eq!(
             EffectSpec::from_mode_id(31),
             Some(radial_spec(RADIAL_BLUR_DEFAULT_ANGLE))
@@ -13668,7 +14198,7 @@ mod tests {
             EffectSpec::from_mode_id(32),
             Some(zoom_spec(ZOOM_BLUR_DEFAULT_AMOUNT))
         );
-        assert_eq!(EffectSpec::from_mode_id(99), None);
+        assert_eq!(EffectSpec::from_mode_id(112), None);
         assert_eq!(BLUR_SAMPLE_COUNT, 16);
         assert_eq!(RADIAL_BLUR_ANGLE_MAX, 360.0);
         assert_eq!(ZOOM_BLUR_AMOUNT_MAX, 1.0);
@@ -13914,7 +14444,7 @@ mod tests {
         assert_eq!(bulge_spec(0.5).mode_id(), 33);
         assert_eq!(twist_spec(30.0).label(), "Twist");
         assert_eq!(twist_spec(30.0).mode_id(), 34);
-        assert_eq!(EffectSpec::COUNT, 99);
+        assert_eq!(EffectSpec::COUNT, 112);
         assert_eq!(
             EffectSpec::from_mode_id(33),
             Some(bulge_spec(BULGE_DEFAULT_AMOUNT))
@@ -13923,7 +14453,7 @@ mod tests {
             EffectSpec::from_mode_id(34),
             Some(twist_spec(TWIST_DEFAULT_ANGLE))
         );
-        assert_eq!(EffectSpec::from_mode_id(99), None);
+        assert_eq!(EffectSpec::from_mode_id(112), None);
         assert_eq!(BULGE_AMOUNT_MAX, 1.0);
         assert_eq!(TWIST_ANGLE_MAX, 360.0);
         // Sanitizing.
@@ -14182,7 +14712,7 @@ mod tests {
         assert_eq!(median_spec(2).label(), "Median Blur");
         assert_eq!(bw_spec(1.0, 1.0, 1.0).mode_id(), 35);
         assert_eq!(median_spec(1).mode_id(), 36);
-        assert_eq!(EffectSpec::COUNT, 99);
+        assert_eq!(EffectSpec::COUNT, 112);
         assert_eq!(
             EffectSpec::from_mode_id(35),
             Some(bw_spec(
@@ -14195,7 +14725,7 @@ mod tests {
             EffectSpec::from_mode_id(36),
             Some(median_spec(MEDIAN_BLUR_DEFAULT_RADIUS))
         );
-        assert_eq!(EffectSpec::from_mode_id(99), None);
+        assert_eq!(EffectSpec::from_mode_id(112), None);
         assert_eq!(BLACK_AND_WHITE_WEIGHT_MAX, 2.0);
         assert_eq!(MEDIAN_BLUR_MIN_RADIUS, 1);
         assert_eq!(MEDIAN_BLUR_MAX_RADIUS, 5);
@@ -14488,7 +15018,7 @@ mod tests {
         assert_eq!(surface_spec(2, 32).mode_id(), 37);
         assert_eq!(red_eye_spec(1.0).label(), "Red Eye Removal");
         assert_eq!(red_eye_spec(1.0).mode_id(), 38);
-        assert_eq!(EffectSpec::COUNT, 99);
+        assert_eq!(EffectSpec::COUNT, 112);
         assert_eq!(
             EffectSpec::from_mode_id(37),
             Some(surface_spec(
@@ -14500,7 +15030,7 @@ mod tests {
             EffectSpec::from_mode_id(38),
             Some(red_eye_spec(RED_EYE_DEFAULT_AMOUNT))
         );
-        assert_eq!(EffectSpec::from_mode_id(99), None);
+        assert_eq!(EffectSpec::from_mode_id(112), None);
         assert_eq!(SURFACE_BLUR_MIN_RADIUS, 1);
         assert_eq!(SURFACE_BLUR_MAX_RADIUS, 5);
         assert_eq!(SURFACE_BLUR_DEFAULT_RADIUS, 2);
@@ -14841,7 +15371,7 @@ mod tests {
         assert_eq!(fragment_spec(8, 8.0, 0.0).mode_id(), 39);
         assert_eq!(tile_spec(40, 8.0, 30.0).label(), "Tile");
         assert_eq!(tile_spec(40, 8.0, 30.0).mode_id(), 40);
-        assert_eq!(EffectSpec::COUNT, 99);
+        assert_eq!(EffectSpec::COUNT, 112);
         assert_eq!(
             EffectSpec::from_mode_id(39),
             Some(fragment_spec(
@@ -14858,7 +15388,7 @@ mod tests {
                 TILE_DEFAULT_ROTATION
             ))
         );
-        assert_eq!(EffectSpec::from_mode_id(99), None);
+        assert_eq!(EffectSpec::from_mode_id(112), None);
         // Sanitizing.
         assert_eq!(sanitize_fragment_blur_count(0), 2);
         assert_eq!(sanitize_fragment_blur_count(1), 2);
@@ -15138,7 +15668,7 @@ mod tests {
         assert_eq!(balance_spec(0.1, 0.2, -0.3).mode_id(), 41);
         assert_eq!(highlights_spec(0.1, -0.2).label(), "Highlights & Shadows");
         assert_eq!(highlights_spec(0.1, -0.2).mode_id(), 42);
-        assert_eq!(EffectSpec::COUNT, 99);
+        assert_eq!(EffectSpec::COUNT, 112);
         assert_eq!(
             EffectSpec::from_mode_id(41),
             Some(balance_spec(0.0, 0.0, 0.0))
@@ -15147,7 +15677,7 @@ mod tests {
             EffectSpec::from_mode_id(42),
             Some(highlights_spec(0.0, 0.0))
         );
-        assert_eq!(EffectSpec::from_mode_id(99), None);
+        assert_eq!(EffectSpec::from_mode_id(112), None);
         // Sanitizing: [-1, 1], NaN -> 0 (both effects).
         assert_eq!(
             balance_spec(f32::NAN, 5.0, -5.0).sanitized(),
@@ -15398,7 +15928,7 @@ mod tests {
         assert_eq!(julia_spec(1.0, 45.0, 64).mode_id(), 43);
         assert_eq!(mandelbrot_spec(1.0, -0.5, 0.0).label(), "Mandelbrot");
         assert_eq!(mandelbrot_spec(1.0, -0.5, 0.0).mode_id(), 44);
-        assert_eq!(EffectSpec::COUNT, 99);
+        assert_eq!(EffectSpec::COUNT, 112);
         assert_eq!(
             EffectSpec::from_mode_id(43),
             Some(julia_spec(
@@ -15415,7 +15945,7 @@ mod tests {
                 MANDELBROT_DEFAULT_CENTER_Y
             ))
         );
-        assert_eq!(EffectSpec::from_mode_id(99), None);
+        assert_eq!(EffectSpec::from_mode_id(112), None);
         // Sanitizing.
         assert_eq!(sanitize_fractal_zoom(f32::NAN), 1.0);
         assert_eq!(sanitize_fractal_zoom(0.0), 0.1);
@@ -15701,7 +16231,7 @@ mod tests {
         assert_eq!(lens_spec(0.5).mode_id(), 45);
         assert_eq!(dents_spec(32.0, 4.0).label(), "Dents");
         assert_eq!(dents_spec(32.0, 4.0).mode_id(), 46);
-        assert_eq!(EffectSpec::COUNT, 99);
+        assert_eq!(EffectSpec::COUNT, 112);
         assert_eq!(
             EffectSpec::from_mode_id(45),
             Some(EffectSpec::Lens { amount: 0.0 })
@@ -15710,7 +16240,7 @@ mod tests {
             EffectSpec::from_mode_id(46),
             Some(dents_spec(DENTS_DEFAULT_SCALE, DENTS_DEFAULT_DEPTH))
         );
-        assert_eq!(EffectSpec::from_mode_id(99), None);
+        assert_eq!(EffectSpec::from_mode_id(112), None);
         // Sanitizing.
         assert_eq!(sanitize_lens_amount(f32::NAN), 0.0);
         assert_eq!(sanitize_lens_amount(-100.0), -1.0);
@@ -15945,12 +16475,12 @@ mod tests {
     fn bevel_metadata_modes_and_serde() {
         assert_eq!(bevel_spec(45.0, 0.5).label(), "Bevel");
         assert_eq!(bevel_spec(45.0, 0.5).mode_id(), 47);
-        assert_eq!(EffectSpec::COUNT, 99);
+        assert_eq!(EffectSpec::COUNT, 112);
         assert_eq!(
             EffectSpec::from_mode_id(47),
             Some(bevel_spec(BEVEL_DEFAULT_ANGLE, BEVEL_DEFAULT_STRENGTH))
         );
-        assert_eq!(EffectSpec::from_mode_id(99), None);
+        assert_eq!(EffectSpec::from_mode_id(112), None);
         // Sanitizing.
         assert_eq!(sanitize_bevel_angle(f32::NAN), 45.0);
         assert_eq!(sanitize_bevel_angle(-10.0), 0.0);
@@ -16261,10 +16791,10 @@ mod tests {
         assert_eq!(polar_spec(1.0).mode_id(), 48);
         assert_eq!(soften_spec(0.5).label(), "Soften");
         assert_eq!(soften_spec(0.5).mode_id(), 49);
-        assert_eq!(EffectSpec::COUNT, 99);
+        assert_eq!(EffectSpec::COUNT, 112);
         assert_eq!(EffectSpec::from_mode_id(48), Some(polar_spec(0.0)));
         assert_eq!(EffectSpec::from_mode_id(49), Some(soften_spec(0.0)));
-        assert_eq!(EffectSpec::from_mode_id(99), None);
+        assert_eq!(EffectSpec::from_mode_id(112), None);
         // Sanitizing.
         assert_eq!(sanitize_polar_inversion_amount(f32::NAN), 0.0);
         assert_eq!(sanitize_polar_inversion_amount(-100.0), -4.0);
@@ -16573,7 +17103,7 @@ mod tests {
     fn reduce_noise_metadata_modes_and_serde() {
         assert_eq!(reduce_spec(2, 0.5).label(), "Reduce Noise");
         assert_eq!(reduce_spec(2, 0.5).mode_id(), 50);
-        assert_eq!(EffectSpec::COUNT, 99);
+        assert_eq!(EffectSpec::COUNT, 112);
         assert_eq!(
             EffectSpec::from_mode_id(50),
             Some(reduce_spec(
@@ -16581,7 +17111,7 @@ mod tests {
                 REDUCE_NOISE_DEFAULT_STRENGTH
             ))
         );
-        assert_eq!(EffectSpec::from_mode_id(99), None);
+        assert_eq!(EffectSpec::from_mode_id(112), None);
         // Sanitizing.
         assert_eq!(sanitize_reduce_noise_radius(0), 1);
         assert_eq!(sanitize_reduce_noise_radius(100), 5);
@@ -16789,7 +17319,7 @@ mod tests {
             .mode_id(),
             57
         );
-        assert_eq!(EffectSpec::from_mode_id(99), None);
+        assert_eq!(EffectSpec::from_mode_id(112), None);
     }
 
     #[test]
@@ -16899,8 +17429,8 @@ mod tests {
             assert!(spec.is_identity(), "{spec:?}");
             assert_eq!(apply_effect(&ramp, spec), ramp);
         }
-        assert_eq!(EffectSpec::COUNT, 99);
-        assert_eq!(EffectSpec::from_mode_id(99), None);
+        assert_eq!(EffectSpec::COUNT, 112);
+        assert_eq!(EffectSpec::from_mode_id(112), None);
         assert_eq!(EffectSpec::from_mode_id(63).unwrap().mode_id(), 63);
 
         let mirrored = mirror(&ramp, 0, 1.0);
@@ -17125,7 +17655,7 @@ mod tests {
                 serde_json::from_str::<EffectSpec>(&serde_json::to_string(&spec).unwrap()).unwrap(),
                 spec
             );
-            assert!(EffectSpec::from_mode_id(99).is_none());
+            assert!(EffectSpec::from_mode_id(112).is_none());
         }
     }
 

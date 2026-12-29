@@ -137,6 +137,12 @@ fn demo_spec_for(name: &str, default: EffectSpec) -> EffectSpec {
             neutral_threshold: 0.02,
             strength: 0.9,
         },
+        "channel_mixer" => EffectSpec::ChannelMixer {
+            red: [0.2, 0.8, 0.0],
+            green: [0.0, 0.9, 0.1],
+            blue: [0.15, 0.0, 0.85],
+            monochrome: false,
+        },
         _ => default,
     }
 }
@@ -164,12 +170,16 @@ pub fn category_presets(category: &str) -> Result<Vec<(String, EffectSpec)>, Str
             "neonfy",
             "vignette",
             "drop_shadow",
+            "inner_shadow",
+            "inner_glow",
             "outline",
             "bevel",
             "pixelate",
             "emboss",
             "edge_detect",
             "noise",
+            "film_grain",
+            "halation",
             "frosted_glass",
             "halftone",
             "pencil_sketch",
@@ -193,6 +203,7 @@ pub fn category_presets(category: &str) -> Result<Vec<(String, EffectSpec)>, Str
             "temperature_tint",
             "desaturate",
             "color_balance",
+            "channel_mixer",
             "vibrance",
             "colorize",
             "gradient_map",
@@ -222,6 +233,8 @@ pub fn category_presets(category: &str) -> Result<Vec<(String, EffectSpec)>, Str
             "tile",
             "lens",
             "polar_inversion",
+            "polar_coordinates",
+            "displacement_map",
             "mirror",
             "offset",
             "shear",
@@ -232,6 +245,8 @@ pub fn category_presets(category: &str) -> Result<Vec<(String, EffectSpec)>, Str
             "pixelate",
             "slice",
             "noise",
+            "film_grain",
+            "halation",
             "vignette",
             "emboss",
             "edge_detect",
@@ -260,6 +275,8 @@ pub fn category_presets(category: &str) -> Result<Vec<(String, EffectSpec)>, Str
             "median_blur",
             "surface_blur",
             "fragment_blur",
+            "tilt_shift",
+            "lens_blur",
             "soften",
         ],
         "tone" => &[
@@ -275,6 +292,8 @@ pub fn category_presets(category: &str) -> Result<Vec<(String, EffectSpec)>, Str
             "black_and_white",
             "threshold",
             "highlights_shadows",
+            "clarity",
+            "dehaze",
             "solarize",
         ],
         "photo" => &[
@@ -282,6 +301,14 @@ pub fn category_presets(category: &str) -> Result<Vec<(String, EffectSpec)>, Str
             "reduce_noise",
             "sharpen",
             "sharpen_laplacian",
+            "unsharp_mask",
+            "high_pass",
+            "clarity",
+            "dehaze",
+            "tilt_shift",
+            "lens_blur",
+            "film_grain",
+            "halation",
             "directional_emboss",
             "bleach_bypass",
         ],
@@ -451,6 +478,52 @@ mod tests {
             assert!(
                 !spec.is_identity(),
                 "gallery preset `{name}` is still an identity no-op: {spec:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn classical_photo_effects_are_curated_and_visible_on_reference() {
+        let curated: std::collections::HashSet<String> = GALLERY_CATEGORIES
+            .iter()
+            .copied()
+            .filter(|&cat| cat != "all")
+            .flat_map(|cat| category_presets(cat).expect("valid category"))
+            .map(|(name, _)| name)
+            .collect();
+        let all_presets: std::collections::HashMap<String, EffectSpec> = category_presets("all")
+            .expect("all category")
+            .into_iter()
+            .collect();
+        let reference = synthetic_reference_surface(96, 96);
+
+        for name in [
+            "unsharp_mask",
+            "high_pass",
+            "clarity",
+            "dehaze",
+            "inner_shadow",
+            "inner_glow",
+            "tilt_shift",
+            "lens_blur",
+            "channel_mixer",
+            "film_grain",
+            "halation",
+            "polar_coordinates",
+            "displacement_map",
+        ] {
+            assert!(
+                curated.contains(name),
+                "curated gallery categories are missing `{name}`"
+            );
+            let spec = all_presets
+                .get(name)
+                .unwrap_or_else(|| panic!("`all` gallery is missing `{name}`"));
+            let out = vpaint_core::apply_effect(&reference, spec);
+            assert_ne!(
+                out.pixels(),
+                reference.pixels(),
+                "gallery preset `{name}` produced no visible change on synthetic_reference_surface"
             );
         }
     }
