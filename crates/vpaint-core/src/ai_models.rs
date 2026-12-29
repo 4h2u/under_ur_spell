@@ -168,6 +168,63 @@ impl PackManifest {
             _ => self.note,
         }
     }
+
+    pub fn size_label(&self) -> String {
+        format_size_bytes(self.size)
+    }
+
+    pub fn storage_and_memory_label(&self) -> String {
+        format_storage_and_memory(self.size, self.min_ram_mb, self.min_vram_mb)
+    }
+}
+
+pub fn format_size_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GB", b / GIB)
+    } else if b >= 100.0 * MIB {
+        format!("{:.0} MB", b / MIB)
+    } else if b >= MIB {
+        format!("{:.1} MB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.0} KB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+pub fn format_memory_mb(mb: u32) -> String {
+    if mb >= 1024 && mb.is_multiple_of(1024) {
+        format!("{} GB", mb / 1024)
+    } else if mb >= 1024 {
+        format!("{:.1} GB", f64::from(mb) / 1024.0)
+    } else {
+        format!("{mb} MB")
+    }
+}
+
+pub fn format_storage_and_memory(size_bytes: u64, min_ram_mb: u32, min_vram_mb: u32) -> String {
+    let mut parts = Vec::new();
+    if size_bytes > 0 {
+        parts.push(format!("{} disk", format_size_bytes(size_bytes)));
+    }
+    if min_ram_mb > 0 {
+        parts.push(format!("≥ {} RAM", format_memory_mb(min_ram_mb)));
+    }
+    if min_vram_mb > 0 {
+        parts.push(format!("≥ {} VRAM", format_memory_mb(min_vram_mb)));
+    }
+    parts.join(" · ")
+}
+
+pub fn combined_storage_and_memory_label(packs: &[&PackManifest]) -> String {
+    let total_bytes: u64 = packs.iter().map(|p| p.size).sum();
+    let max_ram: u32 = packs.iter().map(|p| p.min_ram_mb).max().unwrap_or(0);
+    let max_vram: u32 = packs.iter().map(|p| p.min_vram_mb).max().unwrap_or(0);
+    format_storage_and_memory(total_bytes, max_ram, max_vram)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2549,5 +2606,34 @@ mod tests {
         assert_eq!(matte[2].1, ai_rt_inst.path);
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn storage_and_memory_labels_cover_all_registry_models() {
+        assert_eq!(format_size_bytes(512), "512 B");
+        assert_eq!(format_size_bytes(2048), "2 KB");
+        assert_eq!(format_size_bytes(18_352_469), "17.5 MB");
+        assert_eq!(format_size_bytes(224_005_088), "214 MB");
+        assert_eq!(format_size_bytes(2 * 1024 * 1024 * 1024), "2.00 GB");
+        assert_eq!(format_memory_mb(512), "512 MB");
+        assert_eq!(format_memory_mb(2048), "2 GB");
+        assert_eq!(format_memory_mb(4096), "4 GB");
+
+        for pack in builtin_registry()
+            .into_iter()
+            .filter(|p| p.kind == PackKind::Model && !p.test_only)
+        {
+            let label = pack.storage_and_memory_label();
+            assert!(
+                !label.is_empty(),
+                "expected non-empty storage/memory label for {}",
+                pack.id
+            );
+            assert!(
+                label.contains("disk") || label.contains("RAM"),
+                "expected disk or RAM info for {}: {label}",
+                pack.id
+            );
+        }
     }
 }

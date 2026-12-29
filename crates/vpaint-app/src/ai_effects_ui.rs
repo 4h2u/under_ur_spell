@@ -429,17 +429,22 @@ impl EditorApp {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Model:");
                     for (model_id, _, _) in &installed {
-                        let label = registry
-                            .iter()
-                            .find(|pack| pack.id == model_id.as_str())
+                        let manifest = registry.iter().find(|pack| pack.id == model_id.as_str());
+                        let label = manifest
                             .map(|pack| pack.display_name())
                             .unwrap_or(model_id.as_str());
-                        crate::theme::selectable_value(
+                        let response = crate::theme::selectable_value(
                             ui,
                             &mut selected_id,
                             model_id.clone(),
                             label,
                         );
+                        if let Some(pack) = manifest {
+                            let specs = pack.storage_and_memory_label();
+                            if !specs.is_empty() {
+                                response.on_hover_text(specs);
+                            }
+                        }
                     }
                 });
             }
@@ -453,7 +458,19 @@ impl EditorApp {
                     .map(|pack| pack.display_name())
                     .unwrap_or(sel_id.as_str());
                 let summary = manifest.map(|pack| pack.short_summary()).unwrap_or("");
-                ui.label(egui::RichText::new(format!("Active model: {display_name}")).strong());
+                let specs = manifest
+                    .map(|pack| pack.storage_and_memory_label())
+                    .unwrap_or_default();
+                if specs.is_empty() {
+                    ui.label(egui::RichText::new(format!("Active model: {display_name}")).strong());
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("Active model: {display_name}")).strong(),
+                        );
+                        ui.weak(format!("({specs})"));
+                    });
+                }
                 if !summary.is_empty() {
                     ui.label(egui::RichText::new(summary).small());
                 }
@@ -465,6 +482,9 @@ impl EditorApp {
                     .default_open(false)
                     .show(ui, |ui| {
                         ui.label(format!("Model ID: {sel_id}"));
+                        if !specs.is_empty() {
+                            ui.label(format!("Storage & memory: {specs}"));
+                        }
                         ui.label(format!("Runtime: {}", sel_runtime.display()));
                         ui.label(format!("Model: {}", sel_path.display()));
                     });
@@ -524,10 +544,30 @@ impl EditorApp {
                         && pack.https_url.is_some()
                         && (!runtime_needed
                             || runtime_pack.is_some_and(|rt| rt.https_url.is_some()));
+                    let specs = pack.storage_and_memory_label();
+                    let download_bytes = pack.size
+                        + if runtime_needed {
+                            runtime_pack.map_or(0, |rt| rt.size)
+                        } else {
+                            0
+                        };
+                    let install_btn = if download_bytes > 0 {
+                        let dl = vpaint_core::ai_models::format_size_bytes(download_bytes);
+                        if runtime_needed && runtime_pack.is_some_and(|rt| rt.size > 0) {
+                            format!("Install ({dl} incl. runtime)")
+                        } else {
+                            format!("Install ({dl})")
+                        }
+                    } else {
+                        "Install".to_owned()
+                    };
                     ui.horizontal_wrapped(|ui| {
                         ui.label(egui::RichText::new(pack.display_name()).strong());
+                        if !specs.is_empty() {
+                            ui.weak(format!("({specs})"));
+                        }
                         if ui
-                            .add_enabled(can_install, crate::theme::CornerButton::new("Install"))
+                            .add_enabled(can_install, crate::theme::CornerButton::new(install_btn))
                             .on_hover_text(format!(
                                 "Install {} (accepts {} license)",
                                 pack.display_name(),
@@ -731,21 +771,32 @@ impl EditorApp {
             .iter()
             .filter(|p| p.kind == vpaint_core::ai_models::PackKind::Model)
             .count();
+        let pack_refs: Vec<&vpaint_core::ai_models::PackManifest> = packs.iter().collect();
+        let specs = vpaint_core::ai_models::combined_storage_and_memory_label(&pack_refs);
+        let total_bytes: u64 = packs.iter().map(|p| p.size).sum();
+        let button_label = if total_bytes > 0 {
+            format!(
+                "Install recommended model ({}) & accept license",
+                vpaint_core::ai_models::format_size_bytes(total_bytes)
+            )
+        } else {
+            "Install recommended model & accept license".to_owned()
+        };
         ui.group(|ui| {
             ui.label(format!(
                 "Recommended: {title} ({runtimes} runtime, {models} model pack{}).",
                 if models == 1 { "" } else { "s" }
             ));
+            if !specs.is_empty() {
+                ui.weak(format!("Storage & memory: {specs}"));
+            }
             ui.label(format!(
                 "By clicking Install, you accept the pack licenses: {}.",
                 licenses.join(", ")
             ));
             let busy = self.ai_install_job.is_some();
             if ui
-                .add_enabled(
-                    !busy,
-                    crate::theme::CornerButton::new("Install recommended model & accept license"),
-                )
+                .add_enabled(!busy, crate::theme::CornerButton::new(button_label))
                 .clicked()
             {
                 self.ai_license_accepted = true;
@@ -881,10 +932,22 @@ impl EditorApp {
         let runtime_ready = verified(runtime_item) || bundled_runtime.is_some();
         let ready = runtime_ready && verified(model_item);
         let busy = self.ai_install_job.is_some();
+        let model_specs = model_pack.storage_and_memory_label();
+        let runtime_size_note = if !runtime_ready && runtime_pack.size > 0 {
+            format!(
+                " (+ {} runtime)",
+                vpaint_core::ai_models::format_size_bytes(runtime_pack.size)
+            )
+        } else {
+            String::new()
+        };
         ui.group(|ui| {
             ui.set_min_width(400.0);
             ui.label(egui::RichText::new(title).strong());
             ui.label(note);
+            if !model_specs.is_empty() {
+                ui.weak(format!("Storage & memory: {model_specs}{runtime_size_note}"));
+            }
             if ready {
                 ui.colored_label(egui::Color32::from_rgb(110, 190, 130), "Installed");
                 if let Some(item) = model_item {
@@ -1046,10 +1109,25 @@ impl EditorApp {
         let runtime_ready = verified(runtime_item) || bundled_runtime.is_some();
         let ready = runtime_ready && verified(model_a_item) && verified(model_b_item);
         let busy = self.ai_install_job.is_some();
+        let pair_specs = vpaint_core::ai_models::combined_storage_and_memory_label(&[
+            model_a_pack,
+            model_b_pack,
+        ]);
+        let runtime_size_note = if !runtime_ready && runtime_pack.size > 0 {
+            format!(
+                " (+ {} runtime)",
+                vpaint_core::ai_models::format_size_bytes(runtime_pack.size)
+            )
+        } else {
+            String::new()
+        };
         ui.group(|ui| {
             ui.set_min_width(400.0);
             ui.label(egui::RichText::new(title).strong());
             ui.label(note);
+            if !pair_specs.is_empty() {
+                ui.weak(format!("Storage & memory: {pair_specs}{runtime_size_note}"));
+            }
             if ready {
                 ui.colored_label(egui::Color32::from_rgb(110, 190, 130), "Installed");
                 if let Some(item) = model_a_item {

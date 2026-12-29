@@ -230,8 +230,14 @@ impl crate::app::EditorApp {
             let Some(runtime) = installed.iter().find(|pack| pack.id == runtime_id) else {
                 continue;
             };
+            let specs = manifest.storage_and_memory_label();
+            let label = if specs.is_empty() {
+                colorize_model_label(&model.id).to_owned()
+            } else {
+                format!("{} ({specs})", colorize_model_label(&model.id))
+            };
             choices.push((
-                colorize_model_label(&model.id).to_owned(),
+                label,
                 runtime.path.display().to_string(),
                 model.path.display().to_string(),
             ));
