@@ -825,7 +825,7 @@ impl super::app::EditorApp {
                             self.select_next_tab();
                             ui.close_menu();
                         }
-                        if ui.button("Previous Tab    Ctrl+Shift+Tab").clicked() {
+                        if crate::theme::button(ui, "Previous Tab    Ctrl+Shift+Tab").clicked() {
                             self.select_previous_tab();
                             ui.close_menu();
                         }
