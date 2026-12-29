@@ -282,7 +282,12 @@ pub fn live_tool_definitions() -> Vec<Value> {
                     "ignore_mask": {
                         "type": "boolean",
                         "default": false,
-                        "description": "Ignore the active GUI selection mask for this batch."
+                        "description": "Ignore the active GUI selection mask when no AI Work Zone is active. Never bypasses an active AI Work Zone."
+                    },
+                    "respect_selection": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When an AI Work Zone is active, intersect it with the human's active GUI selection instead of operating independently inside the full AI Work Zone."
                     },
                     "preview_max_dim": {
                         "type": "integer",
@@ -297,7 +302,7 @@ pub fn live_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "live_apply_effect",
-            "description": "Apply a classical `EffectSpec` JSON step or a saved Workchain's classical steps onto the active layer in the open GUI window with a real GUI undo step, respecting the active selection unless `ignore_mask: true`.",
+            "description": "Apply a classical `EffectSpec` JSON step or a saved Workchain's classical steps onto the active layer in the open GUI window with a real GUI undo step. When an AI Work Zone is active it clips to the AI Work Zone independently of the human's selection unless `respect_selection: true`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -310,7 +315,13 @@ pub fn live_tool_definitions() -> Vec<Value> {
                     },
                     "ignore_mask": {
                         "type": "boolean",
-                        "default": false
+                        "default": false,
+                        "description": "Ignore the active GUI selection mask when no AI Work Zone is active. Never bypasses an active AI Work Zone."
+                    },
+                    "respect_selection": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When an AI Work Zone is active, intersect it with the human's active GUI selection instead of operating independently inside the full AI Work Zone."
                     },
                     "preview_max_dim": {
                         "type": "integer",
@@ -362,7 +373,13 @@ pub fn live_tool_definitions() -> Vec<Value> {
                     },
                     "ignore_mask": {
                         "type": "boolean",
-                        "default": false
+                        "default": false,
+                        "description": "Ignore the active GUI selection mask when no AI Work Zone is active. Never bypasses an active AI Work Zone."
+                    },
+                    "respect_selection": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When an AI Work Zone is active, intersect it with the human's active GUI selection instead of operating independently inside the full AI Work Zone."
                     }
                 },
                 "required": ["variants"]

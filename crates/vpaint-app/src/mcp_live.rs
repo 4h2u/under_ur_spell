@@ -408,10 +408,21 @@ impl EditorApp {
 
     /// Computes the hard-enforced effective mask for Live MCP mutations.
     ///
-    /// `ignore_selection: true` may ONLY ignore `doc.selection()`, NEVER `self.ai_zone`.
-    /// When both `ai_zone` and `doc.selection()` are active (and `!ignore_selection`),
-    /// returns the pixel-wise intersection `min(zone[i], sel[i])`.
-    pub(crate) fn effective_ai_mask(&self, ignore_selection: bool) -> Option<Selection> {
+    /// When an `ai_zone` is active, it is the AI's dedicated workspace and stays
+    /// independent of the human's normal `doc.selection()` so both can work
+    /// simultaneously on different regions without colliding.
+    ///
+    /// - With `ai_zone` active: uses `ai_zone` directly by default; only
+    ///   intersects with `doc.selection()` when `respect_selection: true` is
+    ///   explicitly passed (returning an error if the intersection is empty
+    ///   instead of silently discarding the edit). `ignore_mask: true` never
+    ///   bypasses `ai_zone`.
+    /// - Without `ai_zone`: respects `doc.selection()` unless `ignore_mask: true`.
+    pub(crate) fn effective_ai_mask(
+        &self,
+        ignore_selection: bool,
+        respect_selection: bool,
+    ) -> Result<Option<Selection>, String> {
         let (w, h) = (self.doc.width(), self.doc.height());
         let zone = self.active_ai_zone();
         let sel = if ignore_selection {
@@ -419,13 +430,22 @@ impl EditorApp {
         } else {
             self.doc
                 .selection()
-                .filter(|s| s.width() == w && s.height() == h)
+                .filter(|s| s.width() == w && s.height() == h && s.bounds().is_some())
         };
         match (zone, sel) {
-            (Some(z), Some(s)) => intersect_masks_min(z, s),
-            (Some(z), None) => Some(z.clone()),
-            (None, Some(s)) => Some(s.clone()),
-            (None, None) => None,
+            (Some(z), Some(s)) if respect_selection => {
+                let intersected = intersect_masks_min(z, s).filter(|m| m.bounds().is_some());
+                match intersected {
+                    Some(mask) => Ok(Some(mask)),
+                    None => Err(
+                        "Active selection does not overlap the AI Work Zone (0 pixels in common). Omit `respect_selection` to work inside the full AI Work Zone."
+                            .to_owned(),
+                    ),
+                }
+            }
+            (Some(z), _) => Ok(Some(z.clone())),
+            (None, Some(s)) => Ok(Some(s.clone())),
+            (None, None) => Ok(None),
         }
     }
 
@@ -738,12 +758,16 @@ impl EditorApp {
             .get("ignore_mask")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let respect_selection = args
+            .get("respect_selection")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let preview_max_dim = parse_preview_max_dim(args, 512);
         let grid_overlay = parse_grid_overlay(args);
 
         let base = self.doc.active_layer().surface.clone();
         let clipped_to_ai_zone = self.active_ai_zone().is_some();
-        let effective_mask = self.effective_ai_mask(ignore_mask);
+        let effective_mask = self.effective_ai_mask(ignore_mask, respect_selection)?;
         let mask_used = effective_mask.is_some();
 
         let (drawn, op_names) = execute_draw_batch(&base, raw_ops, effective_mask.as_ref())?;
@@ -859,12 +883,16 @@ impl EditorApp {
             .get("ignore_mask")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let respect_selection = args
+            .get("respect_selection")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let preview_max_dim = parse_preview_max_dim(args, 512);
         let grid_overlay = parse_grid_overlay(args);
 
         let base = self.doc.active_layer().surface.clone();
         let clipped_to_ai_zone = self.active_ai_zone().is_some();
-        let effective_mask = self.effective_ai_mask(ignore_mask);
+        let effective_mask = self.effective_ai_mask(ignore_mask, respect_selection)?;
         let mask_used = effective_mask.is_some();
 
         let mut working = base.clone();
@@ -947,10 +975,14 @@ impl EditorApp {
             .get("ignore_mask")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let respect_selection = args
+            .get("respect_selection")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
 
         let base = self.doc.active_layer().surface.clone();
         let clipped_to_ai_zone = self.active_ai_zone().is_some();
-        let effective_mask = self.effective_ai_mask(ignore_mask);
+        let effective_mask = self.effective_ai_mask(ignore_mask, respect_selection)?;
         let mask_used = effective_mask.is_some();
 
         let mut specs = Vec::with_capacity(variants_arr.len());
@@ -1166,7 +1198,12 @@ impl EditorApp {
                     .to_owned()
             })?;
         let mask = match &active_zone {
-            Some(zone) => intersect_masks_min(&raw_selection, zone).unwrap_or(raw_selection),
+            Some(zone) => intersect_masks_min(&raw_selection, zone)
+                .filter(|m| m.bounds().is_some())
+                .ok_or_else(|| {
+                    "Active selection does not overlap the AI Work Zone (0 pixels in common)."
+                        .to_owned()
+                })?,
             None => raw_selection,
         };
 
@@ -2030,5 +2067,91 @@ mod tests {
             &json!({ "action": "rename", "index": 1, "name": "Active Renamed" }),
         ));
         assert_eq!(rename_active["layers"][1]["name"], "Active Renamed");
+    }
+
+    #[test]
+    fn mcp_ai_zone_works_while_human_has_disjoint_selection() {
+        let mut app = EditorApp::test_new(Document::new(64, 64));
+        let bg = Rgba8::new(20, 40, 80, 255);
+        app.doc.active_layer_mut().surface.fill(bg);
+
+        // Human has a normal selection on (0..16, 0..16).
+        let human_sel = Selection::rectangle(64, 64, Rect::new(0, 0, 16, 16));
+        app.doc.set_selection(Some(human_sel));
+
+        // AI Work Zone is on a completely disjoint region (32..64, 32..64).
+        app.ai_zone = Some(Selection::rectangle(64, 64, Rect::new(32, 32, 32, 32)));
+
+        // 1. Default `live_draw` (NO `ignore_mask: true`) MUST succeed inside AI Zone
+        //    without silently discarding pixels, and leave human's selection untouched.
+        let draw_json = extract_json(&app.execute_live_tool(
+            "live_draw",
+            &json!({
+                "ops": [{
+                    "op": "rect",
+                    "x": 0, "y": 0, "width": 64, "height": 64,
+                    "fill": [255, 220, 40, 255]
+                }]
+            }),
+        ));
+        assert_eq!(draw_json["clipped_to_ai_zone"], true);
+        assert_eq!(draw_json["ops_applied"], 1);
+        assert_eq!(draw_json["undo_count"], 1);
+        // Inside AI Zone -> yellow.
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(40, 40)),
+            Some(Rgba8::new(255, 220, 40, 255))
+        );
+        // Inside human's selection (outside AI Zone) -> untouched bg!
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(8, 8)),
+            Some(bg)
+        );
+
+        // 2. Explicit `respect_selection: true` with disjoint selection MUST return an error
+        //    and MUST NOT push a bogus undo step.
+        let empty_intersect = app.execute_live_tool(
+            "live_draw",
+            &json!({
+                "respect_selection": true,
+                "ops": [{
+                    "op": "rect",
+                    "x": 0, "y": 0, "width": 64, "height": 64,
+                    "fill": [10, 200, 10, 255]
+                }]
+            }),
+        );
+        assert!(empty_intersect.is_error);
+        let ContentBlock::Text { text } = &empty_intersect.content[0] else {
+            panic!("expected error text");
+        };
+        assert!(
+            text.contains("does not overlap"),
+            "unexpected error text: {text}"
+        );
+        assert_eq!(app.history.undo_labels().count(), 1);
+
+        // 3. `live_selection_edit` with disjoint selection MUST return an error instead of
+        //    escaping the AI Zone or silently doing nothing.
+        let empty_sel_edit = app.execute_live_tool(
+            "live_selection_edit",
+            &json!({
+                "op": "clear_masked"
+            }),
+        );
+        assert!(empty_sel_edit.is_error);
+        let ContentBlock::Text { text } = &empty_sel_edit.content[0] else {
+            panic!("expected error text");
+        };
+        assert!(
+            text.contains("does not overlap"),
+            "unexpected error text: {text}"
+        );
+        // Human's region is still intact, no bogus undo step pushed.
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(8, 8)),
+            Some(bg)
+        );
+        assert_eq!(app.history.undo_labels().count(), 1);
     }
 }
