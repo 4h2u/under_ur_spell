@@ -322,8 +322,10 @@ impl EditorApp {
         }
 
         // Active AI Work Zone overlay (completely independent of `doc.selection()`).
-        // Draws a subtle dark veil outside the zone bounds, a crisp Sakura dashed
-        // contour/border, and a sleek "AI ZONE" pill badge at the top-left corner.
+        // Leaves the rest of the canvas completely untouched so the user can keep
+        // working normally outside the zone. Renders in the active theme accent
+        // color with a crisp outline, subtle dashed diagonal interior hatching,
+        // and a compact "AI ZONE" pill badge at the top-left corner.
         if let Some(zone) = self
             .ai_zone
             .as_ref()
@@ -334,51 +336,63 @@ impl EditorApp {
             if clip.width() > 0.0 && clip.height() > 0.0 {
                 let zone_screen = self.screen_rect(bounds);
                 let overlay_painter = painter.with_clip_rect(clip);
-                let veil = egui::Color32::from_rgba_unmultiplied(12, 10, 16, 105);
-                // Top, bottom, left, right strips outside the AI Zone bounds.
-                let top = egui::Rect::from_min_max(
-                    image_rect.min,
-                    egui::pos2(image_rect.max.x, zone_screen.min.y.max(image_rect.min.y)),
-                );
-                if top.height() > 0.0 {
-                    overlay_painter.rect_filled(top, 0.0, veil);
-                }
-                let bottom = egui::Rect::from_min_max(
-                    egui::pos2(image_rect.min.x, zone_screen.max.y.min(image_rect.max.y)),
-                    image_rect.max,
-                );
-                if bottom.height() > 0.0 {
-                    overlay_painter.rect_filled(bottom, 0.0, veil);
-                }
-                let mid_top = zone_screen.min.y.max(image_rect.min.y);
-                let mid_bot = zone_screen.max.y.min(image_rect.max.y);
-                if mid_bot > mid_top {
-                    let left = egui::Rect::from_min_max(
-                        egui::pos2(image_rect.min.x, mid_top),
-                        egui::pos2(zone_screen.min.x.max(image_rect.min.x), mid_bot),
+                let accent = self.accent_color();
+
+                // Subtle dashed diagonal hatching strictly inside the AI Zone
+                // (theme accent color, semi-transparent so the artwork remains clear).
+                let zone_clip = zone_screen.intersect(clip);
+                if zone_clip.width() > 2.0 && zone_clip.height() > 2.0 {
+                    let hatch_painter = painter.with_clip_rect(zone_clip);
+                    let hatch_color = egui::Color32::from_rgba_unmultiplied(
+                        accent.r(),
+                        accent.g(),
+                        accent.b(),
+                        135,
                     );
-                    if left.width() > 0.0 {
-                        overlay_painter.rect_filled(left, 0.0, veil);
-                    }
-                    let right = egui::Rect::from_min_max(
-                        egui::pos2(zone_screen.max.x.min(image_rect.max.x), mid_top),
-                        egui::pos2(image_rect.max.x, mid_bot),
-                    );
-                    if right.width() > 0.0 {
-                        overlay_painter.rect_filled(right, 0.0, veil);
+                    let hatch_stroke = egui::Stroke::new(1.1_f32, hatch_color);
+                    let spacing = 14.0_f32;
+                    let dash_len = 6.0_f32;
+                    let gap_len = 5.0_f32;
+                    let step = dash_len + gap_len;
+                    let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+                    let w = zone_clip.width();
+                    let h = zone_clip.height();
+                    let mut offset = -h;
+                    while offset < w {
+                        let mut t = 0.0_f32;
+                        let max_t = (w + h) * 1.42;
+                        while t < max_t {
+                            let x0 = zone_clip.min.x + offset + t * inv_sqrt2;
+                            let y0 = zone_clip.min.y + t * inv_sqrt2;
+                            let x1 = x0 + dash_len * inv_sqrt2;
+                            let y1 = y0 + dash_len * inv_sqrt2;
+                            if x1 >= zone_clip.min.x
+                                && x0 <= zone_clip.max.x
+                                && y1 >= zone_clip.min.y
+                                && y0 <= zone_clip.max.y
+                            {
+                                let mid = egui::pos2((x0 + x1) * 0.5, (y0 + y1) * 0.5);
+                                if zone.coverage(self.screen_to_doc(mid)) > 0 {
+                                    hatch_painter.line_segment(
+                                        [egui::pos2(x0, y0), egui::pos2(x1, y1)],
+                                        hatch_stroke,
+                                    );
+                                }
+                            }
+                            t += step;
+                        }
+                        offset += spacing;
                     }
                 }
 
-                // Crisp Sakura-accent dashed contour around the AI Work Zone.
-                let sakura = egui::Color32::from_rgb(232, 155, 174);
-                let dash_stroke = egui::Stroke::new(1.8_f32, sakura);
+                // Crisp theme-accent outline around the AI Work Zone (matches normal select).
+                let outline_stroke = egui::Stroke::new(1.5_f32, accent);
                 let segments =
                     crate::app::selection_outline_screen(zone, |pt| self.doc_to_screen(pt));
-                for (idx, &[p0, p1]) in segments.iter().enumerate() {
-                    if idx % 2 == 0 {
-                        overlay_painter.line_segment([p0, p1], dash_stroke);
-                    }
+                for &[p0, p1] in &segments {
+                    overlay_painter.line_segment([p0, p1], outline_stroke);
                 }
+
                 // Sleek "AI ZONE" pill badge anchored at the top-left corner of the zone.
                 let badge_text = if self.ai_zone_lock_layer {
                     "AI ZONE · LOCKED"
@@ -386,11 +400,8 @@ impl EditorApp {
                     "AI ZONE"
                 };
                 let font = egui::FontId::proportional(10.5_f32);
-                let galley = overlay_painter.layout_no_wrap(
-                    badge_text.to_owned(),
-                    font,
-                    egui::Color32::from_rgb(24, 18, 22),
-                );
+                let badge_fg = egui::Color32::from_rgb(20, 18, 22);
+                let galley = overlay_painter.layout_no_wrap(badge_text.to_owned(), font, badge_fg);
                 let pill_pad = egui::vec2(6.0, 2.5);
                 let pill_min = egui::pos2(
                     zone_screen.min.x.clamp(
@@ -400,37 +411,52 @@ impl EditorApp {
                     (zone_screen.min.y - galley.size().y - 8.0).max(clip.min.y + 4.0),
                 );
                 let pill_rect = egui::Rect::from_min_size(pill_min, galley.size() + pill_pad * 2.0);
-                overlay_painter.rect_filled(pill_rect, 4.0_f32, sakura);
-                overlay_painter.galley(
-                    pill_rect.min + pill_pad,
-                    galley,
-                    egui::Color32::from_rgb(24, 18, 22),
-                );
+                overlay_painter.rect_filled(pill_rect, 4.0_f32, accent);
+                overlay_painter.galley(pill_rect.min + pill_pad, galley, badge_fg);
             }
         }
 
         // Preview of an in-progress AI Work Zone drag.
         if let Some(DragState::AiZoneSelect { start, current }) = &self.drag {
             let preview = self.screen_rect(Rect::from_points(*start, *current));
-            let sakura = egui::Color32::from_rgb(232, 155, 174);
-            let tint = egui::Color32::from_rgba_unmultiplied(232, 155, 174, 52);
-            painter.rect_filled(preview, 0.0, tint);
-            painter.rect_stroke(
-                preview,
-                0.0,
-                egui::Stroke::new(1.5_f32, sakura),
-                egui::StrokeKind::Middle,
-            );
+            let accent = self.accent_color();
+            let tint =
+                egui::Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 40);
+            if self.ai_zone_shape == crate::app::AiZoneShape::Ellipse {
+                let center = preview.center();
+                let rx = preview.width() * 0.5;
+                let ry = preview.height() * 0.5;
+                let steps = 48usize;
+                let pts: Vec<egui::Pos2> = (0..steps)
+                    .map(|i| {
+                        let a = (i as f32 / steps as f32) * std::f32::consts::TAU;
+                        egui::pos2(center.x + rx * a.cos(), center.y + ry * a.sin())
+                    })
+                    .collect();
+                painter.add(egui::Shape::convex_polygon(
+                    pts,
+                    tint,
+                    egui::Stroke::new(1.5_f32, accent),
+                ));
+            } else {
+                painter.rect_filled(preview, 0.0, tint);
+                painter.rect_stroke(
+                    preview,
+                    0.0,
+                    egui::Stroke::new(1.5_f32, accent),
+                    egui::StrokeKind::Middle,
+                );
+            }
         }
         if let Some(DragState::AiZoneLasso { points, current }) = &self.drag {
             let mut screen: Vec<egui::Pos2> =
                 points.iter().map(|p| self.doc_to_screen(*p)).collect();
             screen.push(self.doc_to_screen(*current));
             if screen.len() >= 2 {
-                let sakura = egui::Color32::from_rgb(232, 155, 174);
+                let accent = self.accent_color();
                 painter.add(egui::Shape::closed_line(
                     screen,
-                    egui::Stroke::new(1.5_f32, sakura),
+                    egui::Stroke::new(1.5_f32, accent),
                 ));
             }
         }
