@@ -4,6 +4,7 @@ members = [
     "crates/vpaint-core",
     "crates/vpaint-gpu",
     "crates/vpaint-headless",
+    "crates/vpaint-mcp",
     "crates/vpaint-io",
     "crates/vpaint-app",
     "crates/vpaint-color",

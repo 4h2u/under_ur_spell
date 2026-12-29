@@ -105,6 +105,8 @@ enum CliAction {
     },
     /// `--headless`: window-less effect chain (see `docs/HEADLESS.md`).
     Headless(vpaint_headless::HeadlessCommand),
+    /// `--mcp`: headless MCP (Model Context Protocol) JSON-RPC 2.0 server on stdio (see `docs/MCP.md`).
+    Mcp,
 }
 
 fn main() -> ExitCode {
@@ -125,13 +127,17 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    // Headless mode: no window, no display, no single-instance socket, no
-    // detach, no portable/crash setup. Runs before anything GUI-related.
+    // Headless and MCP modes: no window, no display, no single-instance socket,
+    // no detach, no portable/crash setup. Runs before anything GUI-related.
     let cli = match cli {
         Cli {
             action: Some(CliAction::Headless(command)),
             ..
         } => return ExitCode::from(vpaint_headless::execute(command)),
+        Cli {
+            action: Some(CliAction::Mcp),
+            ..
+        } => return ExitCode::from(vpaint_mcp::run_stdio()),
         other => other,
     };
     let portable = portable::current(cli.portable);
@@ -164,6 +170,7 @@ fn main() -> ExitCode {
             };
         }
         Some(CliAction::Headless(_)) => unreachable!("--headless is dispatched before GUI setup"),
+        Some(CliAction::Mcp) => unreachable!("--mcp is dispatched before GUI setup"),
         None => Vec::new(),
     };
 
@@ -420,6 +427,21 @@ where
     I: IntoIterator<Item = String>,
 {
     let args: Vec<String> = args.into_iter().collect();
+    // `--mcp` starts the headless JSON-RPC 2.0 MCP server on stdio; it cannot
+    // be combined with `--headless`, `--thumbnail`, GUI flags, or paths.
+    if args.iter().any(|arg| arg == "--mcp") {
+        if args.len() != 1 {
+            return Err(
+                "--mcp cannot be combined with other arguments (such as --headless, --thumbnail, or paths)"
+                    .to_owned(),
+            );
+        }
+        return Ok(Cli {
+            action: Some(CliAction::Mcp),
+            portable: false,
+            no_detach: false,
+        });
+    }
     // `--headless` anywhere switches to the headless parser for the whole
     // command line; it rejects GUI paths, --thumbnail and GUI-only options.
     if let Some(position) = args.iter().position(|arg| arg == "--headless") {
@@ -523,6 +545,10 @@ fn print_help() {
         "                        apply classical or AI effect chains without a window or display;"
     );
     println!("                        `vpaint --headless --help` and docs/HEADLESS.md");
+    println!("  --mcp                 start headless MCP (Model Context Protocol) JSON-RPC 2.0");
+    println!(
+        "                        server over stdio (labeled contact-sheet sweeps; docs/MCP.md)"
+    );
     println!();
     println!("In the editor: File menu, drag & drop, B/E/M/F/I, Ctrl+Z/Ctrl+Shift+Z,");
     println!("Ctrl+S, Del; mouse wheel = pan, Ctrl+mouse wheel = zoom.");
@@ -742,5 +768,17 @@ mod tests {
             .is_err()
         );
         assert!(parse_args(args(&["--headless"])).is_err());
+    }
+
+    #[test]
+    fn mcp_mode_parses_and_rejects_conflicts() {
+        assert_eq!(
+            parse_args(args(&["--mcp"])).unwrap().action,
+            Some(CliAction::Mcp)
+        );
+        assert!(parse_args(args(&["--mcp", "--headless"])).is_err());
+        assert!(parse_args(args(&["--mcp", "picture.png"])).is_err());
+        assert!(parse_args(args(&["--mcp", "--thumbnail", "a.png", "b.png", "64"])).is_err());
+        assert!(parse_args(args(&["--portable", "--mcp"])).is_err());
     }
 }

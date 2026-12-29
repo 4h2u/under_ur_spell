@@ -181,9 +181,10 @@ vpaint --thumbnail in.png out.png 256    # desktop thumbnailer, no GUI
 vpaint --headless --input in.png --output out.png \
   --effect '{"gaussian_blur":{"radius":2.0}}' --effect '"invert"' [--mask mask.png] [--device auto|gpu|cpu] [--ai-timeout 300]
 vpaint --headless --input in.png --output out.png --recipe chain.json --report json
+vpaint --mcp                             # headless MCP server over stdio (Vision-LLM contact-sheet sweeps)
 ```
 
-`--headless` runs the same classical `EffectSpec` effects (GPU via a window-less Vulkan engine, or CPU) and installed AI sidecar effects as the editor, in order, optionally inside a soft mask, logs a concise summary with total elapsed time to stderr, and writes the result atomically. Recipe schema, classical & AI effects, mask semantics, devices and exit codes: [`docs/HEADLESS.md`](docs/HEADLESS.md). `vpaint --help` lists all options.
+`--headless` runs the same classical `EffectSpec` effects (GPU via a window-less Vulkan engine, or CPU) and installed AI sidecar effects as the editor, in order, optionally inside a soft mask, logs a concise summary with total elapsed time to stderr, and writes the result atomically. Recipe schema, classical & AI effects, mask semantics, devices and exit codes: [`docs/HEADLESS.md`](docs/HEADLESS.md). `--mcp` (or standalone `vpaint-mcp`) exposes a headless MCP JSON-RPC 2.0 server with labeled contact-sheet sweeps for Vision-LLMs: [`docs/MCP.md`](docs/MCP.md). `vpaint --help` lists all options.
 
 ## Features
 
@@ -216,9 +217,9 @@ rustup target add x86_64-pc-windows-gnu
 cargo check -p vpaint-app --target x86_64-pc-windows-gnu
 ```
 
-Project layout: `vpaint-core` (document/tools/effects), `vpaint-gpu` (wgpu/Vulkan compositor and shaders), `vpaint-io` (formats/projects), `vpaint-color` (ICC/color), `vpaint-plugin` (plugin ABI), `vpaint-headless` (window-less `--headless` effect chains), `vpaint-app` (egui editor). See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+Project layout: `vpaint-core` (document/tools/effects), `vpaint-gpu` (wgpu/Vulkan compositor and shaders), `vpaint-io` (formats/projects), `vpaint-color` (ICC/color), `vpaint-plugin` (plugin ABI), `vpaint-headless` (window-less `--headless` effect chains), `vpaint-mcp` (headless `--mcp` stdio server), `vpaint-app` (egui editor). See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
-Docs: [Formats](docs/FORMATS.md) · [Effects](docs/EFFECTS.md) · [Blend modes](docs/BLEND-MODES.md) · [Hotkeys](docs/HOTKEYS.md) · [Packaging](docs/PACKAGING.md) · [Plugins](docs/PLUGINS.md) · [Color management](docs/COLOR-MANAGEMENT.md) · [Audio visualizer](docs/AUDIO-VISUALIZER.md) · [Headless CLI](docs/HEADLESS.md). Packaging helpers: AppImage, Flatpak, Arch and release tarball in [`scripts/`](scripts/); Windows installer/updater in [`install.ps1`](install.ps1) / [`update.ps1`](update.ps1); Windows sidecar build in [`packaging/ai/`](packaging/ai/).
+Docs: [Formats](docs/FORMATS.md) · [Effects](docs/EFFECTS.md) · [Blend modes](docs/BLEND-MODES.md) · [Hotkeys](docs/HOTKEYS.md) · [Packaging](docs/PACKAGING.md) · [Plugins](docs/PLUGINS.md) · [Color management](docs/COLOR-MANAGEMENT.md) · [Audio visualizer](docs/AUDIO-VISUALIZER.md) · [Headless CLI](docs/HEADLESS.md) · [MCP Server](docs/MCP.md). Packaging helpers: AppImage, Flatpak, Arch and release tarball in [`scripts/`](scripts/); Windows installer/updater in [`install.ps1`](install.ps1) / [`update.ps1`](update.ps1); Windows sidecar build in [`packaging/ai/`](packaging/ai/).
 
 ## Notes and limitations
 

@@ -38,7 +38,9 @@ pub use args::{
 };
 pub use chain::{Executor, StepBackend, StepRecord, run_chain, run_steps};
 pub use mask::{MaskSource, load_mask, mask_coverage, selection_from_mask_surface};
-pub use recipe::{ChainStep, RECIPE_VERSION, effect_name, parse_inline_effects, parse_recipe};
+pub use recipe::{
+    ChainStep, RECIPE_VERSION, effect_name, parse_inline_effects, parse_recipe, parse_step_value,
+};
 pub use report::{Report, StepReport, format_duration};
 
 /// Exit code: success.

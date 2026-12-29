@@ -117,7 +117,7 @@ pub fn parse_inline_effects(values: &[String]) -> Result<Vec<ChainStep>, Headles
 
 /// Deserializes one chain step: tries the `{"ai": {...}}` wrapper first, then
 /// falls back to `EffectSpec` serde (rejecting unknown parameter keys).
-fn parse_step_value(index: usize, value: Value) -> Result<ChainStep, HeadlessError> {
+pub fn parse_step_value(index: usize, value: Value) -> Result<ChainStep, HeadlessError> {
     if let Value::Object(map) = &value
         && map.contains_key("ai")
     {
