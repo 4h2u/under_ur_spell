@@ -527,7 +527,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "preview_gallery",
-            "description": "Render an on-demand visual effect gallery contact sheet for a curated category (`stylize`, `dither`, `color`, `distort`, `retro`, `glitch`, `blur`). When `session_id` is given, renders directly on the active session image (and caches `V1..Vn` in `last_sweep` so `apply_step(variant_id)` works immediately); when omitted, renders on a built-in procedural reference image (zero repo bloat).",
+            "description": "Render an on-demand visual effect gallery contact sheet for a curated category (`stylize`, `dither`, `color`, `distort`, `retro`, `glitch`, `blur`, `tone`, `photo`, `lineart`, `render`, `all`). When `session_id` is given, renders directly on the active session image (and caches `V1..Vn` in `last_sweep` so `apply_step(variant_id)` works immediately); when omitted, renders on a built-in procedural reference image (zero repo bloat).",
             "inputSchema": {
                 "type": "object",
                 "properties": {

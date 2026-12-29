@@ -1028,7 +1028,7 @@ mod tests {
         let sj = tool_json(&synth);
         assert_eq!(sj["source"], "synthetic_reference");
         assert_eq!(sj["category"], "dither");
-        assert_eq!(sj["variants"].as_array().unwrap().len(), 6);
+        assert_eq!(sj["variants"].as_array().unwrap().len(), 7);
 
         // 2. Unknown category returns isError listing valid categories.
         let bad = call_tool(
@@ -1065,7 +1065,7 @@ mod tests {
         assert!(sess_gal["result"].get("isError").is_none());
         let gj = tool_json(&sess_gal);
         assert_eq!(gj["source"], "session");
-        assert_eq!(gj["variants"].as_array().unwrap().len(), 8);
+        assert_eq!(gj["variants"].as_array().unwrap().len(), 21);
 
         let applied = call_tool(
             &mut server,

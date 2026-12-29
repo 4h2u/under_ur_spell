@@ -7,7 +7,8 @@ use vpaint_headless::effect_name;
 
 /// Available curated effect gallery categories.
 pub const GALLERY_CATEGORIES: &[&str] = &[
-    "stylize", "dither", "color", "distort", "retro", "glitch", "blur",
+    "stylize", "dither", "color", "distort", "retro", "glitch", "blur", "tone", "photo", "lineart",
+    "render", "all",
 ];
 
 /// Returns `(label, EffectSpec)` presets for the requested gallery category.
@@ -16,16 +17,40 @@ pub const GALLERY_CATEGORIES: &[&str] = &[
 /// `EffectSpec::ALL` (overriding zero-strength identity defaults such as
 /// `gaussian_blur` so every tile demonstrates a visible effect).
 pub fn category_presets(category: &str) -> Result<Vec<(String, EffectSpec)>, String> {
+    if category == "all" {
+        let mut out = Vec::with_capacity(EffectSpec::ALL.len());
+        for spec in EffectSpec::ALL.iter() {
+            let name = effect_name(spec);
+            let spec = if name == "gaussian_blur" {
+                EffectSpec::GaussianBlur { radius: 4.0 }
+            } else {
+                spec.clone()
+            };
+            out.push((name, spec.sanitized()));
+        }
+        return Ok(out);
+    }
+
     let names: &[&str] = match category {
         "stylize" => &[
             "oil_paint",
+            "glow",
+            "neonfy",
+            "vignette",
+            "drop_shadow",
+            "outline",
+            "bevel",
+            "pixelate",
+            "emboss",
+            "edge_detect",
+            "noise",
+            "frosted_glass",
+            "halftone",
             "pencil_sketch",
             "ink_sketch",
             "xdog_ink",
             "hatching",
             "contour",
-            "glow",
-            "neonfy",
         ],
         "dither" => &[
             "halftone",
@@ -34,14 +59,28 @@ pub fn category_presets(category: &str) -> Result<Vec<(String, EffectSpec)>, Str
             "floyd_steinberg",
             "blue_noise",
             "posterize",
+            "palette_dither",
         ],
         "color" => &[
             "sepia",
+            "hue_saturation",
+            "temperature_tint",
+            "desaturate",
+            "color_balance",
+            "vibrance",
+            "colorize",
+            "gradient_map",
+            "oklch_tint",
+            "palette_map",
+            "color_transfer",
+            "histogram_match",
+            "cube_lut",
+            "selective_chroma",
             "duotone",
+            "thermal",
             "split_tone",
             "bleach_bypass",
             "cyanotype",
-            "thermal",
             "night_vision",
             "solarize",
         ],
@@ -54,6 +93,12 @@ pub fn category_presets(category: &str) -> Result<Vec<(String, EffectSpec)>, Str
             "bulge",
             "twist",
             "block_shift",
+            "tile",
+            "lens",
+            "polar_inversion",
+            "mirror",
+            "offset",
+            "shear",
         ],
         "retro" => &[
             "scanlines",
@@ -72,8 +117,14 @@ pub fn category_presets(category: &str) -> Result<Vec<(String, EffectSpec)>, Str
             "chroma_bleed",
             "highlight_streak",
             "echo_trail",
-            "block_shift",
+            "scanlines",
             "slice",
+            "block_shift",
+            "chromatic_aberration",
+            "edge_displace",
+            "macroblock_copy",
+            "bit_crush",
+            "signal_dropout",
         ],
         "blur" => &[
             "gaussian_blur",
@@ -83,7 +134,40 @@ pub fn category_presets(category: &str) -> Result<Vec<(String, EffectSpec)>, Str
             "median_blur",
             "surface_blur",
             "fragment_blur",
+            "soften",
         ],
+        "tone" => &[
+            "invert",
+            "grayscale",
+            "brightness_contrast",
+            "levels",
+            "posterize",
+            "curves",
+            "exposure",
+            "invert_alpha",
+            "auto_level",
+            "black_and_white",
+            "threshold",
+            "highlights_shadows",
+            "solarize",
+        ],
+        "photo" => &[
+            "red_eye_removal",
+            "reduce_noise",
+            "sharpen",
+            "sharpen_laplacian",
+            "directional_emboss",
+            "bleach_bypass",
+        ],
+        "lineart" => &[
+            "pencil_sketch",
+            "ink_sketch",
+            "xdog_ink",
+            "sobel_lines",
+            "hatching",
+            "contour",
+        ],
+        "render" => &["clouds", "julia_fractal", "mandelbrot"],
         other => {
             return Err(format!(
                 "unknown gallery category `{other}`; valid categories are: {}",
@@ -206,13 +290,27 @@ mod tests {
         for &cat in GALLERY_CATEGORIES {
             let presets = category_presets(cat).expect("valid category");
             assert!(
-                presets.len() >= 5,
-                "category `{cat}` should have at least 5 presets, got {}",
+                presets.len() >= 3,
+                "category `{cat}` should have at least 3 presets, got {}",
                 presets.len()
             );
         }
         let err = category_presets("nope").unwrap_err();
         assert!(err.contains("stylize"));
+    }
+
+    #[test]
+    fn every_effect_is_represented_in_the_gallery() {
+        let mut seen = std::collections::HashSet::new();
+        for &cat in GALLERY_CATEGORIES {
+            for (name, _) in category_presets(cat).expect("valid category") {
+                seen.insert(name);
+            }
+        }
+        for spec in EffectSpec::ALL {
+            let name = effect_name(&spec);
+            assert!(seen.contains(&name), "gallery is missing effect `{name}`");
+        }
     }
 
     #[test]
