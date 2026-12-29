@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 #[cfg(unix)]
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 #[cfg(unix)]
@@ -132,7 +132,14 @@ impl EditorApp {
             return;
         }
 
-        if socket_path.exists() {
+        if let Ok(meta) = std::fs::symlink_metadata(&socket_path) {
+            if !meta.file_type().is_socket() {
+                self.error = Some(format!(
+                    "Live MCP Bridge: refusing to remove non-socket path `{}`",
+                    socket_path.display()
+                ));
+                return;
+            }
             if UnixStream::connect(&socket_path).is_ok() {
                 self.error = Some(format!(
                     "Live MCP Bridge: another instance is already listening at {}",
@@ -318,7 +325,7 @@ impl EditorApp {
 
     /// Inverts the active AI Work Zone mask.
     pub(crate) fn invert_ai_zone(&mut self) {
-        if let Some(zone) = &self.ai_zone {
+        if let Some(zone) = self.active_ai_zone().cloned() {
             let inverted = zone.inverted();
             self.ai_zone = if inverted.bounds().is_some() {
                 Some(inverted)
@@ -338,6 +345,50 @@ impl EditorApp {
             self.status = "Cleared AI Work Zone.".to_owned();
             self.error = None;
         }
+    }
+
+    /// Clears `self.ai_zone` when a document geometry operation invalidates its
+    /// coordinates or dimensions, preventing stale zombie masks from lingering.
+    pub(crate) fn on_document_geometry_changed(&mut self, op_label: &str) {
+        if self.ai_zone.take().is_some() {
+            if self.status.is_empty() {
+                self.status = format!("AI Work Zone cleared after {op_label}.");
+            } else {
+                self.status
+                    .push_str(&format!(" (AI Work Zone cleared after {op_label})"));
+            }
+        }
+    }
+
+    /// Rescales `self.ai_zone` to `(new_w, new_h)` using nearest-neighbor sampling
+    /// so image resampling preserves the AI Work Zone accurately.
+    pub(crate) fn rescale_ai_zone_to(&mut self, new_w: u32, new_h: u32) {
+        let Some(zone) = self.ai_zone.take() else {
+            return;
+        };
+        if new_w == 0 || new_h == 0 || zone.width() == 0 || zone.height() == 0 {
+            return;
+        }
+        if zone.width() == new_w && zone.height() == new_h {
+            self.ai_zone = Some(zone);
+            return;
+        }
+        let old_w = zone.width();
+        let old_h = zone.height();
+        let old_mask = zone.mask();
+        let mut new_mask = vec![0u8; (new_w as usize).saturating_mul(new_h as usize)];
+        for y in 0..new_h {
+            let src_y = ((u64::from(y) * u64::from(old_h)) / u64::from(new_h))
+                .min(u64::from(old_h - 1)) as usize;
+            for x in 0..new_w {
+                let src_x = ((u64::from(x) * u64::from(old_w)) / u64::from(new_w))
+                    .min(u64::from(old_w - 1)) as usize;
+                new_mask[(y as usize) * (new_w as usize) + (x as usize)] =
+                    old_mask[src_y * (old_w as usize) + src_x];
+            }
+        }
+        self.ai_zone =
+            Selection::from_mask(new_w, new_h, new_mask).filter(|s| s.bounds().is_some());
     }
 
     /// Combines `candidate` into `self.ai_zone` using `mode`.
@@ -406,6 +457,50 @@ impl EditorApp {
         })
     }
 
+    /// Defense-in-depth fail-closed check for `self.ai_zone`: returns an error if an
+    /// `ai_zone` is present with mismatched dimensions instead of silently treating it as `None`.
+    fn checked_active_ai_zone(&self) -> Result<Option<&Selection>, String> {
+        let (w, h) = (self.doc.width(), self.doc.height());
+        if let Some(z) = &self.ai_zone
+            && (z.width() != w || z.height() != h)
+        {
+            return Err(
+                "AI Work Zone dimensions do not match the current document. Clear or redraw the AI Work Zone before editing."
+                    .to_owned(),
+            );
+        }
+        Ok(self.active_ai_zone())
+    }
+
+    /// Rejects mutating Live MCP requests while an interactive GUI edit is in progress.
+    fn ensure_no_active_gui_interaction(&self) -> Result<(), String> {
+        if self.live_effect_preview.is_some() {
+            return Err(
+                "An interactive Effect Preview dialog is currently open in the GUI; retry after the user applies or cancels it."
+                    .to_owned(),
+            );
+        }
+        if self.stroke.is_some()
+            || self.drag.is_some()
+            || self.clone_stroke.is_some()
+            || self.recolor_stroke.is_some()
+            || self.pencil_last.is_some()
+        {
+            return Err(
+                "The user is currently drawing or dragging on the canvas; retry once they finish."
+                    .to_owned(),
+            );
+        }
+        if self.paste_transform.is_some() || self.floating_shape.is_some() || self.show_text_dialog
+        {
+            return Err(
+                "The user has an active floating paste, shape, or text edit; retry after they commit or cancel it."
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
+
     /// Computes the hard-enforced effective mask for Live MCP mutations.
     ///
     /// When an `ai_zone` is active, it is the AI's dedicated workspace and stays
@@ -424,7 +519,7 @@ impl EditorApp {
         respect_selection: bool,
     ) -> Result<Option<Selection>, String> {
         let (w, h) = (self.doc.width(), self.doc.height());
-        let zone = self.active_ai_zone();
+        let zone = self.checked_active_ai_zone()?;
         let sel = if ignore_selection {
             None
         } else {
@@ -538,9 +633,14 @@ impl EditorApp {
             _ => parse_optional_crop(args)?,
         };
 
+        let source_doc = self
+            .live_effect_preview
+            .as_ref()
+            .map(|p| &p.base)
+            .unwrap_or(&self.doc);
         let mut source = match target.as_str() {
-            "composite" => self.doc.composite(),
-            "active_layer" => self.doc.active_layer().surface.clone(),
+            "composite" => source_doc.composite(),
+            "active_layer" => source_doc.active_layer().surface.clone(),
             other => {
                 return Err(format!(
                     "invalid `target` `{other}` (expected \"composite\" or \"active_layer\")"
@@ -577,8 +677,31 @@ impl EditorApp {
 
     fn live_tool_layers(&mut self, args: &Value) -> Result<ToolResult, String> {
         let action = require_string(args, "action")?.trim().to_ascii_lowercase();
+        if action != "list" {
+            self.ensure_no_active_gui_interaction()?;
+        }
         let layer_count = self.doc.layer_count();
         let active_idx = self.doc.active_index();
+
+        let index_omitted = args.get("index").filter(|v| !v.is_null()).is_none();
+        if index_omitted
+            && self.doc.active_path().len() > 1
+            && matches!(
+                action.as_str(),
+                "rename"
+                    | "set_visibility"
+                    | "set_opacity"
+                    | "set_blend_mode"
+                    | "delete"
+                    | "duplicate"
+                    | "move"
+            )
+        {
+            return Err(
+                "Active layer is nested inside a Layer Group; pass an explicit top-level `index` or select a top-level layer first."
+                    .to_owned(),
+            );
+        }
 
         let resolve_index = |required: bool| -> Result<usize, String> {
             match args.get("index").filter(|v| !v.is_null()) {
@@ -632,12 +755,19 @@ impl EditorApp {
                     .map(str::to_owned)
                     .unwrap_or_else(|| format!("Layer {}", layer_count + 1));
                 let fill = parse_optional_rgba(args, "fill")?;
+                let active_zone = self.checked_active_ai_zone()?.cloned();
                 self.record_before_labeled(format!("Live MCP: Add Layer \"{name}\""));
                 let new_idx = self.doc.add_layer(name);
                 if let Some(color) = fill
                     && let Some(layer) = self.doc.layer_mut(new_idx)
                 {
-                    layer.surface.pixels_mut().fill(color);
+                    if let Some(zone) = &active_zone {
+                        let mut filled = layer.surface.clone();
+                        filled.pixels_mut().fill(color);
+                        layer.surface = apply_masked(&layer.surface, &filled, Some(zone));
+                    } else {
+                        layer.surface.pixels_mut().fill(color);
+                    }
                 }
                 self.thumbnails_dirty = true;
             }
@@ -747,6 +877,7 @@ impl EditorApp {
     }
 
     fn live_tool_draw(&mut self, args: &Value) -> Result<ToolResult, String> {
+        self.ensure_no_active_gui_interaction()?;
         if self.doc.active_layer().is_group() {
             return Err("active layer is a group; select a bitmap layer first".to_owned());
         }
@@ -819,6 +950,7 @@ impl EditorApp {
     }
 
     fn live_tool_apply_effect(&mut self, args: &Value) -> Result<ToolResult, String> {
+        self.ensure_no_active_gui_interaction()?;
         if self.doc.active_layer().is_group() {
             return Err("active layer is a group; select a bitmap layer first".to_owned());
         }
@@ -1075,6 +1207,13 @@ impl EditorApp {
     }
 
     fn live_tool_selection(&mut self, args: &Value) -> Result<ToolResult, String> {
+        self.ensure_no_active_gui_interaction()?;
+        if self.checked_active_ai_zone()?.is_some() {
+            return Err(
+                "Cannot modify the human's GUI selection while an AI Work Zone is active (live_draw and live_apply_effect already operate directly inside the AI Work Zone)."
+                    .to_owned(),
+            );
+        }
         let mode = require_string(args, "mode")?.trim().to_ascii_lowercase();
         let preview_max_dim = parse_preview_max_dim(args, 512);
         let grid_overlay = parse_grid_overlay(args);
@@ -1178,6 +1317,7 @@ impl EditorApp {
     }
 
     fn live_tool_selection_edit(&mut self, args: &Value) -> Result<ToolResult, String> {
+        self.ensure_no_active_gui_interaction()?;
         if self.doc.active_layer().is_group() {
             return Err("active layer is a group; select a bitmap layer first".to_owned());
         }
@@ -1186,7 +1326,7 @@ impl EditorApp {
         let grid_overlay = parse_grid_overlay(args);
 
         let base = self.doc.active_layer().surface.clone();
-        let active_zone = self.active_ai_zone().cloned();
+        let active_zone = self.checked_active_ai_zone()?.cloned();
         let clipped_to_ai_zone = active_zone.is_some();
         let raw_selection = self
             .doc
@@ -1317,7 +1457,13 @@ impl EditorApp {
                 };
                 let (out, shifted_mask) =
                     move_selection(&base, &mask, dx, dy, fill_hole, keep_original);
-                next_selection_override = Some(Some(shifted_mask));
+                let next_mask = match &active_zone {
+                    Some(zone) => {
+                        intersect_masks_min(&shifted_mask, zone).filter(|m| m.bounds().is_some())
+                    }
+                    None => Some(shifted_mask),
+                };
+                next_selection_override = Some(next_mask);
                 extra_fields.insert("dx".to_owned(), json!(dx));
                 extra_fields.insert("dy".to_owned(), json!(dy));
                 extra_fields.insert("fill_hole".to_owned(), json!(fill_hole_str));
@@ -1381,6 +1527,7 @@ impl EditorApp {
     }
 
     fn live_tool_undo_redo(&mut self, args: &Value) -> Result<ToolResult, String> {
+        self.ensure_no_active_gui_interaction()?;
         let action = require_string(args, "action")?.trim().to_ascii_lowercase();
         let steps = args
             .get("steps")
@@ -1389,12 +1536,29 @@ impl EditorApp {
             .clamp(1, 64) as usize;
         let preview_max_dim = parse_preview_max_dim(args, 512);
         let grid_overlay = parse_grid_overlay(args);
+        let restrict_to_mcp = self.checked_active_ai_zone()?.is_some() || self.ai_zone_lock_layer;
 
         let mut performed = 0usize;
+        let mut stopped_at_human_step = false;
         match action.as_str() {
             "undo" => {
                 for _ in 0..steps {
                     if !self.history.can_undo() {
+                        break;
+                    }
+                    if restrict_to_mcp
+                        && !self
+                            .history
+                            .undo_label()
+                            .is_some_and(|label| label.starts_with("Live MCP:"))
+                    {
+                        if performed == 0 {
+                            return Err(
+                                "Cannot undo/redo past a human edit while AI Work Zone or Lock AI to Active Layer is active."
+                                    .to_owned(),
+                            );
+                        }
+                        stopped_at_human_step = true;
                         break;
                     }
                     self.undo();
@@ -1404,6 +1568,21 @@ impl EditorApp {
             "redo" => {
                 for _ in 0..steps {
                     if !self.history.can_redo() {
+                        break;
+                    }
+                    if restrict_to_mcp
+                        && !self
+                            .history
+                            .redo_label()
+                            .is_some_and(|label| label.starts_with("Live MCP:"))
+                    {
+                        if performed == 0 {
+                            return Err(
+                                "Cannot undo/redo past a human edit while AI Work Zone or Lock AI to Active Layer is active."
+                                    .to_owned(),
+                            );
+                        }
+                        stopped_at_human_step = true;
                         break;
                     }
                     self.redo();
@@ -1435,6 +1614,7 @@ impl EditorApp {
             "action": action,
             "requested_steps": steps,
             "performed_steps": performed,
+            "stopped_at_human_step": stopped_at_human_step,
             "undo_count": self.history.undo_labels().count(),
             "redo_count": self.history.redo_labels().count(),
             "can_undo": self.history.can_undo(),
@@ -1499,10 +1679,23 @@ fn run_live_listener_loop(
         let Ok(read_stream) = stream.try_clone() else {
             continue;
         };
+        const MAX_LIVE_IPC_LINE_BYTES: u64 = 4 * 1024 * 1024;
         let mut reader = BufReader::new(read_stream);
         let mut line = String::new();
-        match reader.read_line(&mut line) {
+        match reader
+            .by_ref()
+            .take(MAX_LIVE_IPC_LINE_BYTES)
+            .read_line(&mut line)
+        {
             Ok(0) | Err(_) => continue,
+            Ok(n) if n as u64 >= MAX_LIVE_IPC_LINE_BYTES && !line.ends_with('\n') => {
+                let err_val = serde_json::to_value(ToolResult::error(
+                    "Live IPC request exceeded maximum allowed size (4 MiB).",
+                ))
+                .unwrap_or_else(|_| json!({"content": [], "isError": true}));
+                let _ = write_json_line(&mut stream, &err_val);
+                continue;
+            }
             Ok(_) => {}
         }
 
@@ -1552,12 +1745,20 @@ fn run_live_listener_loop(
             Ok(reply_val) => {
                 let _ = write_json_line(&mut stream, &reply_val);
             }
-            Err(_) => {
+            Err(mpsc::RecvTimeoutError::Timeout) => {
                 let err_val = serde_json::to_value(ToolResult::error(
                     "Timed out waiting for Vulkan Paint UI thread to process live MCP request.",
                 ))
                 .unwrap_or_else(|_| json!({"content": [], "isError": true}));
                 let _ = write_json_line(&mut stream, &err_val);
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let err_val = serde_json::to_value(ToolResult::error(
+                    "Vulkan Paint UI thread disconnected while processing live MCP request.",
+                ))
+                .unwrap_or_else(|_| json!({"content": [], "isError": true}));
+                let _ = write_json_line(&mut stream, &err_val);
+                break;
             }
         }
     }
@@ -2153,5 +2354,140 @@ mod tests {
             Some(bg)
         );
         assert_eq!(app.history.undo_labels().count(), 1);
+    }
+
+    #[test]
+    fn mcp_ai_zone_fails_closed_on_dimension_mismatch() {
+        let mut app = EditorApp::test_new(Document::new(64, 64));
+        let bg = Rgba8::new(30, 60, 90, 255);
+        app.doc.active_layer_mut().surface.fill(bg);
+
+        // Simulate a stale wrong-dimension AI Work Zone (e.g., 32x32 on a 64x64 doc).
+        app.ai_zone = Some(Selection::rectangle(32, 32, Rect::new(4, 4, 16, 16)));
+
+        let draw_res = app.execute_live_tool(
+            "live_draw",
+            &json!({
+                "ops": [{
+                    "op": "rect",
+                    "x": 0, "y": 0, "width": 64, "height": 64,
+                    "fill": [255, 0, 0, 255]
+                }],
+                "ignore_mask": true
+            }),
+        );
+        assert!(
+            draw_res.is_error,
+            "expected fail-closed error on mismatched ai_zone"
+        );
+        let ContentBlock::Text { text } = &draw_res.content[0] else {
+            panic!("expected error text");
+        };
+        assert!(
+            text.contains("dimensions do not match"),
+            "unexpected error text: {text}"
+        );
+        // Canvas must remain completely untouched.
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(8, 8)),
+            Some(bg)
+        );
+        assert_eq!(app.history.undo_labels().count(), 0);
+    }
+
+    #[test]
+    fn mcp_live_undo_redo_refuses_to_undo_human_edit_when_ai_zone_active() {
+        let mut app = EditorApp::test_new(Document::new(64, 64));
+        let human_color = Rgba8::new(10, 120, 220, 255);
+
+        // Human performs an edit (non-"Live MCP:" undo label).
+        app.record_before_labeled("Brush stroke");
+        app.doc.active_layer_mut().surface.fill(human_color);
+
+        // Activate AI Work Zone.
+        app.ai_zone = Some(Selection::rectangle(64, 64, Rect::new(16, 16, 24, 24)));
+
+        // Trying to undo immediately hits the human edit and must return an error.
+        let blocked =
+            app.execute_live_tool("live_undo_redo", &json!({ "action": "undo", "steps": 1 }));
+        assert!(
+            blocked.is_error,
+            "expected undo past human edit to be blocked"
+        );
+        let ContentBlock::Text { text } = &blocked.content[0] else {
+            panic!("expected error text");
+        };
+        assert!(text.contains("human edit"), "unexpected error text: {text}");
+        assert_eq!(app.history.undo_labels().count(), 1);
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(4, 4)),
+            Some(human_color)
+        );
+
+        // Now perform a Live MCP edit, then request 5 undo steps:
+        // it should undo the 1 Live MCP step and stop at the human step.
+        let _ = extract_json(&app.execute_live_tool(
+            "live_draw",
+            &json!({
+                "ops": [{
+                    "op": "rect",
+                    "x": 16, "y": 16, "width": 24, "height": 24,
+                    "fill": [240, 50, 50, 255]
+                }]
+            }),
+        ));
+        assert_eq!(app.history.undo_labels().count(), 2);
+
+        let partial = extract_json(
+            &app.execute_live_tool("live_undo_redo", &json!({ "action": "undo", "steps": 5 })),
+        );
+        assert_eq!(partial["performed_steps"], 1);
+        assert_eq!(partial["stopped_at_human_step"], true);
+        assert_eq!(app.history.undo_labels().count(), 1);
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(20, 20)),
+            Some(human_color)
+        );
+    }
+
+    #[test]
+    fn mcp_live_draw_returns_error_while_live_effect_preview_is_active() {
+        let mut app = EditorApp::test_new(Document::new(64, 64));
+        let bg = Rgba8::new(50, 100, 150, 255);
+        app.doc.active_layer_mut().surface.fill(bg);
+
+        // Simulate an open Effect Preview dialog.
+        app.live_effect_preview = Some(crate::app::LiveEffectPreview {
+            base: app.doc.clone(),
+            last_spec: EffectSpec::Invert,
+            last_update: Instant::now(),
+        });
+
+        let res = app.execute_live_tool(
+            "live_draw",
+            &json!({
+                "ops": [{
+                    "op": "rect",
+                    "x": 0, "y": 0, "width": 32, "height": 32,
+                    "fill": [255, 255, 0, 255]
+                }]
+            }),
+        );
+        assert!(
+            res.is_error,
+            "expected live_draw to fail during live_effect_preview"
+        );
+        let ContentBlock::Text { text } = &res.content[0] else {
+            panic!("expected error text");
+        };
+        assert!(
+            text.contains("Effect Preview"),
+            "unexpected error text: {text}"
+        );
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(8, 8)),
+            Some(bg)
+        );
+        assert_eq!(app.history.undo_labels().count(), 0);
     }
 }

@@ -241,14 +241,23 @@ impl EditorApp {
                 let current = self.ai_extra_state.superres_model_id.clone();
                 let picker = self.ai_model_picker_ui(ui, AiTask::Upscale, "Real-ESRGAN", &current);
                 self.ai_extra_state.superres_model_id = picker.selected_id;
+                let mut size_ok = true;
                 if let Some((ref id, _, ref model)) = picker.ready_model {
                     let factor = infer_upscale_factor(id, model);
                     self.ai_extra_state.superres_model = model.display().to_string();
-                    ui.label(format!(
-                        "Scale: {factor}× → {}×{}",
-                        self.doc.width().saturating_mul(factor),
-                        self.doc.height().saturating_mul(factor)
-                    ));
+                    match vpaint_core::ai_upscale_output_size(
+                        self.doc.width(),
+                        self.doc.height(),
+                        factor,
+                    ) {
+                        Ok((out_w, out_h)) => {
+                            ui.label(format!("Scale: {factor}× → {out_w}×{out_h}"));
+                        }
+                        Err(err) => {
+                            size_ok = false;
+                            ui.colored_label(egui::Color32::from_rgb(200, 80, 60), err.to_string());
+                        }
+                    }
                 } else if self.ai_extra_state.superres_model_id.is_empty() {
                     self.ai_extra_state.superres_model.clear();
                 }
@@ -268,7 +277,23 @@ impl EditorApp {
                         "Active layer",
                     );
                 });
-                let ready = resolved.is_some();
+                let group_blocked = self.ai_extra_state.superres_scope
+                    == AiUpscaleScope::ActiveLayer
+                    && self.doc.active_layer().is_group();
+                if group_blocked {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(200, 80, 60),
+                        "Active layer is a group. Pick a bitmap layer, or upscale the document.",
+                    );
+                }
+                ui.label(
+                    egui::RichText::new(
+                        "Note: Super-Resolution resizes the document canvas. Undo restores the previous size.",
+                    )
+                    .weak()
+                    .small(),
+                );
+                let ready = resolved.is_some() && size_ok && !group_blocked;
                 device_selector(ui, &mut self.ai_tool_state.device);
                 dialog_footer(ui, ready, "Apply", &mut open_models)
             },
@@ -735,6 +760,13 @@ impl EditorApp {
                 self.history
                     .begin_transition_labeled(before, "AI Super-Resolution");
                 self.doc = working;
+                self.ai_zone = self.ai_zone.as_ref().and_then(|z| {
+                    if z.width() == report.input_width && z.height() == report.input_height {
+                        Some(vpaint_core::ai_upscale::scale_selection(z, factor))
+                    } else {
+                        None
+                    }
+                });
                 self.dirty = true;
                 self.gpu_dirty = true;
                 self.fit_pending = true;

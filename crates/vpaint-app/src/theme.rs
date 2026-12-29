@@ -487,7 +487,7 @@ pub(crate) fn paint_brand(ui: &mut egui::Ui, theme: Theme) {
         return;
     }
     let rect = ui.max_rect();
-    if rect.width() < 620.0 {
+    if rect.width() < 620.0 || ui.min_rect().right() + 168.0 >= rect.right() {
         return;
     }
     let painter = ui.painter();

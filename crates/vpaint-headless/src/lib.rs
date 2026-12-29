@@ -285,10 +285,20 @@ pub fn run_with_ai_context(
     })
 }
 
-/// Reads and validates the effect chain from `--recipe` or `--effect`.
+/// Reads and validates the effect chain from `--recipe`, `--workflow`, or `--effect`.
 pub fn load_chain(source: &EffectSource) -> Result<Vec<ChainStep>, HeadlessError> {
     match source {
         EffectSource::Inline(values) => parse_inline_effects(values),
+        EffectSource::Workflow(id_or_name) => {
+            let dir = default_workflows_dir().ok_or_else(|| {
+                HeadlessError::Input(
+                    "cannot locate workflows directory (set VPAINT_WORKFLOWS_DIR or HOME)"
+                        .to_owned(),
+                )
+            })?;
+            let wf = load_workflow(&dir, id_or_name).map_err(HeadlessError::Input)?;
+            validate_workflow(&wf).map_err(HeadlessError::Recipe)
+        }
         EffectSource::Recipe(path) => {
             let text = fs::read_to_string(path).map_err(|error| {
                 HeadlessError::Input(format!(

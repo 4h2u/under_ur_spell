@@ -728,22 +728,79 @@ impl LiveMcpServer {
     }
 
     /// Serves newline-delimited JSON-RPC 2.0 requests from `reader` to `writer`
-    /// until EOF.
+    /// until EOF. Lines exceeding [`MAX_STDIN_LINE_BYTES`] are rejected with a
+    /// JSON-RPC invalid-request error without unbounded memory growth.
     pub fn serve_io<R: BufRead, W: Write>(&self, mut reader: R, mut writer: W) -> io::Result<()> {
-        let mut line = String::new();
         loop {
-            line.clear();
-            let read = reader.read_line(&mut line)?;
-            if read == 0 {
-                break;
-            }
-            if let Some(response) = self.handle_line(&line) {
-                writer.write_all(response.as_bytes())?;
-                writer.write_all(b"\n")?;
-                writer.flush()?;
+            match read_bounded_line(&mut reader, MAX_STDIN_LINE_BYTES, true)? {
+                BoundedRead::Eof => break,
+                BoundedRead::TooLong => {
+                    let resp = error_response(
+                        Value::Null,
+                        ERR_INVALID_REQUEST,
+                        &format!(
+                            "request line exceeds maximum size of {MAX_STDIN_LINE_BYTES} bytes"
+                        ),
+                    );
+                    writer.write_all(resp.as_bytes())?;
+                    writer.write_all(b"\n")?;
+                    writer.flush()?;
+                }
+                BoundedRead::Line(line) => {
+                    if let Some(response) = self.handle_line(&line) {
+                        writer.write_all(response.as_bytes())?;
+                        writer.write_all(b"\n")?;
+                        writer.flush()?;
+                    }
+                }
             }
         }
         Ok(())
+    }
+}
+
+const MAX_STDIN_LINE_BYTES: u64 = 4 * 1024 * 1024;
+#[cfg(unix)]
+const MAX_IPC_RESPONSE_BYTES: u64 = 32 * 1024 * 1024;
+
+enum BoundedRead {
+    Eof,
+    Line(String),
+    TooLong,
+}
+
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: u64,
+    drain_on_too_long: bool,
+) -> io::Result<BoundedRead> {
+    use std::io::Read as _;
+
+    let mut buf = Vec::new();
+    let limit = max_bytes.saturating_add(1);
+    let n = reader.by_ref().take(limit).read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(BoundedRead::Eof);
+    }
+    if (buf.len() as u64) > max_bytes {
+        if drain_on_too_long && !buf.ends_with(b"\n") {
+            let mut discard = Vec::new();
+            loop {
+                discard.clear();
+                let drained = reader
+                    .by_ref()
+                    .take(64 * 1024)
+                    .read_until(b'\n', &mut discard)?;
+                if drained == 0 || discard.ends_with(b"\n") {
+                    break;
+                }
+            }
+        }
+        return Ok(BoundedRead::TooLong);
+    }
+    match String::from_utf8(buf) {
+        Ok(s) => Ok(BoundedRead::Line(s)),
+        Err(err) => Err(io::Error::new(io::ErrorKind::InvalidData, err)),
     }
 }
 
@@ -799,13 +856,15 @@ fn send_live_ipc_request(socket_path: &Path, tool: &str, arguments: &Value) -> V
     }
 
     let mut reader = BufReader::new(stream);
-    let mut resp_line = String::new();
-    match reader.read_line(&mut resp_line) {
-        Ok(0) => tool_error_value(format!(
+    match read_bounded_line(&mut reader, MAX_IPC_RESPONSE_BYTES, false) {
+        Ok(BoundedRead::Eof) => tool_error_value(format!(
             "Vulkan Paint Live MCP Bridge at {} closed the connection without replying.",
             socket_path.display()
         )),
-        Ok(_) => match serde_json::from_str::<Value>(resp_line.trim()) {
+        Ok(BoundedRead::TooLong) => tool_error_value(format!(
+            "Vulkan Paint Live MCP Bridge response exceeded maximum size of {MAX_IPC_RESPONSE_BYTES} bytes."
+        )),
+        Ok(BoundedRead::Line(resp_line)) => match serde_json::from_str::<Value>(resp_line.trim()) {
             Ok(val) if val.is_object() => val,
             Ok(_) => tool_error_value("Live MCP Bridge returned a non-object JSON payload."),
             Err(err) => {
@@ -1027,5 +1086,30 @@ mod tests {
         assert_eq!(payload["document_name"], "canvas.png");
         assert_eq!(payload["width"], 640);
         assert_eq!(payload["height"], 480);
+    }
+
+    #[test]
+    fn bounded_line_reader_rejects_oversized_and_recovers() {
+        let oversized = format!("{}\n{{\"ok\":true}}\n", "x".repeat(64));
+        let mut cursor = io::Cursor::new(oversized.as_bytes());
+        assert!(matches!(
+            read_bounded_line(&mut cursor, 32, true).unwrap(),
+            BoundedRead::TooLong
+        ));
+        match read_bounded_line(&mut cursor, 32, true).unwrap() {
+            BoundedRead::Line(line) => assert_eq!(line.trim(), "{\"ok\":true}"),
+            other => panic!(
+                "expected next line after drain, got {}",
+                match other {
+                    BoundedRead::Eof => "Eof",
+                    BoundedRead::TooLong => "TooLong",
+                    BoundedRead::Line(_) => "Line",
+                }
+            ),
+        }
+        assert!(matches!(
+            read_bounded_line(&mut cursor, 32, true).unwrap(),
+            BoundedRead::Eof
+        ));
     }
 }

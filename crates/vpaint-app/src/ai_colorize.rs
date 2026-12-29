@@ -227,7 +227,21 @@ impl crate::app::EditorApp {
             let Some(runtime_id) = manifest.runtime_id else {
                 continue;
             };
-            let Some(runtime) = installed.iter().find(|pack| pack.id == runtime_id) else {
+            let runtime_path = installed
+                .iter()
+                .find(|pack| pack.id == runtime_id)
+                .or_else(|| installed.iter().find(|pack| pack.id == "ai-sidecar"))
+                .map(|pack| pack.path.clone())
+                .or_else(|| {
+                    if vpaint_core::ai_models::bundled_sidecar_satisfies(runtime_id)
+                        || vpaint_core::ai_models::bundled_sidecar_satisfies("ai-sidecar")
+                    {
+                        vpaint_core::ai_models::bundled_sidecar_path()
+                    } else {
+                        None
+                    }
+                });
+            let Some(runtime_path) = runtime_path else {
                 continue;
             };
             let specs = manifest.storage_and_memory_label();
@@ -238,7 +252,7 @@ impl crate::app::EditorApp {
             };
             choices.push((
                 label,
-                runtime.path.display().to_string(),
+                runtime_path.display().to_string(),
                 model.path.display().to_string(),
             ));
         }
@@ -488,19 +502,24 @@ impl crate::app::EditorApp {
         }
     }
 
-    pub(crate) fn poll_ai_colorize(&mut self) {
+    pub(crate) fn poll_ai_colorize(&mut self, ctx: &egui::Context) {
         let Some(job) = self.ai_job.take() else {
             return;
         };
         match job.poll() {
             None => {
                 self.ai_job = Some(job);
+                ctx.request_repaint_after(Duration::from_millis(200));
             }
-            Some(Ok(outcome)) => self.finish_ai_colorize(&outcome.output, outcome.note.as_deref()),
+            Some(Ok(outcome)) => {
+                self.finish_ai_colorize(&outcome.output, outcome.note.as_deref());
+                ctx.request_repaint();
+            }
             Some(Err(error)) => {
                 self.cleanup_ai_dir();
                 self.error = Some(error);
                 self.ai_colorize_status = "External colorizer failed.".to_owned();
+                ctx.request_repaint();
             }
         }
     }
@@ -531,12 +550,18 @@ impl crate::app::EditorApp {
     }
 
     fn sync_reference_colorize_runtime(&mut self) {
-        if let Ok(Some((runtime, model))) = vpaint_core::ai_models::resolve_pair(
+        match vpaint_core::ai_models::resolve_pair(
             &self.ai_store_root,
             vpaint_core::ai_models::AiTask::ReferenceColorize,
         ) {
-            self.ai_tool_state.program = runtime.display().to_string();
-            self.ai_tool_state.reference_colorize_model = model.display().to_string();
+            Ok(Some((runtime, model))) => {
+                self.ai_tool_state.program = runtime.display().to_string();
+                self.ai_tool_state.reference_colorize_model = model.display().to_string();
+            }
+            Ok(None) => {
+                self.ai_tool_state.reference_colorize_model.clear();
+            }
+            Err(_) => {}
         }
     }
 

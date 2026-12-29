@@ -72,6 +72,7 @@ pub(crate) struct AiInstallJob {
     pub(crate) rx: std::sync::mpsc::Receiver<Result<String, String>>,
     pub(crate) cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(crate) progress: std::sync::Arc<std::sync::Mutex<AiInstallProgress>>,
+    pub(crate) pending_select_model_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -480,8 +481,18 @@ impl EditorApp {
             })
             .collect();
 
+        let auto_select = self
+            .last_installed_model_id
+            .as_deref()
+            .filter(|pending| installed.iter().any(|(id, _, _)| id == pending))
+            .map(str::to_owned);
+        if auto_select.is_some() {
+            self.last_installed_model_id = None;
+        }
         let mut selected_id = if installed.is_empty() {
             String::new()
+        } else if let Some(id) = auto_select {
+            id
         } else if let Some((id, _, _)) = installed.iter().find(|(id, _, path)| {
             id == current_selected || path.display().to_string() == current_selected
         }) {
@@ -899,6 +910,13 @@ impl EditorApp {
         let total_bytes: u64 = packs.iter().map(|p| p.size).sum();
         let pack_count = packs.len();
         let initial_pack = packs.first().map(|p| p.id.to_owned()).unwrap_or_default();
+        let pending_select_model_id = packs
+            .iter()
+            .rev()
+            .find(|p| {
+                p.kind == vpaint_core::ai_models::PackKind::Model && p.id != "mobilesam-decoder"
+            })
+            .map(|p| p.id.to_owned());
         let progress = std::sync::Arc::new(std::sync::Mutex::new(AiInstallProgress {
             downloaded_bytes: 0,
             total_bytes,
@@ -956,6 +974,7 @@ impl EditorApp {
             rx,
             cancel,
             progress,
+            pending_select_model_id,
         });
         self.ai_install_notice = None;
         self.status = "Model Installer download started in the background.".to_owned();
@@ -965,13 +984,16 @@ impl EditorApp {
         let Some(job) = self.ai_install_job.as_ref() else {
             return;
         };
-        ctx.request_repaint_after(std::time::Duration::from_millis(150));
         match job.rx.try_recv() {
             Ok(result) => {
                 let label = job.label.clone();
+                let pending_model_id = job.pending_select_model_id.clone();
                 self.ai_install_job = None;
                 match result {
                     Ok(last) => {
+                        if pending_model_id.is_some() {
+                            self.last_installed_model_id = pending_model_id;
+                        }
                         self.refresh_ai_installs();
                         self.ai_install_notice =
                             Some(format!("Model Installer installed: {label} ({last})."));
@@ -994,8 +1016,11 @@ impl EditorApp {
                         self.error = Some(err);
                     }
                 }
+                ctx.request_repaint();
             }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(150));
+            }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 let label = job.label.clone();
                 self.ai_install_job = None;
@@ -1003,9 +1028,9 @@ impl EditorApp {
                 self.ai_install_notice = Some(format!(
                     "Model Installer install worker ended unexpectedly: {label}"
                 ));
+                ctx.request_repaint();
             }
         }
-        ctx.request_repaint();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1762,50 +1787,70 @@ impl EditorApp {
     }
 
     pub(crate) fn fill_installed_sidecar(&mut self, task: vpaint_core::ai_models::AiTask) {
-        let task_model_empty = match task {
-            vpaint_core::ai_models::AiTask::Inpaint => {
-                self.ai_tool_state.eraser_model.trim().is_empty()
+        let task_model_path = match task {
+            vpaint_core::ai_models::AiTask::Inpaint => self.ai_tool_state.eraser_model.as_str(),
+            vpaint_core::ai_models::AiTask::Matte => self.ai_tool_state.matte_model.as_str(),
+            vpaint_core::ai_models::AiTask::Colorize => self.ai_tool_state.colorize_model.as_str(),
+            vpaint_core::ai_models::AiTask::ReferenceColorize => {
+                self.ai_tool_state.reference_colorize_model.as_str()
             }
-            vpaint_core::ai_models::AiTask::Matte => {
-                self.ai_tool_state.matte_model.trim().is_empty()
-            }
-            vpaint_core::ai_models::AiTask::Colorize => {
-                self.ai_tool_state.colorize_model.trim().is_empty()
-            }
-            vpaint_core::ai_models::AiTask::ReferenceColorize => self
-                .ai_tool_state
-                .reference_colorize_model
-                .trim()
-                .is_empty(),
-            vpaint_core::ai_models::AiTask::Upscale => {
-                self.ai_extra_state.superres_model.trim().is_empty()
-            }
-            vpaint_core::ai_models::AiTask::Segment => {
-                self.ai_extra_state.sam_encoder.trim().is_empty()
-            }
-            vpaint_core::ai_models::AiTask::LineArt => {
-                self.ai_extra_state.lineart_model.trim().is_empty()
-            }
-            vpaint_core::ai_models::AiTask::Depth => {
-                self.ai_extra_state.depth_model.trim().is_empty()
-            }
-            vpaint_core::ai_models::AiTask::Deblur => {
-                self.ai_extra_state.deblur_model.trim().is_empty()
-            }
-            vpaint_core::ai_models::AiTask::FaceRestore => {
-                self.ai_extra_state.face_model.trim().is_empty()
-            }
+            vpaint_core::ai_models::AiTask::Upscale => self.ai_extra_state.superres_model.as_str(),
+            vpaint_core::ai_models::AiTask::Segment => self.ai_extra_state.sam_encoder.as_str(),
+            vpaint_core::ai_models::AiTask::LineArt => self.ai_extra_state.lineart_model.as_str(),
+            vpaint_core::ai_models::AiTask::Depth => self.ai_extra_state.depth_model.as_str(),
+            vpaint_core::ai_models::AiTask::Deblur => self.ai_extra_state.deblur_model.as_str(),
+            vpaint_core::ai_models::AiTask::FaceRestore => self.ai_extra_state.face_model.as_str(),
             vpaint_core::ai_models::AiTask::Interpolate => {
-                self.ai_extra_state.interp_model.trim().is_empty()
+                self.ai_extra_state.interp_model.as_str()
             }
         };
-        if !self.ai_tool_state.program.trim().is_empty() && !task_model_empty {
+        let task_model_missing =
+            task_model_path.trim().is_empty() || !Path::new(task_model_path.trim()).exists();
+        if !self.ai_tool_state.program.trim().is_empty() && !task_model_missing {
             return;
         }
-        let Ok(Some((runtime, model))) =
-            vpaint_core::ai_models::resolve_pair(&self.ai_store_root, task)
-        else {
-            return;
+        let (runtime, model) = match vpaint_core::ai_models::resolve_pair(&self.ai_store_root, task)
+        {
+            Ok(Some(pair)) => pair,
+            Ok(None) => {
+                match task {
+                    vpaint_core::ai_models::AiTask::Inpaint => {
+                        self.ai_tool_state.eraser_model.clear();
+                    }
+                    vpaint_core::ai_models::AiTask::Matte => {
+                        self.ai_tool_state.matte_model.clear();
+                    }
+                    vpaint_core::ai_models::AiTask::Colorize => {
+                        self.ai_tool_state.colorize_model.clear();
+                    }
+                    vpaint_core::ai_models::AiTask::ReferenceColorize => {
+                        self.ai_tool_state.reference_colorize_model.clear();
+                    }
+                    vpaint_core::ai_models::AiTask::Upscale => {
+                        self.ai_extra_state.superres_model.clear();
+                    }
+                    vpaint_core::ai_models::AiTask::Segment => {
+                        self.ai_extra_state.sam_encoder.clear();
+                    }
+                    vpaint_core::ai_models::AiTask::LineArt => {
+                        self.ai_extra_state.lineart_model.clear();
+                    }
+                    vpaint_core::ai_models::AiTask::Depth => {
+                        self.ai_extra_state.depth_model.clear();
+                    }
+                    vpaint_core::ai_models::AiTask::Deblur => {
+                        self.ai_extra_state.deblur_model.clear();
+                    }
+                    vpaint_core::ai_models::AiTask::FaceRestore => {
+                        self.ai_extra_state.face_model.clear();
+                    }
+                    vpaint_core::ai_models::AiTask::Interpolate => {
+                        self.ai_extra_state.interp_model.clear();
+                    }
+                }
+                return;
+            }
+            Err(_) => return,
         };
         if self.ai_scan_cache.iter().any(|item| {
             (item.path == runtime || item.path == model)

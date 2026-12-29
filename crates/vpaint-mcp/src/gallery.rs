@@ -11,21 +11,147 @@ pub const GALLERY_CATEGORIES: &[&str] = &[
     "render", "all",
 ];
 
+/// Returns a visible, non-identity demo [`EffectSpec`] for gallery previews.
+///
+/// Effects whose `EffectSpec::ALL` defaults are identity/zero-strength (such as
+/// `brightness_contrast`, `levels`, `curves`, `gaussian_blur`, etc.) receive
+/// curated demo parameters so every gallery tile clearly demonstrates its look.
+fn demo_spec_for(name: &str, default: EffectSpec) -> EffectSpec {
+    match name {
+        "gaussian_blur" => EffectSpec::GaussianBlur { radius: 4.0 },
+        "brightness_contrast" => EffectSpec::BrightnessContrast {
+            brightness: 0.12,
+            contrast: 0.35,
+        },
+        "levels" => EffectSpec::Levels {
+            black: 0.10,
+            white: 0.88,
+            gamma: 1.25,
+        },
+        "curves" => EffectSpec::Curves {
+            points: [0, 32, 128, 224, 255],
+        },
+        "hue_saturation" => EffectSpec::HueSaturation {
+            hue: 45.0,
+            saturation: 0.35,
+            lightness: 0.0,
+        },
+        "exposure" => EffectSpec::Exposure { amount: 0.8 },
+        "temperature_tint" => EffectSpec::TemperatureTint {
+            temperature: 0.55,
+            tint: 0.15,
+        },
+        "desaturate" => EffectSpec::Desaturate { amount: 0.85 },
+        "color_balance" => EffectSpec::ColorBalance {
+            cyan_red: 0.35,
+            magenta_green: -0.1,
+            yellow_blue: -0.3,
+        },
+        "highlights_shadows" => EffectSpec::HighlightsShadows {
+            highlights: -0.45,
+            shadows: 0.45,
+        },
+        "lens" => EffectSpec::Lens { amount: 0.55 },
+        "polar_inversion" => EffectSpec::PolarInversion { amount: 0.75 },
+        "soften" => EffectSpec::Soften { amount: 0.75 },
+        "vibrance" => EffectSpec::Vibrance { amount: 0.75 },
+        "palette_map" => match default {
+            EffectSpec::PaletteMap {
+                colors,
+                softness,
+                preserve_luminance,
+                ..
+            } => EffectSpec::PaletteMap {
+                colors,
+                softness,
+                strength: 0.85,
+                preserve_luminance,
+            },
+            other => other,
+        },
+        "color_transfer" => EffectSpec::ColorTransfer {
+            moments: [0.55, 0.12, -0.08, 1.1, 1.15, 1.1],
+            preserve_luminance: true,
+            strength: 0.85,
+        },
+        "histogram_match" => match default {
+            EffectSpec::HistogramMatch {
+                mut target_quantiles,
+                ..
+            } => {
+                // Boost contrast in L and warm up a/b quantiles for a visible grade.
+                let denom = target_quantiles[0].len().saturating_sub(1).max(1) as f32;
+                for (i, slot) in target_quantiles[0].iter_mut().enumerate() {
+                    let t = i as f32 / denom;
+                    let s = t * t * (3.0 - 2.0 * t);
+                    *slot = (s * 255.0).round().clamp(0.0, 255.0) as u8;
+                }
+                for slot in &mut target_quantiles[1] {
+                    *slot = slot.saturating_add(18);
+                }
+                for slot in &mut target_quantiles[2] {
+                    *slot = slot.saturating_add(22);
+                }
+                EffectSpec::HistogramMatch {
+                    target_quantiles,
+                    preserve_luminance: false,
+                    strength: 0.85,
+                }
+            }
+            other => other,
+        },
+        "cube_lut" => match default {
+            EffectSpec::CubeLut {
+                mut table,
+                domain_min,
+                domain_max,
+                ..
+            } => {
+                // 2x2x2 warm/teal cinematic LUT: index = r + 2 * (g + 2 * b).
+                let corners = [
+                    Rgba8::new(12, 16, 32, 255),
+                    Rgba8::new(245, 70, 50, 255),
+                    Rgba8::new(60, 220, 120, 255),
+                    Rgba8::new(255, 225, 95, 255),
+                    Rgba8::new(40, 95, 220, 255),
+                    Rgba8::new(230, 85, 195, 255),
+                    Rgba8::new(80, 225, 235, 255),
+                    Rgba8::new(255, 246, 230, 255),
+                ];
+                table[..8].copy_from_slice(&corners);
+                EffectSpec::CubeLut {
+                    size: 2,
+                    table,
+                    domain_min,
+                    domain_max,
+                    strength: 0.85,
+                }
+            }
+            other => other,
+        },
+        "selective_chroma" => EffectSpec::SelectiveChroma {
+            source_hue: 15.0,
+            hue_width: 45.0,
+            target_hue: 210.0,
+            chroma_scale: 1.25,
+            neutral_threshold: 0.02,
+            strength: 0.9,
+        },
+        _ => default,
+    }
+}
+
 /// Returns `(label, EffectSpec)` presets for the requested gallery category.
 ///
 /// Each preset pulls the authoritative default `EffectSpec` from
-/// `EffectSpec::ALL` (overriding zero-strength identity defaults such as
-/// `gaussian_blur` so every tile demonstrates a visible effect).
+/// `EffectSpec::ALL` (overriding zero-strength identity defaults so every tile
+/// demonstrates a visible effect).
 pub fn category_presets(category: &str) -> Result<Vec<(String, EffectSpec)>, String> {
     if category == "all" {
         let mut out = Vec::with_capacity(EffectSpec::ALL.len());
         for spec in EffectSpec::ALL.iter() {
             let name = effect_name(spec);
-            let spec = if name == "gaussian_blur" {
-                EffectSpec::GaussianBlur { radius: 4.0 }
-            } else {
-                *spec
-            };
+            let spec = demo_spec_for(&name, *spec);
             out.push((name, spec.sanitized()));
         }
         return Ok(out);
@@ -178,17 +304,14 @@ pub fn category_presets(category: &str) -> Result<Vec<(String, EffectSpec)>, Str
 
     let mut out = Vec::with_capacity(names.len());
     for &name in names {
-        let spec = if name == "gaussian_blur" {
-            EffectSpec::GaussianBlur { radius: 4.0 }
-        } else if let Some(found) = EffectSpec::ALL
+        let Some(found) = EffectSpec::ALL
             .iter()
             .find(|spec| effect_name(spec) == name)
             .cloned()
-        {
-            found
-        } else {
+        else {
             continue;
         };
+        let spec = demo_spec_for(name, found);
         out.push((name.to_owned(), spec.sanitized()));
     }
     Ok(out)
@@ -319,5 +442,16 @@ mod tests {
         assert_eq!((s.width(), s.height()), (128, 128));
         assert_eq!(s.get(Point::new(64, 64)).unwrap().a, 255);
         assert_eq!(s.get(Point::new(4, 120)).unwrap().a, 128);
+    }
+
+    #[test]
+    fn every_gallery_preset_is_non_identity() {
+        let presets = category_presets("all").expect("all category");
+        for (name, spec) in presets {
+            assert!(
+                !spec.is_identity(),
+                "gallery preset `{name}` is still an identity no-op: {spec:?}"
+            );
+        }
     }
 }

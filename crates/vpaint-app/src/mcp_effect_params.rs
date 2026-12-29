@@ -422,7 +422,12 @@ pub(crate) fn ai_models_with_labels(effect_name: &str) -> Vec<(String, String)> 
     let task = kind.task();
     builtin_registry()
         .into_iter()
-        .filter(|p| !p.test_only && p.kind == PackKind::Model && p.task == Some(task))
+        .filter(|p| {
+            !p.test_only
+                && p.kind == PackKind::Model
+                && p.task == Some(task)
+                && p.id != "mobilesam-decoder"
+        })
         .map(|p| {
             let label = format!("{} ({})", p.display_name(), p.storage_and_memory_label());
             (p.id.to_owned(), label)
@@ -527,7 +532,7 @@ pub(crate) fn edit_effect_spec_ui(ui: &mut egui::Ui, spec: &mut EffectSpec) -> b
         }
         EffectSpec::Pixelate { size } => {
             changed |= ui
-                .add(egui::Slider::new(size, 1..=64).text("Block size"))
+                .add(egui::Slider::new(size, 2..=64).text("Block size"))
                 .changed();
         }
         EffectSpec::EdgeDetect { strength } => {
@@ -669,10 +674,10 @@ pub(crate) fn edit_effect_spec_ui(ui: &mut egui::Ui, spec: &mut EffectSpec) -> b
             color,
         } => {
             changed |= ui
-                .add(egui::Slider::new(offset_x, -256..=256).text("Offset X"))
+                .add(egui::Slider::new(offset_x, -512..=512).text("Offset X"))
                 .changed();
             changed |= ui
-                .add(egui::Slider::new(offset_y, -256..=256).text("Offset Y"))
+                .add(egui::Slider::new(offset_y, -512..=512).text("Offset Y"))
                 .changed();
             changed |= ui
                 .add(egui::Slider::new(radius, 0.0..=64.0).text("Blur radius"))
@@ -870,7 +875,7 @@ pub(crate) fn edit_effect_spec_ui(ui: &mut egui::Ui, spec: &mut EffectSpec) -> b
                 .add(egui::Slider::new(scale, 4.0..=256.0).text("Scale"))
                 .changed();
             changed |= ui
-                .add(egui::Slider::new(depth, 0.0..=1.0).text("Depth"))
+                .add(egui::Slider::new(depth, 0.0..=32.0).text("Depth"))
                 .changed();
         }
         EffectSpec::Bevel {
@@ -885,12 +890,12 @@ pub(crate) fn edit_effect_spec_ui(ui: &mut egui::Ui, spec: &mut EffectSpec) -> b
                 )
                 .changed();
             changed |= ui
-                .add(egui::Slider::new(strength, 0.0..=4.0).text("Strength"))
+                .add(egui::Slider::new(strength, 0.0..=2.0).text("Strength"))
                 .changed();
         }
         EffectSpec::PolarInversion { amount } => {
             changed |= ui
-                .add(egui::Slider::new(amount, 0.0..=1.0).text("Amount"))
+                .add(egui::Slider::new(amount, -4.0..=4.0).text("Amount"))
                 .changed();
         }
         EffectSpec::Soften { amount } => {
@@ -933,7 +938,7 @@ pub(crate) fn edit_effect_spec_ui(ui: &mut egui::Ui, spec: &mut EffectSpec) -> b
         }
         EffectSpec::Scanlines { spacing, strength } => {
             changed |= ui
-                .add(egui::Slider::new(spacing, 2..=32).text("Spacing"))
+                .add(egui::Slider::new(spacing, 1..=16).text("Spacing"))
                 .changed();
             changed |= ui
                 .add(egui::Slider::new(strength, 0.0..=1.0).text("Strength"))
@@ -946,7 +951,7 @@ pub(crate) fn edit_effect_spec_ui(ui: &mut egui::Ui, spec: &mut EffectSpec) -> b
         }
         EffectSpec::FrostedGlass { radius, seed } => {
             changed |= ui
-                .add(egui::Slider::new(radius, 0..=32).text("Radius"))
+                .add(egui::Slider::new(radius, 0..=16).text("Radius"))
                 .changed();
             ui.horizontal(|ui| {
                 ui.label("Seed:");
@@ -958,15 +963,15 @@ pub(crate) fn edit_effect_spec_ui(ui: &mut egui::Ui, spec: &mut EffectSpec) -> b
             amplitude,
         } => {
             changed |= ui
-                .add(egui::Slider::new(wavelength, 2..=256).text("Wavelength"))
+                .add(egui::Slider::new(wavelength, 4..=64).text("Wavelength"))
                 .changed();
             changed |= ui
-                .add(egui::Slider::new(amplitude, 0..=64).text("Amplitude"))
+                .add(egui::Slider::new(amplitude, 0..=32).text("Amplitude"))
                 .changed();
         }
         EffectSpec::Kaleidoscope { tile, amount } => {
             changed |= ui
-                .add(egui::Slider::new(tile, 4..=256).text("Tile size"))
+                .add(egui::Slider::new(tile, 4..=128).text("Tile size"))
                 .changed();
             changed |= ui
                 .add(egui::Slider::new(amount, 0.0..=1.0).text("Amount"))
@@ -974,7 +979,7 @@ pub(crate) fn edit_effect_spec_ui(ui: &mut egui::Ui, spec: &mut EffectSpec) -> b
         }
         EffectSpec::Halftone { cell, strength } => {
             changed |= ui
-                .add(egui::Slider::new(cell, 2..=32).text("Cell size"))
+                .add(egui::Slider::new(cell, 4..=16).text("Cell size"))
                 .changed();
             changed |= ui
                 .add(egui::Slider::new(strength, 0.0..=1.0).text("Strength"))
@@ -1000,10 +1005,10 @@ pub(crate) fn edit_effect_spec_ui(ui: &mut egui::Ui, spec: &mut EffectSpec) -> b
         }
         EffectSpec::Slice { band, amount, seed } => {
             changed |= ui
-                .add(egui::Slider::new(band, 2..=128).text("Band height"))
+                .add(egui::Slider::new(band, 2..=64).text("Band height"))
                 .changed();
             changed |= ui
-                .add(egui::Slider::new(amount, 0..=128).text("Shift amount"))
+                .add(egui::Slider::new(amount, 0..=48).text("Shift amount"))
                 .changed();
             ui.horizontal(|ui| {
                 ui.label("Seed:");
@@ -1027,15 +1032,15 @@ pub(crate) fn edit_effect_spec_ui(ui: &mut egui::Ui, spec: &mut EffectSpec) -> b
         }
         EffectSpec::Offset { dx, dy } => {
             changed |= ui
-                .add(egui::Slider::new(dx, -512..=512).text("Offset X"))
+                .add(egui::Slider::new(dx, -64..=64).text("Offset X"))
                 .changed();
             changed |= ui
-                .add(egui::Slider::new(dy, -512..=512).text("Offset Y"))
+                .add(egui::Slider::new(dy, -64..=64).text("Offset Y"))
                 .changed();
         }
         EffectSpec::Shear { amount } => {
             changed |= ui
-                .add(egui::Slider::new(amount, -64..=64).text("Amount"))
+                .add(egui::Slider::new(amount, -32..=32).text("Amount"))
                 .changed();
         }
         EffectSpec::Ripple {
@@ -1043,15 +1048,15 @@ pub(crate) fn edit_effect_spec_ui(ui: &mut egui::Ui, spec: &mut EffectSpec) -> b
             amplitude,
         } => {
             changed |= ui
-                .add(egui::Slider::new(wavelength, 2..=256).text("Wavelength"))
+                .add(egui::Slider::new(wavelength, 4..=64).text("Wavelength"))
                 .changed();
             changed |= ui
-                .add(egui::Slider::new(amplitude, 0..=64).text("Amplitude"))
+                .add(egui::Slider::new(amplitude, 0..=16).text("Amplitude"))
                 .changed();
         }
         EffectSpec::Bayer { levels, amount } => {
             changed |= ui
-                .add(egui::Slider::new(levels, 2..=16).text("Levels"))
+                .add(egui::Slider::new(levels, 2..=8).text("Levels"))
                 .changed();
             changed |= ui
                 .add(egui::Slider::new(amount, 0.0..=1.0).text("Amount"))
@@ -1059,10 +1064,10 @@ pub(crate) fn edit_effect_spec_ui(ui: &mut egui::Ui, spec: &mut EffectSpec) -> b
         }
         EffectSpec::BlockShift { cell, amount, seed } => {
             changed |= ui
-                .add(egui::Slider::new(cell, 2..=128).text("Cell size"))
+                .add(egui::Slider::new(cell, 4..=32).text("Cell size"))
                 .changed();
             changed |= ui
-                .add(egui::Slider::new(amount, 0..=128).text("Amount"))
+                .add(egui::Slider::new(amount, 0..=16).text("Amount"))
                 .changed();
             ui.horizontal(|ui| {
                 ui.label("Seed:");
@@ -1124,7 +1129,9 @@ pub(crate) fn edit_effect_spec_ui(ui: &mut egui::Ui, spec: &mut EffectSpec) -> b
             ui.horizontal(|ui| {
                 ui.label("Paper:");
                 changed |= ui.selectable_value(paper, 0, "White").changed();
-                changed |= ui.selectable_value(paper, 1, "Transparent").changed();
+                changed |= ui
+                    .selectable_value(paper, 1, "Keep source colour")
+                    .changed();
             });
         }
         EffectSpec::SobelLines {
@@ -1141,7 +1148,9 @@ pub(crate) fn edit_effect_spec_ui(ui: &mut egui::Ui, spec: &mut EffectSpec) -> b
             ui.horizontal(|ui| {
                 ui.label("Paper:");
                 changed |= ui.selectable_value(paper, 0, "White").changed();
-                changed |= ui.selectable_value(paper, 1, "Transparent").changed();
+                changed |= ui
+                    .selectable_value(paper, 1, "Keep source colour")
+                    .changed();
             });
         }
         EffectSpec::Hatching {
@@ -1189,9 +1198,11 @@ pub(crate) fn edit_effect_spec_ui(ui: &mut egui::Ui, spec: &mut EffectSpec) -> b
             for i in 0..4 {
                 ui.horizontal(|ui| {
                     changed |= edit_rgba8(ui, &format!("Stop {}:", i + 1), &mut colors[i], false);
-                    changed |= ui
-                        .add(egui::Slider::new(&mut positions[i], 0..=255).text("Pos"))
-                        .changed();
+                    if i == 1 || i == 2 {
+                        changed |= ui
+                            .add(egui::Slider::new(&mut positions[i], 0..=255).text("Pos"))
+                            .changed();
+                    }
                 });
             }
             changed |= ui
@@ -1206,7 +1217,7 @@ pub(crate) fn edit_effect_spec_ui(ui: &mut egui::Ui, spec: &mut EffectSpec) -> b
             neutrals_only,
         } => {
             changed |= ui
-                .add(egui::Slider::new(hue, 0.0..=360.0).suffix("°").text("Hue"))
+                .add(egui::Slider::new(hue, 0.0..=359.5).suffix("°").text("Hue"))
                 .changed();
             changed |= ui
                 .add(egui::Slider::new(chroma, 0.0..=0.4).text("Chroma"))
@@ -1354,7 +1365,7 @@ pub(crate) fn edit_effect_spec_ui(ui: &mut egui::Ui, spec: &mut EffectSpec) -> b
         } => {
             changed |= ui
                 .add(
-                    egui::Slider::new(source_hue, 0.0..=360.0)
+                    egui::Slider::new(source_hue, 0.0..=359.5)
                         .suffix("°")
                         .text("Source hue"),
                 )
@@ -1368,7 +1379,7 @@ pub(crate) fn edit_effect_spec_ui(ui: &mut egui::Ui, spec: &mut EffectSpec) -> b
                 .changed();
             changed |= ui
                 .add(
-                    egui::Slider::new(target_hue, 0.0..=360.0)
+                    egui::Slider::new(target_hue, 0.0..=359.5)
                         .suffix("°")
                         .text("Target hue"),
                 )
@@ -1397,13 +1408,13 @@ pub(crate) fn edit_effect_spec_ui(ui: &mut egui::Ui, spec: &mut EffectSpec) -> b
                 .add(egui::Slider::new(whiteness, 0.0..=1.0).text("Whiteness"))
                 .changed();
             changed |= ui
-                .add(egui::Slider::new(neonization, 0.0..=2.0).text("Neonization"))
+                .add(egui::Slider::new(neonization, 0.0..=3.0).text("Neonization"))
                 .changed();
             changed |= ui
                 .add(egui::Slider::new(cool_tint, 0.0..=1.0).text("Cool tint"))
                 .changed();
             changed |= ui
-                .add(egui::Slider::new(glow, 0.0..=2.0).text("Glow"))
+                .add(egui::Slider::new(glow, 0.0..=3.0).text("Glow"))
                 .changed();
         }
         EffectSpec::HighlightStreak {
@@ -1872,9 +1883,9 @@ pub(crate) fn edit_ai_step_ui(ui: &mut egui::Ui, step_value: &mut Value) -> bool
                 .and_then(Value::as_f64)
                 .map(|v| v as f32)
                 .unwrap_or(0.5)
-                .clamp(0.05, 0.95);
+                .clamp(0.0, 1.0);
             if ui
-                .add(egui::Slider::new(&mut timestep, 0.05..=0.95).text("Timestep"))
+                .add(egui::Slider::new(&mut timestep, 0.0..=1.0).text("Timestep"))
                 .changed()
             {
                 params.insert("timestep".to_owned(), json!(timestep));
@@ -1959,11 +1970,10 @@ pub(crate) fn edit_ai_step_ui(ui: &mut egui::Ui, step_value: &mut Value) -> bool
             params_changed |= edit_colorize_common_params(ui, &mut params);
         }
         Some(AiEffectKind::Segment) => {
-            let mut points_text = match params.get("points") {
-                Some(Value::String(s)) => s.clone(),
-                Some(other) => other.to_string(),
-                None => String::new(),
-            };
+            let mut points_text = params
+                .get("points")
+                .map(format_segment_points_for_edit)
+                .unwrap_or_default();
             ui.horizontal(|ui| {
                 ui.label("Points:");
                 if ui
@@ -1976,6 +1986,8 @@ pub(crate) fn edit_ai_step_ui(ui: &mut egui::Ui, step_value: &mut Value) -> bool
                 {
                     if points_text.trim().is_empty() {
                         params.remove("points");
+                    } else if let Some(canonical) = parse_segment_points_text(&points_text) {
+                        params.insert("points".to_owned(), canonical);
                     } else {
                         params.insert("points".to_owned(), Value::String(points_text));
                     }
@@ -2052,6 +2064,82 @@ fn edit_colorize_common_params(ui: &mut egui::Ui, params: &mut Map<String, Value
         changed = true;
     }
     changed
+}
+
+/// Formats `params.points` (canonical JSON array of `{x, y, foreground}` or
+/// `[x, y, fg]`, or an existing string) into `x,y,1;x,y,0` for the inline editor.
+fn format_segment_points_for_edit(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Array(items) => {
+            let mut formatted = Vec::with_capacity(items.len());
+            for item in items {
+                let parsed = match item {
+                    Value::Object(obj) => {
+                        let x = obj.get("x").and_then(Value::as_i64);
+                        let y = obj.get("y").and_then(Value::as_i64);
+                        let fg = match obj.get("foreground") {
+                            Some(Value::Bool(b)) => Some(*b),
+                            Some(Value::Number(n)) => n.as_i64().map(|v| v != 0),
+                            None => Some(true),
+                            _ => None,
+                        };
+                        match (x, y, fg) {
+                            (Some(x), Some(y), Some(fg)) => Some((x, y, fg)),
+                            _ => None,
+                        }
+                    }
+                    Value::Array(tuple) if tuple.len() == 3 => {
+                        let x = tuple[0].as_i64();
+                        let y = tuple[1].as_i64();
+                        let fg = match &tuple[2] {
+                            Value::Bool(b) => Some(*b),
+                            Value::Number(n) => n.as_i64().map(|v| v != 0),
+                            _ => None,
+                        };
+                        match (x, y, fg) {
+                            (Some(x), Some(y), Some(fg)) => Some((x, y, fg)),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some((x, y, fg)) = parsed {
+                    formatted.push(format!("{x},{y},{}", if fg { 1 } else { 0 }));
+                } else {
+                    return value.to_string();
+                }
+            }
+            formatted.join(";")
+        }
+        other => other.to_string(),
+    }
+}
+
+/// Parses `x,y,1;x,y,0` text into the canonical JSON array of
+/// `{"x": x, "y": y, "foreground": bool}` objects. Returns `None` if the text
+/// is incomplete or malformed (so in-progress edits are preserved).
+fn parse_segment_points_text(text: &str) -> Option<Value> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for entry in trimmed.split(';') {
+        let parts: Vec<&str> = entry.split(',').map(str::trim).collect();
+        if parts.len() != 3 {
+            return None;
+        }
+        let x: i32 = parts[0].parse().ok()?;
+        let y: i32 = parts[1].parse().ok()?;
+        let fg = match parts[2] {
+            "1" | "true" => true,
+            "0" | "false" => false,
+            _ => return None,
+        };
+        out.push(json!({ "x": x, "y": y, "foreground": fg }));
+    }
+    (!out.is_empty()).then_some(Value::Array(out))
 }
 
 #[cfg(test)]
@@ -2138,5 +2226,22 @@ mod tests {
                 "missing display name for AI effect {name}"
             );
         }
+    }
+
+    #[test]
+    fn mcp_segment_points_roundtrip_and_decoder_filtered() {
+        let models = ai_models_with_labels("segment");
+        assert!(
+            !models.iter().any(|(id, _)| id == "mobilesam-decoder"),
+            "mobilesam-decoder must not be selectable as a primary segment model"
+        );
+        let canonical = json!([
+            { "x": 10, "y": 20, "foreground": true },
+            { "x": 30, "y": 40, "foreground": false }
+        ]);
+        let formatted = format_segment_points_for_edit(&canonical);
+        assert_eq!(formatted, "10,20,1;30,40,0");
+        assert_eq!(parse_segment_points_text(&formatted), Some(canonical));
+        assert_eq!(parse_segment_points_text("10,20,"), None);
     }
 }

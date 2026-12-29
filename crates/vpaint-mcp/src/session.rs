@@ -34,6 +34,7 @@ pub struct Checkpoint {
     pub surface: Surface,
     pub step: Option<ChainStep>,
     pub description: String,
+    pub active_mask: Option<Selection>,
 }
 
 /// Active headless editing session for one image.
@@ -49,6 +50,16 @@ pub struct Session {
 }
 
 impl Session {
+    /// Returns the currently active soft selection mask, if any.
+    pub fn active_mask(&self) -> Option<&Selection> {
+        self.active_mask.as_ref()
+    }
+
+    /// Clears any active selection mask.
+    pub fn clear_mask(&mut self) {
+        self.active_mask = None;
+    }
+
     /// Current working surface (latest applied checkpoint, or `original`).
     pub fn current_surface(&self) -> &Surface {
         self.checkpoints
@@ -104,10 +115,12 @@ impl Session {
     /// Pushes a new committed effect step onto the checkpoint stack and clears stale sweep cache.
     pub fn push_step(&mut self, surface: Surface, step: ChainStep) {
         let description = compact_step_label(&step);
+        let prev_mask = self.active_mask.clone();
         self.checkpoints.push(Checkpoint {
             surface,
             step: Some(step),
             description,
+            active_mask: prev_mask,
         });
         self.last_sweep.clear();
         self.clear_mask_if_dims_mismatch();
@@ -115,23 +128,28 @@ impl Session {
 
     /// Pushes a non-recipe operation (`transform` or `composite`) onto the checkpoint stack.
     pub fn push_op(&mut self, surface: Surface, description: String) {
+        let prev_mask = self.active_mask.clone();
         self.checkpoints.push(Checkpoint {
             surface,
             step: None,
             description,
+            active_mask: prev_mask,
         });
         self.last_sweep.clear();
         self.clear_mask_if_dims_mismatch();
     }
 
-    /// Pops the last applied checkpoint. Returns `true` if a checkpoint was undone.
+    /// Pops the last applied checkpoint and restores the active mask from before it.
+    /// Returns `true` if a checkpoint was undone.
     pub fn undo(&mut self) -> bool {
-        let popped = self.checkpoints.pop().is_some();
-        if popped {
+        if let Some(popped) = self.checkpoints.pop() {
             self.last_sweep.clear();
+            self.active_mask = popped.active_mask;
             self.clear_mask_if_dims_mismatch();
+            true
+        } else {
+            false
         }
-        popped
     }
 
     /// Resets the session back to `original` and clears any active mask.

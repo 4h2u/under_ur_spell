@@ -104,6 +104,13 @@ impl EditorApp {
             Ok(report) => {
                 self.history.begin_transition_labeled(before, spec.label());
                 self.doc = working;
+                self.ai_zone = self.ai_zone.as_ref().and_then(|z| {
+                    if z.width() == report.input_width && z.height() == report.input_height {
+                        Some(vpaint_core::ai_upscale::scale_selection(z, spec.factor))
+                    } else {
+                        None
+                    }
+                });
                 self.dirty = true;
                 self.gpu_dirty = true;
                 self.fit_pending = true;

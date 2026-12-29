@@ -118,11 +118,16 @@ pub fn new_headless_engine() -> Result<HeadlessEngine, HeadlessGpuError> {
     let info = adapter.get_info();
     let adapter_info = HeadlessAdapterInfo::from(&info);
 
+    let adapter_limits = adapter.limits();
+    let mut required_limits =
+        wgpu::Limits::downlevel_defaults().using_resolution(adapter_limits.clone());
+    required_limits.max_buffer_size = adapter_limits.max_buffer_size.min(1024 * 1024 * 1024);
+
     let (device, queue) = pollster::block_on(adapter.request_device(
         &wgpu::DeviceDescriptor {
             label: Some("vpaint-gpu headless"),
             required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+            required_limits,
             memory_hints: wgpu::MemoryHints::Performance,
         },
         None,

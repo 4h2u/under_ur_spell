@@ -541,8 +541,9 @@ pub fn parse_ai_step(index: usize, value: Value) -> Result<AiStep, HeadlessError
         AiEffectKind::Depth => {
             let p: RawDepthParams = serde_json::from_value(params_val)
                 .map_err(|err| invalid_params(index, effect, err))?;
-            let bokeh_mode =
-                p.bokeh.unwrap_or(false) || p.depth_blur.is_some() || p.focus.is_some();
+            let bokeh_mode = p
+                .bokeh
+                .unwrap_or(p.depth_blur.is_some() || p.focus.is_some());
             let (depth_blur, focus) = if bokeh_mode {
                 (
                     Some(p.depth_blur.unwrap_or(8.0).clamp(0.0, 64.0)),
@@ -705,11 +706,26 @@ fn resolve_model(
     let installed_txt = ai_dir.join("installed.txt");
 
     if let Some(spec) = requested {
+        if spec == "mobilesam-decoder" {
+            return Err(HeadlessError::Effect(
+                "AI model `mobilesam-decoder` is an internal MobileSAM decoder and cannot be selected directly; \
+                 select the encoder model (e.g. `mobilesam-encoder`) or omit `model` to use the installed default"
+                    .to_owned(),
+            ));
+        }
+
         // 1. Exact match in installed model packs.
         if let Some(pack) = installed
             .iter()
             .find(|p| p.kind == PackKind::Model && p.id == spec)
         {
+            if pack.task != Some(task) {
+                return Err(HeadlessError::Effect(format!(
+                    "AI model `{spec}` is for task `{}`, not `{}`",
+                    pack.task.map(|t| t.display_name()).unwrap_or("unknown"),
+                    effect.as_str(),
+                )));
+            }
             if !pack.path.is_file() {
                 return Err(HeadlessError::Effect(format!(
                     "AI model `{spec}` is recorded in {} but its file is missing at {}. \
@@ -740,11 +756,18 @@ fn resolve_model(
             });
         }
 
-        // 3. Known registry ID that is not installed.
+        // 3. Known registry ID that is not installed (or belongs to another task).
         if let Some(manifest) = registry
             .iter()
             .find(|m| m.kind == PackKind::Model && m.id == spec)
         {
+            if manifest.task != Some(task) {
+                return Err(HeadlessError::Effect(format!(
+                    "AI model `{spec}` is for task `{}`, not `{}`",
+                    manifest.task.map(|t| t.display_name()).unwrap_or("unknown"),
+                    effect.as_str(),
+                )));
+            }
             let expected_dir = ai_dir
                 .join("models")
                 .join(manifest.id)
@@ -1488,6 +1511,116 @@ mod tests {
                 assert_eq!(infer_upscale_factor(&resolved.id, &resolved.path), 4);
             }
         }
+
+        let _ = std::fs::remove_dir_all(empty_dir);
+    }
+
+    #[test]
+    fn depth_bokeh_false_honored_even_with_blur_and_focus() {
+        let step = parse_ai_step(
+            0,
+            serde_json::json!({
+                "ai": {
+                    "effect": "depth",
+                    "params": { "bokeh": false, "depth_blur": 12.0, "focus": 0.4 }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            step.params,
+            AiParams::Depth {
+                depth_blur: None,
+                focus: None
+            }
+        );
+
+        let implicit = parse_ai_step(
+            0,
+            serde_json::json!({
+                "ai": {
+                    "effect": "depth",
+                    "params": { "depth_blur": 12.0 }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            implicit.params,
+            AiParams::Depth {
+                depth_blur: Some(12.0),
+                focus: Some(0.5)
+            }
+        );
+    }
+
+    #[test]
+    fn resolve_model_rejects_mobilesam_decoder_and_cross_task_models() {
+        let empty_dir =
+            std::env::temp_dir().join(format!("vpaint-ai-crosstask-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&empty_dir);
+        std::fs::create_dir_all(&empty_dir).unwrap();
+
+        let err_dec = resolve_model(
+            &empty_dir,
+            &[],
+            AiEffectKind::Segment,
+            Some("mobilesam-decoder"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err_dec.contains("mobilesam-decoder"), "{err_dec}");
+
+        // Cross-task registry model (uninstalled): matte model requested for upscale.
+        let err_cross = resolve_model(&empty_dir, &[], AiEffectKind::Upscale, Some("isnet-anime"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_cross.contains("isnet-anime") && err_cross.contains("not `upscale`"),
+            "{err_cross}"
+        );
+
+        // Cross-task installed model: matte model installed, requested for upscale.
+        let registry = builtin_registry();
+        let fixture_pack = |id: &str| {
+            let m = registry.iter().find(|p| p.id == id).unwrap().clone();
+            PackManifest {
+                size: 0,
+                sha256: None,
+                ..m
+            }
+        };
+        let cancel = AtomicBool::new(false);
+        install_bytes(
+            &empty_dir,
+            &fixture_pack("ai-sidecar"),
+            b"ai-sidecar",
+            true,
+            &cancel,
+        )
+        .unwrap();
+        install_bytes(
+            &empty_dir,
+            &fixture_pack("isnet-anime"),
+            b"bytes",
+            true,
+            &cancel,
+        )
+        .unwrap();
+        let installed = list_installed(&empty_dir).unwrap();
+        let err_installed_cross = resolve_model(
+            &empty_dir,
+            &installed,
+            AiEffectKind::Upscale,
+            Some("isnet-anime"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_installed_cross.contains("isnet-anime")
+                && err_installed_cross.contains("not `upscale`"),
+            "{err_installed_cross}"
+        );
 
         let _ = std::fs::remove_dir_all(empty_dir);
     }

@@ -41,10 +41,19 @@ impl ChainStep {
 }
 
 /// A recipe file: `{"version": 1, "effects": [ ... ]}`.
+/// Also accepts optional Workchain metadata (`id`, `name`, `description`) so
+/// saved Workchain JSON files work interchangeably with `--recipe`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[allow(dead_code)]
 struct RecipeFile {
     version: u32,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
     effects: Vec<Value>,
 }
 
@@ -463,5 +472,23 @@ mod tests {
             effect_name(&EffectSpec::GaussianBlur { radius: 1.0 }),
             "gaussian_blur"
         );
+    }
+
+    #[test]
+    fn parses_workchain_json_with_metadata_fields() {
+        let wf = crate::workflow::Workflow {
+            version: crate::workflow::WORKFLOW_VERSION,
+            id: "anime_cutout".to_owned(),
+            name: "Anime Cutout".to_owned(),
+            description: "Saved from MCP -> Workchains".to_owned(),
+            effects: vec![
+                serde_json::json!("invert"),
+                serde_json::json!({"sharpen": {"amount": 0.5}}),
+            ],
+        };
+        let text = serde_json::to_string_pretty(&wf).unwrap();
+        let chain = parse_recipe(&text).unwrap();
+        assert_eq!(chain.len(), 2);
+        assert_eq!(chain[0], ChainStep::Classical(EffectSpec::Invert));
     }
 }

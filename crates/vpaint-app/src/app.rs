@@ -2143,6 +2143,7 @@ pub(crate) fn advance_update_progress(progress: &mut UpdateInstallProgress, line
         return;
     }
 
+    let current_fraction = progress.fraction;
     let mut apply = |target: f32, stage: String, allow_same_fraction_stage: bool| {
         let clamped = target.clamp(0.0, 1.0);
         if clamped > progress.fraction {
@@ -2154,8 +2155,10 @@ pub(crate) fn advance_update_progress(progress: &mut UpdateInstallProgress, line
     };
 
     if trimmed.contains("status: updated")
-        || trimmed.contains("Installed")
-        || trimmed.contains("Installing")
+        || trimmed.contains("Installed vpaint")
+        || trimmed.contains("Installing vpaint")
+        || (current_fraction >= 0.70
+            && (trimmed.contains("Installed") || trimmed.contains("Installing")))
     {
         apply(0.97, "Finalizing…".to_owned(), false);
         return;
@@ -2337,12 +2340,24 @@ fn installed_update_context() -> Option<UpdateContext> {
 
 fn update_error_summary(output: &std::process::Output) -> String {
     let text = String::from_utf8_lossy(&output.stderr);
+    let is_generic_footer = |line: &str| {
+        let lower = line.to_ascii_lowercase();
+        lower.contains("previous binary restored")
+            || lower.contains("install marker was not advanced")
+    };
     let line = text
         .lines()
         .rev()
-        .find(|line| !line.trim().is_empty())
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !is_generic_footer(line))
+        .or_else(|| {
+            text.lines()
+                .rev()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+        })
         .unwrap_or("updater failed");
-    let mut summary: String = line.trim().chars().take(220).collect();
+    let mut summary: String = line.chars().take(220).collect();
     if summary.is_empty() {
         summary = "updater failed".to_owned();
     }
@@ -2591,8 +2606,9 @@ pub(crate) struct EditorApp {
     /// Dismissible startup notice when the background update check finds a
     /// newer upstream commit.
     pub(crate) update_notice: Option<String>,
-    update_check_rx: Option<std::sync::mpsc::Receiver<Option<String>>>,
-    update_install_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    pub(crate) update_check_rx: Option<std::sync::mpsc::Receiver<Option<String>>>,
+    update_check_manual: bool,
+    pub(crate) update_install_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     pub(crate) update_install_progress:
         Option<std::sync::Arc<std::sync::Mutex<UpdateInstallProgress>>>,
     pub(crate) update_can_install: bool,
@@ -2696,6 +2712,7 @@ pub(crate) struct EditorApp {
     pub(crate) show_ai_models_dialog: bool,
     pub(crate) ai_install_note: String,
     pub(crate) ai_install_job: Option<crate::ai_effects_ui::AiInstallJob>,
+    pub(crate) last_installed_model_id: Option<String>,
     pub(crate) ai_scan_cache: Vec<vpaint_core::ai_models::PackReport>,
     pub(crate) ai_install_cache: crate::ai_effects_ui::AiInstallCache,
     pub(crate) ai_scan_dirty: bool,
@@ -3319,6 +3336,7 @@ impl EditorApp {
             show_ai_models_dialog: false,
             ai_install_note: String::new(),
             ai_install_job: None,
+            last_installed_model_id: None,
             ai_scan_cache: Vec::new(),
             ai_install_cache: crate::ai_effects_ui::AiInstallCache::default(),
             ai_scan_dirty: true,
@@ -3521,6 +3539,7 @@ impl EditorApp {
             portable: None,
             update_notice: None,
             update_check_rx: None,
+            update_check_manual: false,
             update_install_rx: None,
             update_install_progress: None,
             update_can_install: false,
@@ -3532,6 +3551,21 @@ impl EditorApp {
         crate::theme::install_ui_font(ctx, app.ui_font, app.custom_font.as_deref());
         crate::theme::install_ui_font_size(ctx, app.ui_font_size);
         app
+    }
+
+    /// Trigger an explicit update check from the Help menu (even if an earlier
+    /// startup banner was dismissed).
+    pub(crate) fn check_for_updates_manually(&mut self, ctx: &egui::Context) {
+        if self.update_check_rx.is_some() || self.update_install_rx.is_some() {
+            return;
+        }
+        if installed_update_context().is_none() {
+            self.status = "Updates are only available for installed builds.".to_owned();
+            return;
+        }
+        self.update_check_manual = true;
+        self.status = "Checking for updates…".to_owned();
+        self.start_update_check(ctx);
     }
 
     /// Check the git checkout recorded by the installer without blocking the
@@ -3580,9 +3614,12 @@ impl EditorApp {
             });
         if let Some(result) = received {
             self.update_check_rx = None;
+            let manual = std::mem::take(&mut self.update_check_manual);
             if let Some(Some(message)) = result {
                 self.update_notice = Some(message);
                 self.update_can_install = true;
+            } else if manual {
+                self.status = "Vulkan Paint is up to date.".to_owned();
             }
         }
     }
@@ -5580,6 +5617,8 @@ impl EditorApp {
             && !self.history.can_undo()
             && !self.history.can_redo()
             && self.doc.total_layer_count() <= 1
+            && self.ai_zone.is_none()
+            && !self.ai_zone_lock_layer
     }
 
     /// Opens `doc` as a new tab; an unused empty active session is replaced.
@@ -6098,7 +6137,7 @@ impl eframe::App for EditorApp {
         self.poll_update_install(ctx);
         self.poll_ai_install(ctx);
         self.poll_ai_scan(ctx);
-        self.poll_ai_colorize();
+        self.poll_ai_colorize(ctx);
         self.tick_animation();
         self.apply_theme(ctx);
         self.drain_instance_messages();
@@ -6173,6 +6212,7 @@ impl eframe::App for EditorApp {
         if let Some(job) = &self.ai_install_job {
             job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         }
+        self.stop_mcp_live_bridge();
         self.shutdown_ai_colorize();
         self.audio.stop();
         crate::settings::save_in(&self.current_settings(), self.portable_root());
@@ -6235,6 +6275,10 @@ mod tests {
             &mut p,
             "[update] Building and installing with install.sh (locked Cargo, no sudo).",
         );
+        assert!((p.fraction - prev).abs() < 1e-6);
+
+        // Early rustup bootstrap "Installing ..." line must not jump straight to Finalizing.
+        advance_update_progress(&mut p, "Installing component 'rustc'...");
         assert!((p.fraction - prev).abs() < 1e-6);
 
         advance_update_progress(&mut p, "    Updating crates.io index");

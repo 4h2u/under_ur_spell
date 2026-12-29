@@ -437,9 +437,20 @@ where
     I: IntoIterator<Item = String>,
 {
     let args: Vec<String> = args.into_iter().collect();
+    let opts_prefix = match args.iter().position(|arg| arg == "--") {
+        Some(pos) => &args[..pos],
+        None => &args[..],
+    };
     // `--mcp-live` starts the live GUI MCP server on stdio; it cannot be
     // combined with `--mcp`, `--headless`, `--thumbnail`, GUI flags, or paths.
-    if args.iter().any(|arg| arg == "--mcp-live") {
+    if opts_prefix.iter().any(|arg| arg == "--mcp-live") {
+        if args.len() == 2 && args.iter().any(|arg| arg == "--help" || arg == "-h") {
+            return Ok(Cli {
+                action: Some(CliAction::Help),
+                portable: false,
+                no_detach: false,
+            });
+        }
         if args.len() != 1 {
             return Err(
                 "--mcp-live cannot be combined with other arguments (such as --mcp, --headless, --thumbnail, or paths)"
@@ -454,7 +465,14 @@ where
     }
     // `--mcp` starts the headless JSON-RPC 2.0 MCP server on stdio; it cannot
     // be combined with `--headless`, `--thumbnail`, GUI flags, or paths.
-    if args.iter().any(|arg| arg == "--mcp") {
+    if opts_prefix.iter().any(|arg| arg == "--mcp") {
+        if args.len() == 2 && args.iter().any(|arg| arg == "--help" || arg == "-h") {
+            return Ok(Cli {
+                action: Some(CliAction::Help),
+                portable: false,
+                no_detach: false,
+            });
+        }
         if args.len() != 1 {
             return Err(
                 "--mcp cannot be combined with other arguments (such as --headless, --thumbnail, or paths)"
@@ -467,9 +485,9 @@ where
             no_detach: false,
         });
     }
-    // `--headless` anywhere switches to the headless parser for the whole
+    // `--headless` anywhere before `--` switches to the headless parser for the whole
     // command line; it rejects GUI paths, --thumbnail and GUI-only options.
-    if let Some(position) = args.iter().position(|arg| arg == "--headless") {
+    if let Some(position) = opts_prefix.iter().position(|arg| arg == "--headless") {
         let rest = args
             .iter()
             .enumerate()
@@ -488,6 +506,12 @@ where
     let mut index = 0usize;
     while index < args.len() {
         match args[index].as_str() {
+            "--" => {
+                for path in &args[index + 1..] {
+                    open.push(argument_path(path));
+                }
+                break;
+            }
             "-h" | "--help" => {
                 return Ok(Cli {
                     action: Some(CliAction::Help),
@@ -505,6 +529,9 @@ where
             "--portable" => portable = true,
             "--no-detach" => no_detach = true,
             "--thumbnail" => {
+                if index != 0 || !open.is_empty() || portable || no_detach {
+                    return Err("--thumbnail cannot be combined with other arguments.".to_owned());
+                }
                 if index + 3 >= args.len() {
                     return Err(
                         "--thumbnail expects: <input> <output.png> <size 16..=1024>".to_owned()
@@ -820,5 +847,37 @@ mod tests {
         assert!(parse_args(args(&["--mcp-live", "picture.png"])).is_err());
         assert!(parse_args(args(&["--mcp-live", "--thumbnail", "a.png", "b.png", "64"])).is_err());
         assert!(parse_args(args(&["--portable", "--mcp-live"])).is_err());
+        assert_eq!(
+            parse_args(args(&["--mcp", "--help"])).unwrap().action,
+            Some(CliAction::Help)
+        );
+        assert_eq!(
+            parse_args(args(&["--mcp-live", "--help"])).unwrap().action,
+            Some(CliAction::Help)
+        );
+    }
+
+    #[test]
+    fn thumbnail_rejects_preceding_args_and_double_dash_opens_dash_files() {
+        assert!(
+            parse_args(args(&[
+                "--portable",
+                "--thumbnail",
+                "in.png",
+                "out.png",
+                "64"
+            ]))
+            .is_err()
+        );
+        assert!(parse_args(args(&["a.png", "--thumbnail", "in.png", "out.png", "64"])).is_err());
+        assert_eq!(
+            parse_args(args(&["--", "-weird.png", "--mcp"]))
+                .unwrap()
+                .action,
+            Some(CliAction::Open(vec![
+                PathBuf::from("-weird.png"),
+                PathBuf::from("--mcp"),
+            ]))
+        );
     }
 }

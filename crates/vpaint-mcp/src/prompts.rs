@@ -124,11 +124,11 @@ pub fn get_prompt_in_dir(
             format!(
                 "{io_header}Goal: Upscale the anime/illustration image and produce a clean transparent cutout.\n\n\
                  Step-by-step plan using Vulkan Paint MCP tools:\n\
-                 1. Call `list_effects` with `query: \"upscale\"` and `query: \"matte\"` to verify which AI models are installed (e.g. `realesrgan-x4plus-anime`, `isnet-anime`, `birefnet-lite`).\n\
+                 1. Call `list_effects` with `query: \"upscale\"` and `query: \"matte\"` to verify which AI models are installed (e.g. `realesrgan-x4-anime`, `isnet-anime`, `birefnet-lite`).\n\
                  2. Call `session_open` on the input image (`grid_overlay: true` if you need coordinates) to inspect resolution and metrics.\n\
-                 3. Upscale: call `sweep_effect` with installed anime upscale model(s) (e.g. `{{\"ai\": {{\"effect\": \"upscale\", \"model\": \"realesrgan-x4plus-anime\"}}}}`) and optionally a 1:1 `crop` around fine linework, then commit the cleanest result with `apply_step(variant_id)`.\n\
+                 3. Upscale: call `sweep_effect` with installed anime upscale model(s) (e.g. `{{\"ai\": {{\"effect\": \"upscale\", \"model\": \"realesrgan-x4-anime\"}}}}`) and optionally a 1:1 `crop` around fine linework, then commit the cleanest result with `apply_step(variant_id)`.\n\
                  4. Cutout: call `sweep_effect` with installed matting models (`isnet-anime`, `birefnet-lite`, `u2net-ncnn`) and `checkerboard: \"always\"` so edge fringes are immediately visible. Commit the cleanest cutout via `apply_step(variant_id)`.\n\
-                 5. Optional polish: if edges look soft, sweep mild `sharpen` or `unsharp_mask` variants.\n\
+                 5. Optional polish: if edges look soft, sweep mild `sharpen` variants.\n\
                  6. Verify with `inspect_compare(mode: \"side_by_side\", against: \"original\", checkerboard: \"always\")`.\n\
                  7. Export as PNG (preserving alpha) with `export_image` (and optional `recipe_path`)."
             ),
@@ -154,7 +154,7 @@ pub fn get_prompt_in_dir(
                  1. Call `session_open` on the input image and optionally `sample_colors` to inspect the existing palette and luminance histogram.\n\
                  2. Call `preview_gallery` with `session_id` and a category (`\"stylize\"`, `\"retro\"`, `\"dither\"`, `\"color\"`, `\"distort\"`, `\"glitch\"`, or `\"blur\"`) to preview curated presets in one labeled contact sheet.\n\
                  3. Commit a favorite preset immediately via `apply_step(variant_id)` (zero recompute), OR call `sweep_effect` with 3–6 fine-tuned parameter variants around your chosen effect.\n\
-                 4. Optionally stack a finishing pass (e.g. `vignette`, `brightness_contrast`, `grain`, or `split_tone`) via another `sweep_effect` + `apply_step`.\n\
+                 4. Optionally stack a finishing pass (e.g. `vignette`, `brightness_contrast`, `noise`, or `split_tone`) via another `sweep_effect` + `apply_step`.\n\
                  5. Verify with `inspect_compare(mode: \"side_by_side\", against: \"original\")` and export with `export_image` (including `recipe_path` to save the reusable effect chain)."
             ),
         ),

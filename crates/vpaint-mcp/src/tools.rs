@@ -18,8 +18,8 @@ use vpaint_headless::{
 
 use crate::contact_sheet::{
     CheckerboardMode, CompareMode, ContactTile, CropRect, DEFAULT_TILE_SIZE, apply_crop,
-    compose_before_after_with_grid, compose_contact_sheet, encode_surface_png_base64,
-    prepare_preview_surface_with_grid,
+    compose_before_after_with_grid_origin, compose_contact_sheet, encode_surface_png_base64,
+    fit_within, prepare_preview_surface_with_grid,
 };
 use crate::draw_ops::{MAX_DRAW_OPS, execute_draw_batch, parse_points_array};
 use crate::image_ops::{
@@ -40,6 +40,16 @@ use crate::session::{
 
 const MAX_SWEEP_VARIANTS: usize = 16;
 const MAX_CANVAS_DIM: u32 = 8192;
+const MAX_COMPOSITE_DIMENSION: u32 = 16_384;
+const MAX_COMPOSITE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_GALLERY_CACHED_VARIANTS: usize = 24;
+
+fn step_ignores_mask(step: &ChainStep) -> bool {
+    matches!(
+        step,
+        ChainStep::Ai(ai) if ai.effect == AiEffectKind::Upscale
+    )
+}
 
 /// One MCP `content` block inside a `tools/call` result.
 #[derive(Clone, Debug, Serialize)]
@@ -930,10 +940,12 @@ fn handle_list_effects(args: &Value) -> Result<ToolResult, String> {
             let task = kind.task();
             let mut models = Vec::new();
             let mut installed_for_effect = Vec::new();
-            for pack in registry
-                .iter()
-                .filter(|p| !p.test_only && p.kind == PackKind::Model && p.task == Some(task))
-            {
+            for pack in registry.iter().filter(|p| {
+                !p.test_only
+                    && p.kind == PackKind::Model
+                    && p.task == Some(task)
+                    && (kind != AiEffectKind::Segment || p.id != "mobilesam-decoder")
+            }) {
                 let is_installed = installed_ids.contains(pack.id);
                 if is_installed {
                     installed_for_effect.push(pack.id);
@@ -1273,7 +1285,7 @@ fn handle_sweep_effect(store: &mut SessionStore, args: &Value) -> Result<ToolRes
             .filter(|m| m.width() == base_surface.width() && m.height() == base_surface.height()),
         None => None,
     };
-    let mask_used = mask_selection.is_some();
+    let mask_available = mask_selection.is_some();
 
     // 2. Validate every ChainStep upfront before running anything.
     let mut parsed_steps: Vec<ChainStep> = Vec::with_capacity(raw_variants.len());
@@ -1281,7 +1293,7 @@ fn handle_sweep_effect(store: &mut SessionStore, args: &Value) -> Result<ToolRes
         let step = parse_step_value(idx, val.clone())
             .map_err(|err| format!("variant V{}: {err}", idx + 1))?;
         if let ChainStep::Ai(ai_step) = &step {
-            validate_ai_step_with_cli(idx, ai_step, mask_used)
+            validate_ai_step_with_cli(idx, ai_step, mask_available)
                 .map_err(|err| format!("variant V{}: {err}", idx + 1))?;
         }
         parsed_steps.push(step);
@@ -1316,6 +1328,7 @@ fn handle_sweep_effect(store: &mut SessionStore, args: &Value) -> Result<ToolRes
             .and_then(|l| l.clone())
             .filter(|l| !l.trim().is_empty())
             .unwrap_or_else(|| compact_step_label(&step));
+        let variant_mask_used = mask_available && !step_ignores_mask(&step);
 
         let step_started = Instant::now();
         match store.run_step(
@@ -1347,7 +1360,7 @@ fn handle_sweep_effect(store: &mut SessionStore, args: &Value) -> Result<ToolRes
                     variant_id: variant_id.clone(),
                     step: step.clone(),
                     surface: out_surface.clone(),
-                    mask_used,
+                    mask_used: variant_mask_used,
                 });
                 rendered.push(RenderedVariant {
                     variant_id,
@@ -1436,6 +1449,7 @@ fn handle_sweep_effect(store: &mut SessionStore, args: &Value) -> Result<ToolRes
         })
         .collect();
 
+    let mask_used = mask_available && rendered.iter().any(|rv| !step_ignores_mask(&rv.step));
     let total_millis = (started.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
     let payload = json!({
         "session_id": session_id,
@@ -1520,7 +1534,7 @@ fn handle_apply_step(store: &mut SessionStore, args: &Value) -> Result<ToolResul
             "cached-sweep".to_owned(),
             0.0,
             true,
-            found.mask_used,
+            found.mask_used && !step_ignores_mask(&found.step),
         )
     } else {
         let mask_path = args
@@ -1553,7 +1567,7 @@ fn handle_apply_step(store: &mut SessionStore, args: &Value) -> Result<ToolResul
             }
             None => None,
         };
-        let mask_used = mask_selection.is_some();
+        let mask_used = mask_selection.is_some() && !step_ignores_mask(&step);
         if let ChainStep::Ai(ai_step) = &step {
             validate_ai_step_with_cli(0, ai_step, mask_used).map_err(|err| err.to_string())?;
         }
@@ -1576,7 +1590,7 @@ fn handle_apply_step(store: &mut SessionStore, args: &Value) -> Result<ToolResul
         )
     };
 
-    let (metrics, applied_steps, preview_b64) = {
+    let (metrics, applied_steps, has_mask, preview_b64) = {
         let session = store.get_mut(session_id)?;
         let prev = session.current_surface().clone();
         session.push_step(committed_surface, committed_step.clone());
@@ -1589,7 +1603,12 @@ fn handle_apply_step(store: &mut SessionStore, args: &Value) -> Result<ToolResul
             grid_overlay,
         );
         let b64 = encode_surface_png_base64(&preview)?;
-        (metrics, session.checkpoints.len(), b64)
+        (
+            metrics,
+            session.checkpoints.len(),
+            session.active_mask().is_some(),
+            b64,
+        )
     };
 
     let payload = json!({
@@ -1599,6 +1618,7 @@ fn handle_apply_step(store: &mut SessionStore, args: &Value) -> Result<ToolResul
         "backend": backend,
         "cached": cached,
         "mask_used": mask_used,
+        "has_mask": has_mask,
         "millis": (millis * 100.0).round() / 100.0,
         "metrics": metrics,
         "grid_overlay": grid_overlay,
@@ -1674,7 +1694,7 @@ fn handle_inspect_compare(store: &mut SessionStore, args: &Value) -> Result<Tool
     };
     let after_full = session.current_surface();
 
-    let (before_view, after_view) = match crop {
+    let (before_view, after_view, before_origin, after_origin) = match crop {
         Some(rect) => {
             let b = apply_crop(before_full, rect)?;
             let scaled = scale_crop_for_surface(
@@ -1685,18 +1705,20 @@ fn handle_inspect_compare(store: &mut SessionStore, args: &Value) -> Result<Tool
                 after_full.height(),
             );
             let a = apply_crop(after_full, scaled)?;
-            (b, a)
+            (b, a, (rect.x, rect.y), (scaled.x, scaled.y))
         }
-        None => (before_full.clone(), after_full.clone()),
+        None => (before_full.clone(), after_full.clone(), (0, 0), (0, 0)),
     };
 
-    let compared = compose_before_after_with_grid(
+    let compared = compose_before_after_with_grid_origin(
         &before_view,
         &after_view,
         mode,
         max_dim,
         checkerboard,
         grid_overlay,
+        before_origin,
+        after_origin,
     );
     let png_b64 = encode_surface_png_base64(&compared)?;
 
@@ -2183,6 +2205,9 @@ fn handle_transform(store: &mut SessionStore, args: &Value) -> Result<ToolResult
     let session = store.get_mut(session_id)?;
     let had_mask = session.active_mask.is_some();
     session.push_op(transformed, description.clone());
+    if matches!(op.as_str(), "flip" | "rotate") {
+        session.clear_mask();
+    }
     let mask_cleared = had_mask && session.active_mask.is_none();
     let curr = session.current_surface();
     let metrics = compute_metrics(curr, Some(&base));
@@ -2266,6 +2291,17 @@ fn handle_composite(store: &mut SessionStore, args: &Value) -> Result<ToolResult
         let h = target_h.unwrap_or(base.height());
         if w == 0 || h == 0 {
             return Err("composite solid fill `width` and `height` must be > 0".to_owned());
+        }
+        if w > MAX_COMPOSITE_DIMENSION || h > MAX_COMPOSITE_DIMENSION {
+            return Err(format!(
+                "composite solid fill dimensions ({w}x{h}) exceed maximum allowed dimension ({MAX_COMPOSITE_DIMENSION})"
+            ));
+        }
+        let bytes = u64::from(w) * u64::from(h) * 4;
+        if bytes > MAX_COMPOSITE_BYTES {
+            return Err(format!(
+                "composite solid fill ({w}x{h}, {bytes} bytes) exceeds maximum decoded image size ({MAX_COMPOSITE_BYTES} bytes)"
+            ));
         }
         (
             Surface::new(w, h, fill),
@@ -2501,15 +2537,20 @@ fn handle_preview_gallery(store: &mut SessionStore, args: &Value) -> Result<Tool
         variant_id: String,
         label: String,
         step: ChainStep,
-        full_surface: Option<Surface>,
         tile_surface: Option<Surface>,
+        metrics: Option<crate::metrics::ImageMetrics>,
         backend: Option<String>,
         millis: f64,
         error: Option<String>,
     }
 
+    let cache_sweep = session_id.is_some() && presets.len() <= MAX_GALLERY_CACHED_VARIANTS;
     let mut rendered = Vec::with_capacity(presets.len());
-    let mut cached_sweep = Vec::with_capacity(presets.len());
+    let mut cached_sweep = if cache_sweep {
+        Vec::with_capacity(presets.len())
+    } else {
+        Vec::new()
+    };
 
     for (idx, (label, spec)) in presets.into_iter().enumerate() {
         let variant_id = format!("V{}", idx + 1);
@@ -2523,24 +2564,28 @@ fn handle_preview_gallery(store: &mut SessionStore, args: &Value) -> Result<Tool
             Some(vpaint_headless::DEFAULT_AI_TIMEOUT_SECS),
         ) {
             Ok((out_surface, record)) => {
-                let tile_surface = match crop {
+                let metrics = Some(compute_metrics(&out_surface, Some(&base_surface)));
+                let cropped = match crop {
                     Some(rect) => {
-                        Some(apply_crop(&out_surface, rect).unwrap_or_else(|_| out_surface.clone()))
+                        apply_crop(&out_surface, rect).unwrap_or_else(|_| out_surface.clone())
                     }
-                    None => Some(out_surface.clone()),
+                    None => out_surface.clone(),
                 };
-                cached_sweep.push(SweepVariant {
-                    variant_id: variant_id.clone(),
-                    step: step.clone(),
-                    surface: out_surface.clone(),
-                    mask_used,
-                });
+                let tile_surface = Some(fit_within(&cropped, tile_size, tile_size));
+                if cache_sweep {
+                    cached_sweep.push(SweepVariant {
+                        variant_id: variant_id.clone(),
+                        step: step.clone(),
+                        surface: out_surface,
+                        mask_used,
+                    });
+                }
                 rendered.push(RenderedGalleryItem {
                     variant_id,
                     label,
                     step,
-                    full_surface: Some(out_surface),
                     tile_surface,
+                    metrics,
                     backend: Some(record.backend.as_str().to_owned()),
                     millis: record.millis,
                     error: None,
@@ -2551,8 +2596,8 @@ fn handle_preview_gallery(store: &mut SessionStore, args: &Value) -> Result<Tool
                     variant_id,
                     label,
                     step,
-                    full_surface: None,
                     tile_surface: None,
+                    metrics: None,
                     backend: None,
                     millis: step_started.elapsed().as_secs_f64() * 1000.0,
                     error: Some(err.to_string()),
@@ -2561,7 +2606,8 @@ fn handle_preview_gallery(store: &mut SessionStore, args: &Value) -> Result<Tool
         }
     }
 
-    if let Some(sid) = session_id
+    if cache_sweep
+        && let Some(sid) = session_id
         && let Ok(session) = store.get_mut(sid)
     {
         session.last_sweep = cached_sweep;
@@ -2593,10 +2639,6 @@ fn handle_preview_gallery(store: &mut SessionStore, args: &Value) -> Result<Tool
     let variant_reports: Vec<Value> = rendered
         .iter()
         .map(|rv| {
-            let metrics = rv
-                .full_surface
-                .as_ref()
-                .map(|s| compute_metrics(s, Some(&base_surface)));
             let mut obj = json!({
                 "variant_id": rv.variant_id,
                 "label": rv.label,
@@ -2606,7 +2648,7 @@ fn handle_preview_gallery(store: &mut SessionStore, args: &Value) -> Result<Tool
             if let Some(backend) = &rv.backend {
                 obj["backend"] = json!(backend);
             }
-            if let Some(m) = metrics {
+            if let Some(m) = &rv.metrics {
                 obj["metrics"] = json!(m);
             }
             if let Some(err) = &rv.error {
@@ -2623,6 +2665,7 @@ fn handle_preview_gallery(store: &mut SessionStore, args: &Value) -> Result<Tool
         "source": source_kind,
         "session_id": session_id,
         "mask_used": mask_used,
+        "cached_for_apply_step": cache_sweep,
         "contact_sheet_width": sheet.width(),
         "contact_sheet_height": sheet.height(),
         "variants": variant_reports,
@@ -2684,6 +2727,15 @@ fn handle_batch_apply(store: &mut SessionStore, args: &Value) -> Result<ToolResu
         .get("suffix")
         .and_then(Value::as_str)
         .unwrap_or_default();
+    if suffix.contains('/')
+        || suffix.contains('\\')
+        || suffix.contains("..")
+        || suffix.contains('\0')
+    {
+        return Err(format!(
+            "invalid `suffix` `{suffix}`: must not contain `/`, `\\`, `..`, or NUL bytes"
+        ));
+    }
     let output_format = match args.get("output_format").and_then(Value::as_str) {
         None => None,
         Some(raw) => {
@@ -2744,8 +2796,16 @@ fn handle_batch_apply(store: &mut SessionStore, args: &Value) -> Result<ToolResu
             Some(_) => return Err("`extensions` must be an array of strings".to_owned()),
         };
 
+        let skip_output_dir = fs::canonicalize(&output_dir).ok();
         let mut files = Vec::new();
-        collect_dir_images(&in_dir, &in_dir, &extensions, recursive, &mut files)?;
+        collect_dir_images(
+            &in_dir,
+            &in_dir,
+            skip_output_dir.as_deref(),
+            &extensions,
+            recursive,
+            &mut files,
+        )?;
         files.sort();
         files
             .into_iter()
@@ -2797,18 +2857,13 @@ fn handle_batch_apply(store: &mut SessionStore, args: &Value) -> Result<ToolResu
     })?;
 
     let mut results = Vec::with_capacity(jobs.len());
+    let mut claimed_outputs: HashSet<PathBuf> = HashSet::with_capacity(jobs.len());
     let mut succeeded = 0usize;
     let mut failed = 0usize;
 
     for (in_path, out_path) in jobs {
         let file_started = Instant::now();
         let outcome: Result<(u32, u32), String> = (|| {
-            if !overwrite && same_file(&in_path, &out_path) {
-                return Err(format!(
-                    "refusing to overwrite input file `{}` (pass overwrite: true or set suffix/output_dir)",
-                    out_path.display()
-                ));
-            }
             if let Some(parent) = out_path.parent()
                 && !parent.as_os_str().is_empty()
             {
@@ -2818,6 +2873,23 @@ fn handle_batch_apply(store: &mut SessionStore, args: &Value) -> Result<ToolResu
                         parent.display()
                     )
                 })?;
+            }
+            let claim_key = out_path
+                .parent()
+                .and_then(|p| fs::canonicalize(p).ok())
+                .and_then(|cp| out_path.file_name().map(|n| cp.join(n)))
+                .unwrap_or_else(|| out_path.clone());
+            if !claimed_outputs.insert(claim_key) {
+                return Err(format!(
+                    "output path collision: `{}` was already claimed by an earlier input in this batch",
+                    out_path.display()
+                ));
+            }
+            if !overwrite && (same_file(&in_path, &out_path) || out_path.exists()) {
+                return Err(format!(
+                    "refusing to overwrite existing file `{}` (pass overwrite: true or set suffix/output_dir)",
+                    out_path.display()
+                ));
             }
             let mut surface = load_flat_image(&in_path)?;
             for step in &chain {
@@ -2875,6 +2947,7 @@ fn handle_batch_apply(store: &mut SessionStore, args: &Value) -> Result<ToolResu
 fn collect_dir_images(
     root: &Path,
     current: &Path,
+    skip_dir: Option<&Path>,
     extensions: &[String],
     recursive: bool,
     out: &mut Vec<(PathBuf, PathBuf)>,
@@ -2883,14 +2956,26 @@ fn collect_dir_images(
         .map_err(|err| format!("failed to read directory `{}`: {err}", current.display()))?;
     for entry in entries {
         let entry = entry.map_err(|err| format!("error reading `{}`: {err}", current.display()))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|err| format!("error inspecting `{}`: {err}", entry.path().display()))?;
+        if file_type.is_symlink() {
+            continue;
+        }
         let path = entry.path();
-        if path.is_dir() {
+        if file_type.is_dir() {
             if recursive {
-                collect_dir_images(root, &path, extensions, true, out)?;
+                if let Some(skip) = skip_dir
+                    && let Ok(canon) = fs::canonicalize(&path)
+                    && canon == skip
+                {
+                    continue;
+                }
+                collect_dir_images(root, &path, skip_dir, extensions, true, out)?;
             }
             continue;
         }
-        if !path.is_file() {
+        if !file_type.is_file() {
             continue;
         }
         let Some(ext) = path.extension().and_then(|e| e.to_str()) else {

@@ -1713,4 +1713,263 @@ mod tests {
         assert_eq!(tj["mask_cleared"], true);
         assert_eq!(tj["has_mask"], false);
     }
+
+    #[test]
+    fn mcp_safety_mask_undo_and_consistency_regressions() {
+        let mut server = McpServer::new();
+
+        // 1. list_effects filters out internal mobilesam-decoder from segment models.
+        let list_resp = call_tool(
+            &mut server,
+            1,
+            "list_effects",
+            json!({ "query": "segment", "include_ai": true }),
+        );
+        let list_val = tool_json(&list_resp);
+        let seg_entry = list_val["ai"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["effect"] == "segment")
+            .expect("segment entry");
+        let seg_ids: Vec<&str> = seg_entry["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["id"].as_str())
+            .collect();
+        assert!(
+            !seg_ids.contains(&"mobilesam-decoder"),
+            "mobilesam-decoder should be filtered out: {seg_ids:?}"
+        );
+
+        // 2. Built-in prompts use valid model/effect IDs.
+        let anime_prompt =
+            crate::prompts::get_prompt_in_dir("anime_upscale_and_cutout", &HashMap::new(), None)
+                .unwrap();
+        let anime_text = anime_prompt["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap();
+        assert!(anime_text.contains("realesrgan-x4-anime"));
+        assert!(!anime_text.contains("realesrgan-x4plus-anime"));
+        assert!(!anime_text.contains("unsharp_mask"));
+
+        let stylize_prompt =
+            crate::prompts::get_prompt_in_dir("stylize_explore", &HashMap::new(), None).unwrap();
+        let stylize_text = stylize_prompt["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap();
+        assert!(stylize_text.contains("`noise`"));
+        assert!(!stylize_text.contains("`grain`"));
+
+        // 3. Create session, test composite OOM guard, mask clear on flip/rotate + restore on undo, and apply_step has_mask.
+        let create_resp = call_tool(
+            &mut server,
+            2,
+            "session_create",
+            json!({
+                "width": 32,
+                "height": 32,
+                "background": [80, 100, 120, 255],
+                "device": "cpu"
+            }),
+        );
+        let sid = tool_json(&create_resp)["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let oom_dim = call_tool(
+            &mut server,
+            3,
+            "composite",
+            json!({
+                "session_id": sid,
+                "color": [255, 0, 0, 255],
+                "width": 16385,
+                "height": 16
+            }),
+        );
+        assert_eq!(oom_dim["result"]["isError"], true);
+
+        let oom_bytes = call_tool(
+            &mut server,
+            4,
+            "composite",
+            json!({
+                "session_id": sid,
+                "color": [255, 0, 0, 255],
+                "width": 16384,
+                "height": 16384
+            }),
+        );
+        assert_eq!(oom_bytes["result"]["isError"], true);
+
+        // Set mask, apply step (check has_mask), flip (clears mask), undo (restores mask!).
+        let mask_resp = call_tool(
+            &mut server,
+            5,
+            "set_mask",
+            json!({
+                "session_id": sid,
+                "mode": "rect",
+                "x": 0, "y": 0, "width": 16, "height": 32
+            }),
+        );
+        assert!(mask_resp["result"].get("isError").is_none());
+
+        let step_resp = call_tool(
+            &mut server,
+            6,
+            "apply_step",
+            json!({
+                "session_id": sid,
+                "step": "invert"
+            }),
+        );
+        assert_eq!(tool_json(&step_resp)["has_mask"], true);
+
+        let flip_resp = call_tool(
+            &mut server,
+            7,
+            "transform",
+            json!({
+                "session_id": sid,
+                "op": "flip",
+                "axis": "horizontal"
+            }),
+        );
+        assert_eq!(tool_json(&flip_resp)["mask_cleared"], true);
+        assert!(server.sessions.get(&sid).unwrap().active_mask().is_none());
+
+        let undo_flip = call_tool(&mut server, 8, "undo", json!({ "session_id": sid }));
+        assert_eq!(tool_json(&undo_flip)["has_mask"], true);
+        assert!(server.sessions.get(&sid).unwrap().active_mask().is_some());
+
+        // Rotate 180 (same dimensions!) must also clear mask, and undo restores it.
+        let rot_resp = call_tool(
+            &mut server,
+            9,
+            "transform",
+            json!({
+                "session_id": sid,
+                "op": "rotate",
+                "degrees": 180
+            }),
+        );
+        assert_eq!(tool_json(&rot_resp)["mask_cleared"], true);
+        assert!(server.sessions.get(&sid).unwrap().active_mask().is_none());
+
+        let undo_rot = call_tool(&mut server, 10, "undo", json!({ "session_id": sid }));
+        assert_eq!(tool_json(&undo_rot)["has_mask"], true);
+
+        // 4. preview_gallery(category: "all") does not cache >24 full-res surfaces in last_sweep.
+        let gal_all = call_tool(
+            &mut server,
+            11,
+            "preview_gallery",
+            json!({
+                "category": "all",
+                "session_id": sid,
+                "tile_size": 128
+            }),
+        );
+        assert!(gal_all["result"].get("isError").is_none(), "{gal_all}");
+        assert_eq!(tool_json(&gal_all)["cached_for_apply_step"], false);
+        assert!(server.sessions.get(&sid).unwrap().last_sweep.is_empty());
+
+        // 5. batch_apply suffix traversal, pre-existing file protection, and intra-batch collision.
+        let root = temp_dir("batch_safety");
+        let dir_a = root.join("a");
+        let dir_b = root.join("b");
+        let out_dir = dir_a.join("out");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let img_a = dir_a.join("pic.png");
+        let img_b = dir_b.join("pic.png");
+        write_test_png(&img_a);
+        write_test_png(&img_b);
+
+        // Invalid suffix rejected.
+        let bad_suffix = call_tool(
+            &mut server,
+            12,
+            "batch_apply",
+            json!({
+                "inputs": [img_a.display().to_string()],
+                "output_dir": out_dir.display().to_string(),
+                "suffix": "../escape",
+                "steps": ["invert"],
+                "device": "cpu"
+            }),
+        );
+        assert_eq!(bad_suffix["result"]["isError"], true);
+
+        // Intra-batch collision: dir_a/pic.png and dir_b/pic.png both write out_dir/pic.png.
+        let collide = call_tool(
+            &mut server,
+            13,
+            "batch_apply",
+            json!({
+                "inputs": [img_a.display().to_string(), img_b.display().to_string()],
+                "output_dir": out_dir.display().to_string(),
+                "steps": ["invert"],
+                "device": "cpu"
+            }),
+        );
+        let cj = tool_json(&collide);
+        assert_eq!(cj["succeeded"], 1);
+        assert_eq!(cj["failed"], 1);
+        assert!(
+            cj["results"][1]["error"]
+                .as_str()
+                .unwrap()
+                .contains("collision")
+        );
+
+        // Pre-existing out_dir/pic.png refused when overwrite=false.
+        let preexisting = call_tool(
+            &mut server,
+            14,
+            "batch_apply",
+            json!({
+                "inputs": [img_a.display().to_string()],
+                "output_dir": out_dir.display().to_string(),
+                "steps": ["invert"],
+                "overwrite": false,
+                "device": "cpu"
+            }),
+        );
+        let pj = tool_json(&preexisting);
+        assert_eq!(pj["succeeded"], 0);
+        assert_eq!(pj["failed"], 1);
+        assert!(
+            pj["results"][0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("refusing to overwrite")
+        );
+
+        // Recursive scan of dir_a skips out_dir inside dir_a (so only 1 file processed, not out/pic.png).
+        let rec = call_tool(
+            &mut server,
+            15,
+            "batch_apply",
+            json!({
+                "input_dir": dir_a.display().to_string(),
+                "output_dir": out_dir.display().to_string(),
+                "recursive": true,
+                "overwrite": true,
+                "steps": ["invert"],
+                "device": "cpu"
+            }),
+        );
+        let rj = tool_json(&rec);
+        assert_eq!(rj["total"], 1);
+        assert_eq!(rj["succeeded"], 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

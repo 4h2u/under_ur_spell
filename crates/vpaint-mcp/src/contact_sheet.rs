@@ -202,11 +202,30 @@ pub fn prepare_preview_surface_with_grid(
     checkerboard: CheckerboardMode,
     grid_overlay: bool,
 ) -> Surface {
+    prepare_preview_surface_with_grid_origin(surface, max_dim, checkerboard, grid_overlay, 0, 0)
+}
+
+/// Prepares a standalone preview surface with optional coordinate grid overlay
+/// whose pixel coordinate labels are offset by `(origin_x, origin_y)`.
+pub fn prepare_preview_surface_with_grid_origin(
+    surface: &Surface,
+    max_dim: u32,
+    checkerboard: CheckerboardMode,
+    grid_overlay: bool,
+    origin_x: u32,
+    origin_y: u32,
+) -> Surface {
     let max_dim = max_dim.clamp(64, 1536);
     let composited = composite_checkerboard(surface, checkerboard);
     let mut preview = fit_within(&composited, max_dim, max_dim);
     if grid_overlay {
-        draw_coordinate_grid(&mut preview, surface.width(), surface.height());
+        draw_coordinate_grid_with_origin(
+            &mut preview,
+            surface.width(),
+            surface.height(),
+            origin_x,
+            origin_y,
+        );
     }
     preview
 }
@@ -216,6 +235,21 @@ pub fn prepare_preview_surface_with_grid(
 ///
 /// Safe on any image size (including tiny 1x1 or large images); never panics.
 pub fn draw_coordinate_grid(surface: &mut Surface, orig_width: u32, orig_height: u32) {
+    draw_coordinate_grid_with_origin(surface, orig_width, orig_height, 0, 0);
+}
+
+/// Overlays subtle translucent grid lines and crisp bitmap-font pixel coordinate
+/// labels along the top and left edges, adding `(origin_x, origin_y)` to each
+/// label so cropped views report full-canvas pixel coordinates.
+///
+/// Safe on any image size (including tiny 1x1 or large images); never panics.
+pub fn draw_coordinate_grid_with_origin(
+    surface: &mut Surface,
+    orig_width: u32,
+    orig_height: u32,
+    origin_x: u32,
+    origin_y: u32,
+) {
     let sw = surface.width();
     let sh = surface.height();
     if sw == 0 || sh == 0 || orig_width == 0 || orig_height == 0 {
@@ -259,7 +293,7 @@ pub fn draw_coordinate_grid(surface: &mut Surface, orig_width: u32, orig_height:
         let mut ox = step;
         while ox < orig_width {
             let px = ((f64::from(ox) * scale_x).round() as u32).min(sw.saturating_sub(1));
-            let label = ox.to_string();
+            let label = origin_x.saturating_add(ox).to_string();
             let tw = text_width(&label, 1);
             let pill_w = tw + 4;
             let pill_h = 9;
@@ -279,7 +313,7 @@ pub fn draw_coordinate_grid(surface: &mut Surface, orig_width: u32, orig_height:
         let mut oy = step;
         while oy < orig_height {
             let py = ((f64::from(oy) * scale_y).round() as u32).min(sh.saturating_sub(1));
-            let label = oy.to_string();
+            let label = origin_y.saturating_add(oy).to_string();
             let tw = text_width(&label, 1);
             let pill_w = tw + 4;
             let pill_h = 9;
@@ -528,6 +562,32 @@ pub fn compose_before_after_with_grid(
     checkerboard: CheckerboardMode,
     grid_overlay: bool,
 ) -> Surface {
+    compose_before_after_with_grid_origin(
+        before,
+        after,
+        mode,
+        max_dim,
+        checkerboard,
+        grid_overlay,
+        (0, 0),
+        (0, 0),
+    )
+}
+
+/// Builds a labeled `BEFORE` / `AFTER` visual comparison image with optional
+/// coordinate grid overlay whose labels are offset by `before_origin` /
+/// `after_origin` (for cropped comparisons).
+#[allow(clippy::too_many_arguments)]
+pub fn compose_before_after_with_grid_origin(
+    before: &Surface,
+    after: &Surface,
+    mode: CompareMode,
+    max_dim: u32,
+    checkerboard: CheckerboardMode,
+    grid_overlay: bool,
+    before_origin: (u32, u32),
+    after_origin: (u32, u32),
+) -> Surface {
     let max_dim = max_dim.clamp(128, 1536);
     match mode {
         CompareMode::SideBySide => {
@@ -550,10 +610,22 @@ pub fn compose_before_after_with_grid(
                 compose_contact_sheet(&tiles, panel_size, Some(2), checkerboard)
             } else {
                 // Pre-scale panels so bitmap coordinate labels stay crisp at 1:1 pixels.
-                let before_panel =
-                    prepare_preview_surface_with_grid(before, panel_size, checkerboard, true);
-                let after_panel =
-                    prepare_preview_surface_with_grid(after, panel_size, checkerboard, true);
+                let before_panel = prepare_preview_surface_with_grid_origin(
+                    before,
+                    panel_size,
+                    checkerboard,
+                    true,
+                    before_origin.0,
+                    before_origin.1,
+                );
+                let after_panel = prepare_preview_surface_with_grid_origin(
+                    after,
+                    panel_size,
+                    checkerboard,
+                    true,
+                    after_origin.0,
+                    after_origin.1,
+                );
                 let tiles = [
                     ContactTile {
                         id: "BEFORE".to_owned(),
@@ -614,7 +686,13 @@ pub fn compose_before_after_with_grid(
                 );
             }
             if grid_overlay {
-                draw_coordinate_grid(&mut split_img, after.width(), after.height());
+                draw_coordinate_grid_with_origin(
+                    &mut split_img,
+                    after.width(),
+                    after.height(),
+                    after_origin.0,
+                    after_origin.1,
+                );
             }
 
             let cell_w = body_w + BORDER * 2;
@@ -1083,5 +1161,15 @@ mod tests {
             false,
         );
         assert_ne!(split_grid.pixels(), split_plain.pixels());
+    }
+
+    #[test]
+    fn draw_coordinate_grid_with_origin_offsets_labels() {
+        let base_color = Rgba8::new(32, 48, 64, 255);
+        let mut zero_origin = Surface::new(256, 256, base_color);
+        let mut offset_origin = Surface::new(256, 256, base_color);
+        draw_coordinate_grid_with_origin(&mut zero_origin, 256, 256, 0, 0);
+        draw_coordinate_grid_with_origin(&mut offset_origin, 256, 256, 128, 256);
+        assert_ne!(zero_origin.pixels(), offset_origin.pixels());
     }
 }

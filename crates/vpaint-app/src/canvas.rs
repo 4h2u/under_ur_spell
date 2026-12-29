@@ -116,7 +116,12 @@ impl EditorApp {
                     self.fit_pending = false;
                 }
                 let ai_zone_close_rect = self.draw_canvas(ctx, ui, &painter, rect);
-                if let Some(close_rect) = ai_zone_close_rect {
+                let canvas_interaction_active = self.stroke.is_some()
+                    || self.drag.is_some()
+                    || self.clone_stroke.is_some()
+                    || self.recolor_stroke.is_some()
+                    || self.pencil_last.is_some();
+                if !canvas_interaction_active && let Some(close_rect) = ai_zone_close_rect {
                     let close_resp = ui
                         .interact(
                             close_rect,
@@ -405,12 +410,39 @@ impl EditorApp {
                     }
                 }
 
-                // Crisp theme-accent outline around the AI Work Zone (matches normal select).
-                let outline_stroke = egui::Stroke::new(1.5_f32, accent);
+                // Crisp dashed theme-accent outline around the AI Work Zone so it is
+                // immediately distinguishable from `doc.selection()`.
+                let outline_stroke = egui::Stroke::new(2.0_f32, accent);
+                let outline_dash_len = 6.0_f32;
+                let outline_gap_len = 4.0_f32;
+                let outline_dash_step = outline_dash_len + outline_gap_len;
+                let expanded_clip = clip.expand(2.0_f32);
                 let segments =
                     crate::app::selection_outline_screen(zone, |pt| self.doc_to_screen(pt));
                 for &[p0, p1] in &segments {
-                    overlay_painter.line_segment([p0, p1], outline_stroke);
+                    if !expanded_clip.intersects(egui::Rect::from_two_pos(p0, p1)) {
+                        continue;
+                    }
+                    let delta = p1 - p0;
+                    let len = delta.length();
+                    if len <= 0.5 {
+                        continue;
+                    }
+                    let dir = delta / len;
+                    let phase = (p0.x + p0.y).rem_euclid(outline_dash_step);
+                    let mut t = -phase;
+                    while t < len {
+                        let start_t = t.max(0.0);
+                        let end_t = (t + outline_dash_len).min(len);
+                        if end_t > start_t {
+                            let d0 = p0 + dir * start_t;
+                            let d1 = p0 + dir * end_t;
+                            if expanded_clip.intersects(egui::Rect::from_two_pos(d0, d1)) {
+                                overlay_painter.line_segment([d0, d1], outline_stroke);
+                            }
+                        }
+                        t += outline_dash_step;
+                    }
                 }
 
                 // Sleek "AI ZONE" pill badge + clickable "×" close button anchored at top-left.
@@ -423,7 +455,7 @@ impl EditorApp {
                 let badge_fg = egui::Color32::from_rgb(20, 18, 22);
                 let galley = overlay_painter.layout_no_wrap(badge_text.to_owned(), font, badge_fg);
                 let pill_pad = egui::vec2(6.0, 2.5);
-                let close_size = galley.size().y + pill_pad.y * 2.0;
+                let close_size = (galley.size().y + pill_pad.y * 2.0).max(18.0_f32);
                 let gap = 3.0_f32;
                 let total_w = galley.size().x + pill_pad.x * 2.0 + gap + close_size;
                 let pill_min = egui::pos2(
@@ -438,9 +470,14 @@ impl EditorApp {
                     egui::vec2(galley.size().x + pill_pad.x * 2.0, close_size),
                 );
                 overlay_painter.rect_filled(pill_rect, 4.0_f32, accent);
-                overlay_painter.galley(pill_rect.min + pill_pad, galley, badge_fg);
+                let galley_y = pill_rect.min.y + (close_size - galley.size().y) * 0.5;
+                overlay_painter.galley(
+                    egui::pos2(pill_rect.min.x + pill_pad.x, galley_y),
+                    galley,
+                    badge_fg,
+                );
 
-                // Close "×" button right next to the "AI ZONE" badge.
+                // Close "×" button right next to the "AI ZONE" badge (at least 18×18).
                 let close_rect = egui::Rect::from_min_size(
                     egui::pos2(pill_rect.max.x + gap, pill_rect.min.y),
                     egui::vec2(close_size, close_size),
@@ -1954,11 +1991,19 @@ impl EditorApp {
         }
         self.end_stroke();
         let selection_mode = self.current_selection_mode(ctx);
+        let ai_zone_mode = ctx.input(|input| {
+            crate::selection_ui::mode_with_modifiers(self.ai_zone_combine, &input.modifiers)
+        });
         if matches!(self.drag, Some(DragState::Select { .. })) {
             let ellipse = self.tool == Tool::EllipseSelect;
             self.commit_selection(ellipse, selection_mode);
         } else if matches!(self.drag, Some(DragState::Lasso { .. })) {
             self.commit_lasso(selection_mode);
+        } else if matches!(self.drag, Some(DragState::AiZoneSelect { .. })) {
+            let ellipse = self.ai_zone_shape == crate::app::AiZoneShape::Ellipse;
+            self.commit_ai_zone_selection(ellipse, ai_zone_mode);
+        } else if matches!(self.drag, Some(DragState::AiZoneLasso { .. })) {
+            self.commit_ai_zone_lasso(ai_zone_mode);
         } else if matches!(self.drag, Some(DragState::Move { .. })) {
             self.end_move();
         } else if matches!(self.drag, Some(DragState::Shape { .. })) {

@@ -42,6 +42,7 @@ pub(crate) struct McpWorkchainState {
     pub(crate) filter_search: String,
     pub(crate) selected_ai_models: BTreeMap<String, String>,
     pub(crate) notice: Option<(bool, String)>,
+    pub(crate) dirty: bool,
 }
 
 impl Default for McpWorkchainState {
@@ -58,6 +59,7 @@ impl Default for McpWorkchainState {
             filter_search: String::new(),
             selected_ai_models: BTreeMap::new(),
             notice: None,
+            dirty: false,
         }
     }
 }
@@ -69,6 +71,21 @@ impl McpWorkchainState {
         } else if self.step_expanded.len() > self.steps.len() {
             self.step_expanded.truncate(self.steps.len());
         }
+    }
+
+    fn unique_default_name(&self, base: &str) -> String {
+        let base_slug = slugify_workflow_id(base);
+        if !self.workflows.iter().any(|w| w.id == base_slug) {
+            return base.to_owned();
+        }
+        for n in 2..10_000 {
+            let candidate = format!("{base} {n}");
+            let slug = slugify_workflow_id(&candidate);
+            if !self.workflows.iter().any(|w| w.id == slug) {
+                return candidate;
+            }
+        }
+        format!("{base} Copy")
     }
 
     /// Refreshes the cached list of saved Workchains from `dir`.
@@ -84,12 +101,13 @@ impl McpWorkchainState {
     /// Starts a fresh, unsaved Workchain in the editor.
     pub(crate) fn new_workchain(&mut self) {
         self.selected_id = None;
-        self.name = "My Workchain".to_owned();
+        self.name = self.unique_default_name("My Workchain");
         self.description.clear();
         self.steps.clear();
         self.step_expanded.clear();
         self.dragging_step = None;
         self.notice = None;
+        self.dirty = false;
     }
 
     /// Loads an existing Workchain into the editor fields.
@@ -102,17 +120,20 @@ impl McpWorkchainState {
         self.step_expanded = vec![default_open; self.steps.len()];
         self.dragging_step = None;
         self.notice = None;
+        self.dirty = false;
     }
 
     /// Duplicates the currently edited Workchain as a new unsaved copy.
     pub(crate) fn duplicate_current(&mut self) {
         self.selected_id = None;
         let base = self.name.trim();
-        self.name = if base.is_empty() {
+        let candidate = if base.is_empty() {
             "Workchain Copy".to_owned()
         } else {
             format!("{base} Copy")
         };
+        self.name = self.unique_default_name(&candidate);
+        self.dirty = true;
         self.notice = Some((
             false,
             "Duplicated — click Save Workchain to store.".to_owned(),
@@ -121,9 +142,11 @@ impl McpWorkchainState {
 
     /// Slug ID that will be written on save.
     pub(crate) fn effective_id(&self) -> String {
-        match &self.selected_id {
-            Some(id) if !id.is_empty() => id.clone(),
-            _ => slugify_workflow_id(&self.name),
+        let slug = slugify_workflow_id(&self.name);
+        if !slug.is_empty() {
+            slug
+        } else {
+            self.selected_id.clone().unwrap_or_default()
         }
     }
 
@@ -134,6 +157,7 @@ impl McpWorkchainState {
             serde_json::to_string(&spec).unwrap_or_else(|_| format!("\"{}\"", effect_name(&spec)));
         self.steps.push(json_str);
         self.step_expanded.push(true);
+        self.dirty = true;
         self.notice = None;
     }
 
@@ -146,6 +170,7 @@ impl McpWorkchainState {
         };
         self.steps.push(step.to_string());
         self.step_expanded.push(true);
+        self.dirty = true;
         self.notice = None;
     }
 
@@ -160,6 +185,7 @@ impl McpWorkchainState {
         self.steps.insert(to, step);
         let expanded = self.step_expanded.remove(from);
         self.step_expanded.insert(to, expanded);
+        self.dirty = true;
     }
 
     pub(crate) fn move_step_up(&mut self, idx: usize) {
@@ -180,7 +206,34 @@ impl McpWorkchainState {
             self.steps.remove(idx);
             self.step_expanded.remove(idx);
             self.dragging_step = None;
+            self.dirty = true;
         }
+    }
+
+    /// Returns `true` if any step in the editor is an AI step.
+    pub(crate) fn has_ai_step(&self) -> bool {
+        self.steps.iter().any(|raw| {
+            serde_json::from_str::<Value>(raw.trim())
+                .ok()
+                .and_then(|v| v.get("ai").and_then(Value::as_object).map(|_| ()))
+                .is_some()
+        })
+    }
+
+    /// Parses the editor's steps for immediate execution on the active layer,
+    /// without requiring a non-empty workflow name.
+    pub(crate) fn parse_steps_for_run(&self) -> Result<Vec<ChainStep>, String> {
+        if self.steps.is_empty() {
+            return Err("Add at least one step before running.".to_owned());
+        }
+        let mut parsed = Vec::with_capacity(self.steps.len());
+        for (idx, raw) in self.steps.iter().enumerate() {
+            let val: Value = serde_json::from_str(raw.trim())
+                .map_err(|err| format!("step #{}: invalid JSON: {err}", idx + 1))?;
+            let step = parse_step_value(idx, val).map_err(|err| err.to_string())?;
+            parsed.push(step);
+        }
+        Ok(parsed)
     }
 
     /// Parses and validates the editor's current Workchain fields.
@@ -205,15 +258,58 @@ impl McpWorkchainState {
     /// Validates and atomically saves the current Workchain into `dir`.
     pub(crate) fn save_to_dir(&mut self, dir: &Path) -> Result<PathBuf, String> {
         let (wf, _) = self.build_workflow()?;
-        let saved_id = wf.id.clone();
-        let path = save_workflow(dir, &wf)?;
-        self.refresh_from_dir(dir);
-        self.selected_id = Some(saved_id.clone());
-        self.notice = Some((
-            false,
-            format!("Saved `workflow:{saved_id}` — ready for `vpaint --mcp`."),
-        ));
-        Ok(path)
+        let target_id = wf.id.clone();
+        let existing = list_workflows(dir);
+
+        match self.selected_id.clone() {
+            None => {
+                if existing.iter().any(|w| w.id == target_id) {
+                    return Err(format!(
+                        "A Workchain with ID `workflow:{target_id}` already exists. \
+                         Choose a different name or select it first to overwrite."
+                    ));
+                }
+                let path = save_workflow(dir, &wf)?;
+                self.refresh_from_dir(dir);
+                self.selected_id = Some(target_id.clone());
+                self.dirty = false;
+                self.notice = Some((
+                    false,
+                    format!("Saved `workflow:{target_id}` — ready for `vpaint --mcp`."),
+                ));
+                Ok(path)
+            }
+            Some(old_id) if old_id != target_id => {
+                if existing.iter().any(|w| w.id == target_id) {
+                    return Err(format!(
+                        "Cannot rename: a Workchain with ID `workflow:{target_id}` already exists."
+                    ));
+                }
+                let path = save_workflow(dir, &wf)?;
+                let _ = delete_workflow(dir, &old_id);
+                self.refresh_from_dir(dir);
+                self.selected_id = Some(target_id.clone());
+                self.dirty = false;
+                self.notice = Some((
+                    false,
+                    format!(
+                        "Renamed `workflow:{old_id}` → `workflow:{target_id}` — ready for `vpaint --mcp`."
+                    ),
+                ));
+                Ok(path)
+            }
+            Some(_) => {
+                let path = save_workflow(dir, &wf)?;
+                self.refresh_from_dir(dir);
+                self.selected_id = Some(target_id.clone());
+                self.dirty = false;
+                self.notice = Some((
+                    false,
+                    format!("Saved `workflow:{target_id}` — ready for `vpaint --mcp`."),
+                ));
+                Ok(path)
+            }
+        }
     }
 
     /// Deletes the currently selected saved Workchain from `dir`.
@@ -547,11 +643,16 @@ impl EditorApp {
                     .show(ui, |ui| {
                         ui.label("Name:");
                         ui.horizontal(|ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.mcp_workchains.name)
-                                    .desired_width(280.0)
-                                    .hint_text("e.g. Anime Upscale & Cutout"),
-                            );
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.mcp_workchains.name)
+                                        .desired_width(280.0)
+                                        .hint_text("e.g. Anime Upscale & Cutout"),
+                                )
+                                .changed()
+                            {
+                                self.mcp_workchains.dirty = true;
+                            }
                             let slug = self.mcp_workchains.effective_id();
                             ui.label(
                                 egui::RichText::new(format!("workflow:{slug}"))
@@ -563,11 +664,16 @@ impl EditorApp {
                         ui.end_row();
 
                         ui.label("Description:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.mcp_workchains.description)
-                                .desired_width(440.0)
-                                .hint_text("Optional short description for MCP clients"),
-                        );
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.mcp_workchains.description)
+                                    .desired_width(440.0)
+                                    .hint_text("Optional short description for MCP clients"),
+                            )
+                            .changed()
+                        {
+                            self.mcp_workchains.dirty = true;
+                        }
                         ui.end_row();
                     });
 
@@ -720,11 +826,13 @@ impl EditorApp {
                                                         serde_json::to_string(&spec)
                                                 {
                                                     self.mcp_workchains.steps[idx] = serialized;
+                                                    self.mcp_workchains.dirty = true;
                                                 }
                                             } else if let Some(mut ai_val) = info.parsed_ai_json {
                                                 if edit_ai_step_ui(ui, &mut ai_val) {
                                                     self.mcp_workchains.steps[idx] =
                                                         ai_val.to_string();
+                                                    self.mcp_workchains.dirty = true;
                                                 }
                                             }
 
@@ -744,13 +852,18 @@ impl EditorApp {
                                             .show(
                                                 ui,
                                                 |ui| {
-                                                    ui.add(
-                                                        egui::TextEdit::singleline(
-                                                            &mut self.mcp_workchains.steps[idx],
+                                                    if ui
+                                                        .add(
+                                                            egui::TextEdit::singleline(
+                                                                &mut self.mcp_workchains.steps[idx],
+                                                            )
+                                                            .font(egui::TextStyle::Monospace)
+                                                            .desired_width(f32::INFINITY),
                                                         )
-                                                        .font(egui::TextStyle::Monospace)
-                                                        .desired_width(f32::INFINITY),
-                                                    );
+                                                        .changed()
+                                                    {
+                                                        self.mcp_workchains.dirty = true;
+                                                    }
                                                 },
                                             );
                                         });
@@ -1002,9 +1115,24 @@ impl EditorApp {
                 ui.separator();
 
                 // --- Bottom Action Buttons ---
+                let has_ai_step = self.mcp_workchains.has_ai_step();
+                if has_ai_step {
+                    ui.label(
+                        egui::RichText::new(
+                            "Chains with AI steps run via `vpaint --mcp` (`batch_apply`) or Effects → AI.",
+                        )
+                        .weak()
+                        .small(),
+                    );
+                }
                 ui.horizontal(|ui| {
+                    let save_label = if self.mcp_workchains.dirty {
+                        "Save Workchain *"
+                    } else {
+                        "Save Workchain"
+                    };
                     if ui
-                        .add(crate::theme::CornerButton::new("Save Workchain"))
+                        .add(crate::theme::CornerButton::new(save_label))
                         .clicked()
                     {
                         match default_workflows_dir() {
@@ -1021,10 +1149,32 @@ impl EditorApp {
                             }
                         }
                     }
-                    if crate::theme::button(ui, "Run on Active Layer").clicked() {
-                        match self.mcp_workchains.build_workflow() {
-                            Ok((wf, steps)) => {
-                                run_requested = Some((wf.name, steps));
+                    if self.mcp_workchains.dirty {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(230, 175, 70),
+                            egui::RichText::new("* Unsaved changes").small(),
+                        );
+                    }
+                    let can_run = !has_ai_step && !self.mcp_workchains.steps.is_empty();
+                    let run_resp = ui
+                        .add_enabled(
+                            can_run,
+                            crate::theme::CornerButton::new("Run on Active Layer"),
+                        )
+                        .on_disabled_hover_text(if has_ai_step {
+                            "Workchains containing AI steps cannot run synchronously here — save and run via `vpaint --mcp` (`batch_apply`) or Effects → AI."
+                        } else {
+                            "Add at least one classical step to run on the active layer."
+                        });
+                    if run_resp.clicked() {
+                        match self.mcp_workchains.parse_steps_for_run() {
+                            Ok(steps) => {
+                                let wf_name = if self.mcp_workchains.name.trim().is_empty() {
+                                    "Untitled Workchain".to_owned()
+                                } else {
+                                    self.mcp_workchains.name.trim().to_owned()
+                                };
+                                run_requested = Some((wf_name, steps));
                             }
                             Err(err) => {
                                 self.mcp_workchains.notice = Some((true, err));
@@ -1296,5 +1446,45 @@ mod tests {
 
         let search = filtered_picker_entries(None, "gaussian_blur");
         assert!(search.iter().any(|e| e.id_str() == "gaussian_blur"));
+    }
+
+    #[test]
+    fn mcp_workchain_dirty_collision_rename_and_unnamed_run() {
+        let dir = temp_workflows_dir("rename_collision");
+        let mut state = McpWorkchainState::default();
+        state.new_workchain();
+        assert!(!state.dirty);
+        state.name = "My Workchain".to_owned();
+        state.add_classical_step(EffectSpec::Invert);
+        assert!(state.dirty);
+        state.save_to_dir(&dir).unwrap();
+        assert!(!state.dirty);
+        assert_eq!(state.selected_id.as_deref(), Some("my-workchain"));
+
+        // + New generates a non-colliding default name.
+        state.new_workchain();
+        assert_ne!(state.name, "My Workchain");
+        assert!(!state.dirty);
+
+        // Unselected save with colliding name is rejected.
+        state.name = "My Workchain".to_owned();
+        state.add_classical_step(EffectSpec::Grayscale);
+        assert!(state.save_to_dir(&dir).is_err());
+
+        // Clean rename moves old file to new slug.
+        let wf = state.workflows[0].clone();
+        state.load_into_editor(&wf);
+        assert!(!state.dirty);
+        state.name = "Renamed Chain".to_owned();
+        state.save_to_dir(&dir).unwrap();
+        assert_eq!(state.selected_id.as_deref(), Some("renamed-chain"));
+        assert_eq!(state.workflows.len(), 1);
+        assert_eq!(state.workflows[0].id, "renamed-chain");
+
+        // Unnamed classical chain can still parse steps for Run on Active Layer.
+        state.name.clear();
+        assert!(state.parse_steps_for_run().is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

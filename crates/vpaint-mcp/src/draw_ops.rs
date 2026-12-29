@@ -15,6 +15,12 @@ use vpaint_core::{
 
 /// Maximum number of drawing operations allowed in a single `draw` call.
 pub const MAX_DRAW_OPS: usize = 128;
+/// Maximum allowed brush or eraser stroke radius in pixels.
+pub const MAX_BRUSH_RADIUS: f32 = 1024.0;
+/// Maximum allowed line or curve stroke width in pixels.
+pub const MAX_STROKE_WIDTH: f32 = 2048.0;
+/// Maximum number of `[x, y]` points allowed in a single stroke or polygon.
+pub const MAX_POINTS_COUNT: usize = 4096;
 
 /// Applies an ordered list of JSON drawing operations onto a clone of `base`,
 /// optionally compositing through `mask` via [`vpaint_core::apply_masked`].
@@ -94,8 +100,10 @@ fn op_brush_stroke(
         BrushKind::Erase => 10.0,
     };
     let radius = parse_opt_f32(val, "radius", default_radius, idx)?;
-    if !radius.is_finite() || radius <= 0.0 {
-        return Err(format!("ops[{idx}]: `radius` must be > 0.0 (got {radius})"));
+    if !radius.is_finite() || radius <= 0.0 || radius > MAX_BRUSH_RADIUS {
+        return Err(format!(
+            "ops[{idx}]: `radius` must be in (0.0, {MAX_BRUSH_RADIUS}] (got {radius})"
+        ));
     }
     let hardness = parse_opt_f32(val, "hardness", 0.8, idx)?;
     if !hardness.is_finite() || !(0.0..=1.0).contains(&hardness) {
@@ -134,8 +142,10 @@ fn op_line(surface: &mut Surface, idx: usize, val: &Value) -> Result<(), String>
     let y1 = parse_req_coord_i32(val, "y1", idx)?;
     let color = parse_required_rgba(val, "color", idx)?;
     let width = parse_opt_f32(val, "width", 2.0, idx)?;
-    if !width.is_finite() || width <= 0.0 {
-        return Err(format!("ops[{idx}]: `width` must be > 0.0 (got {width})"));
+    if !width.is_finite() || width <= 0.0 || width > MAX_STROKE_WIDTH {
+        return Err(format!(
+            "ops[{idx}]: `width` must be in (0.0, {MAX_STROKE_WIDTH}] (got {width})"
+        ));
     }
     paint_line_shape(
         surface,
@@ -155,8 +165,10 @@ fn op_curve(surface: &mut Surface, idx: usize, val: &Value) -> Result<(), String
     let y1 = parse_req_f32(val, "y1", idx)?;
     let color = parse_required_rgba(val, "color", idx)?;
     let width = parse_opt_f32(val, "width", 2.0, idx)?;
-    if !width.is_finite() || width <= 0.0 {
-        return Err(format!("ops[{idx}]: `width` must be > 0.0 (got {width})"));
+    if !width.is_finite() || width <= 0.0 || width > MAX_STROKE_WIDTH {
+        return Err(format!(
+            "ops[{idx}]: `width` must be in (0.0, {MAX_STROKE_WIDTH}] (got {width})"
+        ));
     }
 
     // If `cx`/`cy` are omitted but `bend` is given, delegate directly to `paint_curve_shape`.
@@ -521,6 +533,12 @@ pub fn parse_points_array(val: &Value, key: &str, min_len: usize) -> Result<Vec<
             arr.len()
         ));
     }
+    if arr.len() > MAX_POINTS_COUNT {
+        return Err(format!(
+            "`{key}` exceeds maximum of {MAX_POINTS_COUNT} points (got {})",
+            arr.len()
+        ));
+    }
     let mut out = Vec::with_capacity(arr.len());
     for (i, item) in arr.iter().enumerate() {
         let pair = item
@@ -676,5 +694,53 @@ mod tests {
         .unwrap();
         assert_eq!(global.get(Point::new(4, 4)).unwrap(), Rgba8::BLUE);
         assert_eq!(global.get(Point::new(22, 4)).unwrap(), Rgba8::BLUE);
+    }
+
+    #[test]
+    fn rejects_excessive_radius_width_and_point_counts() {
+        let base = Surface::transparent(32, 32);
+
+        let err_brush = execute_draw_batch(
+            &base,
+            &[json!({
+                "op": "brush_stroke",
+                "points": [[4, 4]],
+                "color": [255, 0, 0, 255],
+                "radius": MAX_BRUSH_RADIUS + 1.0
+            })],
+            None,
+        )
+        .unwrap_err();
+        assert!(err_brush.contains("radius"), "{err_brush}");
+
+        let err_eraser = execute_draw_batch(
+            &base,
+            &[json!({
+                "op": "eraser_stroke",
+                "points": [[4, 4]],
+                "radius": MAX_BRUSH_RADIUS + 1.0
+            })],
+            None,
+        )
+        .unwrap_err();
+        assert!(err_eraser.contains("radius"), "{err_eraser}");
+
+        let err_curve = execute_draw_batch(
+            &base,
+            &[json!({
+                "op": "curve",
+                "x0": 0, "y0": 0, "cx": 10, "cy": 10, "x1": 20, "y1": 0,
+                "color": [255, 255, 255, 255],
+                "width": MAX_STROKE_WIDTH + 1.0
+            })],
+            None,
+        )
+        .unwrap_err();
+        assert!(err_curve.contains("width"), "{err_curve}");
+
+        let too_many_pts: Vec<Value> = (0..=MAX_POINTS_COUNT).map(|i| json!([i, 0])).collect();
+        let err_pts =
+            parse_points_array(&json!({ "points": too_many_pts }), "points", 1).unwrap_err();
+        assert!(err_pts.contains("maximum"), "{err_pts}");
     }
 }

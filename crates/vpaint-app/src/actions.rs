@@ -2862,6 +2862,7 @@ impl EditorApp {
             self.clear_partial_upload();
             self.fit_pending = old_size != (self.doc.width(), self.doc.height());
             self.status = format!("Cropped to {}×{}", self.doc.width(), self.doc.height());
+            self.on_document_geometry_changed("crop");
         } else {
             self.status = "Cannot crop.".to_owned();
         }
@@ -2882,6 +2883,7 @@ impl EditorApp {
                 "Cropped to selection: {}×{} (selection cleared)",
                 new_size.0, new_size.1
             );
+            self.on_document_geometry_changed("crop to selection");
         } else {
             self.status = "Cannot crop (empty selection?).".to_owned();
         }
@@ -2909,6 +2911,7 @@ impl EditorApp {
                 new_size.0,
                 new_size.1
             );
+            self.on_document_geometry_changed("90° rotation");
         } else {
             self.status = "Cannot rotate.".to_owned();
         }
@@ -2922,15 +2925,16 @@ impl EditorApp {
         } else {
             self.doc.flip_vertical()
         };
-        self.status = if ok {
-            if horizontal {
+        if ok {
+            self.status = if horizontal {
                 "Horizontal gespiegelt".to_owned()
             } else {
                 "Vertikal gespiegelt".to_owned()
-            }
+            };
+            self.on_document_geometry_changed("flip");
         } else {
-            "Cannot flip.".to_owned()
-        };
+            self.status = "Cannot flip.".to_owned();
+        }
     }
 
     /// Resample the image to a new size (nearest/bilinear).
@@ -2959,6 +2963,9 @@ impl EditorApp {
         if !size_same && !self.doc.resize_image(width, height, filter) {
             self.status = "Cannot scale image.".to_owned();
             return;
+        }
+        if !size_same {
+            self.rescale_ai_zone_to(width, height);
         }
         self.doc.set_dpi(dpi_x, dpi_y);
         self.history
@@ -3015,6 +3022,7 @@ impl EditorApp {
                     format!("RGBA({},{},{},{})", fill.r, fill.g, fill.b, fill.a)
                 }
             );
+            self.on_document_geometry_changed("canvas resize");
         } else {
             self.status = "Cannot change canvas size.".to_owned();
         }
@@ -3038,6 +3046,7 @@ impl EditorApp {
             let new_size = (self.doc.width(), self.doc.height());
             self.fit_pending = old_size != new_size;
             self.status = format!("Um {degrees:.1}° gedreht ({}×{})", new_size.0, new_size.1);
+            self.on_document_geometry_changed("rotation");
         } else {
             self.status = "Cannot rotate.".to_owned();
         }
@@ -3635,6 +3644,10 @@ impl EditorApp {
                 self.fit_pending = true;
                 self.stroke = None;
                 self.drag = None;
+                self.ai_zone = None;
+                self.ai_zone_lock_layer = false;
+                self.paste_transform = None;
+                self.floating_shape = None;
                 self.clear_partial_upload();
                 self.sync_active_session_metadata();
                 self.error = None;

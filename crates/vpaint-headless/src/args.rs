@@ -45,6 +45,8 @@ pub enum ReportFormat {
 pub enum EffectSource {
     /// `--recipe <file.json>`.
     Recipe(PathBuf),
+    /// `--workflow <id-or-name>` (saved Workchain from the workflows directory).
+    Workflow(String),
     /// One or more `--effect <json>` values, in argument order.
     Inline(Vec<String>),
 }
@@ -75,7 +77,7 @@ pub enum HeadlessCommand {
 /// Usage text for `vpaint --headless --help`.
 pub const USAGE: &str = "\
 Usage: vpaint --headless --input <image> --output <image>
-              (--recipe <file.json> | --effect <json> [--effect <json> ...])
+              (--recipe <file.json> | --workflow <id-or-name> | --effect <json> [--effect <json> ...])
               [--mask <mask.png>] [--device auto|gpu|cpu] [--ai-timeout <secs>]
               [--overwrite] [--report text|json]
 
@@ -85,6 +87,7 @@ to one image without a window, display server or running editor instance.
   --input <image>       source image (PNG/JPEG/WebP/BMP/TGA/TIFF/QOI/DDS/...)
   --output <image>      destination; format from the extension; written atomically
   --recipe <file>       JSON recipe: {\"version\": 1, \"effects\": [ ... ]}
+  --workflow <id|name>  saved Workchain ID or name from the workflows directory
   --effect <json>       one EffectSpec or AI step as JSON, repeatable, in order:
                         e.g. --effect '\"invert\"'
                              --effect '{\"gaussian_blur\":{\"radius\":2.0}}'
@@ -118,6 +121,7 @@ where
     let mut input: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
     let mut recipe: Option<PathBuf> = None;
+    let mut workflow: Option<String> = None;
     let mut effects: Vec<String> = Vec::new();
     let mut mask: Option<PathBuf> = None;
     let mut device: Option<Device> = None;
@@ -163,6 +167,7 @@ where
                 "--recipe",
                 PathBuf::from(take_value("--recipe")?),
             )?,
+            "--workflow" => set_once(&mut workflow, "--workflow", take_value("--workflow")?)?,
             "--effect" => effects.push(take_value("--effect")?),
             "--mask" => set_once(&mut mask, "--mask", PathBuf::from(take_value("--mask")?))?,
             "--device" => {
@@ -236,17 +241,27 @@ where
 
     let input = input.ok_or_else(|| usage("--input <image> is required"))?;
     let output = output.ok_or_else(|| usage("--output <image> is required"))?;
-    let effects = match (recipe, effects.is_empty()) {
-        (Some(_), false) => {
+    let source_count = usize::from(recipe.is_some())
+        + usize::from(workflow.is_some())
+        + usize::from(!effects.is_empty());
+    let effects = match source_count {
+        0 => {
             return Err(usage(
-                "--recipe and --effect are mutually exclusive; pass only one",
+                "at least one effect is required: use --recipe <file.json>, --workflow <id-or-name>, or --effect <json>",
             ));
         }
-        (Some(path), true) => EffectSource::Recipe(path),
-        (None, false) => EffectSource::Inline(effects),
-        (None, true) => {
+        1 => {
+            if let Some(path) = recipe {
+                EffectSource::Recipe(path)
+            } else if let Some(wf) = workflow {
+                EffectSource::Workflow(wf)
+            } else {
+                EffectSource::Inline(effects)
+            }
+        }
+        _ => {
             return Err(usage(
-                "at least one effect is required: use --recipe <file.json> or --effect <json>",
+                "--recipe, --workflow, and --effect are mutually exclusive; pass only one",
             ));
         }
     };
@@ -481,5 +496,80 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(parsed.ai_timeout_secs, 45);
+    }
+
+    #[test]
+    fn parses_workflow_flag_and_enforces_mutual_exclusion() {
+        let args = run(&[
+            "--input",
+            "i.png",
+            "--output",
+            "o.png",
+            "--workflow",
+            "anime_cutout",
+        ])
+        .unwrap();
+        assert_eq!(
+            args.effects,
+            EffectSource::Workflow("anime_cutout".to_owned())
+        );
+
+        let args_eq = run(&[
+            "--input",
+            "i.png",
+            "--output",
+            "o.png",
+            "--workflow=My Chain",
+        ])
+        .unwrap();
+        assert_eq!(
+            args_eq.effects,
+            EffectSource::Workflow("My Chain".to_owned())
+        );
+
+        assert!(
+            usage_message(&[
+                "--input",
+                "i.png",
+                "--output",
+                "o.png",
+                "--workflow",
+                "w",
+                "--recipe",
+                "r.json",
+            ])
+            .contains("mutually exclusive")
+        );
+        assert!(
+            usage_message(&[
+                "--input",
+                "i.png",
+                "--output",
+                "o.png",
+                "--workflow",
+                "w",
+                "--effect",
+                "\"invert\"",
+            ])
+            .contains("mutually exclusive")
+        );
+        assert!(
+            usage_message(&[
+                "--input",
+                "i.png",
+                "--output",
+                "o.png",
+                "--workflow",
+                "a",
+                "--workflow",
+                "b",
+            ])
+            .contains("more than once")
+        );
+        assert!(
+            usage_message(&["--input", "i.png", "--output", "o.png", "--workflow"])
+                .contains("expects a value")
+        );
+        assert!(USAGE.contains("--workflow"));
     }
 }

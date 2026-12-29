@@ -941,6 +941,27 @@ impl super::app::EditorApp {
                             self.show_about = true;
                             ui.close_menu();
                         }
+                        ui.separator();
+                        if self.update_install_rx.is_some() {
+                            ui.add_enabled(
+                                false,
+                                crate::theme::CornerButton::new("Updating Vulkan Paint…"),
+                            );
+                        } else if self.update_can_install {
+                            if crate::theme::button(ui, "Install Update").clicked() {
+                                self.start_update_install(ctx);
+                                ui.close_menu();
+                            }
+                        } else if ui
+                            .add_enabled(
+                                self.update_check_rx.is_none(),
+                                crate::theme::CornerButton::new("Check for Updates"),
+                            )
+                            .clicked()
+                        {
+                            self.check_for_updates_manually(ctx);
+                            ui.close_menu();
+                        }
                     });
                     ui.menu_button("MCP", |ui| {
                         let live_active = self.is_mcp_live_active();
@@ -972,7 +993,7 @@ impl super::app::EditorApp {
                         }
                         ui.menu_button("AI Work Zone", |ui| {
                             if crate::theme::button(ui, "Select AI Zone Tool").clicked() {
-                                self.tool = Tool::AiZone;
+                                self.select_tool(Tool::AiZone);
                                 ui.close_menu();
                             }
                             if crate::theme::button(ui, "Set AI Zone from Current Selection")
@@ -1071,10 +1092,17 @@ impl super::app::EditorApp {
             let fraction = snap.fraction();
             let pct = snap.percent();
             let accent = self.accent_color();
-            let label_text = if snap.verifying {
-                format!("Installing {} · Verifying…", job.label)
+            let short_label = if job.label.chars().count() > 24 {
+                let mut s: String = job.label.chars().take(23).collect();
+                s.push('…');
+                s
             } else {
-                format!("Installing {} · {pct}%", job.label)
+                job.label.clone()
+            };
+            let label_text = if snap.verifying {
+                format!("Installing {short_label} · Verifying…")
+            } else {
+                format!("Installing {short_label} · {pct}%")
             };
             let pack_suffix = if snap.pack_count > 1 {
                 format!(" — pack {}/{}", snap.pack_index.max(1), snap.pack_count)
@@ -5093,6 +5121,37 @@ impl super::app::EditorApp {
                     }
                     ui.separator();
                     ui.label(self.gpu.backend_info());
+                    if let Some(zone) = self.active_ai_zone() {
+                        ui.separator();
+                        let badge = if self.ai_zone_lock_layer {
+                            "AI ZONE · LOCKED"
+                        } else {
+                            "AI ZONE"
+                        };
+                        let tooltip = if let Some(b) = zone.bounds() {
+                            format!(
+                                "AI Work Zone active: {}×{} at ({}, {}){}",
+                                b.width,
+                                b.height,
+                                b.x,
+                                b.y,
+                                if self.ai_zone_lock_layer {
+                                    " (layer locked)"
+                                } else {
+                                    ""
+                                }
+                            )
+                        } else {
+                            "AI Work Zone active".to_owned()
+                        };
+                        ui.label(
+                            egui::RichText::new(badge)
+                                .small()
+                                .strong()
+                                .color(self.accent_color()),
+                        )
+                        .on_hover_text(tooltip);
+                    }
                 });
                 if let Some(error) = &self.error {
                     ui.colored_label(egui::Color32::from_rgb(255, 110, 110), format!("⚠ {error}"));
