@@ -17,11 +17,11 @@ use vpaint_core::{
     },
     clone_line, clone_stamp,
     geom::Rect,
-    paint_curve_shape, paint_curve_shape_with_outline, paint_ellipse, paint_ellipse_with_outline,
-    paint_gradient, paint_line_shape, paint_line_shape_styled, paint_line_shape_with_outline,
-    paint_pencil_line, paint_polygon_shape, paint_polygon_shape_with_outline, paint_rect,
-    paint_rect_with_outline, paint_rounded_rect, paint_rounded_rect_with_outline, recolor_line,
-    recolor_stamp,
+    paint_curve_shape_styled, paint_curve_shape_with_outline, paint_ellipse,
+    paint_ellipse_with_outline, paint_gradient, paint_line_shape_styled,
+    paint_line_shape_with_outline, paint_pencil_line, paint_polygon_shape,
+    paint_polygon_shape_with_outline, paint_polyline_styled, paint_rect, paint_rect_with_outline,
+    paint_rounded_rect, paint_rounded_rect_with_outline, recolor_line, recolor_stamp,
     selection::Selection,
     surface::ResampleFilter,
 };
@@ -180,6 +180,58 @@ fn union_dirty_rect(a: Option<Rect>, b: Option<Rect>) -> Option<Rect> {
 /// Snaps a gradient drag end-point to 15° increments around `start` (Shift held).
 pub(crate) fn snap_gradient_point(start: Point, end: Point) -> Point {
     ops::snap_measurement_angle(start, end, 15.0)
+}
+
+/// Applies the active [`vpaint_core::PathAngleMode`] constraint (and Shift 45° override
+/// in [`vpaint_core::PathAngleMode::Free`]) to a candidate path point relative to `last`.
+pub(crate) fn snap_path_point(
+    last: Point,
+    cursor: Point,
+    angle_mode: vpaint_core::PathAngleMode,
+    shift_held: bool,
+) -> Point {
+    match angle_mode {
+        vpaint_core::PathAngleMode::Orthogonal => ops::snap_measurement_angle(last, cursor, 90.0),
+        vpaint_core::PathAngleMode::Snap45 => ops::snap_measurement_angle(last, cursor, 45.0),
+        vpaint_core::PathAngleMode::Free => {
+            if shift_held {
+                ops::snap_measurement_angle(last, cursor, 45.0)
+            } else {
+                cursor
+            }
+        }
+    }
+}
+
+/// Computes stable tangent endpoints `(start_tip, start_tail, end_tip, end_tail)`
+/// for open polyline arrowheads.
+///
+/// Walks at least `8.0` px inward from each tip along `sampled` so quantized
+/// integer spline samples do not introduce angular jitter, falling back to the
+/// immediate neighbor (`sampled[1]` / `sampled[len - 2]`) on short paths.
+pub(crate) fn path_tangent_endpoints(sampled: &[Point]) -> Option<(Point, Point, Point, Point)> {
+    if sampled.len() < 2 {
+        return None;
+    }
+    const MIN_TANGENT_DIST: f64 = 8.0;
+    let start_tip = sampled[0];
+    let start_tail = sampled[1..]
+        .iter()
+        .copied()
+        .find(|p| {
+            f64::from(p.x - start_tip.x).hypot(f64::from(p.y - start_tip.y)) >= MIN_TANGENT_DIST
+        })
+        .unwrap_or(sampled[1]);
+
+    let end_tip = *sampled.last()?;
+    let end_tail = sampled[..sampled.len() - 1]
+        .iter()
+        .rev()
+        .copied()
+        .find(|p| f64::from(p.x - end_tip.x).hypot(f64::from(p.y - end_tip.y)) >= MIN_TANGENT_DIST)
+        .unwrap_or(sampled[sampled.len() - 2]);
+
+    Some((start_tip, start_tail, end_tip, end_tail))
 }
 
 /// Computes a document-clamped crop rectangle from `anchor` to `cursor`,
@@ -1681,25 +1733,16 @@ impl EditorApp {
                             options.stroke_width,
                         );
                     }
-                    ShapeStyle::Filled => {
-                        paint_curve_shape(
+                    ShapeStyle::Filled | ShapeStyle::Outline => {
+                        paint_curve_shape_styled(
                             &mut full,
                             selection,
                             shape.start,
                             shape.current,
                             bend,
                             self.color,
-                            options.stroke_width,
+                            options,
                         );
-                    }
-                    ShapeStyle::Outline => {
-                        let points =
-                            crate::app::curve_preview_points(shape.start, shape.current, bend);
-                        for pair in points.windows(2) {
-                            paint_line_shape_styled(
-                                &mut full, selection, pair[0], pair[1], self.color, options,
-                            );
-                        }
                     }
                 }
             }
@@ -2085,6 +2128,9 @@ impl EditorApp {
         let Some(removed) = self.path_points.pop() else {
             return false;
         };
+        if self.path_points.is_empty() {
+            self.path_cursor = None;
+        }
         self.status = format!(
             "Path: removed ({}, {}). {} point(s) left.",
             removed.x,
@@ -2096,6 +2142,7 @@ impl EditorApp {
 
     /// Drops every construction point. The optional path text stays.
     pub(crate) fn clear_path_points(&mut self) {
+        self.path_cursor = None;
         if self.path_points.is_empty() {
             return;
         }
@@ -2125,24 +2172,70 @@ impl EditorApp {
             };
             return;
         }
+        let closed = self.path_closed && points.len() >= 3;
+        let sampled = vpaint_core::sample_path_points(
+            &points,
+            self.path_line_mode,
+            self.path_smoothness,
+            closed,
+        );
         let selection = self.doc.selection().cloned();
         let color = self.color;
+        let outline_color = self.color2;
         let had_text = !self.path_text.is_empty();
         let draw_stroke = self.path_draw_stroke || self.path_text.trim().is_empty();
         let anchors =
-            crate::text::polyline_char_anchors(&points, &self.path_text, self.path_offset);
+            crate::text::polyline_char_anchors(&sampled, &self.path_text, self.path_offset);
         let style = crate::text::TextStyle::default();
         self.record_before_labeled("Path");
         if draw_stroke {
-            for segment in points.windows(2) {
-                paint_line_shape(
-                    &mut self.doc.active_layer_mut().surface,
-                    selection.as_ref(),
-                    segment[0],
-                    segment[1],
-                    color,
-                    self.path_stroke_width,
-                );
+            paint_polyline_styled(
+                &mut self.doc.active_layer_mut().surface,
+                selection.as_ref(),
+                &sampled,
+                color,
+                outline_color,
+                self.path_style,
+                self.path_stroke_width,
+            );
+            if !closed
+                && self.path_arrowhead != vpaint_core::ArrowheadStyle::None
+                && let Some((start_tip, start_tail, end_tip, end_tail)) =
+                    path_tangent_endpoints(&sampled)
+            {
+                let outline_opt =
+                    (self.path_style == ShapeStyle::FilledAndOutline).then_some(outline_color);
+                if matches!(
+                    self.path_arrowhead,
+                    vpaint_core::ArrowheadStyle::End | vpaint_core::ArrowheadStyle::Both
+                ) {
+                    vpaint_core::paint_line_arrowheads(
+                        &mut self.doc.active_layer_mut().surface,
+                        selection.as_ref(),
+                        end_tail,
+                        end_tip,
+                        color,
+                        outline_opt,
+                        self.path_style,
+                        self.path_stroke_width,
+                        vpaint_core::ArrowheadStyle::End,
+                        self.path_arrowhead_size,
+                    );
+                }
+                if self.path_arrowhead == vpaint_core::ArrowheadStyle::Both {
+                    vpaint_core::paint_line_arrowheads(
+                        &mut self.doc.active_layer_mut().surface,
+                        selection.as_ref(),
+                        start_tail,
+                        start_tip,
+                        color,
+                        outline_opt,
+                        self.path_style,
+                        self.path_stroke_width,
+                        vpaint_core::ArrowheadStyle::End,
+                        self.path_arrowhead_size,
+                    );
+                }
             }
         }
         for (ch, anchor) in anchors {
@@ -2159,6 +2252,7 @@ impl EditorApp {
             );
         }
         self.path_points.clear();
+        self.path_cursor = None;
         self.status = if had_text && !draw_stroke {
             "Path committed (text only).".to_owned()
         } else if had_text {
@@ -2311,6 +2405,7 @@ impl EditorApp {
         }
         self.floating_shape = None;
         self.path_points.clear();
+        self.path_cursor = None;
         self.freeform_points.clear();
         if self.active_bitmap_layer_mut("Text").is_none() {
             return;
@@ -3872,6 +3967,7 @@ impl EditorApp {
     pub(crate) fn cancel_canvas_transients(&mut self) -> bool {
         let was_gradient_drag = matches!(self.drag, Some(DragState::Gradient { .. }));
         let had_transient = !self.path_points.is_empty()
+            || self.path_cursor.is_some()
             || !self.freeform_points.is_empty()
             || self.freeform_cursor.is_some()
             || !self.poly_lasso_points.is_empty()
@@ -3887,6 +3983,7 @@ impl EditorApp {
             self.cancel_gradient_preview();
         }
         self.path_points.clear();
+        self.path_cursor = None;
         self.freeform_points.clear();
         self.freeform_cursor = None;
         self.poly_lasso_points.clear();
@@ -11896,6 +11993,288 @@ mod tests {
             m_dirty.x <= 12 && m_dirty.right() > 48,
             "mask dirty rect must span both mirrored arms: {m_dirty:?}"
         );
+    }
+
+    #[test]
+    fn curve_shape_outline_is_hollow_without_segment_caps() {
+        let mut app = crate::app::EditorApp::test_new(Document::new(120, 120));
+        app.doc.active_layer_mut().surface.fill(Rgba8::TRANSPARENT);
+        app.tool = Tool::CurveShape;
+        app.shape_style = ShapeStyle::Outline;
+        app.shape_stroke_width = 16.0;
+        app.curve_bend = 0.8;
+        app.color = Rgba8::RED;
+        app.drag = Some(DragState::Shape {
+            start: Point::new(15, 70),
+            current: Point::new(105, 70),
+        });
+        app.commit_shape();
+        app.commit_paste_transform();
+
+        let surf = &app.doc.active_layer().surface;
+        let curve_pts =
+            crate::app::curve_preview_points(Point::new(15, 70), Point::new(105, 70), 0.8);
+        // Interior centerline points well away from the endpoints must stay completely transparent
+        // (no internal segment end-caps from per-segment line rasterization).
+        let interior = &curve_pts[curve_pts.len() / 4..(curve_pts.len() * 3) / 4];
+        assert!(!interior.is_empty());
+        for &pt in interior {
+            assert_eq!(
+                surf.get(pt).unwrap().a,
+                0,
+                "CurveShape Outline centerline at {pt:?} must remain hollow/transparent"
+            );
+        }
+        // Meanwhile, the curve border (~8 px away from the midpoint centerline) must be painted.
+        let mid = curve_pts[curve_pts.len() / 2];
+        let border_painted = (-10..=10).any(|dy| {
+            surf.get(Point::new(mid.x, mid.y + dy))
+                .is_some_and(|p| p.a > 0 && p.r > 200)
+        });
+        assert!(
+            border_painted,
+            "CurveShape Outline must paint the outer capsule border around {mid:?}"
+        );
+    }
+
+    #[test]
+    fn snap_path_point_and_tangent_endpoints_work() {
+        let origin = Point::new(50, 50);
+        let candidate = Point::new(80, 62); // ~21.8° (non-orthogonal, not 45°)
+
+        // Free without Shift keeps the exact non-orthogonal candidate.
+        assert_eq!(
+            snap_path_point(origin, candidate, vpaint_core::PathAngleMode::Free, false),
+            candidate
+        );
+        // Free + Shift snaps to 45° increments (21.8° -> 0°, horizontal).
+        let free_shift = snap_path_point(origin, candidate, vpaint_core::PathAngleMode::Free, true);
+        assert_eq!(free_shift.y, origin.y);
+        assert!(free_shift.x > origin.x);
+
+        // Snap45 snaps ~35° to 45° diagonal (dx == dy).
+        let diag_candidate = Point::new(80, 71);
+        let snap45 = snap_path_point(
+            origin,
+            diag_candidate,
+            vpaint_core::PathAngleMode::Snap45,
+            false,
+        );
+        assert_eq!(snap45.x - origin.x, snap45.y - origin.y);
+
+        // Orthogonal snaps to 90° increments (either horizontal or vertical).
+        let ortho_h = snap_path_point(
+            origin,
+            Point::new(80, 70),
+            vpaint_core::PathAngleMode::Orthogonal,
+            false,
+        );
+        assert_eq!(ortho_h.y, origin.y);
+        let ortho_v = snap_path_point(
+            origin,
+            Point::new(62, 95),
+            vpaint_core::PathAngleMode::Orthogonal,
+            false,
+        );
+        assert_eq!(ortho_v.x, origin.x);
+
+        // Tangent helper walks >= 8 px inward along finely sampled points and falls back on short paths.
+        assert!(path_tangent_endpoints(&[]).is_none());
+        assert!(path_tangent_endpoints(&[Point::new(1, 1)]).is_none());
+        let dense: Vec<Point> = (0..=20).map(|i| Point::new(10 + i, 20)).collect();
+        let (st, stail, et, etail) = path_tangent_endpoints(&dense).unwrap();
+        assert_eq!(st, Point::new(10, 20));
+        assert_eq!(stail, Point::new(18, 20));
+        assert_eq!(et, Point::new(30, 20));
+        assert_eq!(etail, Point::new(22, 20));
+
+        let short = vec![Point::new(5, 5), Point::new(8, 5)];
+        let (st2, stail2, et2, etail2) = path_tangent_endpoints(&short).unwrap();
+        assert_eq!((st2, stail2), (Point::new(5, 5), Point::new(8, 5)));
+        assert_eq!((et2, etail2), (Point::new(8, 5), Point::new(5, 5)));
+    }
+
+    #[test]
+    fn commit_path_smooth_styled_arrowheads_and_curved_text() {
+        // 1. Smooth Outline path bends off straight chords and stays hollow on its interior.
+        let ctrl = vec![Point::new(15, 90), Point::new(65, 25), Point::new(115, 90)];
+        let sampled =
+            vpaint_core::sample_path_points(&ctrl, vpaint_core::PathLineMode::Smooth, 0.7, false);
+        assert!(sampled.len() > ctrl.len());
+
+        let mut outline_app = crate::app::EditorApp::test_new(Document::new(140, 120));
+        outline_app
+            .doc
+            .active_layer_mut()
+            .surface
+            .fill(Rgba8::TRANSPARENT);
+        outline_app.tool = Tool::Path;
+        outline_app.color = Rgba8::RED;
+        outline_app.path_style = ShapeStyle::Outline;
+        outline_app.path_line_mode = vpaint_core::PathLineMode::Smooth;
+        outline_app.path_smoothness = 0.7;
+        outline_app.path_stroke_width = 14.0;
+        outline_app.path_points = ctrl.clone();
+        outline_app.path_cursor = Some(Point::new(120, 90));
+        outline_app.commit_path();
+        assert!(outline_app.path_points.is_empty());
+        assert!(outline_app.path_cursor.is_none());
+
+        let out_surf = &outline_app.doc.active_layer().surface;
+        // Sampled smooth curve must deviate off the straight chord between ctrl[0] and ctrl[1].
+        let off_chord = sampled.iter().copied().find(|p| {
+            let t = f64::from(p.x - ctrl[0].x) / f64::from(ctrl[1].x - ctrl[0].x);
+            if !(0.2..=0.8).contains(&t) {
+                return false;
+            }
+            let chord_y = f64::from(ctrl[0].y) + t * f64::from(ctrl[1].y - ctrl[0].y);
+            (f64::from(p.y) - chord_y).abs() >= 3.0
+        });
+        let bend_pt = off_chord.expect("smooth path must bend off straight chord");
+        // Centerline at the bent interior point must be hollow (transparent) for Outline.
+        assert_eq!(
+            out_surf.get(bend_pt).unwrap().a,
+            0,
+            "Smooth Outline path centerline at {bend_pt:?} must be hollow"
+        );
+        // Border around the bent point (~7 px away) must be painted red.
+        let ring_hit = (-9..=9).any(|dy| {
+            (-9..=9).any(|dx| {
+                out_surf
+                    .get(Point::new(bend_pt.x + dx, bend_pt.y + dy))
+                    .is_some_and(|p| p.a > 0 && p.r > 200)
+            })
+        });
+        assert!(
+            ring_hit,
+            "Smooth Outline path must paint border around {bend_pt:?}"
+        );
+
+        // 2. FilledAndOutline paints primary interior + secondary border + tangential Both arrowheads.
+        let mut both_app = crate::app::EditorApp::test_new(Document::new(140, 120));
+        both_app
+            .doc
+            .active_layer_mut()
+            .surface
+            .fill(Rgba8::TRANSPARENT);
+        both_app.tool = Tool::Path;
+        both_app.color = Rgba8::RED;
+        both_app.color2 = Rgba8::BLUE;
+        both_app.path_style = ShapeStyle::FilledAndOutline;
+        both_app.path_line_mode = vpaint_core::PathLineMode::Smooth;
+        both_app.path_smoothness = 0.6;
+        both_app.path_stroke_width = 10.0;
+        both_app.path_arrowhead = vpaint_core::ArrowheadStyle::Both;
+        both_app.path_arrowhead_size = 1.5;
+        both_app.path_points = vec![Point::new(25, 80), Point::new(70, 35), Point::new(115, 80)];
+        both_app.commit_path();
+
+        let both_surf = &both_app.doc.active_layer().surface;
+        let mut saw_red = false;
+        let mut saw_blue = false;
+        for y in 0..120 {
+            for x in 0..140 {
+                let p = both_surf.get(Point::new(x, y)).unwrap();
+                if p.a > 200 && p.r > 200 && p.b < 40 {
+                    saw_red = true;
+                }
+                if p.a > 200 && p.b > 200 && p.r < 40 {
+                    saw_blue = true;
+                }
+            }
+        }
+        assert!(
+            saw_red,
+            "FilledAndOutline path must paint primary fill interior"
+        );
+        assert!(
+            saw_blue,
+            "FilledAndOutline path must paint secondary outline border"
+        );
+
+        // Compare pixel count against no-arrowhead run to confirm Both arrowheads painted extra pixels at both ends.
+        let mut no_arrow_app = crate::app::EditorApp::test_new(Document::new(140, 120));
+        no_arrow_app
+            .doc
+            .active_layer_mut()
+            .surface
+            .fill(Rgba8::TRANSPARENT);
+        no_arrow_app.tool = Tool::Path;
+        no_arrow_app.color = Rgba8::RED;
+        no_arrow_app.color2 = Rgba8::BLUE;
+        no_arrow_app.path_style = ShapeStyle::FilledAndOutline;
+        no_arrow_app.path_line_mode = vpaint_core::PathLineMode::Smooth;
+        no_arrow_app.path_smoothness = 0.6;
+        no_arrow_app.path_stroke_width = 10.0;
+        no_arrow_app.path_arrowhead = vpaint_core::ArrowheadStyle::None;
+        no_arrow_app.path_points =
+            vec![Point::new(25, 80), Point::new(70, 35), Point::new(115, 80)];
+        no_arrow_app.commit_path();
+
+        let count_near = |s: &Surface, cx: i32, cy: i32| -> usize {
+            let mut n = 0;
+            for y in (cy - 20).max(0)..=(cy + 20).min(119) {
+                for x in (cx - 20).max(0)..=(cx + 20).min(139) {
+                    if s.get(Point::new(x, y)).unwrap().a > 0 {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        };
+        let no_arrow_surf = &no_arrow_app.doc.active_layer().surface;
+        assert!(
+            count_near(both_surf, 25, 80) > count_near(no_arrow_surf, 25, 80),
+            "ArrowheadStyle::Both must paint arrowhead pixels near start endpoint"
+        );
+        assert!(
+            count_near(both_surf, 115, 80) > count_near(no_arrow_surf, 115, 80),
+            "ArrowheadStyle::Both must paint arrowhead pixels near end endpoint"
+        );
+
+        // 3. Text on path follows the smooth curve rather than straight chords.
+        let text_ctrl = vec![Point::new(10, 90), Point::new(65, 25), Point::new(120, 90)];
+        let mut straight_text = crate::app::EditorApp::test_new(Document::new(140, 120));
+        straight_text.color = Rgba8::BLACK;
+        straight_text.path_draw_stroke = false;
+        straight_text.path_line_mode = vpaint_core::PathLineMode::Straight;
+        straight_text.path_text = "ABCDEFGH".to_owned();
+        straight_text.path_text_size = 16.0;
+        straight_text.path_points = text_ctrl.clone();
+        straight_text.commit_path();
+
+        let mut smooth_text = crate::app::EditorApp::test_new(Document::new(140, 120));
+        smooth_text.color = Rgba8::BLACK;
+        smooth_text.path_draw_stroke = false;
+        smooth_text.path_line_mode = vpaint_core::PathLineMode::Smooth;
+        smooth_text.path_smoothness = 0.9;
+        smooth_text.path_text = "ABCDEFGH".to_owned();
+        smooth_text.path_text_size = 16.0;
+        smooth_text.path_points = text_ctrl;
+        smooth_text.commit_path();
+
+        assert_ne!(
+            straight_text.doc.active_layer().surface.pixels(),
+            smooth_text.doc.active_layer().surface.pixels(),
+            "Text on path in Smooth mode must follow the curved spline rather than straight chords"
+        );
+
+        // 4. path_cursor is cleared by clear_path_points, undo_last_path_point (when empty), and cancel_canvas_transients.
+        let mut cursor_app = crate::app::EditorApp::test_new(Document::new(40, 40));
+        cursor_app.add_path_point(Point::new(5, 5));
+        cursor_app.path_cursor = Some(Point::new(15, 15));
+        assert!(cursor_app.undo_last_path_point());
+        assert!(cursor_app.path_points.is_empty());
+        assert!(cursor_app.path_cursor.is_none());
+
+        cursor_app.add_path_point(Point::new(5, 5));
+        cursor_app.path_cursor = Some(Point::new(20, 20));
+        cursor_app.clear_path_points();
+        assert!(cursor_app.path_cursor.is_none());
+
+        cursor_app.path_cursor = Some(Point::new(20, 20));
+        assert!(cursor_app.cancel_canvas_transients());
+        assert!(cursor_app.path_cursor.is_none());
     }
 }
 

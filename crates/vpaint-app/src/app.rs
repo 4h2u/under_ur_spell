@@ -2642,8 +2642,16 @@ pub(crate) struct EditorApp {
     pub(crate) freeform_points: Vec<Point>,
     pub(crate) freeform_cursor: Option<Point>,
     pub(crate) path_points: Vec<Point>,
+    pub(crate) path_cursor: Option<Point>,
     pub(crate) path_stroke_width: f32,
     pub(crate) path_draw_stroke: bool,
+    pub(crate) path_style: ShapeStyle,
+    pub(crate) path_line_mode: vpaint_core::PathLineMode,
+    pub(crate) path_smoothness: f32,
+    pub(crate) path_angle_mode: vpaint_core::PathAngleMode,
+    pub(crate) path_closed: bool,
+    pub(crate) path_arrowhead: vpaint_core::ArrowheadStyle,
+    pub(crate) path_arrowhead_size: f32,
     pub(crate) path_text: String,
     pub(crate) path_text_size: f32,
     pub(crate) path_offset: f32,
@@ -3371,8 +3379,16 @@ impl EditorApp {
             freeform_points: Vec::new(),
             freeform_cursor: None,
             path_points: Vec::new(),
-            path_stroke_width: 2.0,
+            path_cursor: None,
+            path_stroke_width: settings.path_stroke_width,
             path_draw_stroke: settings.path_draw_stroke,
+            path_style: settings.path_style,
+            path_line_mode: settings.path_line_mode,
+            path_smoothness: settings.path_smoothness,
+            path_angle_mode: settings.path_angle_mode,
+            path_closed: settings.path_closed,
+            path_arrowhead: settings.path_arrowhead,
+            path_arrowhead_size: settings.path_arrowhead_size,
             path_text: String::new(),
             path_text_size: 24.0,
             path_offset: 0.0,
@@ -4017,6 +4033,14 @@ impl EditorApp {
             gradient_transparency_mode: self.gradient_transparency_mode,
             crop_aspect: self.crop_aspect,
             path_draw_stroke: self.path_draw_stroke,
+            path_style: self.path_style,
+            path_line_mode: self.path_line_mode,
+            path_smoothness: self.path_smoothness,
+            path_angle_mode: self.path_angle_mode,
+            path_closed: self.path_closed,
+            path_arrowhead: self.path_arrowhead,
+            path_arrowhead_size: self.path_arrowhead_size,
+            path_stroke_width: self.path_stroke_width,
             lasso_mode: self.lasso_mode,
             healing_mode: self.healing_mode,
             eraser_mode: self.eraser_mode,
@@ -9579,5 +9603,36 @@ mod tests {
         app.select_tool(Tool::Brush);
         assert!(app.poly_lasso_points.is_empty());
         assert!(app.poly_lasso_cursor.is_none());
+    }
+
+    #[test]
+    fn persisted_path_settings_roundtrip_through_editor_app() {
+        let ctx = egui::Context::default();
+        let custom = PersistedSettings {
+            path_style: ShapeStyle::Outline,
+            path_line_mode: vpaint_core::PathLineMode::Smooth,
+            path_smoothness: 0.8,
+            path_angle_mode: vpaint_core::PathAngleMode::Orthogonal,
+            path_closed: true,
+            path_arrowhead: vpaint_core::ArrowheadStyle::End,
+            path_arrowhead_size: 1.75,
+            path_stroke_width: 14.0,
+            ..PersistedSettings::default()
+        };
+        let mut app = EditorApp::from_loaded(
+            Document::new(32, 32),
+            GpuBridge::test_stub(),
+            None,
+            None,
+            String::new(),
+            None,
+            custom.clone(),
+            &ctx,
+        );
+        assert_eq!(app.current_settings(), custom.sanitized());
+        assert!(app.path_cursor.is_none());
+
+        app.path_stroke_width = 20.0;
+        assert_ne!(app.current_settings(), app.saved_settings);
     }
 }

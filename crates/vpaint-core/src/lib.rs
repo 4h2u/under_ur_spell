@@ -162,12 +162,13 @@ pub use selection::{
 };
 pub use shapes::{
     ArrowheadStyle, CURVE_BEND_MAX, CURVE_MAX_SEGMENTS, CURVE_MIN_SEGMENTS, MAX_STROKE_WIDTH,
-    ShapeOptions, ShapeStyle, arrowhead_triangle, paint_curve_shape,
-    paint_curve_shape_with_outline, paint_ellipse, paint_ellipse_with_outline,
-    paint_line_arrowheads, paint_line_shape, paint_line_shape_dirty, paint_line_shape_styled,
-    paint_line_shape_with_outline, paint_polygon_shape, paint_polygon_shape_with_outline,
-    paint_rect, paint_rect_with_outline, paint_rounded_rect, paint_rounded_rect_with_outline,
-    regular_polygon_points, sanitize_corner_radius, sanitize_curve_bend, sanitize_stroke_width,
+    PathAngleMode, PathLineMode, ShapeOptions, ShapeStyle, arrowhead_triangle, paint_curve_shape,
+    paint_curve_shape_styled, paint_curve_shape_with_outline, paint_ellipse,
+    paint_ellipse_with_outline, paint_line_arrowheads, paint_line_shape, paint_line_shape_dirty,
+    paint_line_shape_styled, paint_line_shape_with_outline, paint_polygon_shape,
+    paint_polygon_shape_with_outline, paint_polyline_styled, paint_rect, paint_rect_with_outline,
+    paint_rounded_rect, paint_rounded_rect_with_outline, regular_polygon_points,
+    sample_path_points, sanitize_corner_radius, sanitize_curve_bend, sanitize_stroke_width,
 };
 pub use surface::{ResampleFilter, Surface, SurfaceRevision};
 pub use tool::Tool;
@@ -1255,6 +1256,29 @@ mod api_contract {
         ) -> Option<Rect> = crate::spot_healing_line;
         let _: fn(Point, Point, f32, f32) -> Option<[Point; 3]> = crate::arrowhead_triangle;
         let _: fn(Rect, u8, f32) -> Vec<Point> = crate::regular_polygon_points;
+        assert_eq!(PathLineMode::ALL.len(), PathLineMode::COUNT);
+        assert_eq!(PathAngleMode::ALL.len(), PathAngleMode::COUNT);
+        let _: fn(&[Point], PathLineMode, f32, bool) -> Vec<Point> = crate::sample_path_points;
+        #[allow(clippy::type_complexity)]
+        let _: fn(
+            &mut Surface,
+            Option<&Selection>,
+            &[Point],
+            Rgba8,
+            Rgba8,
+            ShapeStyle,
+            f32,
+        ) -> Option<Rect> = crate::paint_polyline_styled;
+        #[allow(clippy::type_complexity)]
+        let _: fn(
+            &mut Surface,
+            Option<&Selection>,
+            Point,
+            Point,
+            f32,
+            Rgba8,
+            ShapeOptions,
+        ) -> Option<Rect> = crate::paint_curve_shape_styled;
         assert!(Tool::ALL.contains(&Tool::RoundedRect));
         assert!(Tool::ALL.contains(&Tool::Crop));
         assert!(Tool::ALL.contains(&Tool::Smudge));

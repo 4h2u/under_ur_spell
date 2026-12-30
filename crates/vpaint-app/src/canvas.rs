@@ -36,6 +36,104 @@ fn draw_dashed_segment(
     }
 }
 
+/// Draws a hollow capsule outline around `screen_pts` (left & right offset rails
+/// by `±screen_width / 2` plus semicircular end-caps for open paths) when
+/// `screen_width > 2.5`, falling back to a single 1 px polyline otherwise.
+fn paint_hollow_polyline_preview(
+    painter: &egui::Painter,
+    screen_pts: &[egui::Pos2],
+    screen_width: f32,
+    stroke_color: egui::Color32,
+) {
+    let mut pts: Vec<egui::Pos2> = Vec::with_capacity(screen_pts.len());
+    for &p in screen_pts {
+        if pts.last().is_none_or(|prev| prev.distance(p) > 1e-3) {
+            pts.push(p);
+        }
+    }
+    if pts.len() < 2 {
+        return;
+    }
+    let border = egui::Stroke::new(1.0_f32, stroke_color);
+    if !screen_width.is_finite() || screen_width <= 2.5 {
+        painter.add(egui::Shape::line(pts, border));
+        return;
+    }
+
+    let half = screen_width * 0.5;
+    let seg_count = pts.len() - 1;
+    let mut dirs = Vec::with_capacity(seg_count);
+    let mut normals = Vec::with_capacity(seg_count);
+    for pair in pts.windows(2) {
+        let d = (pair[1] - pair[0]).normalized();
+        dirs.push(d);
+        normals.push(egui::vec2(-d.y, d.x));
+    }
+
+    let is_closed = pts.len() >= 4 && pts[0].distance(*pts.last().unwrap()) < 1e-2;
+    let miter_offset = |n_prev: egui::Vec2, n_next: egui::Vec2| -> egui::Vec2 {
+        let sum = n_prev + n_next;
+        let len = sum.length();
+        if len > 1e-4 {
+            let avg = sum / len;
+            let denom = avg.dot(n_next).clamp(0.5, 1.0);
+            avg * (half / denom)
+        } else {
+            n_next * half
+        }
+    };
+
+    let mut left_rail = Vec::with_capacity(pts.len());
+    let mut right_rail = Vec::with_capacity(pts.len());
+    for (k, &pt) in pts.iter().enumerate() {
+        let offset = if k == 0 {
+            if is_closed {
+                miter_offset(*normals.last().unwrap(), normals[0])
+            } else {
+                normals[0] * half
+            }
+        } else if k == pts.len() - 1 {
+            if is_closed {
+                miter_offset(normals[k - 1], normals[0])
+            } else {
+                normals[k - 1] * half
+            }
+        } else {
+            miter_offset(normals[k - 1], normals[k])
+        };
+        left_rail.push(pt + offset);
+        right_rail.push(pt - offset);
+    }
+
+    painter.add(egui::Shape::line(left_rail, border));
+    painter.add(egui::Shape::line(right_rail, border));
+
+    if !is_closed {
+        const CAP_STEPS: usize = 12;
+        let theta_start = dirs[0].y.atan2(dirs[0].x);
+        let start_cap: Vec<egui::Pos2> = (0..=CAP_STEPS)
+            .map(|i| {
+                let t = i as f32 / CAP_STEPS as f32;
+                let angle = theta_start + std::f32::consts::FRAC_PI_2 + t * std::f32::consts::PI;
+                pts[0] + egui::vec2(angle.cos(), angle.sin()) * half
+            })
+            .collect();
+        painter.add(egui::Shape::line(start_cap, border));
+
+        let end_dir = *dirs.last().unwrap();
+        let end_pt = *pts.last().unwrap();
+        let theta_end = end_dir.y.atan2(end_dir.x);
+        let end_cap: Vec<egui::Pos2> = (0..=CAP_STEPS)
+            .map(|i| {
+                let t = i as f32 / CAP_STEPS as f32;
+                let angle = theta_end - std::f32::consts::FRAC_PI_2 + t * std::f32::consts::PI;
+                end_pt + egui::vec2(angle.cos(), angle.sin()) * half
+            })
+            .collect();
+        painter.add(egui::Shape::line(end_cap, border));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1090,6 +1188,71 @@ mod tests {
             ai_zone_badge_origin(zone_screen, canvas_rect, clip, 80.0, 18.0, false);
         assert!(without_rulers.x < crate::app::RULER_THICKNESS);
         assert!(without_rulers.y < crate::app::RULER_THICKNESS);
+    }
+
+    #[test]
+    fn path_canvas_snaps_clicks_tracks_cursor_and_renders_previews() {
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::test_new(Document::new(80, 80));
+        app.fit_pending = false;
+        app.zoom = 4.0;
+        app.offset = egui::vec2(20.0, 20.0);
+        app.tool = Tool::Path;
+        app.path_angle_mode = vpaint_core::PathAngleMode::Orthogonal;
+        app.path_line_mode = vpaint_core::PathLineMode::Smooth;
+        app.path_style = ShapeStyle::Outline;
+        app.path_stroke_width = 10.0;
+        app.path_arrowhead = vpaint_core::ArrowheadStyle::Both;
+        app.path_text = "Arc".to_owned();
+
+        // First click places anchor at (20, 20).
+        run_canvas_click(
+            &mut app,
+            &ctx,
+            Point::new(20, 20),
+            egui::PointerButton::Primary,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(app.path_points, vec![Point::new(20, 20)]);
+
+        // Second click at off-axis (50, 32) snaps orthogonally to y == 20.
+        run_canvas_click(
+            &mut app,
+            &ctx,
+            Point::new(50, 32),
+            egui::PointerButton::Primary,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(app.path_points.len(), 2);
+        assert_eq!(
+            app.path_points[1].y, 20,
+            "Orthogonal mode must snap second path point horizontally"
+        );
+        assert!(app.path_points[1].x > 40);
+
+        // Render all path preview styles (including text-only guide and closed curve) + CurveShape Outline.
+        app.add_path_point(Point::new(60, 60));
+        app.path_cursor = Some(Point::new(30, 65));
+        for style in ShapeStyle::ALL {
+            app.path_style = style;
+            for draw_stroke in [true, false] {
+                app.path_draw_stroke = draw_stroke;
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(200.0, 200.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            app.draw_path(ui.painter());
+                        });
+                    },
+                );
+            }
+        }
     }
 }
 
@@ -2364,10 +2527,12 @@ impl EditorApp {
                                 painter.add(egui::Shape::line(preview, stroke));
                             }
                             ShapeStyle::Outline => {
-                                painter.add(egui::Shape::line(
-                                    preview,
-                                    egui::Stroke::new(1.0_f32, stroke.color),
-                                ));
+                                paint_hollow_polyline_preview(
+                                    painter,
+                                    &preview,
+                                    self.shape_stroke_width * self.zoom,
+                                    stroke.color,
+                                );
                             }
                             ShapeStyle::FilledAndOutline => {
                                 let outer = egui::Stroke::new(
@@ -2702,19 +2867,151 @@ impl EditorApp {
         if self.path_points.is_empty() {
             return;
         }
-        let points: Vec<egui::Pos2> = self
-            .path_points
+        let accent = self.accent_color();
+        let closed_committed = self.path_closed && self.path_points.len() >= 3;
+        let committed_sampled = vpaint_core::sample_path_points(
+            &self.path_points,
+            self.path_line_mode,
+            self.path_smoothness,
+            closed_committed,
+        );
+
+        let mut preview_ctrl = self.path_points.clone();
+        if let Some(cursor) = self.path_cursor
+            && preview_ctrl.last() != Some(&cursor)
+        {
+            preview_ctrl.push(cursor);
+        }
+        let closed_preview = self.path_closed && preview_ctrl.len() >= 3;
+        let preview_sampled = vpaint_core::sample_path_points(
+            &preview_ctrl,
+            self.path_line_mode,
+            self.path_smoothness,
+            closed_preview,
+        );
+        let preview_screen: Vec<egui::Pos2> = preview_sampled
             .iter()
             .map(|point| self.doc_to_screen(*point))
             .collect();
-        let accent = self.accent_color();
-        for segment in points.windows(2) {
-            painter.line_segment([segment[0], segment[1]], egui::Stroke::new(1.5_f32, accent));
+
+        let draw_stroke = self.path_draw_stroke || self.path_text.trim().is_empty();
+        if preview_screen.len() >= 2 {
+            if draw_stroke {
+                let primary_col = egui::Color32::from_rgba_unmultiplied(
+                    self.color.r,
+                    self.color.g,
+                    self.color.b,
+                    220,
+                );
+                let fill_col = egui::Color32::from_rgba_unmultiplied(
+                    self.color.r,
+                    self.color.g,
+                    self.color.b,
+                    180,
+                );
+                let outline_rgba = if self.path_style == ShapeStyle::FilledAndOutline {
+                    self.color2
+                } else {
+                    self.color
+                };
+                let outline_col = egui::Color32::from_rgba_unmultiplied(
+                    outline_rgba.r,
+                    outline_rgba.g,
+                    outline_rgba.b,
+                    220,
+                );
+                let screen_width = (self.path_stroke_width * self.zoom).max(1.0);
+                match self.path_style {
+                    ShapeStyle::Filled => {
+                        painter.add(egui::Shape::line(
+                            preview_screen,
+                            egui::Stroke::new(screen_width, primary_col),
+                        ));
+                    }
+                    ShapeStyle::Outline => {
+                        paint_hollow_polyline_preview(
+                            painter,
+                            &preview_screen,
+                            self.path_stroke_width * self.zoom,
+                            outline_col,
+                        );
+                    }
+                    ShapeStyle::FilledAndOutline => {
+                        let outer = egui::Stroke::new(
+                            ((self.path_stroke_width + 2.0) * self.zoom).max(2.0),
+                            outline_col,
+                        );
+                        let inner = egui::Stroke::new(screen_width, fill_col);
+                        painter.add(egui::Shape::line(preview_screen.clone(), outer));
+                        painter.add(egui::Shape::line(preview_screen, inner));
+                    }
+                }
+
+                if !closed_preview
+                    && self.path_arrowhead != vpaint_core::ArrowheadStyle::None
+                    && let Some((start_tip, start_tail, end_tip, end_tail)) =
+                        crate::actions::path_tangent_endpoints(&preview_sampled)
+                {
+                    let arrow_stroke = egui::Stroke::new(screen_width, outline_col);
+                    let arrow_tint = egui::Color32::from_rgba_unmultiplied(
+                        self.color.r,
+                        self.color.g,
+                        self.color.b,
+                        140,
+                    );
+                    let draw_head = |tip: Point, tail: Point| {
+                        if let Some(tri) = vpaint_core::arrowhead_triangle(
+                            tip,
+                            tail,
+                            self.path_stroke_width,
+                            self.path_arrowhead_size,
+                        ) {
+                            let pts: Vec<egui::Pos2> =
+                                tri.into_iter().map(|p| self.doc_to_screen(p)).collect();
+                            match self.path_style {
+                                ShapeStyle::Filled => {
+                                    painter.add(egui::Shape::convex_polygon(
+                                        pts,
+                                        primary_col,
+                                        egui::Stroke::NONE,
+                                    ));
+                                }
+                                ShapeStyle::Outline => {
+                                    painter.add(egui::Shape::closed_line(pts, arrow_stroke));
+                                }
+                                ShapeStyle::FilledAndOutline => {
+                                    painter.add(egui::Shape::convex_polygon(
+                                        pts.clone(),
+                                        arrow_tint,
+                                        egui::Stroke::NONE,
+                                    ));
+                                    painter.add(egui::Shape::closed_line(pts, arrow_stroke));
+                                }
+                            }
+                        }
+                    };
+                    match self.path_arrowhead {
+                        vpaint_core::ArrowheadStyle::None => {}
+                        vpaint_core::ArrowheadStyle::End => draw_head(end_tip, end_tail),
+                        vpaint_core::ArrowheadStyle::Both => {
+                            draw_head(end_tip, end_tail);
+                            draw_head(start_tip, start_tail);
+                        }
+                    }
+                }
+            } else {
+                // Text-only mode: keep a subtle 1 px guide curve visible while placing points.
+                let guide_col =
+                    egui::Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 160);
+                painter.add(egui::Shape::line(
+                    preview_screen,
+                    egui::Stroke::new(1.0_f32, guide_col),
+                ));
+            }
         }
-        // Live preview of optional text along the current polyline. Anchors
-        // match commit (`polyline_char_anchors`); commit rasterizes DejaVu with
-        // the em-box bottom on the same point.
-        if !self.path_text.is_empty() {
+
+        // Live preview of optional text along the committed sampled path (matching commit_path).
+        if !self.path_text.is_empty() && committed_sampled.len() >= 2 {
             let color = egui::Color32::from_rgba_unmultiplied(
                 self.color.r,
                 self.color.g,
@@ -2723,7 +3020,7 @@ impl EditorApp {
             );
             let font = egui::FontId::proportional((self.path_text_size * self.zoom).max(1.0));
             for (ch, doc_position) in crate::text::polyline_char_anchors(
-                &self.path_points,
+                &committed_sampled,
                 &self.path_text,
                 self.path_offset,
             ) {
@@ -2736,7 +3033,8 @@ impl EditorApp {
                 );
             }
         }
-        for point in points {
+
+        for point in self.path_points.iter().map(|p| self.doc_to_screen(*p)) {
             painter.circle_filled(point, 4.0, egui::Color32::WHITE);
             painter.circle_stroke(point, 4.0, egui::Stroke::new(1.5_f32, accent));
         }
@@ -3049,6 +3347,27 @@ impl EditorApp {
             });
         } else {
             self.poly_lasso_cursor = None;
+        }
+
+        // Update Path rubber-band cursor while points are being placed.
+        if self.tool == Tool::Path && !self.path_points.is_empty() {
+            let shift_held = ctx.input(|i| i.modifiers.shift);
+            self.path_cursor = response.hover_pos().map(|pos| {
+                let raw = self.screen_to_doc(pos);
+                let base = if self.snap_to_guides {
+                    crate::ops::snap_point_to_guides(raw, &self.guides, self.zoom)
+                } else {
+                    raw
+                };
+                let snapped = if let Some(&last) = self.path_points.last() {
+                    crate::actions::snap_path_point(last, base, self.path_angle_mode, shift_held)
+                } else {
+                    base
+                };
+                crate::ops::clamp_point_to_document(snapped, self.doc.width(), self.doc.height())
+            });
+        } else {
+            self.path_cursor = None;
         }
 
         // Spacebar-hold panning (global across all tools).
@@ -3698,12 +4017,36 @@ impl EditorApp {
                 }
             }
             Tool::Path => {
-                if point_inside && response.double_clicked_by(primary) {
+                let close_to_last = self
+                    .path_points
+                    .last()
+                    .is_some_and(|last| self.doc_to_screen(*last).distance(pointer) <= 8.0);
+                if point_inside
+                    && response.double_clicked_by(primary)
+                    && self.path_points.len() >= 2
+                    && close_to_last
+                {
                     self.commit_path();
                 } else if response.clicked_by(egui::PointerButton::Secondary) {
                     self.undo_last_path_point();
                 } else if point_inside && response.clicked_by(primary) {
-                    self.add_path_point(doc_point);
+                    let shift_held = ctx.input(|i| i.modifiers.shift);
+                    let target = if let Some(&last) = self.path_points.last() {
+                        let snapped = crate::actions::snap_path_point(
+                            last,
+                            doc_point,
+                            self.path_angle_mode,
+                            shift_held,
+                        );
+                        crate::ops::clamp_point_to_document(
+                            snapped,
+                            self.doc.width(),
+                            self.doc.height(),
+                        )
+                    } else {
+                        doc_point
+                    };
+                    self.add_path_point(target);
                 }
             }
             Tool::Liquify => {

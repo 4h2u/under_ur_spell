@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use vpaint_core::{
-    ArrowheadStyle, DEFAULT_TONAL_EXPOSURE, GradientKind, LiquifyMode, LiquifyOptions, Rgba8,
-    ShapeStyle, SpongeMode, SymmetryMode, TonalRange,
+    ArrowheadStyle, DEFAULT_TONAL_EXPOSURE, GradientKind, LiquifyMode, LiquifyOptions,
+    PathAngleMode, PathLineMode, Rgba8, ShapeStyle, SpongeMode, SymmetryMode, TonalRange,
 };
 
 /// Current schema version of the settings file.
@@ -564,6 +564,15 @@ fn default_polygon_inner_ratio() -> f32 {
 fn default_symmetry_radial_segments() -> u8 {
     6
 }
+fn default_path_smoothness() -> f32 {
+    0.5
+}
+fn default_path_arrowhead_size() -> f32 {
+    1.0
+}
+fn default_path_stroke_width() -> f32 {
+    2.0
+}
 
 /// Automatically update installed AI runtime/model packs in the background.
 pub(crate) const DEFAULT_AI_AUTO_UPDATE: bool = true;
@@ -634,6 +643,22 @@ pub(crate) struct PersistedSettings {
     pub(crate) crop_aspect: CropAspect,
     #[serde(default = "default_true")]
     pub(crate) path_draw_stroke: bool,
+    #[serde(default)]
+    pub(crate) path_style: ShapeStyle,
+    #[serde(default)]
+    pub(crate) path_line_mode: PathLineMode,
+    #[serde(default = "default_path_smoothness")]
+    pub(crate) path_smoothness: f32,
+    #[serde(default)]
+    pub(crate) path_angle_mode: PathAngleMode,
+    #[serde(default)]
+    pub(crate) path_closed: bool,
+    #[serde(default)]
+    pub(crate) path_arrowhead: ArrowheadStyle,
+    #[serde(default = "default_path_arrowhead_size")]
+    pub(crate) path_arrowhead_size: f32,
+    #[serde(default = "default_path_stroke_width")]
+    pub(crate) path_stroke_width: f32,
     #[serde(default)]
     pub(crate) lasso_mode: LassoMode,
     #[serde(default)]
@@ -806,6 +831,14 @@ impl Default for PersistedSettings {
             gradient_transparency_mode: false,
             crop_aspect: CropAspect::Free,
             path_draw_stroke: true,
+            path_style: ShapeStyle::Filled,
+            path_line_mode: PathLineMode::Straight,
+            path_smoothness: default_path_smoothness(),
+            path_angle_mode: PathAngleMode::Free,
+            path_closed: false,
+            path_arrowhead: ArrowheadStyle::None,
+            path_arrowhead_size: default_path_arrowhead_size(),
+            path_stroke_width: default_path_stroke_width(),
             lasso_mode: LassoMode::Freehand,
             healing_mode: HealingMode::Manual,
             eraser_mode: EraserMode::Brush,
@@ -965,6 +998,19 @@ impl PersistedSettings {
             MIN_STROKE_WIDTH,
             MAX_STROKE_WIDTH,
             defaults.shape_stroke_width,
+        );
+        self.path_smoothness = clamp_or(self.path_smoothness, 0.0, 1.0, defaults.path_smoothness);
+        self.path_arrowhead_size = clamp_or(
+            self.path_arrowhead_size,
+            0.5,
+            3.0,
+            defaults.path_arrowhead_size,
+        );
+        self.path_stroke_width = clamp_or(
+            self.path_stroke_width,
+            MIN_STROKE_WIDTH,
+            MAX_STROKE_WIDTH,
+            defaults.path_stroke_width,
         );
         self.undo_limit = self.undo_limit.clamp(MIN_UNDO_LIMIT, MAX_UNDO_LIMIT);
         self.checker_size = self.checker_size.clamp(MIN_CHECKER_SIZE, MAX_CHECKER_SIZE);
@@ -2308,6 +2354,96 @@ mod tests {
         assert_eq!(nan.sponge_strength, 0.5);
         assert_eq!(nan.line_arrowhead_size, 1.0);
         assert_eq!(nan.polygon_inner_ratio, 1.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn path_settings_roundtrip_legacy_fallback_and_clamping() {
+        let dir = temp_dir("path-settings");
+        let path = dir.join("settings.json");
+
+        let custom = PersistedSettings {
+            path_style: ShapeStyle::FilledAndOutline,
+            path_line_mode: PathLineMode::Smooth,
+            path_smoothness: 0.75,
+            path_angle_mode: PathAngleMode::Snap45,
+            path_closed: true,
+            path_arrowhead: ArrowheadStyle::Both,
+            path_arrowhead_size: 2.25,
+            path_stroke_width: 12.0,
+            ..PersistedSettings::default()
+        };
+        save_to(&path, &custom).expect("save custom path settings");
+        let loaded = load_from(&path);
+        assert_eq!(loaded.path_style, ShapeStyle::FilledAndOutline);
+        assert_eq!(loaded.path_line_mode, PathLineMode::Smooth);
+        assert_eq!(loaded.path_smoothness, 0.75);
+        assert_eq!(loaded.path_angle_mode, PathAngleMode::Snap45);
+        assert!(loaded.path_closed);
+        assert_eq!(loaded.path_arrowhead, ArrowheadStyle::Both);
+        assert_eq!(loaded.path_arrowhead_size, 2.25);
+        assert_eq!(loaded.path_stroke_width, 12.0);
+
+        // Legacy JSON missing all new path_* keys must deserialize to defaults.
+        let mut legacy_json = serde_json::to_value(PersistedSettings::default()).unwrap();
+        let obj = legacy_json.as_object_mut().unwrap();
+        for key in [
+            "path_style",
+            "path_line_mode",
+            "path_smoothness",
+            "path_angle_mode",
+            "path_closed",
+            "path_arrowhead",
+            "path_arrowhead_size",
+            "path_stroke_width",
+        ] {
+            obj.remove(key);
+        }
+        let legacy: PersistedSettings = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(legacy, PersistedSettings::default());
+        assert_eq!(legacy.path_style, ShapeStyle::Filled);
+        assert_eq!(legacy.path_line_mode, PathLineMode::Straight);
+        assert_eq!(legacy.path_smoothness, 0.5);
+        assert_eq!(legacy.path_angle_mode, PathAngleMode::Free);
+        assert!(!legacy.path_closed);
+        assert_eq!(legacy.path_arrowhead, ArrowheadStyle::None);
+        assert_eq!(legacy.path_arrowhead_size, 1.0);
+        assert_eq!(legacy.path_stroke_width, 2.0);
+
+        // Clamping low, high, and non-finite values.
+        let low = PersistedSettings {
+            path_smoothness: -0.5,
+            path_arrowhead_size: 0.1,
+            path_stroke_width: 0.0,
+            ..PersistedSettings::default()
+        }
+        .sanitized();
+        assert_eq!(low.path_smoothness, 0.0);
+        assert_eq!(low.path_arrowhead_size, 0.5);
+        assert_eq!(low.path_stroke_width, 1.0);
+
+        let high = PersistedSettings {
+            path_smoothness: 3.0,
+            path_arrowhead_size: 9.0,
+            path_stroke_width: 200.0,
+            ..PersistedSettings::default()
+        }
+        .sanitized();
+        assert_eq!(high.path_smoothness, 1.0);
+        assert_eq!(high.path_arrowhead_size, 3.0);
+        assert_eq!(high.path_stroke_width, 64.0);
+
+        let non_finite = PersistedSettings {
+            path_smoothness: f32::NAN,
+            path_arrowhead_size: f32::INFINITY,
+            path_stroke_width: f32::NEG_INFINITY,
+            ..PersistedSettings::default()
+        }
+        .sanitized();
+        assert_eq!(non_finite.path_smoothness, 0.5);
+        assert_eq!(non_finite.path_arrowhead_size, 1.0);
+        assert_eq!(non_finite.path_stroke_width, 2.0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

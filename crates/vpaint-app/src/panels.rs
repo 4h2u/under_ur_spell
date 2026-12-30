@@ -3871,6 +3871,54 @@ impl super::app::EditorApp {
                 ui.label(
                     "Click the canvas for points. Enter or Commit paints (needs 2). Empty text = stroke only. Esc discards.",
                 );
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Style:");
+                    ui.radio_value(&mut self.path_style, ShapeStyle::Filled, "Filled");
+                    ui.radio_value(&mut self.path_style, ShapeStyle::Outline, "Outline");
+                    ui.radio_value(
+                        &mut self.path_style,
+                        ShapeStyle::FilledAndOutline,
+                        "Filled + Outline",
+                    );
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Line:");
+                    for mode in vpaint_core::PathLineMode::ALL {
+                        crate::theme::selectable_value(
+                            ui,
+                            &mut self.path_line_mode,
+                            mode,
+                            mode.label(),
+                        );
+                    }
+                });
+                if self.path_line_mode == vpaint_core::PathLineMode::Smooth {
+                    crate::theme::note_slider(ui.ctx());
+                    ui.add(
+                        egui::Slider::new(&mut self.path_smoothness, 0.0..=1.0)
+                            .text("Smoothness")
+                            .fixed_decimals(2),
+                    );
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Angle:");
+                    for mode in vpaint_core::PathAngleMode::ALL {
+                        crate::theme::selectable_value(
+                            ui,
+                            &mut self.path_angle_mode,
+                            mode,
+                            mode.label(),
+                        )
+                        .on_hover_text(
+                            "Free allows any non-orthogonal angle (hold Shift for 45° snap).",
+                        );
+                    }
+                });
+                ui.checkbox(&mut self.path_closed, "Close path")
+                    .on_hover_text(
+                        "Connect the last point back to the first point (needs 3+ points).",
+                    );
                 crate::theme::note_slider(ui.ctx());
                 let stroke_slider = ui.add(
                     egui::Slider::new(&mut self.path_stroke_width, 1.0..=64.0).text("Stroke width"),
@@ -3879,6 +3927,27 @@ impl super::app::EditorApp {
                     .on_hover_text(
                         "When unchecked and text is entered, only the text along the path is rendered.",
                     );
+                if !self.path_closed {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Arrowhead:");
+                        for style in vpaint_core::ArrowheadStyle::ALL {
+                            crate::theme::selectable_value(
+                                ui,
+                                &mut self.path_arrowhead,
+                                style,
+                                style.label(),
+                            );
+                        }
+                    });
+                    if self.path_arrowhead != vpaint_core::ArrowheadStyle::None {
+                        crate::theme::note_slider(ui.ctx());
+                        ui.add(
+                            egui::Slider::new(&mut self.path_arrowhead_size, 0.5..=3.0)
+                                .text("Arrow size")
+                                .fixed_decimals(2),
+                        );
+                    }
+                }
                 crate::theme::note_slider(ui.ctx());
                 ui.add(egui::Slider::new(&mut self.path_text_size, 8.0..=256.0).text("Text size"));
                 crate::theme::note_slider(ui.ctx());
@@ -9432,6 +9501,24 @@ mod tests {
         app.symmetry_mode = vpaint_core::SymmetryMode::Radial;
         app.symmetry_radial_segments = 6;
         render(&mut app);
+
+        app.tool = Tool::Path;
+        app.add_path_point(vpaint_core::geom::Point::new(6, 6));
+        app.add_path_point(vpaint_core::geom::Point::new(24, 18));
+        app.add_path_point(vpaint_core::geom::Point::new(48, 8));
+        for line_mode in vpaint_core::PathLineMode::ALL {
+            app.path_line_mode = line_mode;
+            for angle_mode in vpaint_core::PathAngleMode::ALL {
+                app.path_angle_mode = angle_mode;
+                for closed in [false, true] {
+                    app.path_closed = closed;
+                    for arrowhead in vpaint_core::ArrowheadStyle::ALL {
+                        app.path_arrowhead = arrowhead;
+                        render(&mut app);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

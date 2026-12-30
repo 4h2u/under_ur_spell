@@ -955,6 +955,228 @@ pub fn paint_line_shape_with_outline(
     dirty
 }
 
+/// Paint a multi-segment polyline with a single seamless signed-distance pass.
+///
+/// Computes per-pixel maximum outer/inner capsule coverage across all segments
+/// simultaneously so joints and curves never double-blend or show internal
+/// rounded caps inside hollow outlines.
+///
+/// - [`ShapeStyle::Filled`]: blends `fill_color` with outer coverage.
+/// - [`ShapeStyle::Outline`]: blends `fill_color` with hollow ring coverage
+///   `(outer - inner)` when `stroke_width > 2.0`, or solid `outer` otherwise.
+/// - [`ShapeStyle::FilledAndOutline`]: composites `fill_color` inside `inner`
+///   and `outline_color` along `(outer - inner)` in one pass.
+///
+/// Returns the tight dirty [`Rect`] union of touched pixels, or `None` when
+/// nothing was painted.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_polyline_styled(
+    surface: &mut Surface,
+    selection: Option<&Selection>,
+    points: &[Point],
+    fill_color: Rgba8,
+    outline_color: Rgba8,
+    style: ShapeStyle,
+    stroke_width: f32,
+) -> Option<Rect> {
+    if surface.is_empty() || points.len() < 2 {
+        return None;
+    }
+    let has_visible_color = match style {
+        ShapeStyle::Filled | ShapeStyle::Outline => fill_color.a > 0,
+        ShapeStyle::FilledAndOutline => fill_color.a > 0 || outline_color.a > 0,
+    };
+    if !has_visible_color {
+        return None;
+    }
+    if points.len() == 2 {
+        return match style {
+            ShapeStyle::Filled => paint_line_shape_dirty(
+                surface,
+                selection,
+                points[0],
+                points[1],
+                fill_color,
+                stroke_width,
+            ),
+            ShapeStyle::Outline => paint_line_shape_dirty_style(
+                surface,
+                selection,
+                points[0],
+                points[1],
+                fill_color,
+                stroke_width,
+                ShapeStyle::Outline,
+            ),
+            ShapeStyle::FilledAndOutline => paint_line_shape_with_outline(
+                surface,
+                selection,
+                points[0],
+                points[1],
+                fill_color,
+                outline_color,
+                stroke_width,
+            ),
+        };
+    }
+
+    let width = sanitize_stroke_width(stroke_width);
+    let half = width / 2.0;
+    let reach = f64::from(half) + 1.0;
+    let max_surface_x = i64::from(surface.width()) - 1;
+    let max_surface_y = i64::from(surface.height()) - 1;
+
+    let mut min_x = i64::MAX;
+    let mut max_x = i64::MIN;
+    let mut min_y = i64::MAX;
+    let mut max_y = i64::MIN;
+    for p in points {
+        let px = f64::from(p.x) + 0.5;
+        let py = f64::from(p.y) + 0.5;
+        min_x = min_x.min((px - reach).floor() as i64);
+        max_x = max_x.max((px + reach).ceil() as i64);
+        min_y = min_y.min((py - reach).floor() as i64);
+        max_y = max_y.max((py + reach).ceil() as i64);
+    }
+    let x0 = min_x.max(0);
+    let x1 = max_x.min(max_surface_x);
+    let y0 = min_y.max(0);
+    let y1 = max_y.min(max_surface_y);
+    if x1 < x0 || y1 < y0 {
+        return None;
+    }
+
+    let clip_w = (x1 - x0 + 1) as usize;
+    let clip_h = (y1 - y0 + 1) as usize;
+    let needs_inner = style != ShapeStyle::Filled && width > 2.0;
+    let mut outer_buf = vec![0.0_f32; clip_w * clip_h];
+    let mut inner_buf = if needs_inner {
+        vec![0.0_f32; clip_w * clip_h]
+    } else {
+        Vec::new()
+    };
+
+    for pair in points.windows(2) {
+        let start_x = pair[0].x as f32 + 0.5;
+        let start_y = pair[0].y as f32 + 0.5;
+        let end_x = pair[1].x as f32 + 0.5;
+        let end_y = pair[1].y as f32 + 0.5;
+        let sx0 = ((f64::from(start_x.min(end_x)) - reach).floor() as i64).max(x0);
+        let sx1 = ((f64::from(start_x.max(end_x)) + reach).ceil() as i64).min(x1);
+        let sy0 = ((f64::from(start_y.min(end_y)) - reach).floor() as i64).max(y0);
+        let sy1 = ((f64::from(start_y.max(end_y)) + reach).ceil() as i64).min(y1);
+        if sx1 < sx0 || sy1 < sy0 {
+            continue;
+        }
+        for py in sy0..=sy1 {
+            let row = (py - y0) as usize * clip_w;
+            let center_y = py as f32 + 0.5;
+            for px in sx0..=sx1 {
+                let center_x = px as f32 + 0.5;
+                let distance =
+                    distance_to_segment(center_x, center_y, start_x, start_y, end_x, end_y);
+                let outer = (half + 0.5 - distance).clamp(0.0, 1.0);
+                let idx = row + (px - x0) as usize;
+                if outer > outer_buf[idx] {
+                    outer_buf[idx] = outer;
+                }
+                if needs_inner {
+                    let inner = (half - 1.0 + 0.5 - distance).clamp(0.0, 1.0);
+                    if inner > inner_buf[idx] {
+                        inner_buf[idx] = inner;
+                    }
+                }
+            }
+        }
+    }
+
+    let surface_width = surface.width();
+    let pixels = surface.pixels_mut();
+    let mut dirty: Option<Rect> = None;
+    for py in y0..=y1 {
+        let row = (py - y0) as usize * clip_w;
+        for px in x0..=x1 {
+            let idx = row + (px - x0) as usize;
+            let outer = outer_buf[idx];
+            if outer <= 0.0 {
+                continue;
+            }
+            let inner = if needs_inner { inner_buf[idx] } else { 0.0 };
+            let point = Point::new(px as i32, py as i32);
+            let painted = match style {
+                ShapeStyle::Filled => {
+                    paint_pixel_slice(pixels, surface_width, selection, point, fill_color, outer)
+                }
+                ShapeStyle::Outline => {
+                    let ring = (outer - inner).clamp(0.0, 1.0);
+                    paint_pixel_slice(pixels, surface_width, selection, point, fill_color, ring)
+                }
+                ShapeStyle::FilledAndOutline => paint_fill_and_outline_pixel(
+                    pixels,
+                    surface_width,
+                    selection,
+                    point,
+                    fill_color,
+                    outline_color,
+                    outer,
+                    inner,
+                ),
+            };
+            if painted {
+                let pixel = Rect::new(point.x, point.y, 1, 1);
+                dirty = Some(match dirty {
+                    Some(acc) => acc.union(pixel).unwrap_or(acc),
+                    None => pixel,
+                });
+            }
+        }
+    }
+    dirty
+}
+
+/// Paint a styled quadratic Bézier curve from `from` to `to`.
+///
+/// When `bend == 0.0` or `from == to`, delegates to the straight-line styled
+/// rasteriser (returning the dirty rectangle). Otherwise samples the quadratic
+/// Bézier and renders it through [`paint_polyline_styled`] so outlines are
+/// seamlessly hollow without internal segment caps.
+pub fn paint_curve_shape_styled(
+    surface: &mut Surface,
+    selection: Option<&Selection>,
+    from: Point,
+    to: Point,
+    bend: f32,
+    color: Rgba8,
+    options: ShapeOptions,
+) -> Option<Rect> {
+    let bend = sanitize_curve_bend(bend);
+    let options = options.sanitized();
+    if surface.is_empty() || color.a == 0 {
+        return None;
+    }
+    if bend == 0.0 || from == to {
+        return paint_line_shape_dirty_style(
+            surface,
+            selection,
+            from,
+            to,
+            color,
+            options.stroke_width,
+            options.style,
+        );
+    }
+    let points = curve_sample_points(from, to, bend);
+    paint_polyline_styled(
+        surface,
+        selection,
+        &points,
+        color,
+        color,
+        options.style,
+        options.stroke_width,
+    )
+}
+
 /// Paint a quadratic Bézier curve filled with `fill_color` and bordered by
 /// `outline_color` at `stroke_width` pixels.
 #[allow(clippy::too_many_arguments)]
@@ -983,105 +1205,16 @@ pub fn paint_curve_shape_with_outline(
             stroke_width,
         );
     }
-    let width = sanitize_stroke_width(stroke_width);
-    let half = width / 2.0;
-    let reach = f64::from(half) + 1.0;
     let points = curve_sample_points(from, to, bend);
-    let max_surface_x = i64::from(surface.width()) - 1;
-    let max_surface_y = i64::from(surface.height()) - 1;
-
-    let mut min_x = i64::MAX;
-    let mut max_x = i64::MIN;
-    let mut min_y = i64::MAX;
-    let mut max_y = i64::MIN;
-    for p in &points {
-        let px = f64::from(p.x) + 0.5;
-        let py = f64::from(p.y) + 0.5;
-        min_x = min_x.min((px - reach).floor() as i64);
-        max_x = max_x.max((px + reach).ceil() as i64);
-        min_y = min_y.min((py - reach).floor() as i64);
-        max_y = max_y.max((py + reach).ceil() as i64);
-    }
-    let x0 = min_x.max(0);
-    let x1 = max_x.min(max_surface_x);
-    let y0 = min_y.max(0);
-    let y1 = max_y.min(max_surface_y);
-    if x1 < x0 || y1 < y0 {
-        return None;
-    }
-
-    let clip_w = (x1 - x0 + 1) as usize;
-    let clip_h = (y1 - y0 + 1) as usize;
-    let mut outer_buf = vec![0.0_f32; clip_w * clip_h];
-    let mut inner_buf = vec![0.0_f32; clip_w * clip_h];
-
-    for pair in points.windows(2) {
-        let start_x = pair[0].x as f32 + 0.5;
-        let start_y = pair[0].y as f32 + 0.5;
-        let end_x = pair[1].x as f32 + 0.5;
-        let end_y = pair[1].y as f32 + 0.5;
-        let sx0 = ((f64::from(start_x.min(end_x)) - reach).floor() as i64).max(x0);
-        let sx1 = ((f64::from(start_x.max(end_x)) + reach).ceil() as i64).min(x1);
-        let sy0 = ((f64::from(start_y.min(end_y)) - reach).floor() as i64).max(y0);
-        let sy1 = ((f64::from(start_y.max(end_y)) + reach).ceil() as i64).min(y1);
-        if sx1 < sx0 || sy1 < sy0 {
-            continue;
-        }
-        for py in sy0..=sy1 {
-            let row = (py - y0) as usize * clip_w;
-            let center_y = py as f32 + 0.5;
-            for px in sx0..=sx1 {
-                let center_x = px as f32 + 0.5;
-                let distance =
-                    distance_to_segment(center_x, center_y, start_x, start_y, end_x, end_y);
-                let outer = (half + 0.5 - distance).clamp(0.0, 1.0);
-                let inner = if width > 2.0 {
-                    (half - 1.0 + 0.5 - distance).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                let idx = row + (px - x0) as usize;
-                if outer > outer_buf[idx] {
-                    outer_buf[idx] = outer;
-                }
-                if inner > inner_buf[idx] {
-                    inner_buf[idx] = inner;
-                }
-            }
-        }
-    }
-
-    let surface_width = surface.width();
-    let pixels = surface.pixels_mut();
-    let mut dirty: Option<Rect> = None;
-    for py in y0..=y1 {
-        let row = (py - y0) as usize * clip_w;
-        for px in x0..=x1 {
-            let idx = row + (px - x0) as usize;
-            let outer = outer_buf[idx];
-            if outer <= 0.0 {
-                continue;
-            }
-            let point = Point::new(px as i32, py as i32);
-            if paint_fill_and_outline_pixel(
-                pixels,
-                surface_width,
-                selection,
-                point,
-                fill_color,
-                outline_color,
-                outer,
-                inner_buf[idx],
-            ) {
-                let pixel = Rect::new(point.x, point.y, 1, 1);
-                dirty = Some(match dirty {
-                    Some(acc) => acc.union(pixel).unwrap_or(acc),
-                    None => pixel,
-                });
-            }
-        }
-    }
-    dirty
+    paint_polyline_styled(
+        surface,
+        selection,
+        &points,
+        fill_color,
+        outline_color,
+        ShapeStyle::FilledAndOutline,
+        stroke_width,
+    )
 }
 
 /// Arrowhead placement style for line shapes.
@@ -1259,6 +1392,190 @@ pub fn regular_polygon_points(rect: Rect, sides: u8, inner_ratio: f32) -> Vec<Po
         }
         points
     }
+}
+
+/// Line interpolation mode for multi-point paths.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PathLineMode {
+    #[default]
+    Straight,
+    Smooth,
+}
+
+impl PathLineMode {
+    pub const ALL: [Self; 2] = [Self::Straight, Self::Smooth];
+
+    pub const COUNT: usize = Self::ALL.len();
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Straight => "Straight",
+            Self::Smooth => "Smooth curve",
+        }
+    }
+}
+
+impl std::fmt::Display for PathLineMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// Angle constraint mode for path segments.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PathAngleMode {
+    #[default]
+    Free,
+    Snap45,
+    Orthogonal,
+}
+
+impl PathAngleMode {
+    pub const ALL: [Self; 3] = [Self::Free, Self::Snap45, Self::Orthogonal];
+
+    pub const COUNT: usize = Self::ALL.len();
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Free => "Free",
+            Self::Snap45 => "45°",
+            Self::Orthogonal => "90° (Ortho)",
+        }
+    }
+}
+
+impl std::fmt::Display for PathAngleMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// Sample a multi-point path into a rasterisable polyline.
+///
+/// - [`PathLineMode::Straight`] returns `points` as-is, appending `points[0]`
+///   when `closed && points.len() >= 3` and the path does not already end at
+///   `points[0]`.
+/// - [`PathLineMode::Smooth`] evaluates a smooth cubic Catmull-Rom spline
+///   passing through every control point with tangent scale `smoothness`
+///   (clamped to `0.0..=1.0`; non-finite defaults to `0.5`). At `0.5` this is
+///   the classic Catmull-Rom spline (`0.5 * (p_{i+1} - p_{i-1})`); values
+///   `<= 0.001` or paths with fewer than 3 control points fall back to straight
+///   segments. Consecutive identical rounded [`Point`]s are deduplicated while
+///   preserving exact start and end points.
+pub fn sample_path_points(
+    points: &[Point],
+    mode: PathLineMode,
+    smoothness: f32,
+    closed: bool,
+) -> Vec<Point> {
+    if points.len() < 2 {
+        return points.to_vec();
+    }
+
+    let straight = || {
+        let mut out = points.to_vec();
+        if closed && points.len() >= 3 && out.last() != Some(&points[0]) {
+            out.push(points[0]);
+        }
+        out
+    };
+
+    if mode == PathLineMode::Straight {
+        return straight();
+    }
+
+    let smoothness = if smoothness.is_finite() {
+        smoothness.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    if points.len() == 2 || smoothness <= 0.001 {
+        return straight();
+    }
+
+    // Avoid a degenerate zero-length closing span if the caller already
+    // appended the opening point on a closed loop.
+    let ctrl = if closed && points.len() > 3 && points.last() == Some(&points[0]) {
+        &points[..points.len() - 1]
+    } else {
+        points
+    };
+    let n = ctrl.len();
+    if n < 3 {
+        return straight();
+    }
+
+    let tangent_scale = f64::from(smoothness);
+    let span_count = if closed { n } else { n - 1 };
+    let mut out = Vec::with_capacity(span_count * 16 + 1);
+    out.push(ctrl[0]);
+
+    let as_f64 = |p: Point| (f64::from(p.x), f64::from(p.y));
+    let round_i32 =
+        |v: f64| -> i32 { v.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32 };
+
+    for i in 0..span_count {
+        let p1_pt = ctrl[i];
+        let p2_pt = ctrl[(i + 1) % n];
+        let (x1, y1) = as_f64(p1_pt);
+        let (x2, y2) = as_f64(p2_pt);
+
+        let (x0, y0) = if closed {
+            as_f64(ctrl[(i + n - 1) % n])
+        } else if i == 0 {
+            (2.0 * x1 - x2, 2.0 * y1 - y2)
+        } else {
+            as_f64(ctrl[i - 1])
+        };
+
+        let (x3, y3) = if closed {
+            as_f64(ctrl[(i + 2) % n])
+        } else if i + 2 >= n {
+            (2.0 * x2 - x1, 2.0 * y2 - y1)
+        } else {
+            as_f64(ctrl[i + 2])
+        };
+
+        let m1x = tangent_scale * (x2 - x0);
+        let m1y = tangent_scale * (y2 - y0);
+        let m2x = tangent_scale * (x3 - x1);
+        let m2y = tangent_scale * (y3 - y1);
+
+        let chord_len = (x2 - x1).hypot(y2 - y1);
+        let steps = if chord_len.is_finite() {
+            (chord_len / 3.0).ceil().clamp(8.0, 64.0) as usize
+        } else {
+            64
+        };
+
+        for step in 1..=steps {
+            let pt = if step == steps {
+                p2_pt
+            } else {
+                let t = step as f64 / steps as f64;
+                let t2 = t * t;
+                let t3 = t2 * t;
+                let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+                let h10 = t3 - 2.0 * t2 + t;
+                let h01 = -2.0 * t3 + 3.0 * t2;
+                let h11 = t3 - t2;
+                let x = h00 * x1 + h10 * m1x + h01 * x2 + h11 * m2x;
+                let y = h00 * y1 + h10 * m1y + h01 * y2 + h11 * m2y;
+                Point::new(round_i32(x), round_i32(y))
+            };
+            if out.last() != Some(&pt) {
+                out.push(pt);
+            }
+        }
+    }
+
+    let expected_end = if closed { ctrl[0] } else { ctrl[n - 1] };
+    if out.last() != Some(&expected_end) || out.len() < 2 {
+        out.push(expected_end);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -2530,5 +2847,357 @@ mod tests {
         assert_eq!(regular_polygon_points(rect, 1, 1.0).len(), 3);
         assert_eq!(regular_polygon_points(rect, 50, 1.0).len(), 16);
         assert_eq!(regular_polygon_points(rect, 50, 0.5).len(), 32);
+    }
+
+    #[test]
+    fn curve_outline_is_hollow_along_interior_with_no_segment_caps() {
+        let from = Point::new(12, 32);
+        let to = Point::new(84, 32);
+        let bend = 0.8;
+        let stroke_width = 12.0;
+        let half = stroke_width / 2.0;
+
+        let mut surface = Surface::transparent(96, 96);
+        let dirty = paint_curve_shape_styled(
+            &mut surface,
+            None,
+            from,
+            to,
+            bend,
+            Rgba8::WHITE,
+            ShapeOptions::outline(stroke_width),
+        )
+        .expect("curved outline should paint pixels");
+        assert!(dirty.width > 0 && dirty.height > 0);
+
+        let samples = curve_sample_points(from, to, bend);
+        let mut interior_checked = 0usize;
+        for pt in &samples {
+            let dist_from = ((pt.x - from.x) as f32).hypot((pt.y - from.y) as f32);
+            let dist_to = ((pt.x - to.x) as f32).hypot((pt.y - to.y) as f32);
+            // Well inside the curve away from the rounded start/end caps.
+            if dist_from > half + 2.0 && dist_to > half + 2.0 {
+                assert_eq!(
+                    alpha_at(&surface, pt.x, pt.y),
+                    0,
+                    "centerline pixel {pt:?} must stay completely hollow (no internal segment caps)"
+                );
+                interior_checked += 1;
+            }
+        }
+        assert!(
+            interior_checked >= 10,
+            "should inspect many centerline points, checked {interior_checked}"
+        );
+
+        // At the horizontal midpoint (x = 48), the Bézier midpoint y is:
+        // control_y = 32 + 0.8 * 72 / 2 = 60.8; B(0.5)_y = (32 + 2*60.8 + 32)/4 = 46.4.
+        let mid_y = 46;
+        assert_eq!(alpha_at(&surface, 48, mid_y), 0, "midpoint interior hollow");
+        let top_rim_painted = ((mid_y - 8)..=(mid_y - 4)).any(|y| alpha_at(&surface, 48, y) > 0);
+        let bottom_rim_painted = ((mid_y + 4)..=(mid_y + 8)).any(|y| alpha_at(&surface, 48, y) > 0);
+        assert!(top_rim_painted, "upper rim ~half away should be painted");
+        assert!(bottom_rim_painted, "lower rim ~half away should be painted");
+
+        // Straight fallback (bend == 0.0) also stays hollow and returns a dirty rect.
+        let mut straight = Surface::transparent(96, 96);
+        let straight_dirty = paint_curve_shape_styled(
+            &mut straight,
+            None,
+            from,
+            to,
+            0.0,
+            Rgba8::WHITE,
+            ShapeOptions::outline(stroke_width),
+        )
+        .expect("straight outline should paint");
+        assert!(straight_dirty.width > 0);
+        assert_eq!(alpha_at(&straight, 48, 32), 0, "straight center hollow");
+        assert!(alpha_at(&straight, 48, 26) > 0 || alpha_at(&straight, 48, 27) > 0);
+    }
+
+    #[test]
+    fn polyline_styled_supports_filled_outline_and_filled_and_outline() {
+        let path = [
+            Point::new(8, 28),
+            Point::new(28, 12),
+            Point::new(48, 36),
+            Point::new(68, 20),
+        ];
+        let fill = Rgba8::RED;
+        let outline = Rgba8::BLUE;
+        let stroke_width = 11.0;
+
+        // Degenerate inputs return None.
+        let mut empty_surface = Surface::transparent(0, 0);
+        assert_eq!(
+            paint_polyline_styled(
+                &mut empty_surface,
+                None,
+                &path,
+                fill,
+                outline,
+                ShapeStyle::Filled,
+                stroke_width
+            ),
+            None
+        );
+        let mut blank = Surface::transparent(80, 56);
+        assert_eq!(
+            paint_polyline_styled(
+                &mut blank,
+                None,
+                &[Point::new(10, 10)],
+                fill,
+                outline,
+                ShapeStyle::Filled,
+                stroke_width
+            ),
+            None
+        );
+
+        // Filled: solid along segments & joints, and semi-transparent paint does
+        // not double-blend at joints.
+        let mut filled = Surface::transparent(80, 56);
+        let filled_dirty = paint_polyline_styled(
+            &mut filled,
+            None,
+            &path,
+            Rgba8::new(255, 0, 0, 128),
+            outline,
+            ShapeStyle::Filled,
+            stroke_width,
+        )
+        .expect("filled polyline paints");
+        assert!(filled_dirty.width > 0 && filled_dirty.height > 0);
+        assert_eq!(
+            alpha_at(&filled, 28, 12),
+            128,
+            "joint must not double-blend"
+        );
+        assert_eq!(
+            alpha_at(&filled, 48, 36),
+            128,
+            "second joint must not double-blend"
+        );
+        assert_eq!(alpha_at(&filled, 18, 20), 128, "segment interior");
+        assert_eq!(alpha_at(&filled, 0, 0), 0, "far outside");
+
+        // Outline: hollow along both segments and bend joints, painted along rim.
+        let mut outlined = Surface::transparent(80, 56);
+        let outline_dirty = paint_polyline_styled(
+            &mut outlined,
+            None,
+            &path,
+            fill,
+            outline,
+            ShapeStyle::Outline,
+            stroke_width,
+        )
+        .expect("outlined polyline paints");
+        assert!(outline_dirty.width > 0 && outline_dirty.height > 0);
+        assert_eq!(alpha_at(&outlined, 28, 12), 0, "first joint hollow");
+        assert_eq!(alpha_at(&outlined, 48, 36), 0, "second joint hollow");
+        assert_eq!(alpha_at(&outlined, 18, 20), 0, "segment midpoint hollow");
+        assert_eq!(alpha_at(&outlined, 38, 24), 0, "middle segment hollow");
+        // Odd width = 11.0 (half = 5.5) aligns full-coverage rim pixel at distance 5 (y = 7).
+        assert_eq!(
+            outlined.get(Point::new(28, 7)),
+            Some(fill),
+            "outer rim above joint should be painted with fill color"
+        );
+
+        // FilledAndOutline: interior filled with `fill`, rim bordered with `outline`.
+        let mut both = Surface::transparent(80, 56);
+        let both_dirty = paint_polyline_styled(
+            &mut both,
+            None,
+            &path,
+            fill,
+            outline,
+            ShapeStyle::FilledAndOutline,
+            stroke_width,
+        )
+        .expect("filled+outline polyline paints");
+        assert!(both_dirty.width > 0 && both_dirty.height > 0);
+        assert_eq!(both.get(Point::new(28, 12)), Some(fill));
+        assert_eq!(both.get(Point::new(48, 36)), Some(fill));
+        assert!(
+            both.pixels().contains(&outline),
+            "outer rim should contain outline color"
+        );
+        assert_eq!(both.get(Point::new(0, 0)), Some(Rgba8::TRANSPARENT));
+
+        // 2-point polyline delegates cleanly for all three styles.
+        let seg = [Point::new(10, 20), Point::new(50, 20)];
+        let mut two_out = Surface::transparent(64, 40);
+        let two_dirty = paint_polyline_styled(
+            &mut two_out,
+            None,
+            &seg,
+            fill,
+            outline,
+            ShapeStyle::Outline,
+            9.0,
+        )
+        .expect("2-point outline paints");
+        assert!(two_dirty.width > 0);
+        assert_eq!(alpha_at(&two_out, 30, 20), 0, "2-point outline hollow");
+        assert!(
+            alpha_at(&two_out, 30, 16) > 0,
+            "2-point outline rim painted"
+        );
+    }
+
+    #[test]
+    fn sample_path_points_smooth_produces_curved_intermediate_points_and_closed_loop() {
+        // Fewer than 2 points returned unchanged.
+        assert_eq!(
+            sample_path_points(&[], PathLineMode::Smooth, 0.5, false),
+            Vec::<Point>::new()
+        );
+        let single = [Point::new(5, 5)];
+        assert_eq!(
+            sample_path_points(&single, PathLineMode::Smooth, 0.5, true),
+            single.to_vec()
+        );
+
+        // Straight mode preserves points and closes when requested.
+        let open_ctrl = [
+            Point::new(10, 40),
+            Point::new(40, 10),
+            Point::new(70, 40),
+            Point::new(100, 10),
+        ];
+        assert_eq!(
+            sample_path_points(&open_ctrl, PathLineMode::Straight, 0.5, false),
+            open_ctrl.to_vec()
+        );
+        let closed_straight = sample_path_points(&open_ctrl, PathLineMode::Straight, 0.5, true);
+        assert_eq!(closed_straight.len(), open_ctrl.len() + 1);
+        assert_eq!(closed_straight.last(), Some(&open_ctrl[0]));
+
+        // Open smooth Catmull-Rom curve.
+        let open_smooth = sample_path_points(&open_ctrl, PathLineMode::Smooth, 0.5, false);
+        assert_eq!(open_smooth.first(), Some(&open_ctrl[0]));
+        assert_eq!(open_smooth.last(), Some(&open_ctrl[open_ctrl.len() - 1]));
+        assert!(
+            open_smooth.len() > open_ctrl.len() * 4,
+            "smooth sampling should emit curved intermediate points"
+        );
+        assert!(
+            open_smooth.windows(2).all(|w| w[0] != w[1]),
+            "consecutive duplicate points must be collapsed"
+        );
+        for ctrl in &open_ctrl {
+            assert!(
+                open_smooth.contains(ctrl),
+                "smooth spline must pass through control point {ctrl:?}"
+            );
+        }
+        // First chord connects (10, 40) to (40, 10), where x + y == 50.
+        // The Catmull-Rom spline bends away from the straight chord.
+        let first_span_deviates = open_smooth
+            .iter()
+            .take_while(|&&p| p != open_ctrl[1])
+            .any(|p| p.x > 12 && p.x < 38 && (p.x + p.y - 50).abs() >= 2);
+        assert!(
+            first_span_deviates,
+            "smooth curve should deviate smoothly from straight chord: {open_smooth:?}"
+        );
+
+        // Smoothness <= 0.001 falls back to straight; NaN defaults to 0.5.
+        assert_eq!(
+            sample_path_points(&open_ctrl, PathLineMode::Smooth, 0.0, false),
+            open_ctrl.to_vec()
+        );
+        assert_eq!(
+            sample_path_points(&open_ctrl, PathLineMode::Smooth, f32::NAN, false),
+            open_smooth
+        );
+
+        // Closed smooth loop wraps seamlessly back to the start and bulges
+        // smoothly outside the square chords.
+        let square = [
+            Point::new(20, 20),
+            Point::new(80, 20),
+            Point::new(80, 80),
+            Point::new(20, 80),
+        ];
+        let closed_smooth = sample_path_points(&square, PathLineMode::Smooth, 0.5, true);
+        assert_eq!(closed_smooth.first(), Some(&square[0]));
+        assert_eq!(closed_smooth.last(), Some(&square[0]));
+        assert!(closed_smooth.windows(2).all(|w| w[0] != w[1]));
+        for corner in &square {
+            assert!(
+                closed_smooth.contains(corner),
+                "closed spline must pass through {corner:?}"
+            );
+        }
+        assert!(
+            closed_smooth.iter().any(|p| p.y < 20),
+            "closed square spline should bulge above top chord"
+        );
+        assert!(
+            closed_smooth.iter().any(|p| p.x > 80),
+            "closed square spline should bulge right of right chord"
+        );
+        assert!(
+            closed_smooth.iter().any(|p| p.y > 80),
+            "closed square spline should bulge below bottom chord"
+        );
+        assert!(
+            closed_smooth.iter().any(|p| p.x < 20),
+            "closed square spline should bulge left of left chord"
+        );
+    }
+
+    #[test]
+    fn path_mode_enums_serde_roundtrip() {
+        assert_eq!(PathLineMode::ALL.len(), PathLineMode::COUNT);
+        assert_eq!(PathLineMode::COUNT, 2);
+        assert_eq!(PathLineMode::default(), PathLineMode::Straight);
+        assert_eq!(PathLineMode::Straight.label(), "Straight");
+        assert_eq!(PathLineMode::Smooth.label(), "Smooth curve");
+        assert_eq!(format!("{}", PathLineMode::Straight), "Straight");
+        assert_eq!(format!("{}", PathLineMode::Smooth), "Smooth curve");
+        assert_eq!(
+            serde_json::to_string(&PathLineMode::Straight).unwrap(),
+            "\"straight\""
+        );
+        assert_eq!(
+            serde_json::to_string(&PathLineMode::Smooth).unwrap(),
+            "\"smooth\""
+        );
+        for mode in PathLineMode::ALL {
+            let json = serde_json::to_string(&mode).unwrap();
+            assert_eq!(serde_json::from_str::<PathLineMode>(&json).unwrap(), mode);
+        }
+
+        assert_eq!(PathAngleMode::ALL.len(), PathAngleMode::COUNT);
+        assert_eq!(PathAngleMode::COUNT, 3);
+        assert_eq!(PathAngleMode::default(), PathAngleMode::Free);
+        assert_eq!(PathAngleMode::Free.label(), "Free");
+        assert_eq!(PathAngleMode::Snap45.label(), "45°");
+        assert_eq!(PathAngleMode::Orthogonal.label(), "90° (Ortho)");
+        assert_eq!(format!("{}", PathAngleMode::Free), "Free");
+        assert_eq!(format!("{}", PathAngleMode::Snap45), "45°");
+        assert_eq!(format!("{}", PathAngleMode::Orthogonal), "90° (Ortho)");
+        assert_eq!(
+            serde_json::to_string(&PathAngleMode::Free).unwrap(),
+            "\"free\""
+        );
+        assert_eq!(
+            serde_json::to_string(&PathAngleMode::Snap45).unwrap(),
+            "\"snap45\""
+        );
+        assert_eq!(
+            serde_json::to_string(&PathAngleMode::Orthogonal).unwrap(),
+            "\"orthogonal\""
+        );
+        for mode in PathAngleMode::ALL {
+            let json = serde_json::to_string(&mode).unwrap();
+            assert_eq!(serde_json::from_str::<PathAngleMode>(&json).unwrap(), mode);
+        }
     }
 }
