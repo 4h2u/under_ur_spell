@@ -268,6 +268,154 @@ pub fn save_webp_animation(
     result
 }
 
+/// Composes equal-sized animation frames into a single grid sprite sheet surface.
+///
+/// Frames are placed left-to-right, top-to-bottom with `columns` cells per row.
+/// Unused trailing cells in the final row remain transparent.
+pub fn compose_sprite_sheet(frames: &[Surface], columns: u32) -> anyhow::Result<Surface> {
+    if frames.is_empty() {
+        return Err(anyhow::anyhow!(
+            "Sprite sheet: at least one frame is required"
+        ));
+    }
+    if columns == 0 {
+        return Err(anyhow::anyhow!(
+            "Sprite sheet: columns must be at least 1"
+        ));
+    }
+    let fw = frames[0].width();
+    let fh = frames[0].height();
+    if fw == 0 || fh == 0 {
+        return Err(anyhow::anyhow!(
+            "Sprite sheet: frames must have nonzero dimensions"
+        ));
+    }
+    if frames
+        .iter()
+        .any(|frame| frame.width() != fw || frame.height() != fh)
+    {
+        return Err(anyhow::anyhow!(
+            "Sprite sheet: all frames must have identical dimensions"
+        ));
+    }
+    let count = u32::try_from(frames.len())
+        .map_err(|_| anyhow::anyhow!("Sprite sheet: too many frames"))?;
+    let rows = count.div_ceil(columns);
+    let sheet_w = fw
+        .checked_mul(columns)
+        .ok_or_else(|| anyhow::anyhow!("Sprite sheet width overflow"))?;
+    let sheet_h = fh
+        .checked_mul(rows)
+        .ok_or_else(|| anyhow::anyhow!("Sprite sheet height overflow"))?;
+    validate_dimensions(sheet_w, sheet_h)?;
+    let total_bytes = (sheet_w as u64)
+        .saturating_mul(sheet_h as u64)
+        .saturating_mul(4);
+    if total_bytes > MAX_DECODED_BYTES {
+        return Err(anyhow::anyhow!(
+            "Sprite sheet exceeds maximum decoded memory budget"
+        ));
+    }
+
+    let mut sheet = Surface::transparent(sheet_w, sheet_h);
+    let dst_stride = (sheet_w as usize) * 4;
+    let src_stride = (fw as usize) * 4;
+    let dst_bytes = sheet.as_bytes_mut();
+    for (index, frame) in frames.iter().enumerate() {
+        let col = (index as u32) % columns;
+        let row = (index as u32) / columns;
+        let x0 = (col * fw) as usize;
+        let y0 = (row * fh) as usize;
+        let src_bytes = frame.as_bytes();
+        for y in 0..(fh as usize) {
+            let src_start = y * src_stride;
+            let dst_start = (y0 + y) * dst_stride + x0 * 4;
+            dst_bytes[dst_start..dst_start + src_stride]
+                .copy_from_slice(&src_bytes[src_start..src_start + src_stride]);
+        }
+    }
+    Ok(sheet)
+}
+
+/// Slices a grid sprite sheet into individual frame surfaces (left-to-right, top-to-bottom).
+///
+/// When `max_frames` is `Some(n)`, at most `n` frames are returned (clamped to `columns * rows`).
+pub fn slice_sprite_sheet(
+    sheet: &Surface,
+    columns: u32,
+    rows: u32,
+    max_frames: Option<usize>,
+) -> anyhow::Result<Vec<Surface>> {
+    if columns == 0 || rows == 0 {
+        return Err(anyhow::anyhow!(
+            "Sprite sheet: columns and rows must be at least 1"
+        ));
+    }
+    if sheet.width() == 0 || sheet.height() == 0 {
+        return Err(anyhow::anyhow!(
+            "Sprite sheet: source image must have nonzero dimensions"
+        ));
+    }
+    let cell_w = sheet.width() / columns;
+    let cell_h = sheet.height() / rows;
+    if cell_w == 0 || cell_h == 0 {
+        return Err(anyhow::anyhow!(
+            "Sprite sheet dimensions ({}x{}) are smaller than {}x{} grid",
+            sheet.width(),
+            sheet.height(),
+            columns,
+            rows
+        ));
+    }
+    let total_cells = (columns as usize)
+        .checked_mul(rows as usize)
+        .ok_or_else(|| anyhow::anyhow!("Sprite sheet cell count overflow"))?;
+    let count = match max_frames {
+        Some(limit) => limit.min(total_cells),
+        None => total_cells,
+    };
+    if count == 0 {
+        return Err(anyhow::anyhow!(
+            "Sprite sheet: max_frames must be at least 1"
+        ));
+    }
+    if count > MAX_GIF_FRAMES {
+        return Err(anyhow::anyhow!(
+            "Sprite sheet exceeds maximum supported frame count ({MAX_GIF_FRAMES})"
+        ));
+    }
+    let total_bytes = (cell_w as u64)
+        .saturating_mul(cell_h as u64)
+        .saturating_mul(4)
+        .saturating_mul(count as u64);
+    if total_bytes > MAX_DECODED_BYTES {
+        return Err(anyhow::anyhow!(
+            "Sprite sheet exceeds maximum decoded memory budget"
+        ));
+    }
+
+    let src_stride = (sheet.width() as usize) * 4;
+    let dst_stride = (cell_w as usize) * 4;
+    let src_bytes = sheet.as_bytes();
+    let mut frames = Vec::with_capacity(count);
+    for index in 0..count {
+        let col = (index as u32) % columns;
+        let row = (index as u32) / columns;
+        let x0 = (col * cell_w) as usize;
+        let y0 = (row * cell_h) as usize;
+        let mut frame = Surface::transparent(cell_w, cell_h);
+        let dst_bytes = frame.as_bytes_mut();
+        for y in 0..(cell_h as usize) {
+            let src_start = (y0 + y) * src_stride + x0 * 4;
+            let dst_start = y * dst_stride;
+            dst_bytes[dst_start..dst_start + dst_stride]
+                .copy_from_slice(&src_bytes[src_start..src_start + dst_stride]);
+        }
+        frames.push(frame);
+    }
+    Ok(frames)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -358,5 +506,52 @@ mod tests {
             b"previous-animation"
         );
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn sprite_sheet_compose_and_slice_roundtrips_frames() {
+        let f0 = Surface::new(3, 2, vpaint_core::Rgba8::RED);
+        let f1 = Surface::new(3, 2, vpaint_core::Rgba8::GREEN);
+        let f2 = Surface::new(3, 2, vpaint_core::Rgba8::BLUE);
+        let f3 = Surface::new(3, 2, vpaint_core::Rgba8::new(240, 200, 40, 255));
+        let f4 = Surface::new(3, 2, vpaint_core::Rgba8::new(120, 40, 200, 180));
+        let input = vec![f0, f1, f2, f3, f4];
+
+        let sheet = compose_sprite_sheet(&input, 3).expect("compose sheet");
+        assert_eq!((sheet.width(), sheet.height()), (9, 4));
+        // Unused trailing cell (col 2, row 1) is transparent.
+        assert_eq!(
+            sheet.get(vpaint_core::Point::new(6, 2)),
+            Some(vpaint_core::Rgba8::TRANSPARENT)
+        );
+
+        let sliced = slice_sprite_sheet(&sheet, 3, 2, Some(5)).expect("slice sheet");
+        assert_eq!(sliced.len(), 5);
+        for (expected, actual) in input.iter().zip(sliced.iter()) {
+            assert_eq!((actual.width(), actual.height()), (3, 2));
+            assert_eq!(actual.as_bytes(), expected.as_bytes());
+        }
+
+        let all_cells = slice_sprite_sheet(&sheet, 3, 2, None).expect("slice all cells");
+        assert_eq!(all_cells.len(), 6);
+        assert_eq!(
+            all_cells[5].get(vpaint_core::Point::new(0, 0)),
+            Some(vpaint_core::Rgba8::TRANSPARENT)
+        );
+    }
+
+    #[test]
+    fn sprite_sheet_rejects_invalid_arguments() {
+        let frame = Surface::new(2, 2, vpaint_core::Rgba8::RED);
+        assert!(compose_sprite_sheet(&[], 2).is_err());
+        assert!(compose_sprite_sheet(&[frame.clone()], 0).is_err());
+        assert!(
+            compose_sprite_sheet(&[frame.clone(), Surface::new(4, 2, vpaint_core::Rgba8::BLUE)], 2)
+                .is_err()
+        );
+        assert!(slice_sprite_sheet(&frame, 0, 1, None).is_err());
+        assert!(slice_sprite_sheet(&frame, 1, 0, None).is_err());
+        assert!(slice_sprite_sheet(&frame, 3, 1, None).is_err());
+        assert!(slice_sprite_sheet(&frame, 1, 1, Some(0)).is_err());
     }
 }

@@ -2795,6 +2795,10 @@ pub(crate) struct EditorApp {
     pub(crate) animation_looped: bool,
     pub(crate) onion_skin: bool,
     pub(crate) onion_opacity: f32,
+    pub(crate) onion_prev_frames: usize,
+    pub(crate) onion_next_frames: usize,
+    pub(crate) onion_tint: bool,
+    pub(crate) onion_loop_wrap: bool,
     pub(crate) animation_playing: bool,
     pub(crate) animation_last_tick: Instant,
     pub(crate) animation_export_path: String,
@@ -2803,6 +2807,15 @@ pub(crate) struct EditorApp {
     pub(crate) animation_repeat_count: u16,
     pub(crate) animation_dedupe_frames: bool,
     pub(crate) animation_last_export_bytes: Option<usize>,
+    pub(crate) animation_tags: Vec<vpaint_io::ProjectAnimationTag>,
+    pub(crate) animation_active_tag: Option<usize>,
+    pub(crate) animation_export_active_tag_only: bool,
+    pub(crate) show_sprite_sheet_dialog: bool,
+    pub(crate) sprite_sheet_columns: u32,
+    pub(crate) sprite_sheet_rows: u32,
+    pub(crate) sprite_sheet_max_frames: usize,
+    pub(crate) sprite_sheet_export_path: String,
+    pub(crate) sprite_sheet_import_path: String,
     pub(crate) batch_input: String,
     pub(crate) batch_output: String,
     pub(crate) batch_format: String,
@@ -3540,6 +3553,10 @@ impl EditorApp {
             animation_looped: true,
             onion_skin: false,
             onion_opacity: 0.35,
+            onion_prev_frames: 1,
+            onion_next_frames: 1,
+            onion_tint: true,
+            onion_loop_wrap: false,
             animation_playing: false,
             animation_last_tick: Instant::now(),
             animation_export_path: "animation.gif".to_owned(),
@@ -3548,6 +3565,15 @@ impl EditorApp {
             animation_repeat_count: 2,
             animation_dedupe_frames: true,
             animation_last_export_bytes: None,
+            animation_tags: Vec::new(),
+            animation_active_tag: None,
+            animation_export_active_tag_only: false,
+            show_sprite_sheet_dialog: false,
+            sprite_sheet_columns: 4,
+            sprite_sheet_rows: 1,
+            sprite_sheet_max_frames: 0,
+            sprite_sheet_export_path: "spritesheet.png".to_owned(),
+            sprite_sheet_import_path: String::new(),
             batch_input: String::new(),
             batch_output: String::new(),
             batch_format: "png".to_owned(),
@@ -4318,19 +4344,77 @@ impl EditorApp {
 
     pub(crate) fn animation_display(&self) -> Surface {
         let mut surface = self.doc.composite();
-        if self.animation_index > 0 {
-            let previous = self.animation_frames[self.animation_index - 1]
-                .document
-                .composite();
-            for (pixel, previous) in surface.pixels_mut().iter_mut().zip(previous.pixels()) {
-                *pixel = vpaint_core::blend_over(
-                    *pixel,
-                    *previous,
-                    BlendMode::Normal,
-                    self.onion_opacity,
-                );
+        let frame_count = self.animation_frames.len();
+        if !self.onion_skin || frame_count <= 1 {
+            return surface;
+        }
+        let base_opacity = self.onion_opacity.clamp(0.0, 1.0);
+        if base_opacity <= 0.0 {
+            return surface;
+        }
+
+        const PREV_TINT: [u8; 3] = [235, 80, 120];
+        const NEXT_TINT: [u8; 3] = [64, 175, 245];
+
+        let tint_pixel = |pixel: Rgba8, tint: [u8; 3]| -> Rgba8 {
+            if pixel.a == 0 {
+                return pixel;
+            }
+            let r = ((pixel.r as u32 * 64 + tint[0] as u32 * 191 + 127) / 255) as u8;
+            let g = ((pixel.g as u32 * 64 + tint[1] as u32 * 191 + 127) / 255) as u8;
+            let b = ((pixel.b as u32 * 64 + tint[2] as u32 * 191 + 127) / 255) as u8;
+            Rgba8::new(r, g, b, pixel.a)
+        };
+
+        let mut composite_ghost = |frame_idx: usize, dist: usize, tint: [u8; 3]| {
+            let ghost = self.animation_frames[frame_idx].document.composite();
+            if ghost.width() != surface.width() || ghost.height() != surface.height() {
+                return;
+            }
+            let opacity = (base_opacity / dist as f32).clamp(0.0, 1.0);
+            for (pixel, &ghost_px) in surface.pixels_mut().iter_mut().zip(ghost.pixels()) {
+                if ghost_px.a == 0 {
+                    continue;
+                }
+                let src = if self.onion_tint {
+                    tint_pixel(ghost_px, tint)
+                } else {
+                    ghost_px
+                };
+                *pixel = vpaint_core::blend_over(*pixel, src, BlendMode::Normal, opacity);
+            }
+        };
+
+        let prev_count = self.onion_prev_frames.min(3);
+        for dist in (1..=prev_count).rev() {
+            let idx = if self.animation_index >= dist {
+                Some(self.animation_index - dist)
+            } else if self.onion_loop_wrap {
+                let wrapped = (self.animation_index + frame_count - (dist % frame_count)) % frame_count;
+                (wrapped != self.animation_index).then_some(wrapped)
+            } else {
+                None
+            };
+            if let Some(frame_idx) = idx {
+                composite_ghost(frame_idx, dist, PREV_TINT);
             }
         }
+
+        let next_count = self.onion_next_frames.min(3);
+        for dist in (1..=next_count).rev() {
+            let idx = if self.animation_index + dist < frame_count {
+                Some(self.animation_index + dist)
+            } else if self.onion_loop_wrap {
+                let wrapped = (self.animation_index + dist) % frame_count;
+                (wrapped != self.animation_index).then_some(wrapped)
+            } else {
+                None
+            };
+            if let Some(frame_idx) = idx {
+                composite_ghost(frame_idx, dist, NEXT_TINT);
+            }
+        }
+
         surface
     }
 
@@ -5163,8 +5247,10 @@ impl EditorApp {
             || self.show_print_dialog
             || self.show_layer_properties_dialog
             || self.show_image_info_dialog
-            || self.show_mcp_workchains_dialog;
+            || self.show_mcp_workchains_dialog
+            || self.show_sprite_sheet_dialog;
         if any {
+            self.show_sprite_sheet_dialog = false;
             self.show_brightness_contrast = false;
             self.show_blur_dialog = false;
             self.show_resize_dialog = false;
@@ -5375,6 +5461,7 @@ impl EditorApp {
             || self.show_ai_interpolate_dialog
             || self.show_ai_models_dialog
             || self.show_reference_colorize_dialog
+            || self.show_sprite_sheet_dialog
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
@@ -5575,6 +5662,10 @@ impl EditorApp {
                 layers_panel_show: ctrl && shift && key(egui::Key::F7),
                 colors_panel_show: ctrl && shift && key(egui::Key::F8),
                 settings_panel_show: ctrl && shift && key(egui::Key::F9),
+                timeline_prev_frame: !cmd && !ctrl && !alt && !shift && key(egui::Key::Comma),
+                timeline_next_frame: !cmd && !ctrl && !alt && !shift && key(egui::Key::Period),
+                timeline_add_frame: alt && !cmd && !ctrl && !shift && key(egui::Key::N),
+                timeline_duplicate_frame: alt && !cmd && !ctrl && !shift && key(egui::Key::D),
                 tool_key,
                 tool_shift: shift,
             }
@@ -5871,6 +5962,25 @@ impl EditorApp {
         }
         if shortcut.settings_panel_show {
             self.set_side_panel_visible(true);
+        }
+        if self.show_timeline
+            && !ctx.wants_keyboard_input()
+            && self.dialog.is_none()
+            && !self.any_non_text_dialog_open()
+            && !self.show_text_dialog
+        {
+            if shortcut.timeline_prev_frame {
+                self.step_animation_prev();
+            }
+            if shortcut.timeline_next_frame {
+                self.step_animation_next();
+            }
+            if shortcut.timeline_add_frame {
+                self.add_animation_frame();
+            }
+            if shortcut.timeline_duplicate_frame {
+                self.duplicate_animation_frame();
+            }
         }
         if let Some(key) = shortcut.tool_key {
             self.select_tool_shortcut(key, shortcut.tool_shift);
@@ -6560,6 +6670,10 @@ struct Shortcuts {
     layers_panel_show: bool,
     colors_panel_show: bool,
     settings_panel_show: bool,
+    timeline_prev_frame: bool,
+    timeline_next_frame: bool,
+    timeline_add_frame: bool,
+    timeline_duplicate_frame: bool,
     tool_key: Option<char>,
     tool_shift: bool,
 }

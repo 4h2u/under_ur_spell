@@ -89,6 +89,20 @@ pub struct ProjectAnimationFrame {
     pub delay_ms: u32,
 }
 
+/// A named frame-range tag (e.g. "idle", "walk") inside an animation timeline.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectAnimationTag {
+    pub name: String,
+    pub start: usize,
+    pub end: usize,
+    #[serde(default = "default_tag_color")]
+    pub color: [u8; 3],
+}
+
+fn default_tag_color() -> [u8; 3] {
+    [96, 175, 255]
+}
+
 /// Optional timeline animation metadata stored inside a `.vpaint` v2 project file.
 #[derive(Clone, Debug)]
 pub struct ProjectAnimation {
@@ -96,6 +110,7 @@ pub struct ProjectAnimation {
     pub active_index: usize,
     pub fps: u32,
     pub looped: bool,
+    pub tags: Vec<ProjectAnimationTag>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -113,6 +128,8 @@ struct AnimationIn {
     #[serde(default)]
     active_index: usize,
     frames: Vec<AnimationFrameIn>,
+    #[serde(default)]
+    tags: Vec<ProjectAnimationTag>,
 }
 
 fn default_anim_fps() -> u32 {
@@ -233,6 +250,8 @@ struct AnimationOut {
     looped: bool,
     active_index: usize,
     frames: Vec<AnimationFrameOut>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<ProjectAnimationTag>,
 }
 
 #[derive(Debug, Serialize)]
@@ -360,12 +379,26 @@ pub fn load_project_with_animation(
                     delay_ms: frame_in.delay_ms.clamp(10, 10_000),
                 });
             }
-            let active_index = anim.active_index.min(frames.len().saturating_sub(1));
+            let last_index = frames.len().saturating_sub(1);
+            let active_index = anim.active_index.min(last_index);
+            let tags = anim
+                .tags
+                .into_iter()
+                .map(|mut tag| {
+                    if tag.name.trim().is_empty() {
+                        tag.name = "Tag".to_owned();
+                    }
+                    tag.start = tag.start.min(last_index);
+                    tag.end = tag.end.min(last_index).max(tag.start);
+                    tag
+                })
+                .collect();
             Some(ProjectAnimation {
                 frames,
                 active_index,
                 fps: anim.fps.clamp(1, 60),
                 looped: anim.looped,
+                tags,
             })
         } else {
             None
@@ -425,11 +458,31 @@ pub fn save_project_with_animation(
                     layers: frame_entries,
                 });
             }
+            let last_index = frames_out.len().saturating_sub(1);
+            let tags_out = anim
+                .tags
+                .iter()
+                .map(|tag| {
+                    let start = tag.start.min(last_index);
+                    let end = tag.end.min(last_index).max(start);
+                    ProjectAnimationTag {
+                        name: if tag.name.trim().is_empty() {
+                            "Tag".to_owned()
+                        } else {
+                            tag.name.clone()
+                        },
+                        start,
+                        end,
+                        color: tag.color,
+                    }
+                })
+                .collect();
             Some(AnimationOut {
                 fps: anim.fps.clamp(1, 60),
                 looped: anim.looped,
-                active_index: anim.active_index.min(frames_out.len().saturating_sub(1)),
+                active_index: anim.active_index.min(last_index),
                 frames: frames_out,
+                tags: tags_out,
             })
         } else {
             None
@@ -1750,5 +1803,76 @@ mod tests {
         assert!(mask.invert && mask.enabled);
         assert_eq!(mask.surface.pixels()[0].a, 255);
         assert_eq!(mask.surface.pixels()[1].a, 0);
+    }
+
+    #[test]
+    fn project_animation_roundtrip_preserves_and_clamps_tags() {
+        let dir = TestDir::new("animation-tags");
+        let path = dir.file("tagged.vpaint");
+        let f0 = Document::from_surface(Surface::new(2, 2, Rgba8::RED), "anim");
+        let f1 = Document::from_surface(Surface::new(2, 2, Rgba8::GREEN), "anim");
+        let f2 = Document::from_surface(Surface::new(2, 2, Rgba8::BLUE), "anim");
+        let anim = ProjectAnimation {
+            frames: vec![
+                ProjectAnimationFrame {
+                    document: f0.clone(),
+                    delay_ms: 80,
+                },
+                ProjectAnimationFrame {
+                    document: f1,
+                    delay_ms: 100,
+                },
+                ProjectAnimationFrame {
+                    document: f2,
+                    delay_ms: 120,
+                },
+            ],
+            active_index: 1,
+            fps: 12,
+            looped: true,
+            tags: vec![
+                ProjectAnimationTag {
+                    name: "idle".to_owned(),
+                    start: 0,
+                    end: 1,
+                    color: [235, 80, 120],
+                },
+                ProjectAnimationTag {
+                    name: "walk".to_owned(),
+                    start: 1,
+                    end: 99, // should be clamped to 2
+                    color: [64, 175, 245],
+                },
+            ],
+        };
+        save_project_with_animation(&f0, Some(&anim), &path).expect("save tagged project");
+        let (_doc, loaded_anim) =
+            load_project_with_animation(&path).expect("load tagged project");
+        let loaded_anim = loaded_anim.expect("animation present");
+        assert_eq!(loaded_anim.frames.len(), 3);
+        assert_eq!(loaded_anim.active_index, 1);
+        assert_eq!(loaded_anim.tags.len(), 2);
+        assert_eq!(loaded_anim.tags[0].name, "idle");
+        assert_eq!((loaded_anim.tags[0].start, loaded_anim.tags[0].end), (0, 1));
+        assert_eq!(loaded_anim.tags[0].color, [235, 80, 120]);
+        assert_eq!(loaded_anim.tags[1].name, "walk");
+        assert_eq!((loaded_anim.tags[1].start, loaded_anim.tags[1].end), (1, 2));
+        assert_eq!(loaded_anim.tags[1].color, [64, 175, 245]);
+
+        // Backward compatibility: strip "tags" from JSON and ensure it still loads cleanly.
+        let raw = fs::read_to_string(&path).expect("read json");
+        let mut json: serde_json::Value = serde_json::from_str(&raw).expect("parse json");
+        json["animation"]
+            .as_object_mut()
+            .expect("animation object")
+            .remove("tags");
+        let legacy_path = dir.file("legacy_no_tags.vpaint");
+        fs::write(&legacy_path, serde_json::to_vec(&json).expect("serialize"))
+            .expect("write legacy");
+        let (_doc, legacy_anim) =
+            load_project_with_animation(&legacy_path).expect("load legacy animation");
+        let legacy_anim = legacy_anim.expect("legacy animation present");
+        assert_eq!(legacy_anim.frames.len(), 3);
+        assert!(legacy_anim.tags.is_empty());
     }
 }

@@ -5808,7 +5808,121 @@ impl super::app::EditorApp {
                     {
                         self.show_ai_interpolate_dialog = true;
                     }
+                    if crate::theme::small_button(ui, "Sprite Sheet…")
+                        .on_hover_text("Export timeline as a PNG sprite sheet or slice a sprite sheet into frames")
+                        .clicked()
+                    {
+                        self.show_sprite_sheet_dialog = true;
+                    }
                 });
+
+                // Tags bar: colored loop sections
+                let mut toggle_tag: Option<usize> = None;
+                let mut delete_tag: Option<usize> = None;
+                let mut add_tag_clicked = false;
+                ui.horizontal_wrapped(|ui| {
+                    ui.weak("Tags:");
+                    for (idx, tag) in self.animation_tags.iter().enumerate() {
+                        let is_selected = self.animation_active_tag == Some(idx);
+                        let [r, g, b] = tag.color;
+                        let bg = if is_selected {
+                            egui::Color32::from_rgba_unmultiplied(r, g, b, 90)
+                        } else {
+                            egui::Color32::from_rgba_unmultiplied(r, g, b, 42)
+                        };
+                        let stroke = if is_selected {
+                            egui::Stroke::new(1.5, egui::Color32::from_rgb(r, g, b))
+                        } else {
+                            egui::Stroke::new(
+                                1.0,
+                                egui::Color32::from_rgba_unmultiplied(r, g, b, 140),
+                            )
+                        };
+                        let pill_text = format!("{} {}-{}", tag.name, tag.start + 1, tag.end + 1);
+                        let button = egui::Button::new(egui::RichText::new(pill_text).small())
+                            .fill(bg)
+                            .stroke(stroke)
+                            .corner_radius(8.0);
+                        if ui
+                            .add(button)
+                            .on_hover_text("Click to loop playback inside this tag (click again to clear)")
+                            .clicked()
+                        {
+                            toggle_tag = Some(idx);
+                        }
+                    }
+                    if crate::theme::small_button(ui, "+ Tag")
+                        .on_hover_text("Add a named frame-range loop tag")
+                        .clicked()
+                    {
+                        add_tag_clicked = true;
+                    }
+                    if let Some(active_idx) = self.animation_active_tag
+                        && let Some(tag) = self.animation_tags.get_mut(active_idx)
+                    {
+                        ui.separator();
+                        ui.add(
+                            egui::TextEdit::singleline(&mut tag.name)
+                                .desired_width(72.0)
+                                .hint_text("Tag name"),
+                        );
+                        let mut start_1 = tag.start + 1;
+                        let mut end_1 = tag.end + 1;
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut start_1)
+                                    .range(1..=frame_count)
+                                    .prefix("Start "),
+                            )
+                            .changed()
+                        {
+                            tag.start = start_1.saturating_sub(1);
+                            if tag.end < tag.start {
+                                tag.end = tag.start;
+                            }
+                        }
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut end_1)
+                                    .range(1..=frame_count)
+                                    .prefix("End "),
+                            )
+                            .changed()
+                        {
+                            tag.end = end_1.saturating_sub(1);
+                            if tag.start > tag.end {
+                                tag.start = tag.end;
+                            }
+                        }
+                        if crate::theme::small_button(ui, "×")
+                            .on_hover_text("Delete active tag")
+                            .clicked()
+                        {
+                            delete_tag = Some(active_idx);
+                        }
+                    }
+                });
+                if let Some(idx) = toggle_tag {
+                    if self.animation_active_tag == Some(idx) {
+                        self.animation_active_tag = None;
+                    } else {
+                        self.animation_active_tag = Some(idx);
+                        if let Some((start, end)) = self.active_animation_tag_range()
+                            && (self.animation_index < start || self.animation_index > end)
+                        {
+                            self.switch_animation_frame(start);
+                        }
+                    }
+                }
+                if add_tag_clicked {
+                    let start = self.animation_index;
+                    let end = (start + 1).min(frame_count.saturating_sub(1));
+                    let name = format!("Tag {}", self.animation_tags.len() + 1);
+                    self.add_animation_tag(name, start, end);
+                }
+                if let Some(idx) = delete_tag {
+                    self.delete_animation_tag(idx);
+                }
 
                 // Row 2: Horizontal scrollable filmstrip of visual frame cards
                 let mut switch_to: Option<usize> = None;
@@ -5822,6 +5936,17 @@ impl super::app::EditorApp {
                             for index in 0..self.animation_frames.len() {
                                 let is_active = index == self.animation_index;
                                 let delay_ms = self.animation_frames[index].delay_ms;
+                                let tag_color = self
+                                    .animation_tags
+                                    .iter()
+                                    .find(|tag| index >= tag.start && index <= tag.end)
+                                    .map(|tag| {
+                                        egui::Color32::from_rgb(
+                                            tag.color[0],
+                                            tag.color[1],
+                                            tag.color[2],
+                                        )
+                                    });
                                 let border = if is_active {
                                     egui::Stroke::new(2.0_f32, accent)
                                 } else {
@@ -5879,6 +6004,16 @@ impl super::app::EditorApp {
                                                     ),
                                                     egui::Color32::WHITE,
                                                 );
+                                            }
+                                            if let Some(color) = tag_color {
+                                                let bar = egui::Rect::from_min_max(
+                                                    preview_rect.min,
+                                                    egui::pos2(
+                                                        preview_rect.max.x,
+                                                        preview_rect.min.y + 3.0,
+                                                    ),
+                                                );
+                                                ui.painter().rect_filled(bar, 0.0, color);
                                             }
                                             ui.painter().rect_stroke(
                                                 preview_rect,
@@ -5941,6 +6076,44 @@ impl super::app::EditorApp {
                         .changed()
                     {
                         self.gpu_dirty = true;
+                    }
+                    if self.onion_skin {
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut self.onion_prev_frames)
+                                    .range(0..=3)
+                                    .prefix("Prev "),
+                            )
+                            .on_hover_text("Previous onion-skin frames (0..=3)")
+                            .changed()
+                        {
+                            self.gpu_dirty = true;
+                        }
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut self.onion_next_frames)
+                                    .range(0..=3)
+                                    .prefix("Next "),
+                            )
+                            .on_hover_text("Next onion-skin frames (0..=3)")
+                            .changed()
+                        {
+                            self.gpu_dirty = true;
+                        }
+                        if ui
+                            .checkbox(&mut self.onion_tint, "Tint")
+                            .on_hover_text("Tint previous frames warm red/magenta and next frames cool cyan/blue")
+                            .changed()
+                        {
+                            self.gpu_dirty = true;
+                        }
+                        if ui
+                            .checkbox(&mut self.onion_loop_wrap, "Wrap")
+                            .on_hover_text("Wrap onion-skin frames across the start/end of the timeline")
+                            .changed()
+                        {
+                            self.gpu_dirty = true;
+                        }
                     }
                     let label = if self.animation_playing {
                         "Pause"
@@ -6062,6 +6235,9 @@ impl super::app::EditorApp {
                             vpaint_io::GifRepeatMode::Count(self.animation_repeat_count.max(1));
                     }
                     ui.checkbox(&mut self.animation_dedupe_frames, "Optimize duplicates");
+                    if self.active_animation_tag_range().is_some() {
+                        ui.checkbox(&mut self.animation_export_active_tag_only, "Active tag only");
+                    }
                     if crate::theme::button(ui, "Export animation").clicked() {
                         self.export_animation();
                     }
@@ -6073,6 +6249,85 @@ impl super::app::EditorApp {
                     }
                 });
             });
+    }
+
+    pub(crate) fn sprite_sheet_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_sprite_sheet_dialog;
+        let frame_count = self.animation_frames.len();
+        let mut trigger_export = false;
+        let mut trigger_import = false;
+        egui::Window::new("Sprite Sheet Export / Import")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(380.0)
+            .show(ctx, |ui| {
+                ui.strong("Export Timeline to Sprite Sheet (PNG)");
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("Columns:");
+                    ui.add(egui::DragValue::new(&mut self.sprite_sheet_columns).range(1..=64));
+                    let cols = self.sprite_sheet_columns.clamp(1, 64) as usize;
+                    let rows = frame_count.div_ceil(cols);
+                    ui.weak(format!("({frame_count} frames → {cols}×{rows} grid)"));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Output:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.sprite_sheet_export_path)
+                            .desired_width(240.0)
+                            .hint_text("spritesheet.png"),
+                    );
+                });
+                if crate::theme::button(ui, "Export Sprite Sheet (PNG)").clicked() {
+                    trigger_export = true;
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                ui.strong("Import Sprite Sheet into Timeline");
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("Source:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.sprite_sheet_import_path)
+                            .desired_width(240.0)
+                            .hint_text("path/to/spritesheet.png"),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Grid:");
+                    ui.add(
+                        egui::DragValue::new(&mut self.sprite_sheet_columns)
+                            .range(1..=64)
+                            .prefix("Cols "),
+                    );
+                    ui.label("×");
+                    ui.add(
+                        egui::DragValue::new(&mut self.sprite_sheet_rows)
+                            .range(1..=64)
+                            .prefix("Rows "),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut self.sprite_sheet_max_frames)
+                            .range(0..=2048)
+                            .prefix("Max "),
+                    )
+                    .on_hover_text("0 = import all columns × rows cells");
+                });
+                if crate::theme::button(ui, "Import Sprite Sheet into Timeline").clicked() {
+                    trigger_import = true;
+                }
+            });
+        self.show_sprite_sheet_dialog = open;
+        if trigger_export {
+            self.export_sprite_sheet();
+        }
+        if trigger_import {
+            self.import_sprite_sheet();
+        }
     }
 
     pub(crate) fn tick_visualizer(&mut self, ctx: &egui::Context) {
@@ -6823,6 +7078,9 @@ impl super::app::EditorApp {
         }
         if self.show_ai_interpolate_dialog {
             self.ai_interpolate_dialog(ctx);
+        }
+        if self.show_sprite_sheet_dialog {
+            self.sprite_sheet_dialog(ctx);
         }
         if self.show_ai_models_dialog {
             self.ai_models_dialog(ctx);

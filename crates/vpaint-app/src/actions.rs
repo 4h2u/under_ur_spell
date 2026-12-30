@@ -36,6 +36,7 @@ pub(crate) struct LoadedAnimation {
     pub(crate) active_index: usize,
     pub(crate) fps: Option<u32>,
     pub(crate) looped: Option<bool>,
+    pub(crate) tags: Vec<vpaint_io::ProjectAnimationTag>,
     pub(crate) from_gif: bool,
 }
 
@@ -92,6 +93,7 @@ pub(crate) fn load_document_with_animation(
                     active_index,
                     fps: Some(anim.fps.clamp(1, 60)),
                     looped: Some(anim.looped),
+                    tags: anim.tags,
                     from_gif: false,
                 }),
             ));
@@ -121,6 +123,7 @@ pub(crate) fn load_document_with_animation(
                 active_index: 0,
                 fps: None,
                 looped: None,
+                tags: Vec::new(),
                 from_gif: true,
             }),
         ));
@@ -5348,6 +5351,7 @@ impl EditorApp {
                 active_index: self.animation_index,
                 fps: self.animation_fps,
                 looped: self.animation_looped,
+                tags: self.animation_tags.clone(),
             };
             vpaint_io::save_project_with_animation(&self.doc, Some(&anim), path)
         } else if is_gif_path(path) && self.animation_frames.len() >= 2 {
@@ -6822,6 +6826,7 @@ impl EditorApp {
         self.animation_thumbs.clear();
         self.animation_history.clear();
         self.animation_last_export_bytes = None;
+        self.animation_active_tag = None;
         if let Some(anim) = anim
             && anim.frames.len() >= 2
         {
@@ -6840,6 +6845,8 @@ impl EditorApp {
             if let Some(looped) = anim.looped {
                 self.animation_looped = looped;
             }
+            self.animation_tags = anim.tags;
+            self.clamp_animation_tags();
             self.show_timeline = true;
             self.gpu_dirty = true;
             self.sync_active_session_metadata();
@@ -6856,6 +6863,96 @@ impl EditorApp {
             }];
             self.animation_index = 0;
             self.animation_frame_histories = vec![self.fresh_history()];
+            self.animation_tags.clear();
+        }
+    }
+
+    pub(crate) fn clamp_animation_tags(&mut self) {
+        let last = self.animation_frames.len().saturating_sub(1);
+        for tag in &mut self.animation_tags {
+            tag.start = tag.start.min(last);
+            tag.end = tag.end.min(last).max(tag.start);
+        }
+        if self
+            .animation_active_tag
+            .is_some_and(|idx| idx >= self.animation_tags.len())
+        {
+            self.animation_active_tag = None;
+        }
+    }
+
+    pub(crate) fn active_animation_tag_range(&self) -> Option<(usize, usize)> {
+        let tag = self.animation_tags.get(self.animation_active_tag?)?;
+        let last = self.animation_frames.len().saturating_sub(1);
+        let start = tag.start.min(last);
+        let end = tag.end.min(last).max(start);
+        Some((start, end))
+    }
+
+    pub(crate) fn add_animation_tag(
+        &mut self,
+        name: impl Into<String>,
+        start: usize,
+        end: usize,
+    ) {
+        const TAG_PALETTE: [[u8; 3]; 6] = [
+            [74, 158, 255],
+            [235, 96, 128],
+            [82, 196, 138],
+            [242, 174, 62],
+            [168, 122, 245],
+            [56, 190, 212],
+        ];
+        let last = self.animation_frames.len().saturating_sub(1);
+        let s = start.min(last);
+        let e = end.min(last).max(s);
+        let color = TAG_PALETTE[self.animation_tags.len() % TAG_PALETTE.len()];
+        let mut name = name.into();
+        if name.trim().is_empty() {
+            name = format!("Tag {}", self.animation_tags.len() + 1);
+        }
+        self.animation_tags.push(vpaint_io::ProjectAnimationTag {
+            name,
+            start: s,
+            end: e,
+            color,
+        });
+        self.animation_active_tag = Some(self.animation_tags.len() - 1);
+    }
+
+    pub(crate) fn delete_animation_tag(&mut self, index: usize) {
+        if index >= self.animation_tags.len() {
+            return;
+        }
+        self.animation_tags.remove(index);
+        self.animation_active_tag = match self.animation_active_tag {
+            Some(active) if active == index => None,
+            Some(active) if active > index => Some(active - 1),
+            other => other,
+        };
+    }
+
+    pub(crate) fn step_animation_prev(&mut self) {
+        let len = self.animation_frames.len();
+        if len <= 1 {
+            return;
+        }
+        if self.animation_index > 0 {
+            self.switch_animation_frame(self.animation_index - 1);
+        } else if self.animation_looped {
+            self.switch_animation_frame(len - 1);
+        }
+    }
+
+    pub(crate) fn step_animation_next(&mut self) {
+        let len = self.animation_frames.len();
+        if len <= 1 {
+            return;
+        }
+        if self.animation_index + 1 < len {
+            self.switch_animation_frame(self.animation_index + 1);
+        } else if self.animation_looped {
+            self.switch_animation_frame(0);
         }
     }
 
@@ -6905,6 +7002,7 @@ impl EditorApp {
         if next <= self.animation_thumbs.len() {
             self.animation_thumbs.insert(next, None);
         }
+        self.clamp_animation_tags();
         self.switch_animation_frame(next);
     }
 
@@ -6925,6 +7023,7 @@ impl EditorApp {
         if next <= self.animation_thumbs.len() {
             self.animation_thumbs.insert(next, None);
         }
+        self.clamp_animation_tags();
         self.switch_animation_frame(next);
     }
 
@@ -6947,6 +7046,15 @@ impl EditorApp {
         if removed < self.animation_thumbs.len() {
             self.animation_thumbs.remove(removed);
         }
+        for tag in &mut self.animation_tags {
+            if tag.start > removed {
+                tag.start -= 1;
+            }
+            if tag.end > removed {
+                tag.end -= 1;
+            }
+        }
+        self.clamp_animation_tags();
         self.animation_index = removed.min(self.animation_frames.len() - 1);
         self.doc = self.animation_frames[self.animation_index].document.clone();
         self.history = self.fresh_history();
@@ -6976,6 +7084,7 @@ impl EditorApp {
             self.animation_thumbs.swap(index - 1, index);
         }
         self.animation_index = index - 1;
+        self.clamp_animation_tags();
         self.gpu_dirty = true;
         self.status = format!(
             "Moved frame to {}/{}",
@@ -7003,6 +7112,7 @@ impl EditorApp {
             self.animation_thumbs.swap(index, index + 1);
         }
         self.animation_index = index + 1;
+        self.clamp_animation_tags();
         self.gpu_dirty = true;
         self.status = format!(
             "Moved frame to {}/{}",
@@ -7031,6 +7141,13 @@ impl EditorApp {
         } else {
             self.animation_thumbs.clear();
         }
+        for tag in &mut self.animation_tags {
+            let new_start = len.saturating_sub(1).saturating_sub(tag.end);
+            let new_end = len.saturating_sub(1).saturating_sub(tag.start);
+            tag.start = new_start;
+            tag.end = new_end;
+        }
+        self.clamp_animation_tags();
         self.animation_index = len - 1 - self.animation_index;
         self.gpu_dirty = true;
         self.status = format!("Reversed {len} frames");
@@ -7061,6 +7178,7 @@ impl EditorApp {
         if self.animation_thumbs.len() == len {
             self.animation_thumbs.resize_with(len + added, || None);
         }
+        self.clamp_animation_tags();
         self.gpu_dirty = true;
         self.status = format!("Ping-pong: {} frames", self.animation_frames.len());
     }
@@ -7082,12 +7200,17 @@ impl EditorApp {
         if !self.animation_playing || self.animation_frames.len() < 2 {
             return;
         }
+        let (range_start, range_end) = self
+            .active_animation_tag_range()
+            .unwrap_or((0, self.animation_frames.len() - 1));
         let delay = self.animation_frames[self.animation_index].delay_ms.max(10) as u64;
         if self.animation_last_tick.elapsed() >= Duration::from_millis(delay) {
-            let next = if self.animation_index + 1 < self.animation_frames.len() {
+            let next = if self.animation_index < range_start || self.animation_index > range_end {
+                range_start
+            } else if self.animation_index < range_end {
                 self.animation_index + 1
             } else if self.animation_looped {
-                0
+                range_start
             } else {
                 self.animation_playing = false;
                 return;
@@ -7104,16 +7227,18 @@ impl EditorApp {
             self.error = Some("Animation: choose an output path.".to_owned());
             return;
         }
-        let frames: Vec<Surface> = self
-            .animation_frames
+        let (start, end) = if self.animation_export_active_tag_only {
+            self.active_animation_tag_range()
+                .unwrap_or((0, self.animation_frames.len().saturating_sub(1)))
+        } else {
+            (0, self.animation_frames.len().saturating_sub(1))
+        };
+        let slice = &self.animation_frames[start..=end];
+        let frames: Vec<Surface> = slice
             .iter()
             .map(|frame| frame.document.composite())
             .collect();
-        let delays: Vec<u32> = self
-            .animation_frames
-            .iter()
-            .map(|frame| frame.delay_ms)
-            .collect();
+        let delays: Vec<u32> = slice.iter().map(|frame| frame.delay_ms).collect();
         let result: anyhow::Result<usize> = if path
             .extension()
             .and_then(|ext| ext.to_str())
@@ -7141,6 +7266,95 @@ impl EditorApp {
                 );
             }
             Err(error) => self.error = Some(format!("Animation export: {error:#}")),
+        }
+    }
+
+    pub(crate) fn export_sprite_sheet(&mut self) {
+        self.sync_animation_frame();
+        let path = PathBuf::from(self.sprite_sheet_export_path.trim());
+        if path.as_os_str().is_empty() {
+            self.error = Some("Sprite Sheet: choose an output path.".to_owned());
+            return;
+        }
+        let frames: Vec<Surface> = self
+            .animation_frames
+            .iter()
+            .map(|frame| frame.document.composite())
+            .collect();
+        let columns = self.sprite_sheet_columns.clamp(1, 64);
+        match vpaint_io::compose_sprite_sheet(&frames, columns).and_then(|sheet| {
+            let doc = Document::from_surface(sheet, "spritesheet");
+            vpaint_io::save_image(&doc, &path)
+        }) {
+            Ok(()) => {
+                self.error = None;
+                self.status = format!(
+                    "Sprite sheet exported ({} frames, {} cols): {}",
+                    frames.len(),
+                    columns,
+                    path.display()
+                );
+            }
+            Err(error) => self.error = Some(format!("Sprite sheet export: {error:#}")),
+        }
+    }
+
+    pub(crate) fn import_sprite_sheet(&mut self) {
+        if let Some(lock_label) = self.active_ai_lock_on_current_session() {
+            self.status = format!(
+                "AI job running ({lock_label}) — cancel in the top bar before importing a sprite sheet."
+            );
+            return;
+        }
+        let path = PathBuf::from(self.sprite_sheet_import_path.trim());
+        if path.as_os_str().is_empty() {
+            self.error = Some("Sprite Sheet: choose a source image path.".to_owned());
+            return;
+        }
+        let columns = self.sprite_sheet_columns.clamp(1, 64);
+        let rows = self.sprite_sheet_rows.clamp(1, 64);
+        let max_frames = (self.sprite_sheet_max_frames > 0).then_some(self.sprite_sheet_max_frames);
+        let result = vpaint_io::load_image(&path).and_then(|doc| {
+            let sheet = doc.composite();
+            vpaint_io::slice_sprite_sheet(&sheet, columns, rows, max_frames)
+        });
+        match result {
+            Ok(surfaces) => {
+                let stem = path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "SpriteSheet".to_owned());
+                let delay_ms = (1000 / self.animation_fps.max(1)).max(10);
+                let count = surfaces.len();
+                self.animation_playing = false;
+                self.animation_thumbs.clear();
+                self.animation_history.clear();
+                self.animation_tags.clear();
+                self.animation_active_tag = None;
+                self.animation_last_export_bytes = None;
+                self.animation_frames = surfaces
+                    .into_iter()
+                    .map(|surface| crate::app::AnimationFrame {
+                        document: Document::from_surface(surface, stem.clone()),
+                        delay_ms,
+                    })
+                    .collect();
+                self.animation_index = 0;
+                self.animation_frame_histories =
+                    (0..count).map(|_| self.fresh_history()).collect();
+                self.doc = self.animation_frames[0].document.clone();
+                self.history = self.fresh_history();
+                self.show_timeline = true;
+                self.show_sprite_sheet_dialog = false;
+                self.gpu_dirty = true;
+                self.sync_active_session_metadata();
+                self.error = None;
+                self.status = format!(
+                    "Imported sprite sheet ({count} frames, {columns}×{rows}): {}",
+                    path.display()
+                );
+            }
+            Err(error) => self.error = Some(format!("Sprite sheet import: {error:#}")),
         }
     }
 
@@ -14458,6 +14672,243 @@ mod tests {
         static_app.load_path(static_gif_path);
         assert_eq!(static_app.animation_frames.len(), 1);
         assert!(!static_app.show_timeline);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_frame_color_tinted_onion_skinning() {
+        let mut app = crate::app::EditorApp::test_new(Document::new(4, 1));
+        app.doc.active_layer_mut().surface = Surface::transparent(4, 1);
+        app.doc
+            .active_layer_mut()
+            .surface
+            .set(Point::new(0, 0), Rgba8::WHITE);
+
+        app.add_animation_frame();
+        app.doc.active_layer_mut().surface = Surface::transparent(4, 1);
+        app.doc
+            .active_layer_mut()
+            .surface
+            .set(Point::new(1, 0), Rgba8::WHITE);
+
+        app.add_animation_frame();
+        app.doc.active_layer_mut().surface = Surface::transparent(4, 1);
+        app.doc
+            .active_layer_mut()
+            .surface
+            .set(Point::new(2, 0), Rgba8::WHITE);
+
+        app.add_animation_frame();
+        app.doc.active_layer_mut().surface = Surface::transparent(4, 1);
+        app.doc
+            .active_layer_mut()
+            .surface
+            .set(Point::new(3, 0), Rgba8::WHITE);
+
+        // Stand on frame 2 (active pixel at x=2)
+        app.switch_animation_frame(2);
+        app.onion_skin = true;
+        app.onion_opacity = 0.6;
+        app.onion_prev_frames = 2;
+        app.onion_next_frames = 1;
+        app.onion_tint = true;
+        app.onion_loop_wrap = false;
+
+        let display = app.animation_display();
+        let prev2 = display.get(Point::new(0, 0)).unwrap();
+        let prev1 = display.get(Point::new(1, 0)).unwrap();
+        let active = display.get(Point::new(2, 0)).unwrap();
+        let next1 = display.get(Point::new(3, 0)).unwrap();
+
+        assert_eq!(active, Rgba8::WHITE);
+        assert!(prev1.a > prev2.a && prev2.a > 0, "prev1={prev1:?}, prev2={prev2:?}");
+        assert!(prev1.r > prev1.b, "prev frame should be warm red/magenta: {prev1:?}");
+        assert!(prev2.r > prev2.b, "prev2 frame should be warm red/magenta: {prev2:?}");
+        assert!(next1.a > 0 && next1.b > next1.r, "next frame should be cool cyan/blue: {next1:?}");
+
+        // Without tint, ghosts remain neutral grayscale (r == g == b)
+        app.onion_tint = false;
+        let untinted = app.animation_display();
+        let untinted_prev = untinted.get(Point::new(1, 0)).unwrap();
+        assert_eq!(untinted_prev.r, untinted_prev.g);
+        assert_eq!(untinted_prev.g, untinted_prev.b);
+
+        // Loop wrap on frame 0 pulls frame 3 as prev-1
+        app.onion_tint = true;
+        app.onion_prev_frames = 1;
+        app.onion_next_frames = 0;
+        app.switch_animation_frame(0);
+        let no_wrap = app.animation_display();
+        assert_eq!(no_wrap.get(Point::new(3, 0)).unwrap().a, 0);
+
+        app.onion_loop_wrap = true;
+        let wrapped = app.animation_display();
+        let wrapped_prev = wrapped.get(Point::new(3, 0)).unwrap();
+        assert!(wrapped_prev.a > 0 && wrapped_prev.r > wrapped_prev.b);
+    }
+
+    #[test]
+    fn timeline_tags_bounded_playback_export_and_persistence() {
+        let dir = std::env::temp_dir().join(format!(
+            "vpaint_anim_tags_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let colors = [
+            Rgba8::RED,
+            Rgba8::GREEN,
+            Rgba8::BLUE,
+            Rgba8::new(240, 220, 40, 255),
+            Rgba8::new(220, 40, 220, 255),
+        ];
+        let mut app = crate::app::EditorApp::test_new(Document::new(4, 4));
+        app.doc.active_layer_mut().surface = Surface::new(4, 4, colors[0]);
+        for &c in &colors[1..] {
+            app.add_animation_frame();
+            app.doc.active_layer_mut().surface = Surface::new(4, 4, c);
+        }
+        for frame in &mut app.animation_frames {
+            frame.delay_ms = 20;
+        }
+
+        // Frame stepping with and without loop wrap
+        app.switch_animation_frame(0);
+        app.animation_looped = true;
+        app.step_animation_prev();
+        assert_eq!(app.animation_index, 4);
+        app.step_animation_next();
+        assert_eq!(app.animation_index, 0);
+        app.animation_looped = false;
+        app.step_animation_prev();
+        assert_eq!(app.animation_index, 0);
+
+        // Add tags: idle (0..=1) and walk (2..=4)
+        app.add_animation_tag("idle", 0, 1);
+        app.add_animation_tag("walk", 2, 4);
+        assert_eq!(app.animation_tags.len(), 2);
+        assert_eq!(app.animation_active_tag, Some(1));
+
+        // Tag-bounded looping playback within walk (2..=4)
+        app.switch_animation_frame(0);
+        app.animation_looped = true;
+        app.animation_playing = true;
+        let tick = |app: &mut crate::app::EditorApp| {
+            app.animation_last_tick =
+                std::time::Instant::now() - std::time::Duration::from_millis(100);
+            app.tick_animation();
+        };
+        tick(&mut app);
+        assert_eq!(app.animation_index, 2);
+        tick(&mut app);
+        assert_eq!(app.animation_index, 3);
+        tick(&mut app);
+        assert_eq!(app.animation_index, 4);
+        tick(&mut app);
+        assert_eq!(app.animation_index, 2);
+
+        // Non-looped playback stops at tag end (4)
+        app.animation_looped = false;
+        tick(&mut app);
+        assert_eq!(app.animation_index, 3);
+        tick(&mut app);
+        assert_eq!(app.animation_index, 4);
+        tick(&mut app);
+        assert_eq!(app.animation_index, 4);
+        assert!(!app.animation_playing);
+
+        // Export active tag only -> 3 frames in GIF
+        let tag_gif = dir.join("walk.gif");
+        app.animation_export_path = tag_gif.display().to_string();
+        app.animation_dedupe_frames = false;
+        app.animation_export_active_tag_only = true;
+        app.export_animation();
+        assert!(app.error.is_none(), "export error: {:?}", app.error);
+        let decoded = vpaint_io::load_gif_animation(&tag_gif).unwrap();
+        assert_eq!(decoded.len(), 3);
+
+        // Persist tags in .vpaint and roundtrip
+        let proj_path = dir.join("tagged.vpaint");
+        app.save_to(&proj_path);
+        assert!(app.error.is_none(), "save error: {:?}", app.error);
+        let mut reloaded = crate::app::EditorApp::test_new(Document::new(4, 4));
+        reloaded.load_path(proj_path);
+        assert_eq!(reloaded.animation_frames.len(), 5);
+        assert_eq!(reloaded.animation_tags.len(), 2);
+        assert_eq!(reloaded.animation_tags[0].name, "idle");
+        assert_eq!((reloaded.animation_tags[0].start, reloaded.animation_tags[0].end), (0, 1));
+        assert_eq!(reloaded.animation_tags[1].name, "walk");
+        assert_eq!((reloaded.animation_tags[1].start, reloaded.animation_tags[1].end), (2, 4));
+
+        // Deleting a frame keeps tag indices valid
+        reloaded.switch_animation_frame(4);
+        reloaded.delete_animation_frame();
+        assert_eq!(reloaded.animation_frames.len(), 4);
+        assert_eq!(reloaded.animation_tags[1].end, 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sprite_sheet_export_and_import_into_timeline() {
+        let dir = std::env::temp_dir().join(format!(
+            "vpaint_spritesheet_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let colors = [
+            Rgba8::RED,
+            Rgba8::GREEN,
+            Rgba8::BLUE,
+            Rgba8::new(255, 200, 0, 255),
+        ];
+        let mut app = crate::app::EditorApp::test_new(Document::new(3, 2));
+        app.doc.active_layer_mut().surface = Surface::new(3, 2, colors[0]);
+        for &c in &colors[1..] {
+            app.add_animation_frame();
+            app.doc.active_layer_mut().surface = Surface::new(3, 2, c);
+        }
+
+        let sheet_path = dir.join("sheet.png");
+        app.sprite_sheet_columns = 2;
+        app.sprite_sheet_export_path = sheet_path.display().to_string();
+        app.export_sprite_sheet();
+        assert!(app.error.is_none(), "export error: {:?}", app.error);
+        assert!(sheet_path.is_file());
+
+        let loaded_sheet = vpaint_io::load_image(&sheet_path).unwrap();
+        assert_eq!((loaded_sheet.width(), loaded_sheet.height()), (6, 4));
+
+        let mut imported = crate::app::EditorApp::test_new(Document::new(1, 1));
+        imported.sprite_sheet_import_path = sheet_path.display().to_string();
+        imported.sprite_sheet_columns = 2;
+        imported.sprite_sheet_rows = 2;
+        imported.sprite_sheet_max_frames = 3;
+        imported.animation_fps = 12;
+        imported.import_sprite_sheet();
+        assert!(imported.error.is_none(), "import error: {:?}", imported.error);
+        assert!(imported.show_timeline);
+        assert_eq!(imported.animation_frames.len(), 3);
+        assert_eq!((imported.doc.width(), imported.doc.height()), (3, 2));
+        for (idx, &expected) in colors[..3].iter().enumerate() {
+            assert_eq!(
+                imported.animation_frames[idx]
+                    .document
+                    .composite()
+                    .get(Point::new(0, 0)),
+                Some(expected)
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
