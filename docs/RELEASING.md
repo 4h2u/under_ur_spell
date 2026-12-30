@@ -109,8 +109,8 @@ The tag must match the version in `Cargo.toml` (`v<version>`).
 
 ## 7. License
 
-The source tree contains the full GPL-2.0-or-later license in `LICENSE`.
+The source tree contains the full AGPL-3.0-or-later license in `LICENSE`.
 The release script includes `LICENSE` and `THIRD-PARTY.md` in the tarball
 and adds the third-party licenses (`assets/LICENSES.txt`, including DejaVu fonts)
-as `LICENSES-thirdparty.txt`. The project is GPL-2.0-or-later; the
+as `LICENSES-thirdparty.txt`. The project is AGPL-3.0-or-later; the
 Sakura assets are under the same terms.

@@ -116,7 +116,7 @@ install -m 0644 "$REPO_ROOT/packaging/vpaint.thumbnailer" \
 install -m 0644 "$REPO_ROOT/packaging/flatpak/org.vpaint.VulkanPaint.metainfo.xml" \
     "$STAGE/share/metainfo/org.vpaint.VulkanPaint.metainfo.xml"
 
-# Project license: carry over GPL-2.0-or-later and THIRD-PARTY.md.
+# Project license: carry over AGPL-3.0-or-later and THIRD-PARTY.md.
 if [ -f "$REPO_ROOT/LICENSE" ]; then
     install -m 0644 "$REPO_ROOT/LICENSE" "$STAGE/LICENSE"
 else

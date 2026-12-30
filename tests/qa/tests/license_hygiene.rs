@@ -1,4 +1,4 @@
-//! QA for license and release hygiene: GPL-2.0-or-later text, THIRD-PARTY.md,
+//! QA for license and release hygiene: AGPL-3.0-or-later text, THIRD-PARTY.md,
 //! README links, Cargo manifest license and the release tarball packaging.
 
 mod common;
@@ -19,18 +19,18 @@ fn workspace_root() -> PathBuf {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn gpl_license_text_is_complete() {
+fn agpl_license_text_is_complete() {
     let root = workspace_root();
     let license = std::fs::read_to_string(root.join("LICENSE")).expect("LICENSE");
-    assert!(license.contains("GNU GENERAL PUBLIC LICENSE"));
-    assert!(license.contains("Version 2, June 1991"));
+    assert!(license.contains("GNU AFFERO GENERAL PUBLIC LICENSE"));
+    assert!(license.contains("Version 3, 19 November 2007"));
     assert!(license.contains("Preamble"));
     assert!(license.contains("TERMS AND CONDITIONS"));
     assert!(license.contains("NO WARRANTY"));
     assert!(license.contains("END OF TERMS AND CONDITIONS"));
     assert!(
-        license.len() > 15_000,
-        "GPL text looks truncated: {} bytes",
+        license.len() > 25_000,
+        "AGPL text looks truncated: {} bytes",
         license.len()
     );
     assert!(!root.join("LICENSE-MIT").exists());
@@ -42,7 +42,7 @@ fn third_party_readme_and_cargo_license_are_consistent() {
     let root = workspace_root();
     let third = std::fs::read_to_string(root.join("THIRD-PARTY.md")).expect("THIRD-PARTY.md");
     assert!(third.starts_with("# Third-Party Components"));
-    assert!(third.contains("GPL-2.0-or-later"));
+    assert!(third.contains("AGPL-3.0-or-later"));
     assert!(third.contains("LICENSE"));
     for dependency in ["egui", "wgpu", "fontdue", "DejaVu", "jflib"] {
         assert!(
@@ -50,9 +50,9 @@ fn third_party_readme_and_cargo_license_are_consistent() {
             "THIRD-PARTY.md missing {dependency}"
         );
     }
-    // README links to the GPL text and the third-party overview.
+    // README links to the AGPL text and the third-party overview.
     let readme = std::fs::read_to_string(root.join("README.md")).expect("README.md");
-    assert!(readme.contains("GPL-2.0-or-later"));
+    assert!(readme.contains("AGPL-3.0-or-later"));
     assert!(readme.contains("LICENSE"));
     assert!(readme.contains("THIRD-PARTY.md"));
     // Cargo manifest declares the same SPDX expression.
@@ -60,14 +60,14 @@ fn third_party_readme_and_cargo_license_are_consistent() {
     assert!(
         manifest
             .lines()
-            .any(|line| line.trim() == "license = \"GPL-2.0-or-later\""),
+            .any(|line| line.trim() == "license = \"AGPL-3.0-or-later\""),
         "Cargo.toml license field missing/wrong"
     );
     assert!(root.join("assets/LICENSES.txt").is_file());
 }
 
 #[test]
-fn release_script_bundles_gpl_and_third_party() {
+fn release_script_bundles_agpl_and_third_party() {
     let root = workspace_root();
     let script = std::fs::read_to_string(root.join("scripts/package-release.sh")).expect("script");
     assert!(script.contains("if [ -f \"$REPO_ROOT/LICENSE\" ]"));

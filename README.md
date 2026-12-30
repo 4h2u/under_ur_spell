@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img alt="License: GPL-2.0-or-later" src="https://img.shields.io/badge/license-GPL--2.0--or--later-2f7d6d"></a>
+  <a href="LICENSE"><img alt="License: AGPL-3.0-or-later" src="https://img.shields.io/badge/license-AGPL--3.0--or--later-2f7d6d"></a>
   <img alt="Rust" src="https://img.shields.io/badge/rust-1.98.1-orange">
   <img alt="Backend" src="https://img.shields.io/badge/backend-wgpu%20%2F%20Vulkan%20%7C%20DX12-6d4aff">
   <img alt="Platform" src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows-2b3440">
@@ -122,4 +122,4 @@ Architecture overview: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). All docs:
 
 ## License
 
-Free software under the **GNU General Public License v2.0 or later** ([`LICENSE`](LICENSE)). Built with [Rust](https://www.rust-lang.org/), [egui/eframe](https://github.com/emilk/egui), and [wgpu](https://wgpu.rs/). See [`THIRD-PARTY.md`](THIRD-PARTY.md) and [`assets/LICENSES.txt`](assets/LICENSES.txt).
+Free software under the **GNU Affero General Public License v3.0 or later** ([`LICENSE`](LICENSE)). Built with [Rust](https://www.rust-lang.org/), [egui/eframe](https://github.com/emilk/egui), and [wgpu](https://wgpu.rs/). See [`THIRD-PARTY.md`](THIRD-PARTY.md) and [`assets/LICENSES.txt`](assets/LICENSES.txt).
