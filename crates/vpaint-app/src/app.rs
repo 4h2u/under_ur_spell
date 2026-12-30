@@ -2630,6 +2630,7 @@ pub(crate) struct EditorApp {
     pub(crate) view_mirror_y: bool,
     pub(crate) wrap_around_mode: bool,
     pub(crate) brush_v2: vpaint_core::BrushEngineV2Options,
+    pub(crate) krita_suite: crate::krita_ui::KritaSuiteState,
     pub(crate) poly_lasso_line_mode: vpaint_core::PathLineMode,
     pub(crate) poly_lasso_smoothness: f32,
     pub(crate) poly_lasso_angle_mode: vpaint_core::PathAngleMode,
@@ -3471,6 +3472,7 @@ impl EditorApp {
             view_mirror_y: false,
             wrap_around_mode: false,
             brush_v2: vpaint_core::BrushEngineV2Options::default(),
+            krita_suite: crate::krita_ui::KritaSuiteState::default(),
             poly_lasso_line_mode: settings.poly_lasso_line_mode,
             poly_lasso_smoothness: settings.poly_lasso_smoothness,
             poly_lasso_angle_mode: settings.poly_lasso_angle_mode,
@@ -7030,6 +7032,7 @@ impl eframe::App for EditorApp {
         self.floating_panels(ctx);
         self.show_windows(ctx);
         self.show_color_popup(ctx);
+        self.show_krita_suite_windows(ctx);
         self.update_notice_banner(ctx);
         self.ai_install_notice_banner(ctx);
         self.window_resize_handles(ctx);

@@ -1090,6 +1090,14 @@ impl super::app::EditorApp {
                             }
                         });
                         ui.checkbox(&mut self.wrap_around_mode, "Wrap-Around Tiling Mode");
+                        ui.checkbox(
+                            &mut self.krita_suite.show_reference_docker,
+                            "Reference Images Docker",
+                        );
+                        if crate::theme::button(ui, "Advanced Transform (Perspective / Warp / Cage)…").clicked() {
+                            self.krita_suite.transform.open = true;
+                            ui.close_menu();
+                        }
                         ui.separator();
                         if crate::theme::button(ui, "Audio Visualizer…")
                             .on_hover_text("Spectrum above the status bar. Output monitor only.")

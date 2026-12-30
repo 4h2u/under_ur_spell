@@ -38,6 +38,7 @@ pub mod selection;
 pub mod shapes;
 pub mod surface;
 pub mod tool;
+pub mod transform;
 
 pub use ai_framework::{
     AiPayload, BackendCaps, BackendKind, CacheKey, CacheStats, EffectCache, JobId, JobPhase,
@@ -180,6 +181,9 @@ pub use shapes::{
 };
 pub use surface::{ResampleFilter, Surface, SurfaceRevision};
 pub use tool::Tool;
+pub use transform::{
+    cage_transform, perspective_transform, solve_homography, warp_mesh_transform,
+};
 
 #[cfg(test)]
 mod api_contract {
