@@ -2299,27 +2299,21 @@ impl EditorApp {
             self.accent_color(),
         );
 
-        if image_rect.intersects(rect) {
-            // Transparency background: optional checkerboard (repeat texture),
-            // otherwise a solid “paper”.
-            if self.checkerboard {
-                let cell = crate::app::checker_screen_cell_size(self.checker_size, self.zoom);
-                let uv = egui::Rect::from_min_size(
-                    egui::pos2(0.0, 0.0),
-                    egui::vec2(
-                        image_rect.width() / (2.0 * cell),
-                        image_rect.height() / (2.0 * cell),
-                    ),
-                );
-                painter.image(
-                    self.checker_texture.id(),
-                    image_rect,
-                    uv,
-                    egui::Color32::WHITE,
-                );
+        let transformed_or_wrapped = self.has_view_transform() || self.wrap_around_mode;
+        if image_rect.intersects(rect) || transformed_or_wrapped {
+            let doc_w = self.doc.width().max(1) as f32;
+            let doc_h = self.doc.height().max(1) as f32;
+
+            let tile_range: &[(i32, i32)] = if self.wrap_around_mode {
+                &[
+                    (-1, -1), (0, -1), (1, -1),
+                    (-1, 0),  (0, 0),  (1, 0),
+                    (-1, 1),  (0, 1),  (1, 1),
+                ]
             } else {
-                painter.rect_filled(image_rect, 0.0, crate::theme::canvas_paper_fill(self.theme));
-            }
+                &[(0, 0)]
+            };
+
             let filter = crate::image_zoom::ImageFilter::from_settings(
                 self.vector_zoom,
                 self.vector_zoom_mode,
@@ -2357,21 +2351,127 @@ impl EditorApp {
             } else {
                 None
             };
-            if let Some(texture) = plugin_texture.or(enhanced_texture).or(self.texture_id) {
-                painter.image(
-                    texture,
-                    image_rect,
-                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                    egui::Color32::WHITE,
-                );
+            let active_tex = plugin_texture.or(enhanced_texture).or(self.texture_id);
+
+            let paint_doc_quad = |painter: &egui::Painter,
+                                  texture: egui::TextureId,
+                                  uv: egui::Rect,
+                                  tint: egui::Color32,
+                                  tx: f32,
+                                  ty: f32| {
+                let p0 = self.doc_pos_to_screen(tx, ty);
+                let p1 = self.doc_pos_to_screen(tx + doc_w, ty);
+                let p2 = self.doc_pos_to_screen(tx + doc_w, ty + doc_h);
+                let p3 = self.doc_pos_to_screen(tx, ty + doc_h);
+                let mut mesh = egui::epaint::Mesh::with_texture(texture);
+                mesh.vertices = vec![
+                    egui::epaint::Vertex { pos: p0, uv: uv.left_top(), color: tint },
+                    egui::epaint::Vertex { pos: p1, uv: uv.right_top(), color: tint },
+                    egui::epaint::Vertex { pos: p2, uv: uv.right_bottom(), color: tint },
+                    egui::epaint::Vertex { pos: p3, uv: uv.left_bottom(), color: tint },
+                ];
+                mesh.indices = vec![0, 1, 2, 0, 2, 3];
+                painter.add(egui::Shape::mesh(mesh));
+            };
+            let paint_paper_quad = |painter: &egui::Painter, color: egui::Color32, tx: f32, ty: f32| {
+                let p0 = self.doc_pos_to_screen(tx, ty);
+                let p1 = self.doc_pos_to_screen(tx + doc_w, ty);
+                let p2 = self.doc_pos_to_screen(tx + doc_w, ty + doc_h);
+                let p3 = self.doc_pos_to_screen(tx, ty + doc_h);
+                let mut mesh = egui::epaint::Mesh::default();
+                mesh.vertices = vec![
+                    egui::epaint::Vertex { pos: p0, uv: egui::epaint::WHITE_UV, color },
+                    egui::epaint::Vertex { pos: p1, uv: egui::epaint::WHITE_UV, color },
+                    egui::epaint::Vertex { pos: p2, uv: egui::epaint::WHITE_UV, color },
+                    egui::epaint::Vertex { pos: p3, uv: egui::epaint::WHITE_UV, color },
+                ];
+                mesh.indices = vec![0, 1, 2, 0, 2, 3];
+                painter.add(egui::Shape::mesh(mesh));
+            };
+
+            for &(gx, gy) in tile_range {
+                let tx = gx as f32 * doc_w;
+                let ty = gy as f32 * doc_h;
+                let is_center = gx == 0 && gy == 0;
+                let tint = if is_center {
+                    egui::Color32::WHITE
+                } else {
+                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 210)
+                };
+                if !transformed_or_wrapped && is_center {
+                    if self.checkerboard {
+                        let cell = crate::app::checker_screen_cell_size(self.checker_size, self.zoom);
+                        let uv = egui::Rect::from_min_size(
+                            egui::pos2(0.0, 0.0),
+                            egui::vec2(
+                                image_rect.width() / (2.0 * cell),
+                                image_rect.height() / (2.0 * cell),
+                            ),
+                        );
+                        painter.image(
+                            self.checker_texture.id(),
+                            image_rect,
+                            uv,
+                            egui::Color32::WHITE,
+                        );
+                    } else {
+                        painter.rect_filled(image_rect, 0.0, crate::theme::canvas_paper_fill(self.theme));
+                    }
+                    if let Some(texture) = active_tex {
+                        painter.image(
+                            texture,
+                            image_rect,
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            egui::Color32::WHITE,
+                        );
+                    }
+                } else {
+                    if self.checkerboard {
+                        let cell = crate::app::checker_screen_cell_size(self.checker_size, self.zoom);
+                        let uv = egui::Rect::from_min_size(
+                            egui::pos2(0.0, 0.0),
+                            egui::vec2(
+                                image_rect.width() / (2.0 * cell),
+                                image_rect.height() / (2.0 * cell),
+                            ),
+                        );
+                        paint_doc_quad(painter, self.checker_texture.id(), uv, tint, tx, ty);
+                    } else {
+                        paint_paper_quad(painter, crate::theme::canvas_paper_fill(self.theme), tx, ty);
+                    }
+                    if let Some(texture) = active_tex {
+                        paint_doc_quad(
+                            painter,
+                            texture,
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            tint,
+                            tx,
+                            ty,
+                        );
+                    }
+                }
             }
+
             let edge = self.accent_color();
-            painter.rect_stroke(
-                image_rect,
-                0.0,
-                egui::Stroke::new(1.0_f32, edge),
-                egui::StrokeKind::Outside,
-            );
+            if !transformed_or_wrapped {
+                painter.rect_stroke(
+                    image_rect,
+                    0.0,
+                    egui::Stroke::new(1.0_f32, edge),
+                    egui::StrokeKind::Outside,
+                );
+            } else {
+                let corners = [
+                    self.doc_pos_to_screen(0.0, 0.0),
+                    self.doc_pos_to_screen(doc_w, 0.0),
+                    self.doc_pos_to_screen(doc_w, doc_h),
+                    self.doc_pos_to_screen(0.0, doc_h),
+                ];
+                let stroke = egui::Stroke::new(1.25_f32, edge);
+                for i in 0..4 {
+                    painter.line_segment([corners[i], corners[(i + 1) % 4]], stroke);
+                }
+            }
         }
 
         // Document grid: scaled with zoom, anchored at the image origin and

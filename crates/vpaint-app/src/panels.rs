@@ -1062,6 +1062,35 @@ impl super::app::EditorApp {
                             ui.close_menu();
                         }
                         ui.separator();
+                        ui.menu_button("Canvas View Transform", |ui| {
+                            if crate::theme::button(ui, "Rotate View +15°").clicked() {
+                                self.rotate_view_by(15.0);
+                            }
+                            if crate::theme::button(ui, "Rotate View −15°").clicked() {
+                                self.rotate_view_by(-15.0);
+                            }
+                            if crate::theme::button(ui, "Rotate View +90°").clicked() {
+                                self.rotate_view_by(90.0);
+                            }
+                            crate::theme::note_slider(ui.ctx());
+                            ui.add(
+                                egui::Slider::new(&mut self.view_rotation_deg, -180.0..=180.0)
+                                    .text("Angle")
+                                    .suffix("°")
+                                    .fixed_decimals(0),
+                            );
+                            ui.separator();
+                            ui.checkbox(&mut self.view_mirror_x, "Mirror View Horizontally");
+                            ui.checkbox(&mut self.view_mirror_y, "Mirror View Vertically");
+                            ui.checkbox(&mut self.wrap_around_mode, "Wrap-Around Tiling Mode");
+                            ui.separator();
+                            if crate::theme::button(ui, "Reset View Transform").clicked() {
+                                self.reset_view_transform();
+                                ui.close_menu();
+                            }
+                        });
+                        ui.checkbox(&mut self.wrap_around_mode, "Wrap-Around Tiling Mode");
+                        ui.separator();
                         if crate::theme::button(ui, "Audio Visualizer…")
                             .on_hover_text("Spectrum above the status bar. Output monitor only.")
                             .clicked()

@@ -2625,6 +2625,10 @@ pub(crate) struct EditorApp {
     pub(crate) active_stabilizer: vpaint_core::StrokeStabilizer,
     pub(crate) stroke_alpha_snapshot: Option<vpaint_core::Surface>,
     pub(crate) saved_selections: Vec<(String, vpaint_core::Selection)>,
+    pub(crate) view_rotation_deg: f32,
+    pub(crate) view_mirror_x: bool,
+    pub(crate) view_mirror_y: bool,
+    pub(crate) wrap_around_mode: bool,
     pub(crate) poly_lasso_line_mode: vpaint_core::PathLineMode,
     pub(crate) poly_lasso_smoothness: f32,
     pub(crate) poly_lasso_angle_mode: vpaint_core::PathAngleMode,
@@ -3461,6 +3465,10 @@ impl EditorApp {
             ),
             stroke_alpha_snapshot: None,
             saved_selections: Vec::new(),
+            view_rotation_deg: 0.0,
+            view_mirror_x: false,
+            view_mirror_y: false,
+            wrap_around_mode: false,
             poly_lasso_line_mode: settings.poly_lasso_line_mode,
             poly_lasso_smoothness: settings.poly_lasso_smoothness,
             poly_lasso_angle_mode: settings.poly_lasso_angle_mode,
@@ -5474,37 +5482,108 @@ impl EditorApp {
 
     // -------------------------------------------------------- Koordinaten
 
+    pub(crate) fn has_view_transform(&self) -> bool {
+        self.view_rotation_deg.abs() > 1e-4 || self.view_mirror_x || self.view_mirror_y
+    }
+
+    pub(crate) fn rotate_view_by(&mut self, delta_deg: f32) {
+        let mut deg = (self.view_rotation_deg + delta_deg) % 360.0;
+        if deg > 180.0 {
+            deg -= 360.0;
+        } else if deg <= -180.0 {
+            deg += 360.0;
+        }
+        if deg.abs() < 1e-3 {
+            deg = 0.0;
+        }
+        self.view_rotation_deg = deg;
+        self.status = format!("View rotation: {:.0}°", self.view_rotation_deg);
+    }
+
+    pub(crate) fn reset_view_transform(&mut self) {
+        self.view_rotation_deg = 0.0;
+        self.view_mirror_x = false;
+        self.view_mirror_y = false;
+        self.status = "View transform reset".to_owned();
+    }
+
+    fn doc_to_view_space(&self, x: f32, y: f32) -> (f32, f32) {
+        if !self.has_view_transform() {
+            return (x, y);
+        }
+        let cx = self.doc.width() as f32 * 0.5;
+        let cy = self.doc.height() as f32 * 0.5;
+        let mut dx = x - cx;
+        let mut dy = y - cy;
+        if self.view_mirror_x {
+            dx = -dx;
+        }
+        if self.view_mirror_y {
+            dy = -dy;
+        }
+        if self.view_rotation_deg.abs() > 1e-4 {
+            let (sin, cos) = self.view_rotation_deg.to_radians().sin_cos();
+            let rx = dx * cos - dy * sin;
+            let ry = dx * sin + dy * cos;
+            dx = rx;
+            dy = ry;
+        }
+        (cx + dx, cy + dy)
+    }
+
+    fn view_to_doc_space(&self, x: f32, y: f32) -> (f32, f32) {
+        if !self.has_view_transform() {
+            return (x, y);
+        }
+        let cx = self.doc.width() as f32 * 0.5;
+        let cy = self.doc.height() as f32 * 0.5;
+        let mut dx = x - cx;
+        let mut dy = y - cy;
+        if self.view_rotation_deg.abs() > 1e-4 {
+            let (sin, cos) = self.view_rotation_deg.to_radians().sin_cos();
+            let rx = dx * cos + dy * sin;
+            let ry = -dx * sin + dy * cos;
+            dx = rx;
+            dy = ry;
+        }
+        if self.view_mirror_x {
+            dx = -dx;
+        }
+        if self.view_mirror_y {
+            dy = -dy;
+        }
+        (cx + dx, cy + dy)
+    }
+
     pub(crate) fn screen_to_doc(&self, pos: egui::Pos2) -> Point {
-        let (x, y) = crate::ops::screen_to_doc_math(
-            (pos.x, pos.y),
-            (self.canvas_rect.min.x, self.canvas_rect.min.y),
-            (self.offset.x, self.offset.y),
-            self.zoom,
-        );
-        Point::new(x, y)
+        if !self.has_view_transform() {
+            let (x, y) = crate::ops::screen_to_doc_math(
+                (pos.x, pos.y),
+                (self.canvas_rect.min.x, self.canvas_rect.min.y),
+                (self.offset.x, self.offset.y),
+                self.zoom,
+            );
+            return Point::new(x, y);
+        }
+        let (dx, dy) = self.screen_to_doc_float(pos);
+        Point::new(dx.floor() as i32, dy.floor() as i32)
     }
 
     pub(crate) fn screen_to_doc_float(&self, pos: egui::Pos2) -> (f32, f32) {
         let zoom = self.zoom.max(f32::EPSILON);
-        (
-            (pos.x - self.canvas_rect.min.x - self.offset.x) / zoom,
-            (pos.y - self.canvas_rect.min.y - self.offset.y) / zoom,
-        )
+        let vx = (pos.x - self.canvas_rect.min.x - self.offset.x) / zoom;
+        let vy = (pos.y - self.canvas_rect.min.y - self.offset.y) / zoom;
+        self.view_to_doc_space(vx, vy)
     }
 
     pub(crate) fn doc_to_screen(&self, p: Point) -> egui::Pos2 {
-        let (x, y) = crate::ops::doc_to_screen_math(
-            (p.x as f32, p.y as f32),
-            (self.canvas_rect.min.x, self.canvas_rect.min.y),
-            (self.offset.x, self.offset.y),
-            self.zoom,
-        );
-        egui::pos2(x, y)
+        self.doc_pos_to_screen(p.x as f32, p.y as f32)
     }
 
     pub(crate) fn doc_pos_to_screen(&self, x: f32, y: f32) -> egui::Pos2 {
+        let (vx, vy) = self.doc_to_view_space(x, y);
         let (sx, sy) = crate::ops::doc_to_screen_math(
-            (x, y),
+            (vx, vy),
             (self.canvas_rect.min.x, self.canvas_rect.min.y),
             (self.offset.x, self.offset.y),
             self.zoom,

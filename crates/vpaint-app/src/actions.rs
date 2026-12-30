@@ -1211,6 +1211,34 @@ impl EditorApp {
                 dirty = union_dirty_rect(dirty, rect);
             }
             dirty
+        } else if self.wrap_around_mode {
+            let dw = self.doc.width().max(1) as i32;
+            let dh = self.doc.height().max(1) as i32;
+            let f0 = Point::new(from.x.rem_euclid(dw), from.y.rem_euclid(dh));
+            let mut dx = to.x - from.x;
+            let mut dy = to.y - from.y;
+            if dx.abs() > dw / 2 {
+                dx = ((dx + dw / 2).rem_euclid(dw)) - dw / 2;
+            }
+            if dy.abs() > dh / 2 {
+                dy = ((dy + dh / 2).rem_euclid(dh)) - dh / 2;
+            }
+            let t0 = Point::new(f0.x + dx, f0.y + dy);
+            let (surface, selection) = self.doc.active_layer_surface_and_selection_mut();
+            let mut dirty = None;
+            for oy in -1..=1 {
+                for ox in -1..=1 {
+                    let f = Point::new(f0.x + ox * dw, f0.y + oy * dh);
+                    let t = Point::new(t0.x + ox * dw, t0.y + oy * dh);
+                    let rect = if skip_first {
+                        paint_line_dirty_continue(surface, selection, color, &settings, kind, f, t)
+                    } else {
+                        paint_line_dirty(surface, selection, color, &settings, kind, f, t)
+                    };
+                    dirty = union_dirty_rect(dirty, rect);
+                }
+            }
+            dirty
         } else {
             let (surface, selection) = self.doc.active_layer_surface_and_selection_mut();
             if skip_first {
