@@ -168,7 +168,7 @@ The updater refuses dirty trees and root, never resets/stashes/force-pulls, and 
 | **Ctrl+Shift+V / Ctrl+Alt+V** | Paste into new layer / new image |
 | **Ctrl+Tab / Ctrl+1…9** | Next tab / select tab |
 | **F5–F9** | Toggle Tools / History / Layers / Colors / Settings |
-| **Ctrl+wheel**, middle-drag | Zoom at cursor, pan |
+| **Ctrl+wheel**, middle-drag / **Space+drag** | Zoom at cursor, pan |
 | **Esc** | Cancel paths, selections, measurements, dialogs or strokes |
 
 Full reference: [`docs/HOTKEYS.md`](docs/HOTKEYS.md).
@@ -198,7 +198,7 @@ Two separate MCP JSON-RPC 2.0 servers let you load only what you need ([`docs/MC
 
 ## Features
 
-- **Paint/retouch:** 34 tools including Brush, Eraser, Pencil, Fill, Gradient, Clone Stamp, Recolor, Healing, Liquify, Smudge, Blur/Sharpen, Dodge/Burn, Eyedropper, shapes, Crop, Zoom/Pan, Move, Text, Paths and **AI Zone**.
+- **Paint/retouch:** 34 tools including Brush, Eraser, Pencil, Fill (`Contiguous` & `Sample all layers`), Gradient (live drag preview, transparency mode, 15° Shift snap), Clone Stamp (`Aligned` & `Sample all layers`), Recolor, Healing, Liquify, Smudge, Blur/Sharpen, Dodge/Burn (tonal range & exposure), Eyedropper (1×1/3×3/5×5, right-click secondary), shapes (`Filled + Outline`, Shift constraints), interactive Crop frame (aspect ratios & handles), marquee Zoom, Spacebar-hold Pan, Move, Text, Paths and **AI Zone**, with persistent tool settings.
 - **Selections/masks & AI Work Zone:** rectangle, ellipse, lasso, Magic Wand, transform, feather, combine modes, selection masks, layer masks, mask editing, and a dedicated **AI Work Zone** selector (Rect / Ellipse / Lasso with Replace / Add / Subtract, theme-colored outline + dashed interior hatching and a clickable `×` close button) that stays independent of your normal selection and hard-sandboxes Live MCP edits (plus optional **Lock AI to Active Layer**).
 - **Layers/compositing:** groups, visibility/opacity, 21 blend modes, adjustment layers, free transform, resize/rotate/flip/crop/canvas operations.
 - **Effects:** 112 classical effects across Color, Tone, Blur, Photo, Stylize, Glitch, Dither, Line Art, Distort and Render categories (including Unsharp Mask, High-Pass, Clarity, Dehaze, Inner Shadow, Inner Glow, Tilt-Shift, Lens Blur, Channel Mixer, Film Grain, Halation, Polar Coordinates and Displacement Map), with a persistent **Favorites** category (click the heart next to any effect to favorite/unfavorite without closing the menu), live previews, parameters, presets and selection masking.

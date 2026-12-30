@@ -53,8 +53,9 @@ pub use ai_upscale::{
 };
 pub use blend::{BlendMode, blend_channel, blend_over, blend_over_f32};
 pub use brush::{
-    BrushKind, BrushSettings, MAX_BRUSH_RADIUS, paint_line, paint_line_dirty, paint_pencil_line,
-    stamp, stamp_dirty,
+    BrushKind, BrushSettings, DEFAULT_TONAL_EXPOSURE, FilterBrush, FilterBrushOptions,
+    MAX_BRUSH_RADIUS, TonalRange, paint_filter_line, paint_filter_line_with_options, paint_line,
+    paint_line_dirty, paint_pencil_line, stamp, stamp_dirty,
 };
 pub use clone_stamp::{clone_line, clone_stamp};
 pub use color::Rgba8;
@@ -160,8 +161,10 @@ pub use selection::{
 };
 pub use shapes::{
     CURVE_BEND_MAX, CURVE_MAX_SEGMENTS, CURVE_MIN_SEGMENTS, MAX_STROKE_WIDTH, ShapeOptions,
-    ShapeStyle, paint_curve_shape, paint_ellipse, paint_line_shape, paint_line_shape_dirty,
-    paint_line_shape_styled, paint_polygon_shape, paint_rect, paint_rounded_rect,
+    ShapeStyle, paint_curve_shape, paint_curve_shape_with_outline, paint_ellipse,
+    paint_ellipse_with_outline, paint_line_shape, paint_line_shape_dirty, paint_line_shape_styled,
+    paint_line_shape_with_outline, paint_polygon_shape, paint_polygon_shape_with_outline,
+    paint_rect, paint_rect_with_outline, paint_rounded_rect, paint_rounded_rect_with_outline,
     sanitize_corner_radius, sanitize_curve_bend, sanitize_stroke_width,
 };
 pub use surface::{ResampleFilter, Surface, SurfaceRevision};
@@ -1106,10 +1109,21 @@ mod api_contract {
         let _: RecolorLineFn = recolor_line;
         let _: fn(Rgba8, Rgba8, u8) -> bool = recolor_matches;
 
-        let _styles = [ShapeStyle::Filled, ShapeStyle::Outline];
+        let _styles = [
+            ShapeStyle::Filled,
+            ShapeStyle::Outline,
+            ShapeStyle::FilledAndOutline,
+        ];
         let _shape_options = ShapeOptions::outline(2.0);
+        let _filled_outline_options = ShapeOptions::filled_and_outline(2.0);
         assert_eq!(ShapeStyle::ALL.len(), ShapeStyle::COUNT);
         assert_eq!(ShapeOptions::default().style, ShapeStyle::Filled);
+        assert_eq!(TonalRange::ALL.len(), TonalRange::COUNT);
+        assert_eq!(TonalRange::default(), TonalRange::Midtones);
+        assert_eq!(
+            FilterBrushOptions::default().exposure,
+            DEFAULT_TONAL_EXPOSURE
+        );
         let _anchors = [
             CanvasAnchor::TopLeft,
             CanvasAnchor::Top,

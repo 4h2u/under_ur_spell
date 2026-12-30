@@ -8,16 +8,19 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use vpaint_core::{
-    CanvasAnchor, Document, EffectSpec, GradientOptions, History, Point, Rgba8,
+    CanvasAnchor, Document, EffectSpec, FilterBrushOptions, GradientOptions, History, Point, Rgba8,
     SelectionCombineMode, ShapeOptions, ShapeStyle, Surface, Tool,
     blend::BlendMode,
     brush::{
-        BrushKind, FilterBrush, SmudgeCarry, paint_filter_line, paint_line_dirty, paint_smudge_line,
+        BrushKind, FilterBrush, SmudgeCarry, paint_filter_line_with_options, paint_line_dirty,
+        paint_smudge_line,
     },
     clone_line, clone_stamp,
     geom::Rect,
-    paint_curve_shape, paint_ellipse, paint_gradient, paint_line_shape, paint_line_shape_styled,
-    paint_pencil_line, paint_polygon_shape, paint_rect, paint_rounded_rect, recolor_line,
+    paint_curve_shape, paint_curve_shape_with_outline, paint_ellipse, paint_ellipse_with_outline,
+    paint_gradient, paint_line_shape, paint_line_shape_styled, paint_line_shape_with_outline,
+    paint_pencil_line, paint_polygon_shape, paint_polygon_shape_with_outline, paint_rect,
+    paint_rect_with_outline, paint_rounded_rect, paint_rounded_rect_with_outline, recolor_line,
     recolor_stamp,
     selection::Selection,
     surface::ResampleFilter,
@@ -143,6 +146,88 @@ pub(crate) fn shape_rect(start: Point, current: Point) -> Option<Rect> {
 /// Line from two drag points; `None` when start and end are the same.
 pub(crate) fn shape_line(start: Point, current: Point) -> Option<(Point, Point)> {
     (start != current).then_some((start, current))
+}
+
+/// Constrains a shape drag end-point when Shift is held:
+/// square for Rectangle/RoundedRect, circle for Ellipse, 45° angle snap for Line/Curve.
+pub(crate) fn constrain_shape_drag(tool: Tool, start: Point, end: Point) -> Point {
+    match tool {
+        Tool::RectangleShape | Tool::RoundedRect | Tool::EllipseShape => {
+            let dx = end.x - start.x;
+            let dy = end.y - start.y;
+            let side = dx.abs().max(dy.abs());
+            let sx: i32 = if dx < 0 { -1 } else { 1 };
+            let sy: i32 = if dy < 0 { -1 } else { 1 };
+            Point::new(
+                start.x.saturating_add(sx.saturating_mul(side)),
+                start.y.saturating_add(sy.saturating_mul(side)),
+            )
+        }
+        Tool::LineShape | Tool::CurveShape => ops::snap_measurement_angle(start, end, 45.0),
+        _ => end,
+    }
+}
+
+/// Snaps a gradient drag end-point to 15° increments around `start` (Shift held).
+pub(crate) fn snap_gradient_point(start: Point, end: Point) -> Point {
+    ops::snap_measurement_angle(start, end, 15.0)
+}
+
+/// Computes a document-clamped crop rectangle from `anchor` to `cursor`,
+/// optionally preserving `aspect` across all four drag directions.
+pub(crate) fn apply_crop_aspect(
+    anchor: Point,
+    cursor: Point,
+    aspect: crate::settings::CropAspect,
+    doc_w: u32,
+    doc_h: u32,
+) -> Rect {
+    if doc_w == 0 || doc_h == 0 {
+        return Rect::new(0, 0, 0, 0);
+    }
+    let max_x = doc_w as i32;
+    let max_y = doc_h as i32;
+    let anchor = Point::new(anchor.x.clamp(0, max_x), anchor.y.clamp(0, max_y));
+    let cursor = Point::new(cursor.x.clamp(0, max_x), cursor.y.clamp(0, max_y));
+    let Some(ratio) = aspect.ratio(doc_w, doc_h) else {
+        return Rect::from_points(anchor, cursor);
+    };
+    let dx = cursor.x - anchor.x;
+    let dy = cursor.y - anchor.y;
+    if dx == 0 && dy == 0 {
+        return Rect::new(anchor.x, anchor.y, 0, 0);
+    }
+    let sign_x = if dx >= 0 { 1 } else { -1 };
+    let sign_y = if dy >= 0 { 1 } else { -1 };
+    let avail_w = if sign_x >= 0 {
+        (max_x - anchor.x).max(0)
+    } else {
+        anchor.x.max(0)
+    } as f32;
+    let avail_h = if sign_y >= 0 {
+        (max_y - anchor.y).max(0)
+    } else {
+        anchor.y.max(0)
+    } as f32;
+    let raw_w = dx.abs() as f32;
+    let raw_h = dy.abs() as f32;
+    let (mut w, mut h) = if raw_w >= raw_h * ratio {
+        (raw_w, raw_w / ratio)
+    } else {
+        (raw_h * ratio, raw_h)
+    };
+    if w > avail_w {
+        w = avail_w;
+        h = w / ratio;
+    }
+    if h > avail_h {
+        h = avail_h;
+        w = h * ratio;
+    }
+    let w_px = (w.round() as i32).clamp(0, avail_w as i32);
+    let h_px = (h.round() as i32).clamp(0, avail_h as i32);
+    let end = Point::new(anchor.x + sign_x * w_px, anchor.y + sign_y * h_px);
+    Rect::from_points(anchor, end)
 }
 
 /// Applies a selection change with lazy history: the snapshot is recorded
@@ -323,6 +408,7 @@ impl EditorApp {
         self.paste_transform = None;
         self.paste_drag = None;
         self.paste_move_pending = false;
+        self.pending_crop = None;
         self.history
             .begin_transition_labeled(self.doc.snapshot(), label);
         self.dirty = true;
@@ -469,6 +555,7 @@ impl EditorApp {
         self.paste_transform = None;
         self.paste_drag = None;
         self.paste_move_pending = false;
+        self.pending_crop = None;
         let label = self.history.undo_label().map(str::to_owned);
         let anim_tag = self.history.undo_tag();
         self.clear_partial_upload();
@@ -512,6 +599,7 @@ impl EditorApp {
         self.paste_transform = None;
         self.paste_drag = None;
         self.paste_move_pending = false;
+        self.pending_crop = None;
         let label = self.history.redo_label().map(str::to_owned);
         let anim_tag = self.history.redo_tag();
         self.clear_partial_upload();
@@ -709,11 +797,15 @@ impl EditorApp {
             }
             dirty
         } else if let Some(filter) = filter {
-            paint_filter_line(
+            paint_filter_line_with_options(
                 &mut self.doc.active_layer_mut().surface,
                 selection.as_ref(),
                 &settings,
                 filter,
+                FilterBrushOptions {
+                    tonal_range: self.dodge_burn_range,
+                    exposure: self.dodge_burn_exposure,
+                },
                 from,
                 to,
             )
@@ -852,7 +944,7 @@ impl EditorApp {
             return;
         }
         let color = self.color;
-        let Some(_) = self.doc.active_layer().surface.get(p) else {
+        let Some(px) = self.doc.active_layer().surface.get(p) else {
             return;
         };
         if self.doc.selection().is_some_and(|s| s.coverage(p) == 0) {
@@ -874,21 +966,21 @@ impl EditorApp {
             self.status = format!("Aggressively filled at ({}, {})", p.x, p.y);
             return;
         }
-        let Some(px) = self.doc.active_layer().surface.get(p) else {
-            return;
-        };
-        if self.fill_tolerance == 0 && px == color {
+        if !self.fill_sample_all_layers && self.fill_tolerance == 0 && px == color {
             self.status = "Fill: area already has this color.".to_owned();
             return;
         }
+        let sample_surface = self.fill_sample_all_layers.then(|| self.doc.composite());
         let selection = self.doc.selection().cloned();
         let mut trial = self.doc.active_layer().surface.clone();
-        let changed = ops::flood_fill(
+        let changed = ops::flood_fill_ex(
             &mut trial,
+            sample_surface.as_ref(),
             selection.as_ref(),
             p,
             color,
             self.fill_tolerance,
+            self.fill_contiguous,
         );
         if changed {
             self.record_before_labeled("Fill");
@@ -900,19 +992,73 @@ impl EditorApp {
     }
 
     pub(crate) fn pick_color_at(&mut self, p: Point) {
-        let composite = self.doc.composite();
-        let Some(color) = composite.get(p) else {
-            return;
+        self.pick_color_at_target(p, false);
+    }
+
+    /// Samples a color at `point` using `eyedropper_all_layers` and
+    /// `eyedropper_sample_size`, writing to secondary color when
+    /// `into_secondary` is true or primary color otherwise.
+    pub(crate) fn pick_color_at_target(&mut self, point: Point, into_secondary: bool) {
+        let composite;
+        let surface: &Surface = if self.eyedropper_all_layers || self.active_is_group() {
+            composite = self.doc.composite();
+            &composite
+        } else {
+            &self.doc.active_layer().surface
         };
-        if color.a == 0 {
+        if surface.get(point).is_none() {
+            return;
+        }
+        let r = self.eyedropper_sample_size.radius();
+        let mut r_sum = 0_u64;
+        let mut g_sum = 0_u64;
+        let mut b_sum = 0_u64;
+        let mut a_sum = 0_u64;
+        let mut count = 0_u64;
+        for dy in -r..=r {
+            for dx in -r..=r {
+                let sample_pt = Point::new(point.x.saturating_add(dx), point.y.saturating_add(dy));
+                if let Some(px) = surface.get(sample_pt)
+                    && px.a > 0
+                {
+                    r_sum += u64::from(px.r);
+                    g_sum += u64::from(px.g);
+                    b_sum += u64::from(px.b);
+                    a_sum += u64::from(px.a);
+                    count += 1;
+                }
+            }
+        }
+        if count == 0 {
             self.status = "Eyedropper: pixel is transparent.".to_owned();
             return;
         }
-        self.color = color;
-        self.status = format!(
-            "Pipette: #{:02X}{:02X}{:02X} (Alpha {})",
-            color.r, color.g, color.b, color.a
+        let half = count / 2;
+        let color = Rgba8::new(
+            ((r_sum + half) / count) as u8,
+            ((g_sum + half) / count) as u8,
+            ((b_sum + half) / count) as u8,
+            ((a_sum + half) / count) as u8,
         );
+        if into_secondary {
+            self.color2 = color;
+            if self.color_target == crate::color_ui::ColorTarget::Secondary {
+                self.color_hex_input = crate::color_ui::format_hex(color);
+                self.color_hex_invalid = false;
+            }
+            self.status = format!(
+                "Eyedropper (secondary): #{:02X}{:02X}{:02X} (Alpha {})",
+                color.r, color.g, color.b, color.a
+            );
+        } else {
+            self.color = color;
+            self.color_hex_input = crate::color_ui::format_hex(color);
+            self.color_hex_invalid = false;
+            self.status = format!(
+                "Pipette: #{:02X}{:02X}{:02X} (Alpha {})",
+                color.r, color.g, color.b, color.a
+            );
+        }
     }
 
     // ------------------------------------------------------------ Selection
@@ -1069,15 +1215,23 @@ impl EditorApp {
         }
     }
 
-    /// Magic-wand selection on the active layer, combined with the mode.
+    /// Magic-wand selection on the active layer (or composite when sampling all layers), combined with the mode.
     pub(crate) fn apply_magic_wand(&mut self, seed: Point, mode: SelectionCombineMode) {
-        if self.active_is_group() {
+        if !self.magic_wand_sample_all_layers && self.active_is_group() {
             self.magic_wand_live = None;
             self.status =
                 "Magic wand: active selection is a group — bitmap action not possible.".to_owned();
             return;
         }
-        let candidate = {
+        let candidate = if self.magic_wand_sample_all_layers {
+            let composite = self.doc.composite();
+            selection_ui::magic_wand_candidate(
+                &composite,
+                seed,
+                self.magic_wand_tolerance,
+                self.magic_wand_contiguous,
+            )
+        } else {
             let surface = &self.doc.active_layer().surface;
             selection_ui::magic_wand_candidate(
                 surface,
@@ -1105,7 +1259,7 @@ impl EditorApp {
     /// current tolerance/contiguous values, without a new click and
     /// without recording an extra history step per slider move.
     pub(crate) fn refresh_magic_wand_preview(&mut self) {
-        if self.active_is_group() {
+        if !self.magic_wand_sample_all_layers && self.active_is_group() {
             self.magic_wand_live = None;
             return;
         }
@@ -1116,7 +1270,15 @@ impl EditorApp {
         let mode = state.mode;
         let base = state.base_selection.clone();
         let recorded = state.recorded;
-        let candidate = {
+        let candidate = if self.magic_wand_sample_all_layers {
+            let composite = self.doc.composite();
+            selection_ui::magic_wand_candidate(
+                &composite,
+                seed,
+                self.magic_wand_tolerance,
+                self.magic_wand_contiguous,
+            )
+        } else {
             let surface = &self.doc.active_layer().surface;
             selection_ui::magic_wand_candidate(
                 surface,
@@ -1176,6 +1338,11 @@ impl EditorApp {
             style: self.shape_style,
             stroke_width: self.shape_stroke_width.to_bits(),
             color: self.color.to_array(),
+            color2: if self.shape_style == ShapeStyle::FilledAndOutline {
+                self.color2.to_array()
+            } else {
+                [0; 4]
+            },
             corner_radius: self.shape_corner_radius.to_bits(),
             curve_bend: self.curve_bend.to_bits(),
         }
@@ -1192,62 +1359,127 @@ impl EditorApp {
         };
         let selection = shape.selection.as_ref();
         match shape.tool {
-            Tool::RectangleShape => paint_rect(
-                &mut full,
-                selection,
-                shape_rect(shape.start, shape.current)?,
-                self.color,
-                options,
-            ),
-            Tool::EllipseShape => paint_ellipse(
-                &mut full,
-                selection,
-                shape_rect(shape.start, shape.current)?,
-                self.color,
-                options,
-            ),
-            Tool::LineShape => {
-                let (from, to) = shape_line(shape.start, shape.current)?;
-                paint_line_shape_styled(&mut full, selection, from, to, self.color, options);
-            }
-            Tool::RoundedRect => paint_rounded_rect(
-                &mut full,
-                selection,
-                shape_rect(shape.start, shape.current)?,
-                self.color,
-                options,
-                vpaint_core::sanitize_corner_radius(self.shape_corner_radius),
-            ),
-            Tool::CurveShape => {
-                let bend = crate::app::sanitize_curve_bend(self.curve_bend);
-                if options.style == ShapeStyle::Filled {
-                    paint_curve_shape(
+            Tool::RectangleShape => {
+                let rect = shape_rect(shape.start, shape.current)?;
+                if options.style == ShapeStyle::FilledAndOutline {
+                    paint_rect_with_outline(
                         &mut full,
                         selection,
-                        shape.start,
-                        shape.current,
-                        bend,
+                        rect,
                         self.color,
+                        self.color2,
                         options.stroke_width,
                     );
                 } else {
-                    let points = crate::app::curve_preview_points(shape.start, shape.current, bend);
-                    for pair in points.windows(2) {
-                        paint_line_shape_styled(
-                            &mut full, selection, pair[0], pair[1], self.color, options,
+                    paint_rect(&mut full, selection, rect, self.color, options);
+                }
+            }
+            Tool::EllipseShape => {
+                let rect = shape_rect(shape.start, shape.current)?;
+                if options.style == ShapeStyle::FilledAndOutline {
+                    paint_ellipse_with_outline(
+                        &mut full,
+                        selection,
+                        rect,
+                        self.color,
+                        self.color2,
+                        options.stroke_width,
+                    );
+                } else {
+                    paint_ellipse(&mut full, selection, rect, self.color, options);
+                }
+            }
+            Tool::LineShape => {
+                let (from, to) = shape_line(shape.start, shape.current)?;
+                if options.style == ShapeStyle::FilledAndOutline {
+                    paint_line_shape_with_outline(
+                        &mut full,
+                        selection,
+                        from,
+                        to,
+                        self.color,
+                        self.color2,
+                        options.stroke_width,
+                    );
+                } else {
+                    paint_line_shape_styled(&mut full, selection, from, to, self.color, options);
+                }
+            }
+            Tool::RoundedRect => {
+                let rect = shape_rect(shape.start, shape.current)?;
+                let radius = vpaint_core::sanitize_corner_radius(self.shape_corner_radius);
+                if options.style == ShapeStyle::FilledAndOutline {
+                    paint_rounded_rect_with_outline(
+                        &mut full,
+                        selection,
+                        rect,
+                        self.color,
+                        self.color2,
+                        options.stroke_width,
+                        radius,
+                    );
+                } else {
+                    paint_rounded_rect(&mut full, selection, rect, self.color, options, radius);
+                }
+            }
+            Tool::CurveShape => {
+                let bend = crate::app::sanitize_curve_bend(self.curve_bend);
+                match options.style {
+                    ShapeStyle::FilledAndOutline => {
+                        paint_curve_shape_with_outline(
+                            &mut full,
+                            selection,
+                            shape.start,
+                            shape.current,
+                            bend,
+                            self.color,
+                            self.color2,
+                            options.stroke_width,
                         );
+                    }
+                    ShapeStyle::Filled => {
+                        paint_curve_shape(
+                            &mut full,
+                            selection,
+                            shape.start,
+                            shape.current,
+                            bend,
+                            self.color,
+                            options.stroke_width,
+                        );
+                    }
+                    ShapeStyle::Outline => {
+                        let points =
+                            crate::app::curve_preview_points(shape.start, shape.current, bend);
+                        for pair in points.windows(2) {
+                            paint_line_shape_styled(
+                                &mut full, selection, pair[0], pair[1], self.color, options,
+                            );
+                        }
                     }
                 }
             }
             Tool::FreeformShape => {
-                paint_polygon_shape(
-                    &mut full,
-                    selection,
-                    &shape.points,
-                    self.color,
-                    crate::app::freeform_fill_enabled(options.style),
-                    crate::app::freeform_stroke_width(self.shape_stroke_width),
-                );
+                let stroke_width = crate::app::freeform_stroke_width(self.shape_stroke_width);
+                if options.style == ShapeStyle::FilledAndOutline {
+                    paint_polygon_shape_with_outline(
+                        &mut full,
+                        selection,
+                        &shape.points,
+                        self.color,
+                        self.color2,
+                        stroke_width,
+                    );
+                } else {
+                    paint_polygon_shape(
+                        &mut full,
+                        selection,
+                        &shape.points,
+                        self.color,
+                        crate::app::freeform_fill_enabled(options.style),
+                        stroke_width,
+                    );
+                }
             }
             _ => return None,
         }
@@ -1584,19 +1816,22 @@ impl EditorApp {
         let selection = self.doc.selection().cloned();
         let color = self.color;
         let had_text = !self.path_text.is_empty();
+        let draw_stroke = self.path_draw_stroke || self.path_text.trim().is_empty();
         let anchors =
             crate::text::polyline_char_anchors(&points, &self.path_text, self.path_offset);
         let style = crate::text::TextStyle::default();
         self.record_before_labeled("Path");
-        for segment in points.windows(2) {
-            paint_line_shape(
-                &mut self.doc.active_layer_mut().surface,
-                selection.as_ref(),
-                segment[0],
-                segment[1],
-                color,
-                self.path_stroke_width,
-            );
+        if draw_stroke {
+            for segment in points.windows(2) {
+                paint_line_shape(
+                    &mut self.doc.active_layer_mut().surface,
+                    selection.as_ref(),
+                    segment[0],
+                    segment[1],
+                    color,
+                    self.path_stroke_width,
+                );
+            }
         }
         for (ch, anchor) in anchors {
             let top = crate::text::em_box_top(anchor.y, self.path_text_size, style);
@@ -1612,7 +1847,9 @@ impl EditorApp {
             );
         }
         self.path_points.clear();
-        self.status = if had_text {
+        self.status = if had_text && !draw_stroke {
+            "Path committed (text only).".to_owned()
+        } else if had_text {
             "Path committed with text on path.".to_owned()
         } else {
             "Path committed (stroke only).".to_owned()
@@ -1987,17 +2224,76 @@ impl EditorApp {
 
     // -------------------------------------------------------------- Gradient
 
+    fn current_gradient_options(&self) -> GradientOptions {
+        GradientOptions {
+            kind: self.gradient_kind,
+            start: self.color,
+            end: if self.gradient_transparency_mode {
+                self.color.with_alpha(0)
+            } else {
+                self.color2
+            },
+        }
+    }
+
+    /// Swaps primary and secondary colors for reversing gradients.
+    pub(crate) fn reverse_gradient_colors(&mut self) {
+        std::mem::swap(&mut self.color, &mut self.color2);
+        let active = match self.color_target {
+            crate::color_ui::ColorTarget::Primary => self.color,
+            crate::color_ui::ColorTarget::Secondary => self.color2,
+        };
+        self.color_hex_input = crate::color_ui::format_hex(active);
+        self.color_hex_invalid = false;
+        self.settings_dirty = true;
+        self.status = "Gradient colors reversed (primary ↔ secondary)".to_owned();
+    }
+
+    /// Live-previews a gradient drag on a working copy without recording undo history.
+    pub(crate) fn preview_gradient_drag(&mut self, from: Point, to: Point) {
+        if self.doc.active_layer().is_group() {
+            return;
+        }
+        let options = self.current_gradient_options();
+        let base_doc = match &self.live_effect_preview {
+            Some(preview) => preview.base.clone(),
+            None => {
+                let base = self.doc.clone();
+                self.live_effect_preview = Some(crate::app::LiveEffectPreview {
+                    base: base.clone(),
+                    last_spec: EffectSpec::Invert,
+                    last_update: Instant::now(),
+                });
+                base
+            }
+        };
+        let mut working = base_doc;
+        let selection = working.selection().cloned();
+        let surface = &mut working.active_layer_mut().surface;
+        paint_gradient(surface, selection.as_ref(), from, to, options);
+        self.doc = working;
+        self.gpu_dirty = true;
+        self.clear_partial_upload();
+    }
+
+    /// Restores any active live gradient preview and commits the gradient as a single undo step.
+    pub(crate) fn commit_gradient_drag(&mut self, from: Point, to: Point) {
+        self.discard_live_effect_preview();
+        self.paint_gradient_drag(from, to);
+    }
+
+    /// Cancels any active live gradient preview and restores the base document.
+    pub(crate) fn cancel_gradient_preview(&mut self) {
+        self.discard_live_effect_preview();
+    }
+
     /// Paints a linear/radial gradient on the active bitmap layer.
     pub(crate) fn paint_gradient_drag(&mut self, from: Point, to: Point) {
         if self.active_bitmap_layer_mut("Gradient").is_none() {
             return;
         }
         let selection = self.doc.selection().cloned();
-        let options = GradientOptions {
-            kind: self.gradient_kind,
-            start: self.color,
-            end: self.color2,
-        };
+        let options = self.current_gradient_options();
         let degenerate = crate::app::gradient_is_degenerate(from, to);
         self.record_before_labeled("Gradient");
         let surface = &mut self.doc.active_layer_mut().surface;
@@ -2020,7 +2316,7 @@ impl EditorApp {
         let Some(DragState::Gradient { start, current }) = self.drag.take() else {
             return;
         };
-        self.paint_gradient_drag(start, current);
+        self.commit_gradient_drag(start, current);
     }
 
     // ---------------------------------------------------------- Clone stamp
@@ -2039,6 +2335,7 @@ impl EditorApp {
             return;
         }
         self.clone_source_anchor = Some(position);
+        self.clone_aligned_offset = None;
         self.clone_stroke = None;
         self.status = format!(
             "Clone stamp source set: ({}, {}) — now drag to paint.",
@@ -2046,7 +2343,7 @@ impl EditorApp {
         );
     }
 
-    /// Starts a clone-stamp stroke (snapshot of the active layer at the start).
+    /// Starts a clone-stamp stroke (snapshot of the active layer or composite at the start).
     pub(crate) fn begin_clone_stroke(&mut self, destination: Point) {
         if self.active_bitmap_layer_mut("Clone stamp").is_none() {
             return;
@@ -2058,8 +2355,24 @@ impl EditorApp {
         let Some(anchor) = self.clone_source_anchor else {
             return;
         };
-        let offset = crate::app::clone_stroke_offset(anchor, destination);
-        let source = self.doc.active_layer().surface.clone();
+        let offset = if self.clone_aligned {
+            if let Some(existing) = self.clone_aligned_offset {
+                existing
+            } else {
+                let computed = crate::app::clone_stroke_offset(anchor, destination);
+                self.clone_aligned_offset = Some(computed);
+                computed
+            }
+        } else {
+            let computed = crate::app::clone_stroke_offset(anchor, destination);
+            self.clone_aligned_offset = Some(computed);
+            computed
+        };
+        let source = if self.clone_sample_all_layers {
+            self.doc.composite()
+        } else {
+            self.doc.active_layer().surface.clone()
+        };
         let selection = self.doc.selection().cloned();
         // Record the snapshot only when the stamp actually changes pixels
         // (out of bounds/opacity 0 -> no empty undo step).
@@ -2913,15 +3226,12 @@ impl EditorApp {
         }
     }
 
-    /// Crops the document to the dragged rectangle.
-    pub(crate) fn commit_crop(&mut self) {
-        let Some(DragState::Crop { start, current }) = self.drag.take() else {
-            return;
-        };
-        let Some(rect) = shape_rect(start, current) else {
+    /// Crops the document to `rect` as a single undo step.
+    pub(crate) fn crop_document_to_rect(&mut self, rect: Rect) {
+        if rect.is_empty() {
             self.status = "Crop: empty rectangle.".to_owned();
             return;
-        };
+        }
         if rect.intersect(self.doc.bounds()).is_none() {
             self.status = "Crop: outside the canvas.".to_owned();
             return;
@@ -2938,6 +3248,54 @@ impl EditorApp {
         } else {
             self.status = "Cannot crop.".to_owned();
         }
+    }
+
+    /// Sets or updates the interactive pending crop rectangle, clamped to document bounds.
+    pub(crate) fn set_pending_crop(&mut self, rect: Rect) {
+        let clamped = rect.intersect(self.doc.bounds());
+        match clamped {
+            Some(clamped) if clamped.width > 0 && clamped.height > 0 => {
+                self.pending_crop = Some(clamped);
+                self.status = format!(
+                    "Crop box: {}×{} at ({}, {}) — Enter to apply, Esc to cancel.",
+                    clamped.width, clamped.height, clamped.x, clamped.y
+                );
+            }
+            _ => {
+                self.pending_crop = None;
+                self.status = "Crop: empty rectangle.".to_owned();
+            }
+        }
+    }
+
+    /// Applies the active pending crop rectangle to the document.
+    pub(crate) fn apply_pending_crop(&mut self) {
+        let Some(rect) = self.pending_crop.take() else {
+            return;
+        };
+        self.crop_document_to_rect(rect);
+    }
+
+    /// Cancels the active pending crop box without altering the document.
+    pub(crate) fn cancel_pending_crop(&mut self) {
+        if self.pending_crop.take().is_some() {
+            self.status = "Crop cancelled.".to_owned();
+        }
+    }
+
+    /// Finalizes a crop drag into the interactive `pending_crop` frame.
+    pub(crate) fn commit_crop(&mut self) {
+        let Some(DragState::Crop { start, current }) = self.drag.take() else {
+            return;
+        };
+        let rect = apply_crop_aspect(
+            start,
+            current,
+            self.crop_aspect,
+            self.doc.width(),
+            self.doc.height(),
+        );
+        self.set_pending_crop(rect);
     }
 
     /// Crop every layer to the bounds of the current selection.
@@ -3200,6 +3558,7 @@ impl EditorApp {
     /// Drops only transient canvas previews and in-progress interactions.
     /// Pixels already written and their history stay unchanged.
     pub(crate) fn cancel_canvas_transients(&mut self) -> bool {
+        let was_gradient_drag = matches!(self.drag, Some(DragState::Gradient { .. }));
         let had_transient = !self.path_points.is_empty()
             || !self.freeform_points.is_empty()
             || self.freeform_cursor.is_some()
@@ -3210,6 +3569,9 @@ impl EditorApp {
             || self.recolor_stroke.is_some()
             || self.pencil_last.is_some()
             || self.paste_drag.is_some();
+        if was_gradient_drag {
+            self.cancel_gradient_preview();
+        }
         self.path_points.clear();
         self.freeform_points.clear();
         self.freeform_cursor = None;
@@ -3243,6 +3605,9 @@ impl EditorApp {
         }
         if tool != Tool::MagicWand {
             self.magic_wand_live = None;
+        }
+        if tool != Tool::Crop {
+            self.pending_crop = None;
         }
         // Tool changes commit a floating paste/text/shape instead of dropping
         // the state. Dropping left the pixels in place but kept the text dialog
@@ -3305,7 +3670,7 @@ impl EditorApp {
             self.status = format!("Liquify radius: {radius:.1}");
             return;
         }
-        let radius = (self.brush.radius * factor).clamp(1.0, 128.0);
+        let radius = (self.brush.radius * factor).clamp(1.0, crate::settings::MAX_BRUSH_RADIUS);
         self.brush.radius = radius;
         self.status = format!("Brush size: {radius:.1}");
     }
@@ -10259,6 +10624,554 @@ mod tests {
             "continue_clone_stroke must expand gpu_partial_upload ({first_rect:?} -> {combined_rect:?})"
         );
         app.end_clone_stroke();
+    }
+
+    #[test]
+    fn flood_fill_at_supports_non_contiguous_and_sample_all_layers() {
+        // Non-contiguous fill crosses barriers on active layer.
+        let mut app = crate::app::EditorApp::test_new(Document::new(5, 3));
+        app.doc.active_layer_mut().surface.fill(Rgba8::WHITE);
+        for y in 0..3 {
+            app.doc
+                .active_layer_mut()
+                .surface
+                .set(Point::new(2, y), Rgba8::BLACK);
+        }
+        app.color = Rgba8::RED;
+        app.fill_contiguous = false;
+        app.flood_fill_at(Point::new(0, 0));
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(0, 0)),
+            Some(Rgba8::RED)
+        );
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(2, 1)),
+            Some(Rgba8::BLACK)
+        );
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(4, 2)),
+            Some(Rgba8::RED)
+        );
+
+        // Sample-all-layers fills transparent bottom layer bounded by line art on top layer,
+        // even when fill color matches the white background on the composite.
+        let mut app = crate::app::EditorApp::test_new(Document::new(5, 3));
+        app.doc.active_layer_mut().surface.fill(Rgba8::WHITE); // layer 0: white background
+        app.add_layer(); // layer 1: color target (transparent)
+        app.add_layer(); // layer 2: black vertical line art at x = 2
+        for y in 0..3 {
+            app.doc
+                .active_layer_mut()
+                .surface
+                .set(Point::new(2, y), Rgba8::BLACK);
+        }
+        app.set_active_path(&[1]);
+        let undo_before = app.history.undo_len();
+        app.color = Rgba8::WHITE;
+        app.fill_tolerance = 0;
+        app.fill_contiguous = true;
+        app.fill_sample_all_layers = true;
+        app.flood_fill_at(Point::new(0, 0));
+        assert_eq!(app.history.undo_len(), undo_before + 1);
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(0, 0)),
+            Some(Rgba8::WHITE)
+        );
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(1, 2)),
+            Some(Rgba8::WHITE)
+        );
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(2, 1)),
+            Some(Rgba8::TRANSPARENT)
+        );
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(3, 0)),
+            Some(Rgba8::TRANSPARENT)
+        );
+    }
+
+    #[test]
+    fn magic_wand_sample_all_layers_uses_composite_and_live_refresh() {
+        let mut app = crate::app::EditorApp::test_new(Document::new(5, 3));
+        app.doc.active_layer_mut().surface.fill(Rgba8::WHITE);
+        app.add_layer();
+        for y in 0..3 {
+            app.doc
+                .active_layer_mut()
+                .surface
+                .set(Point::new(2, y), Rgba8::BLACK);
+        }
+        app.set_active_path(&[0]);
+        app.magic_wand_tolerance = 0;
+        app.magic_wand_contiguous = true;
+        app.magic_wand_sample_all_layers = true;
+        app.apply_magic_wand(Point::new(0, 0), SelectionCombineMode::Replace);
+        let sel = app.doc.selection().expect("selection");
+        assert_eq!(sel.coverage(Point::new(0, 0)), 255);
+        assert_eq!(sel.coverage(Point::new(1, 2)), 255);
+        assert_eq!(sel.coverage(Point::new(2, 1)), 0);
+        assert_eq!(sel.coverage(Point::new(3, 0)), 0);
+
+        // Live refresh also respects composite when toggling contiguous off.
+        app.magic_wand_contiguous = false;
+        app.refresh_magic_wand_preview();
+        let sel = app.doc.selection().expect("refreshed selection");
+        assert_eq!(sel.coverage(Point::new(3, 0)), 255);
+        assert_eq!(sel.coverage(Point::new(2, 1)), 0);
+    }
+
+    #[test]
+    fn clone_stamp_aligned_and_sample_all_layers() {
+        // Aligned mode keeps offset across separate strokes until set_clone_source resets it.
+        let mut app = crate::app::EditorApp::test_new(Document::new(20, 10));
+        app.doc.active_layer_mut().surface.fill(Rgba8::WHITE);
+        app.doc
+            .active_layer_mut()
+            .surface
+            .set(Point::new(2, 2), Rgba8::RED);
+        app.doc
+            .active_layer_mut()
+            .surface
+            .set(Point::new(6, 2), Rgba8::BLUE);
+        app.brush.radius = 1.0;
+        app.brush.hardness = 1.0;
+        app.brush.opacity = 1.0;
+        app.clone_aligned = true;
+
+        app.set_clone_source(Point::new(2, 2));
+        assert!(app.clone_aligned_offset.is_none());
+
+        // First stroke: anchor (2, 2) -> dest (2, 6), offset = (0, -4).
+        app.begin_clone_stroke(Point::new(2, 6));
+        assert_eq!(app.clone_aligned_offset, Some(Point::new(0, -4)));
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(2, 6)),
+            Some(Rgba8::RED)
+        );
+        app.end_clone_stroke();
+
+        // Second stroke at (6, 6): aligned reuses offset (0, -4) -> samples (6, 2) = BLUE!
+        app.begin_clone_stroke(Point::new(6, 6));
+        assert_eq!(app.clone_aligned_offset, Some(Point::new(0, -4)));
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(6, 6)),
+            Some(Rgba8::BLUE)
+        );
+        app.end_clone_stroke();
+
+        // Resetting source clears aligned offset.
+        app.set_clone_source(Point::new(2, 2));
+        assert!(app.clone_aligned_offset.is_none());
+
+        // Sample-all-layers clones from a lower layer onto a transparent active layer.
+        let mut app = crate::app::EditorApp::test_new(Document::new(16, 16));
+        app.doc
+            .active_layer_mut()
+            .surface
+            .set(Point::new(3, 3), Rgba8::GREEN);
+        app.add_layer(); // active layer is transparent
+        app.brush.radius = 1.0;
+        app.brush.hardness = 1.0;
+        app.brush.opacity = 1.0;
+        app.clone_sample_all_layers = true;
+        app.set_clone_source(Point::new(3, 3));
+        app.begin_clone_stroke(Point::new(10, 10));
+        app.end_clone_stroke();
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(10, 10)),
+            Some(Rgba8::GREEN)
+        );
+    }
+
+    #[test]
+    fn dodge_burn_uses_tonal_range_and_exposure() {
+        let dodge_delta = |initial: u8, range: vpaint_core::TonalRange, exposure: f32| -> u8 {
+            let mut app = crate::app::EditorApp::test_new(Document::new(16, 16));
+            app.doc
+                .active_layer_mut()
+                .surface
+                .fill(Rgba8::opaque(initial, initial, initial));
+            app.brush.radius = 4.0;
+            app.brush.hardness = 1.0;
+            app.brush.opacity = 1.0;
+            app.dodge_burn_range = range;
+            app.dodge_burn_exposure = exposure;
+            app.begin_filter(Point::new(8, 8), FilterBrush::Dodge);
+            app.end_stroke();
+            app.doc
+                .active_layer()
+                .surface
+                .get(Point::new(8, 8))
+                .unwrap()
+                .r
+                .saturating_sub(initial)
+        };
+
+        let low_exp = dodge_delta(120, vpaint_core::TonalRange::Midtones, 0.15);
+        let high_exp = dodge_delta(120, vpaint_core::TonalRange::Midtones, 0.95);
+        assert!(
+            high_exp > low_exp,
+            "higher exposure should lighten more ({high_exp} vs {low_exp})"
+        );
+
+        let dark_in_shadows = dodge_delta(40, vpaint_core::TonalRange::Shadows, 0.8);
+        let bright_in_shadows = dodge_delta(210, vpaint_core::TonalRange::Shadows, 0.8);
+        assert!(
+            dark_in_shadows > bright_in_shadows,
+            "Shadows range should affect dark tones more ({dark_in_shadows} vs {bright_in_shadows})"
+        );
+    }
+
+    #[test]
+    fn eyedropper_sample_size_layer_source_and_secondary_target() {
+        let mut app = crate::app::EditorApp::test_new(Document::new(5, 5));
+        app.doc
+            .active_layer_mut()
+            .surface
+            .fill(Rgba8::opaque(100, 0, 0));
+        // Add an upper layer with a single pixel at (2, 2) = (200, 0, 0) and rest transparent.
+        app.add_layer();
+        app.doc
+            .active_layer_mut()
+            .surface
+            .set(Point::new(2, 2), Rgba8::opaque(200, 0, 0));
+
+        // 1x1 from composite at (2, 2) picks (200, 0, 0).
+        app.eyedropper_all_layers = true;
+        app.eyedropper_sample_size = crate::settings::EyedropperSampleSize::Point1x1;
+        app.pick_color_at(Point::new(2, 2));
+        assert_eq!(app.color, Rgba8::opaque(200, 0, 0));
+        assert_eq!(app.color_hex_input, "#C80000");
+
+        // 3x3 from composite at (2, 2): eight 100s + one 200 -> (800 + 200) / 9 = 111.
+        app.eyedropper_sample_size = crate::settings::EyedropperSampleSize::Average3x3;
+        app.pick_color_at_target(Point::new(2, 2), true);
+        assert_eq!(app.color2, Rgba8::opaque(111, 0, 0));
+        assert_eq!(app.color, Rgba8::opaque(200, 0, 0));
+
+        // Active-layer-only (eyedropper_all_layers = false) at (0, 0) is transparent on top layer.
+        app.eyedropper_all_layers = false;
+        app.eyedropper_sample_size = crate::settings::EyedropperSampleSize::Point1x1;
+        app.color = Rgba8::BLUE;
+        app.pick_color_at(Point::new(0, 0));
+        assert_eq!(app.color, Rgba8::BLUE);
+        assert!(app.status.contains("transparent"));
+
+        // 5x5 on top layer ignores transparent pixels and averages only the opaque (2, 2) pixel!
+        app.eyedropper_sample_size = crate::settings::EyedropperSampleSize::Average5x5;
+        app.pick_color_at(Point::new(2, 2));
+        assert_eq!(app.color, Rgba8::opaque(200, 0, 0));
+    }
+
+    #[test]
+    fn gradient_transparency_reverse_and_live_preview_commit_cancel() {
+        let mut app = crate::app::EditorApp::test_new(Document::new(16, 4));
+        app.color = Rgba8::RED;
+        app.color2 = Rgba8::BLUE;
+
+        // Reverse swaps primary & secondary and marks settings dirty.
+        app.settings_dirty = false;
+        app.reverse_gradient_colors();
+        assert_eq!(app.color, Rgba8::BLUE);
+        assert_eq!(app.color2, Rgba8::RED);
+        assert_eq!(app.color_hex_input, "#0000FF");
+        assert!(app.settings_dirty);
+
+        // Transparency mode fades primary to transparent instead of color2.
+        app.doc.active_layer_mut().surface.fill(Rgba8::TRANSPARENT);
+        app.gradient_transparency_mode = true;
+        let base_surface = app.doc.active_layer().surface.clone();
+        app.preview_gradient_drag(Point::new(0, 2), Point::new(15, 2));
+        assert!(app.live_effect_preview.is_some());
+        assert_eq!(app.history.undo_len(), 0);
+        assert!(!app.dirty);
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(0, 2)),
+            Some(Rgba8::BLUE)
+        );
+        assert_eq!(
+            app.doc
+                .active_layer()
+                .surface
+                .get(Point::new(15, 2))
+                .unwrap()
+                .a,
+            0
+        );
+
+        // Cancel restores exact base document.
+        app.cancel_gradient_preview();
+        assert!(app.live_effect_preview.is_none());
+        assert_eq!(app.doc.active_layer().surface, base_surface);
+        assert_eq!(app.history.undo_len(), 0);
+
+        // Preview then commit yields exactly 1 undo step and clean undo back to base.
+        app.preview_gradient_drag(Point::new(0, 2), Point::new(15, 2));
+        app.commit_gradient_drag(Point::new(0, 2), Point::new(15, 2));
+        assert!(app.live_effect_preview.is_none());
+        assert_eq!(app.history.undo_len(), 1);
+        assert!(app.dirty);
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(0, 2)),
+            Some(Rgba8::BLUE)
+        );
+        assert_eq!(
+            app.doc
+                .active_layer()
+                .surface
+                .get(Point::new(15, 2))
+                .unwrap()
+                .a,
+            0
+        );
+        app.undo();
+        assert_eq!(app.doc.active_layer().surface, base_surface);
+    }
+
+    #[test]
+    fn interactive_crop_pending_apply_cancel_aspect_and_tool_switch() {
+        let mut app = crate::app::EditorApp::test_new(Document::new(40, 30));
+        app.select_tool(Tool::Crop);
+
+        // set_pending_crop clamps to doc bounds.
+        app.set_pending_crop(Rect::new(-10, 5, 30, 40));
+        assert_eq!(app.pending_crop, Some(Rect::new(0, 5, 20, 25)));
+
+        // cancel_pending_crop clears without mutating doc.
+        app.cancel_pending_crop();
+        assert!(app.pending_crop.is_none());
+        assert_eq!((app.doc.width(), app.doc.height()), (40, 30));
+
+        // Switching away from Tool::Crop clears pending_crop.
+        app.set_pending_crop(Rect::new(4, 4, 16, 12));
+        assert!(app.pending_crop.is_some());
+        app.select_tool(Tool::Brush);
+        assert!(app.pending_crop.is_none());
+
+        // apply_pending_crop crops with 1 undo step and clears pending_crop.
+        app.select_tool(Tool::Crop);
+        app.set_pending_crop(Rect::new(5, 5, 20, 10));
+        app.apply_pending_crop();
+        assert!(app.pending_crop.is_none());
+        assert_eq!((app.doc.width(), app.doc.height()), (20, 10));
+        assert_eq!(app.history.undo_len(), 1);
+
+        // apply_crop_aspect checks.
+        assert_eq!(
+            apply_crop_aspect(
+                Point::new(10, 10),
+                Point::new(60, 25),
+                crate::settings::CropAspect::Square1x1,
+                200,
+                200
+            ),
+            Rect::new(10, 10, 50, 50)
+        );
+        assert_eq!(
+            apply_crop_aspect(
+                Point::new(10, 10),
+                Point::new(170, 20),
+                crate::settings::CropAspect::Ratio16x9,
+                400,
+                300
+            ),
+            Rect::new(10, 10, 160, 90)
+        );
+        // Up-left drag with square constraint clamped to doc edge.
+        let clamped_sq = apply_crop_aspect(
+            Point::new(50, 30),
+            Point::new(0, 0),
+            crate::settings::CropAspect::Square1x1,
+            200,
+            200,
+        );
+        assert_eq!(clamped_sq, Rect::new(20, 0, 30, 30));
+    }
+
+    #[test]
+    fn shapes_filled_and_outline_color2_refresh_and_drag_constraints() {
+        let mut app = crate::app::EditorApp::test_new(Document::new(40, 40));
+        app.color = Rgba8::RED;
+        app.color2 = Rgba8::BLUE;
+        app.shape_style = ShapeStyle::FilledAndOutline;
+        app.shape_stroke_width = 4.0;
+        app.shape_corner_radius = 4.0;
+        app.curve_bend = 0.5;
+
+        // Rectangle FilledAndOutline renders interior fill (RED) and border outline (BLUE).
+        app.tool = Tool::RectangleShape;
+        app.drag = Some(DragState::Shape {
+            start: Point::new(4, 4),
+            current: Point::new(34, 34),
+        });
+        app.commit_shape();
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(19, 19)),
+            Some(Rgba8::RED)
+        );
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(5, 19)),
+            Some(Rgba8::BLUE)
+        );
+
+        // Changing color2 triggers refresh_floating_shape for FilledAndOutline!
+        app.color2 = Rgba8::GREEN;
+        app.refresh_floating_shape();
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(19, 19)),
+            Some(Rgba8::RED)
+        );
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(5, 19)),
+            Some(Rgba8::GREEN)
+        );
+        app.commit_paste_transform();
+
+        // Smoke-check all other shape tools with FilledAndOutline.
+        for tool in [
+            Tool::RoundedRect,
+            Tool::EllipseShape,
+            Tool::LineShape,
+            Tool::CurveShape,
+        ] {
+            let mut app = crate::app::EditorApp::test_new(Document::new(40, 40));
+            app.color = Rgba8::RED;
+            app.color2 = Rgba8::BLUE;
+            app.shape_style = ShapeStyle::FilledAndOutline;
+            app.shape_stroke_width = 6.0;
+            app.curve_bend = 0.5;
+            app.tool = tool;
+            app.drag = Some(DragState::Shape {
+                start: Point::new(6, 6),
+                current: Point::new(34, 34),
+            });
+            app.commit_shape();
+            assert!(
+                app.floating_shape.is_some(),
+                "{tool:?} with FilledAndOutline must produce visible pixels"
+            );
+            let pixels = app.doc.active_layer().surface.pixels();
+            assert!(
+                pixels.iter().any(|p| p.a > 0 && p.b > p.r),
+                "{tool:?} should contain outline color pixels"
+            );
+        }
+
+        // FreeformShape with FilledAndOutline.
+        let mut poly_app = crate::app::EditorApp::test_new(Document::new(40, 40));
+        poly_app.color = Rgba8::RED;
+        poly_app.color2 = Rgba8::BLUE;
+        poly_app.shape_style = ShapeStyle::FilledAndOutline;
+        poly_app.shape_stroke_width = 4.0;
+        poly_app.tool = Tool::FreeformShape;
+        poly_app.freeform_points = vec![Point::new(6, 6), Point::new(34, 6), Point::new(20, 34)];
+        poly_app.close_freeform_shape();
+        assert_eq!(
+            poly_app.doc.active_layer().surface.get(Point::new(20, 14)),
+            Some(Rgba8::RED)
+        );
+        assert_eq!(
+            poly_app.doc.active_layer().surface.get(Point::new(20, 6)),
+            Some(Rgba8::BLUE)
+        );
+
+        // Drag constraint helpers.
+        assert_eq!(
+            constrain_shape_drag(Tool::RectangleShape, Point::new(10, 10), Point::new(40, 20)),
+            Point::new(40, 40)
+        );
+        assert_eq!(
+            constrain_shape_drag(Tool::EllipseShape, Point::new(20, 20), Point::new(5, 18)),
+            Point::new(5, 5)
+        );
+        assert_eq!(
+            constrain_shape_drag(Tool::LineShape, Point::ZERO, Point::new(20, 2)),
+            Point::new(20, 0)
+        );
+        assert_eq!(
+            snap_gradient_point(Point::ZERO, Point::new(100, 3)),
+            Point::new(100, 0)
+        );
+    }
+
+    #[test]
+    fn path_draw_stroke_false_and_brush_radius_up_to_512() {
+        // With text + path_draw_stroke = false, polyline stroke is omitted while text still renders.
+        let mut with_stroke = crate::app::EditorApp::test_new(Document::new(120, 60));
+        with_stroke
+            .doc
+            .active_layer_mut()
+            .surface
+            .fill(Rgba8::TRANSPARENT);
+        with_stroke.color = Rgba8::RED;
+        with_stroke.path_text = "A".to_owned();
+        with_stroke.path_draw_stroke = true;
+        with_stroke.path_points = vec![Point::new(10, 50), Point::new(110, 50)];
+        with_stroke.commit_path();
+
+        let mut text_only = crate::app::EditorApp::test_new(Document::new(120, 60));
+        text_only
+            .doc
+            .active_layer_mut()
+            .surface
+            .fill(Rgba8::TRANSPARENT);
+        text_only.color = Rgba8::RED;
+        text_only.path_text = "A".to_owned();
+        text_only.path_draw_stroke = false;
+        text_only.path_points = vec![Point::new(10, 50), Point::new(110, 50)];
+        text_only.commit_path();
+
+        assert_eq!(
+            with_stroke
+                .doc
+                .active_layer()
+                .surface
+                .get(Point::new(105, 50)),
+            Some(Rgba8::RED)
+        );
+        assert_eq!(
+            text_only
+                .doc
+                .active_layer()
+                .surface
+                .get(Point::new(105, 50)),
+            Some(Rgba8::TRANSPARENT)
+        );
+        assert!(
+            text_only
+                .doc
+                .active_layer()
+                .surface
+                .pixels()
+                .iter()
+                .any(|p| p.a > 0),
+            "text-only path must still render glyph pixels"
+        );
+
+        // When text is empty, stroke is still drawn even if path_draw_stroke == false.
+        let mut empty_text = crate::app::EditorApp::test_new(Document::new(40, 20));
+        empty_text.color = Rgba8::RED;
+        empty_text.path_text.clear();
+        empty_text.path_draw_stroke = false;
+        empty_text.path_points = vec![Point::new(5, 10), Point::new(35, 10)];
+        empty_text.commit_path();
+        assert_eq!(
+            empty_text
+                .doc
+                .active_layer()
+                .surface
+                .get(Point::new(20, 10)),
+            Some(Rgba8::RED)
+        );
+
+        // Brush radius clamps at 512.0 instead of 128.0.
+        let mut brush_app = crate::app::EditorApp::test_new(Document::new(16, 16));
+        brush_app.brush.radius = 200.0;
+        brush_app.adjust_brush_radius(2.0);
+        assert_eq!(brush_app.brush.radius, 400.0);
+        brush_app.adjust_brush_radius(10.0);
+        assert_eq!(brush_app.brush.radius, 512.0);
     }
 }
 

@@ -8,7 +8,10 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use vpaint_core::{GradientKind, Rgba8, ShapeStyle};
+use vpaint_core::{
+    DEFAULT_TONAL_EXPOSURE, GradientKind, LiquifyMode, LiquifyOptions, Rgba8, ShapeStyle,
+    TonalRange,
+};
 
 /// Current schema version of the settings file.
 pub(crate) const SETTINGS_VERSION: u32 = 1;
@@ -241,6 +244,82 @@ impl RenderingIntent {
     }
 }
 
+/// Eyedropper sample footprint (single pixel vs. box average).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum EyedropperSampleSize {
+    #[default]
+    Point1x1,
+    Average3x3,
+    Average5x5,
+}
+
+impl EyedropperSampleSize {
+    pub(crate) const ALL: [Self; 3] = [Self::Point1x1, Self::Average3x3, Self::Average5x5];
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Point1x1 => "1×1",
+            Self::Average3x3 => "3×3",
+            Self::Average5x5 => "5×5",
+        }
+    }
+
+    pub(crate) const fn radius(self) -> i32 {
+        match self {
+            Self::Point1x1 => 0,
+            Self::Average3x3 => 1,
+            Self::Average5x5 => 2,
+        }
+    }
+}
+
+/// Aspect-ratio constraint for interactive cropping.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CropAspect {
+    #[default]
+    Free,
+    Square1x1,
+    Ratio4x3,
+    Ratio16x9,
+    Ratio3x2,
+    Original,
+}
+
+impl CropAspect {
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Free,
+        Self::Square1x1,
+        Self::Ratio4x3,
+        Self::Ratio16x9,
+        Self::Ratio3x2,
+        Self::Original,
+    ];
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Free => "Free",
+            Self::Square1x1 => "1:1",
+            Self::Ratio4x3 => "4:3",
+            Self::Ratio16x9 => "16:9",
+            Self::Ratio3x2 => "3:2",
+            Self::Original => "Original",
+        }
+    }
+
+    pub(crate) fn ratio(self, doc_w: u32, doc_h: u32) -> Option<f32> {
+        match self {
+            Self::Free => None,
+            Self::Square1x1 => Some(1.0),
+            Self::Ratio4x3 => Some(4.0 / 3.0),
+            Self::Ratio16x9 => Some(16.0 / 9.0),
+            Self::Ratio3x2 => Some(3.0 / 2.0),
+            Self::Original => (doc_w > 0 && doc_h > 0).then(|| doc_w as f32 / doc_h as f32),
+        }
+    }
+}
+
 pub(crate) const DEFAULT_GUIDE_COLOR: [u8; 3] = [0xe7, 0xa3, 0xb4];
 pub(crate) const DEFAULT_ANGLE_SNAP: f32 = 15.0;
 
@@ -383,9 +462,28 @@ pub(crate) const MIN_UNDO_MEMORY_MB: u32 = 64;
 pub(crate) const MAX_UNDO_MEMORY_MB: u32 = 8192;
 
 const MIN_BRUSH_RADIUS: f32 = 1.0;
-const MAX_BRUSH_RADIUS: f32 = 128.0;
+pub(crate) const MAX_BRUSH_RADIUS: f32 = 512.0;
 const MIN_STROKE_WIDTH: f32 = 1.0;
 const MAX_STROKE_WIDTH: f32 = 64.0;
+
+fn default_true() -> bool {
+    true
+}
+fn default_magic_wand_tolerance() -> u8 {
+    24
+}
+fn default_recolor_tolerance() -> u8 {
+    crate::app::DEFAULT_RECOLOR_TOLERANCE
+}
+fn default_healing_strength() -> f32 {
+    0.8
+}
+fn default_dodge_burn_exposure() -> f32 {
+    DEFAULT_TONAL_EXPOSURE
+}
+fn default_shape_corner_radius() -> f32 {
+    12.0
+}
 
 /// Automatically update installed AI runtime/model packs in the background.
 pub(crate) const DEFAULT_AI_AUTO_UPDATE: bool = true;
@@ -412,6 +510,50 @@ pub(crate) struct PersistedSettings {
     pub(crate) shape_stroke_width: f32,
     /// Zuletzt genutzter Farbverlaufs-Typ (Linear/Radial).
     pub(crate) gradient_kind: GradientKind,
+    #[serde(default)]
+    pub(crate) fill_tolerance: u8,
+    #[serde(default = "default_true")]
+    pub(crate) fill_contiguous: bool,
+    #[serde(default)]
+    pub(crate) fill_sample_all_layers: bool,
+    #[serde(default)]
+    pub(crate) fill_aggressive: bool,
+    #[serde(default = "default_magic_wand_tolerance")]
+    pub(crate) magic_wand_tolerance: u8,
+    #[serde(default = "default_true")]
+    pub(crate) magic_wand_contiguous: bool,
+    #[serde(default)]
+    pub(crate) magic_wand_sample_all_layers: bool,
+    #[serde(default = "default_recolor_tolerance")]
+    pub(crate) recolor_tolerance: u8,
+    #[serde(default = "default_healing_strength")]
+    pub(crate) healing_strength: f32,
+    #[serde(default)]
+    pub(crate) clone_aligned: bool,
+    #[serde(default)]
+    pub(crate) clone_sample_all_layers: bool,
+    #[serde(default)]
+    pub(crate) dodge_burn_range: TonalRange,
+    #[serde(default = "default_dodge_burn_exposure")]
+    pub(crate) dodge_burn_exposure: f32,
+    #[serde(default)]
+    pub(crate) eyedropper_sample_size: EyedropperSampleSize,
+    #[serde(default = "default_true")]
+    pub(crate) eyedropper_all_layers: bool,
+    #[serde(default)]
+    pub(crate) liquify_mode: LiquifyMode,
+    #[serde(default)]
+    pub(crate) liquify_options: LiquifyOptions,
+    #[serde(default = "default_shape_corner_radius")]
+    pub(crate) shape_corner_radius: f32,
+    #[serde(default)]
+    pub(crate) curve_bend: f32,
+    #[serde(default)]
+    pub(crate) gradient_transparency_mode: bool,
+    #[serde(default)]
+    pub(crate) crop_aspect: CropAspect,
+    #[serde(default = "default_true")]
+    pub(crate) path_draw_stroke: bool,
     /// Undo-Limit (1..=256).
     pub(crate) undo_limit: usize,
     /// Show the transparency checkerboard on the canvas.
@@ -530,6 +672,28 @@ impl Default for PersistedSettings {
             shape_style: ShapeStyle::Filled,
             shape_stroke_width: 2.0,
             gradient_kind: GradientKind::Linear,
+            fill_tolerance: 0,
+            fill_contiguous: true,
+            fill_sample_all_layers: false,
+            fill_aggressive: false,
+            magic_wand_tolerance: default_magic_wand_tolerance(),
+            magic_wand_contiguous: true,
+            magic_wand_sample_all_layers: false,
+            recolor_tolerance: default_recolor_tolerance(),
+            healing_strength: default_healing_strength(),
+            clone_aligned: false,
+            clone_sample_all_layers: false,
+            dodge_burn_range: TonalRange::Midtones,
+            dodge_burn_exposure: default_dodge_burn_exposure(),
+            eyedropper_sample_size: EyedropperSampleSize::Point1x1,
+            eyedropper_all_layers: true,
+            liquify_mode: LiquifyMode::Push,
+            liquify_options: LiquifyOptions::default(),
+            shape_corner_radius: default_shape_corner_radius(),
+            curve_bend: 0.0,
+            gradient_transparency_mode: false,
+            crop_aspect: CropAspect::Free,
+            path_draw_stroke: true,
             undo_limit: DEFAULT_UNDO_LIMIT,
             checkerboard: DEFAULT_CHECKERBOARD,
             checker_size: DEFAULT_CHECKER_SIZE,
@@ -615,6 +779,39 @@ impl PersistedSettings {
         );
         self.brush_hardness = clamp_or(self.brush_hardness, 0.0, 1.0, defaults.brush_hardness);
         self.brush_opacity = clamp_or(self.brush_opacity, 0.01, 1.0, defaults.brush_opacity);
+        self.healing_strength =
+            clamp_or(self.healing_strength, 0.0, 1.0, defaults.healing_strength);
+        self.dodge_burn_exposure = clamp_or(
+            self.dodge_burn_exposure,
+            0.05,
+            1.0,
+            defaults.dodge_burn_exposure,
+        );
+        self.liquify_options.radius = clamp_or(
+            self.liquify_options.radius,
+            1.0,
+            512.0,
+            defaults.liquify_options.radius,
+        );
+        self.liquify_options.strength = clamp_or(
+            self.liquify_options.strength,
+            0.0,
+            1.0,
+            defaults.liquify_options.strength,
+        );
+        self.liquify_options.hardness = clamp_or(
+            self.liquify_options.hardness,
+            0.0,
+            1.0,
+            defaults.liquify_options.hardness,
+        );
+        self.shape_corner_radius = clamp_or(
+            self.shape_corner_radius,
+            0.0,
+            256.0,
+            defaults.shape_corner_radius,
+        );
+        self.curve_bend = clamp_or(self.curve_bend, -2.0, 2.0, defaults.curve_bend);
         self.ui_font_size = clamp_or(
             self.ui_font_size,
             MIN_UI_FONT_SIZE,
@@ -1580,6 +1777,203 @@ mod tests {
             .remove("favorite_effects");
         let parsed: PersistedSettings = serde_json::from_value(value).expect("parse legacy");
         assert!(parsed.favorite_effects.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn eyedropper_sample_size_and_crop_aspect_metadata_and_serde() {
+        assert_eq!(EyedropperSampleSize::ALL.len(), 3);
+        assert_eq!(EyedropperSampleSize::Point1x1.label(), "1×1");
+        assert_eq!(EyedropperSampleSize::Average3x3.label(), "3×3");
+        assert_eq!(EyedropperSampleSize::Average5x5.label(), "5×5");
+        assert_eq!(EyedropperSampleSize::Point1x1.radius(), 0);
+        assert_eq!(EyedropperSampleSize::Average3x3.radius(), 1);
+        assert_eq!(EyedropperSampleSize::Average5x5.radius(), 2);
+        for size in EyedropperSampleSize::ALL {
+            let json = serde_json::to_string(&size).expect("serialize sample size");
+            let parsed: EyedropperSampleSize =
+                serde_json::from_str(&json).expect("deserialize sample size");
+            assert_eq!(parsed, size);
+        }
+
+        assert_eq!(CropAspect::ALL.len(), 6);
+        assert_eq!(CropAspect::Free.label(), "Free");
+        assert_eq!(CropAspect::Square1x1.label(), "1:1");
+        assert_eq!(CropAspect::Ratio4x3.label(), "4:3");
+        assert_eq!(CropAspect::Ratio16x9.label(), "16:9");
+        assert_eq!(CropAspect::Ratio3x2.label(), "3:2");
+        assert_eq!(CropAspect::Original.label(), "Original");
+        assert_eq!(CropAspect::Free.ratio(800, 600), None);
+        assert_eq!(CropAspect::Square1x1.ratio(800, 600), Some(1.0));
+        assert!((CropAspect::Ratio4x3.ratio(800, 600).unwrap() - 4.0 / 3.0).abs() < 1e-6);
+        assert!((CropAspect::Ratio16x9.ratio(800, 600).unwrap() - 16.0 / 9.0).abs() < 1e-6);
+        assert!((CropAspect::Ratio3x2.ratio(800, 600).unwrap() - 1.5).abs() < 1e-6);
+        assert!((CropAspect::Original.ratio(800, 400).unwrap() - 2.0).abs() < 1e-6);
+        assert_eq!(CropAspect::Original.ratio(0, 400), None);
+        for aspect in CropAspect::ALL {
+            let json = serde_json::to_string(&aspect).expect("serialize crop aspect");
+            let parsed: CropAspect = serde_json::from_str(&json).expect("deserialize crop aspect");
+            assert_eq!(parsed, aspect);
+        }
+    }
+
+    #[test]
+    fn tool_settings_roundtrip_legacy_fallback_and_clamping() {
+        let dir = temp_dir("tool-settings");
+        let path = dir.join("settings.json");
+
+        let custom = PersistedSettings {
+            brush_radius: 400.0,
+            fill_tolerance: 42,
+            fill_contiguous: false,
+            fill_sample_all_layers: true,
+            fill_aggressive: true,
+            magic_wand_tolerance: 64,
+            magic_wand_contiguous: false,
+            magic_wand_sample_all_layers: true,
+            recolor_tolerance: 55,
+            healing_strength: 0.35,
+            clone_aligned: true,
+            clone_sample_all_layers: true,
+            dodge_burn_range: TonalRange::Highlights,
+            dodge_burn_exposure: 0.75,
+            eyedropper_sample_size: EyedropperSampleSize::Average5x5,
+            eyedropper_all_layers: false,
+            liquify_mode: LiquifyMode::Twirl,
+            liquify_options: LiquifyOptions {
+                radius: 96.0,
+                strength: 0.9,
+                hardness: 0.2,
+            },
+            shape_corner_radius: 36.0,
+            curve_bend: -1.25,
+            gradient_transparency_mode: true,
+            crop_aspect: CropAspect::Ratio16x9,
+            path_draw_stroke: false,
+            ..PersistedSettings::default()
+        };
+        save_to(&path, &custom).expect("save custom tool settings");
+        let loaded = load_from(&path);
+        assert_eq!(loaded.brush_radius, 400.0);
+        assert_eq!(loaded.fill_tolerance, 42);
+        assert!(!loaded.fill_contiguous);
+        assert!(loaded.fill_sample_all_layers);
+        assert!(loaded.fill_aggressive);
+        assert_eq!(loaded.magic_wand_tolerance, 64);
+        assert!(!loaded.magic_wand_contiguous);
+        assert!(loaded.magic_wand_sample_all_layers);
+        assert_eq!(loaded.recolor_tolerance, 55);
+        assert_eq!(loaded.healing_strength, 0.35);
+        assert!(loaded.clone_aligned);
+        assert!(loaded.clone_sample_all_layers);
+        assert_eq!(loaded.dodge_burn_range, TonalRange::Highlights);
+        assert_eq!(loaded.dodge_burn_exposure, 0.75);
+        assert_eq!(
+            loaded.eyedropper_sample_size,
+            EyedropperSampleSize::Average5x5
+        );
+        assert!(!loaded.eyedropper_all_layers);
+        assert_eq!(loaded.liquify_mode, LiquifyMode::Twirl);
+        assert_eq!(
+            loaded.liquify_options,
+            LiquifyOptions {
+                radius: 96.0,
+                strength: 0.9,
+                hardness: 0.2,
+            }
+        );
+        assert_eq!(loaded.shape_corner_radius, 36.0);
+        assert_eq!(loaded.curve_bend, -1.25);
+        assert!(loaded.gradient_transparency_mode);
+        assert_eq!(loaded.crop_aspect, CropAspect::Ratio16x9);
+        assert!(!loaded.path_draw_stroke);
+
+        // Legacy settings.json missing all new tool fields must deserialize to defaults.
+        let mut legacy_json = serde_json::to_value(PersistedSettings::default()).expect("to_value");
+        let obj = legacy_json.as_object_mut().expect("object");
+        for key in [
+            "fill_tolerance",
+            "fill_contiguous",
+            "fill_sample_all_layers",
+            "fill_aggressive",
+            "magic_wand_tolerance",
+            "magic_wand_contiguous",
+            "magic_wand_sample_all_layers",
+            "recolor_tolerance",
+            "healing_strength",
+            "clone_aligned",
+            "clone_sample_all_layers",
+            "dodge_burn_range",
+            "dodge_burn_exposure",
+            "eyedropper_sample_size",
+            "eyedropper_all_layers",
+            "liquify_mode",
+            "liquify_options",
+            "shape_corner_radius",
+            "curve_bend",
+            "gradient_transparency_mode",
+            "crop_aspect",
+            "path_draw_stroke",
+        ] {
+            obj.remove(key);
+        }
+        let legacy: PersistedSettings =
+            serde_json::from_value(legacy_json).expect("deserialize legacy");
+        let defaults = PersistedSettings::default();
+        assert_eq!(legacy, defaults);
+        assert_eq!(legacy.fill_tolerance, 0);
+        assert!(legacy.fill_contiguous);
+        assert!(!legacy.fill_sample_all_layers);
+        assert!(!legacy.fill_aggressive);
+        assert_eq!(legacy.magic_wand_tolerance, 24);
+        assert!(legacy.magic_wand_contiguous);
+        assert!(!legacy.magic_wand_sample_all_layers);
+        assert_eq!(legacy.recolor_tolerance, 24);
+        assert_eq!(legacy.healing_strength, 0.8);
+        assert!(!legacy.clone_aligned);
+        assert!(!legacy.clone_sample_all_layers);
+        assert_eq!(legacy.dodge_burn_range, TonalRange::Midtones);
+        assert_eq!(legacy.dodge_burn_exposure, 0.5);
+        assert_eq!(
+            legacy.eyedropper_sample_size,
+            EyedropperSampleSize::Point1x1
+        );
+        assert!(legacy.eyedropper_all_layers);
+        assert_eq!(legacy.liquify_mode, LiquifyMode::Push);
+        assert_eq!(legacy.liquify_options, LiquifyOptions::default());
+        assert_eq!(legacy.shape_corner_radius, 12.0);
+        assert_eq!(legacy.curve_bend, 0.0);
+        assert!(!legacy.gradient_transparency_mode);
+        assert_eq!(legacy.crop_aspect, CropAspect::Free);
+        assert!(legacy.path_draw_stroke);
+
+        // Out-of-range and non-finite values are clamped / reset cleanly.
+        let clamped = PersistedSettings {
+            brush_radius: 900.0,
+            healing_strength: 5.0,
+            dodge_burn_exposure: 0.0,
+            liquify_options: LiquifyOptions {
+                radius: 9999.0,
+                strength: -3.0,
+                hardness: f32::NAN,
+            },
+            shape_corner_radius: 1000.0,
+            curve_bend: -9.0,
+            ..PersistedSettings::default()
+        }
+        .sanitized();
+        assert_eq!(clamped.brush_radius, 512.0);
+        assert_eq!(clamped.healing_strength, 1.0);
+        assert_eq!(clamped.dodge_burn_exposure, 0.05);
+        assert_eq!(clamped.liquify_options.radius, 512.0);
+        assert_eq!(clamped.liquify_options.strength, 0.0);
+        assert_eq!(
+            clamped.liquify_options.hardness,
+            LiquifyOptions::default().hardness
+        );
+        assert_eq!(clamped.shape_corner_radius, 256.0);
+        assert_eq!(clamped.curve_bend, -2.0);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

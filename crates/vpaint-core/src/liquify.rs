@@ -1,5 +1,7 @@
 //! Interactive liquify warp brush: push, twirl and pinch with inverse mapping.
 
+use serde::{Deserialize, Serialize};
+
 use crate::{
     color::Rgba8,
     geom::{Point, Rect},
@@ -7,7 +9,8 @@ use crate::{
     surface::Surface,
 };
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LiquifyMode {
     #[default]
     Push,
@@ -26,7 +29,7 @@ impl LiquifyMode {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LiquifyOptions {
     pub radius: f32,
     pub strength: f32,
@@ -539,5 +542,35 @@ mod tests {
             .is_some()
         );
         assert_ne!(pinch, single);
+    }
+
+    #[test]
+    fn liquify_serde_roundtrip() {
+        assert_eq!(
+            serde_json::to_string(&LiquifyMode::Push).unwrap(),
+            "\"push\""
+        );
+        assert_eq!(
+            serde_json::to_string(&LiquifyMode::Twirl).unwrap(),
+            "\"twirl\""
+        );
+        assert_eq!(
+            serde_json::to_string(&LiquifyMode::Pinch).unwrap(),
+            "\"pinch\""
+        );
+        for mode in LiquifyMode::ALL {
+            let json = serde_json::to_string(&mode).unwrap();
+            assert_eq!(serde_json::from_str::<LiquifyMode>(&json).unwrap(), mode);
+        }
+        let options = LiquifyOptions {
+            radius: 48.0,
+            strength: 0.75,
+            hardness: 0.25,
+        };
+        let json = serde_json::to_string(&options).unwrap();
+        assert_eq!(
+            serde_json::from_str::<LiquifyOptions>(&json).unwrap(),
+            options
+        );
     }
 }

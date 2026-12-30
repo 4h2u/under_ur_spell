@@ -1,9 +1,13 @@
 //! Central canvas: GPU texture, zoom/pan, pointer mapping and tool input.
 
 use eframe::egui;
-use vpaint_core::{SelectionCombineMode, ShapeStyle, Tool, brush::BrushKind, geom::Rect};
+use vpaint_core::{
+    SelectionCombineMode, ShapeStyle, Tool,
+    brush::BrushKind,
+    geom::{Point, Rect},
+};
 
-use crate::app::{DragState, EditorApp};
+use crate::app::{CropEditMode, CropHandle, DragState, EditorApp};
 
 fn midpoint(a: egui::Pos2, b: egui::Pos2) -> egui::Pos2 {
     egui::pos2((a.x + b.x) / 2.0, (a.y + b.y) / 2.0)
@@ -313,6 +317,372 @@ mod tests {
             "clicking outside the transform frame must commit it"
         );
     }
+
+    fn run_canvas_drag(
+        app: &mut EditorApp,
+        ctx: &egui::Context,
+        from_doc: Point,
+        to_doc: Point,
+        button: egui::PointerButton,
+        modifiers: egui::Modifiers,
+        hold_space: bool,
+    ) {
+        let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 400.0));
+        let base_time = ctx.input(|i| i.time) + 0.05;
+        let mut init = egui::RawInput {
+            screen_rect: Some(screen_rect),
+            ..Default::default()
+        };
+        init.time = Some(base_time);
+        let _ = ctx.run(init, |ctx| app.canvas(ctx));
+
+        let pos_from = app.doc_to_screen(from_doc) + egui::vec2(0.5 * app.zoom, 0.5 * app.zoom);
+        let pos_to = app.doc_to_screen(to_doc) + egui::vec2(0.5 * app.zoom, 0.5 * app.zoom);
+        let pos_mid = midpoint(pos_from, pos_to);
+
+        let mut start_events = Vec::new();
+        if hold_space {
+            start_events.push(egui::Event::Key {
+                key: egui::Key::Space,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            });
+        }
+        start_events.push(egui::Event::PointerMoved(pos_from));
+        let mut move_in = egui::RawInput {
+            screen_rect: Some(screen_rect),
+            modifiers,
+            events: start_events,
+            ..Default::default()
+        };
+        move_in.time = Some(base_time + 0.05);
+        let _ = ctx.run(move_in, |ctx| app.canvas(ctx));
+
+        let mut press_in = egui::RawInput {
+            screen_rect: Some(screen_rect),
+            modifiers,
+            events: vec![egui::Event::PointerButton {
+                pos: pos_from,
+                button,
+                pressed: true,
+                modifiers,
+            }],
+            ..Default::default()
+        };
+        press_in.time = Some(base_time + 0.10);
+        let _ = ctx.run(press_in, |ctx| app.canvas(ctx));
+
+        let mut drag_mid = egui::RawInput {
+            screen_rect: Some(screen_rect),
+            modifiers,
+            events: vec![egui::Event::PointerMoved(pos_mid)],
+            ..Default::default()
+        };
+        drag_mid.time = Some(base_time + 0.15);
+        let _ = ctx.run(drag_mid, |ctx| app.canvas(ctx));
+
+        let mut drag_end = egui::RawInput {
+            screen_rect: Some(screen_rect),
+            modifiers,
+            events: vec![egui::Event::PointerMoved(pos_to)],
+            ..Default::default()
+        };
+        drag_end.time = Some(base_time + 0.20);
+        let _ = ctx.run(drag_end, |ctx| app.canvas(ctx));
+
+        let mut release_events = vec![egui::Event::PointerButton {
+            pos: pos_to,
+            button,
+            pressed: false,
+            modifiers,
+        }];
+        if hold_space {
+            release_events.push(egui::Event::Key {
+                key: egui::Key::Space,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers,
+            });
+        }
+        let mut release_in = egui::RawInput {
+            screen_rect: Some(screen_rect),
+            modifiers,
+            events: release_events,
+            ..Default::default()
+        };
+        release_in.time = Some(base_time + 0.25);
+        let _ = ctx.run(release_in, |ctx| app.canvas(ctx));
+    }
+
+    fn warm_up_canvas(app: &mut EditorApp, ctx: &egui::Context, zoom: f32, offset: egui::Vec2) {
+        let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 400.0));
+        let mut init = egui::RawInput {
+            screen_rect: Some(screen_rect),
+            ..Default::default()
+        };
+        init.time = Some(ctx.input(|i| i.time) + 0.05);
+        let _ = ctx.run(init, |ctx| app.canvas(ctx));
+        app.fit_pending = false;
+        app.fit_retry_frames = 0;
+        app.show_rulers = false;
+        app.zoom = zoom;
+        app.offset = offset;
+    }
+
+    #[test]
+    fn spacebar_hold_pan_moves_offset_without_painting() {
+        let mut app = EditorApp::test_new(Document::new(64, 64));
+        let ctx = egui::Context::default();
+        warm_up_canvas(&mut app, &ctx, 2.0, egui::vec2(20.0, 20.0));
+        app.tool = Tool::Brush;
+        app.color = Rgba8::opaque(255, 0, 0);
+        let before_bytes = app.doc.active_layer().surface.as_bytes().to_vec();
+        let before_offset = app.offset;
+
+        run_canvas_drag(
+            &mut app,
+            &ctx,
+            Point::new(10, 10),
+            Point::new(30, 25),
+            egui::PointerButton::Primary,
+            egui::Modifiers::NONE,
+            true,
+        );
+
+        let delta = app.offset - before_offset;
+        assert!(
+            delta.x > 20.0 && delta.y > 15.0,
+            "spacebar-hold drag must pan offset positively: before={before_offset:?}, after={:?}",
+            app.offset
+        );
+        assert_eq!(
+            app.doc.active_layer().surface.as_bytes(),
+            before_bytes.as_slice(),
+            "spacebar-hold pan must not paint on the active layer"
+        );
+        assert!(!app.history.can_undo());
+    }
+
+    #[test]
+    fn marquee_zoom_updates_zoom_and_clicks_still_step() {
+        let mut app = EditorApp::test_new(Document::new(200, 200));
+        let ctx = egui::Context::default();
+        warm_up_canvas(&mut app, &ctx, 1.0, egui::vec2(50.0, 50.0));
+        app.tool = Tool::Zoom;
+
+        // Primary click zooms in 1.25×.
+        run_canvas_click(
+            &mut app,
+            &ctx,
+            Point::new(50, 50),
+            egui::PointerButton::Primary,
+            egui::Modifiers::NONE,
+        );
+        assert!(
+            (app.zoom - 1.25).abs() < 1e-3,
+            "primary click should zoom in 1.25×, got {}",
+            app.zoom
+        );
+
+        // Secondary click zooms out 0.8× (back to 1.0).
+        run_canvas_click(
+            &mut app,
+            &ctx,
+            Point::new(50, 50),
+            egui::PointerButton::Secondary,
+            egui::Modifiers::NONE,
+        );
+        assert!(
+            (app.zoom - 1.0).abs() < 1e-3,
+            "secondary click should zoom out 0.8×, got {}",
+            app.zoom
+        );
+
+        // Primary drag over a 40×40 doc region zooms cleanly to fit inside 400×400 canvas.
+        let zoom_before = app.zoom;
+        run_canvas_drag(
+            &mut app,
+            &ctx,
+            Point::new(20, 20),
+            Point::new(60, 60),
+            egui::PointerButton::Primary,
+            egui::Modifiers::NONE,
+            false,
+        );
+        assert!(
+            app.zoom > zoom_before * 4.0,
+            "marquee zoom should zoom in to fit the dragged rect, got {}",
+            app.zoom
+        );
+        assert!(app.drag.is_none());
+    }
+
+    #[test]
+    fn interactive_crop_sets_pending_crop_and_applies_explicitly() {
+        let mut app = EditorApp::test_new(Document::new(100, 80));
+        let ctx = egui::Context::default();
+        warm_up_canvas(&mut app, &ctx, 2.0, egui::vec2(20.0, 20.0));
+        app.tool = Tool::Crop;
+        app.crop_aspect = crate::settings::CropAspect::Free;
+
+        run_canvas_drag(
+            &mut app,
+            &ctx,
+            Point::new(10, 10),
+            Point::new(60, 50),
+            egui::PointerButton::Primary,
+            egui::Modifiers::NONE,
+            false,
+        );
+
+        // Drag release must NOT immediately crop the document; it sets pending_crop.
+        assert_eq!((app.doc.width(), app.doc.height()), (100, 80));
+        let pending = app
+            .pending_crop
+            .expect("crop drag release must set pending_crop");
+        assert_eq!(pending, Rect::new(10, 10, 50, 40));
+
+        // Dragging inside pending_crop moves it without resizing.
+        run_canvas_drag(
+            &mut app,
+            &ctx,
+            Point::new(35, 30),
+            Point::new(45, 35),
+            egui::PointerButton::Primary,
+            egui::Modifiers::NONE,
+            false,
+        );
+        let moved = app.pending_crop.expect("pending_crop should stay active");
+        assert_eq!((moved.width, moved.height), (50, 40));
+        assert!(moved.x > 10 && moved.y > 10);
+
+        // Applying pending crop resizes the document to the pending crop dimensions.
+        app.apply_pending_crop();
+        assert!(app.pending_crop.is_none());
+        assert_eq!(
+            (app.doc.width(), app.doc.height()),
+            (moved.width, moved.height)
+        );
+        assert!(app.history.can_undo());
+    }
+
+    #[test]
+    fn eyedropper_right_click_sets_secondary_and_drag_updates_primary() {
+        let mut doc = Document::new(32, 32);
+        let left_color = Rgba8::opaque(20, 180, 40);
+        let right_color = Rgba8::opaque(40, 60, 230);
+        for y in 0..32 {
+            for x in 0..32 {
+                let c = if x < 16 { left_color } else { right_color };
+                doc.active_layer_mut().surface.set(Point::new(x, y), c);
+            }
+        }
+        let mut app = EditorApp::test_new(doc);
+        app.fit_pending = false;
+        app.fit_retry_frames = 0;
+        app.show_rulers = false;
+        app.zoom = 4.0;
+        app.offset = egui::vec2(20.0, 20.0);
+        app.tool = Tool::Eyedropper;
+        app.color = Rgba8::opaque(1, 1, 1);
+        app.color2 = Rgba8::opaque(2, 2, 2);
+
+        let ctx = egui::Context::default();
+        assert!(!tool_allows_right_click_eyedropper(Tool::Eyedropper));
+
+        // Right-click picks into color2 without touching color.
+        run_canvas_click(
+            &mut app,
+            &ctx,
+            Point::new(24, 16),
+            egui::PointerButton::Secondary,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(app.color2, right_color);
+        assert_eq!(app.color, Rgba8::opaque(1, 1, 1));
+
+        // Primary drag across from left_color to right_color live-updates primary color to end pixel.
+        run_canvas_drag(
+            &mut app,
+            &ctx,
+            Point::new(4, 16),
+            Point::new(24, 16),
+            egui::PointerButton::Primary,
+            egui::Modifiers::NONE,
+            false,
+        );
+        assert_eq!(app.color, right_color);
+    }
+
+    #[test]
+    fn shape_drag_with_shift_constrains_to_square() {
+        let mut app = EditorApp::test_new(Document::new(100, 100));
+        app.fit_pending = false;
+        app.fit_retry_frames = 0;
+        app.show_rulers = false;
+        app.zoom = 2.0;
+        app.offset = egui::vec2(20.0, 20.0);
+        app.tool = Tool::RectangleShape;
+        app.shape_style = ShapeStyle::FilledAndOutline;
+        app.color = Rgba8::opaque(200, 40, 40);
+        app.color2 = Rgba8::opaque(20, 20, 220);
+
+        let ctx = egui::Context::default();
+        run_canvas_drag(
+            &mut app,
+            &ctx,
+            Point::new(10, 10),
+            Point::new(50, 25),
+            egui::PointerButton::Primary,
+            egui::Modifiers::SHIFT,
+            false,
+        );
+
+        let floating = app
+            .floating_shape
+            .as_ref()
+            .expect("shape drag should create floating shape");
+        let rect = Rect::from_points(floating.start, floating.current);
+        assert_eq!(
+            rect.width, rect.height,
+            "Shift-constrained rectangle must be square, got {rect:?}"
+        );
+    }
+
+    #[test]
+    fn gradient_drag_live_previews_and_commits_one_undo_step() {
+        let mut app = EditorApp::test_new(Document::new(64, 64));
+        app.fit_pending = false;
+        app.fit_retry_frames = 0;
+        app.show_rulers = false;
+        app.zoom = 2.0;
+        app.offset = egui::vec2(20.0, 20.0);
+        app.tool = Tool::Gradient;
+        app.color = Rgba8::opaque(255, 0, 0);
+        app.color2 = Rgba8::opaque(0, 0, 255);
+
+        let ctx = egui::Context::default();
+        let before = app.doc.active_layer().surface.as_bytes().to_vec();
+        run_canvas_drag(
+            &mut app,
+            &ctx,
+            Point::new(4, 32),
+            Point::new(60, 36),
+            egui::PointerButton::Primary,
+            egui::Modifiers::SHIFT,
+            false,
+        );
+
+        assert!(app.live_effect_preview.is_none());
+        assert!(app.history.can_undo());
+        assert_ne!(app.doc.active_layer().surface.as_bytes(), before.as_slice());
+        // Undoing once restores the clean pre-drag canvas.
+        app.undo();
+        assert_eq!(app.doc.active_layer().surface.as_bytes(), before.as_slice());
+    }
 }
 
 fn brush_cursor_screen_radius(radius: f32, zoom: f32) -> Option<f32> {
@@ -356,12 +726,208 @@ fn tool_allows_right_click_eyedropper(tool: Tool) -> bool {
                 | Tool::Recolor
                 | Tool::Pencil
                 | Tool::FreeformShape
+                | Tool::Eyedropper
                 | Tool::Zoom
                 | Tool::Pan
                 | Tool::MoveSelection
                 | Tool::Path
                 | Tool::AiZone
         )
+}
+
+fn crop_doc_point(point: Point, width: u32, height: u32) -> Point {
+    Point::new(
+        point.x.clamp(0, width as i32),
+        point.y.clamp(0, height as i32),
+    )
+}
+
+fn crop_handle_positions(crop_screen: egui::Rect) -> [(CropHandle, egui::Pos2); 8] {
+    let cx = crop_screen.center().x;
+    let cy = crop_screen.center().y;
+    [
+        (CropHandle::TopLeft, crop_screen.left_top()),
+        (CropHandle::TopRight, crop_screen.right_top()),
+        (CropHandle::BottomRight, crop_screen.right_bottom()),
+        (CropHandle::BottomLeft, crop_screen.left_bottom()),
+        (CropHandle::Top, egui::pos2(cx, crop_screen.top())),
+        (CropHandle::Right, egui::pos2(crop_screen.right(), cy)),
+        (CropHandle::Bottom, egui::pos2(cx, crop_screen.bottom())),
+        (CropHandle::Left, egui::pos2(crop_screen.left(), cy)),
+    ]
+}
+
+fn hit_test_crop(crop_screen: egui::Rect, pointer: egui::Pos2) -> Option<CropEditMode> {
+    const HANDLE_HIT_RADIUS: f32 = 10.0;
+    for (handle, pos) in crop_handle_positions(crop_screen) {
+        if pointer.distance(pos) <= HANDLE_HIT_RADIUS {
+            return Some(CropEditMode::Handle(handle));
+        }
+    }
+    if crop_screen.contains(pointer) {
+        return Some(CropEditMode::Move);
+    }
+    None
+}
+
+fn crop_edit_cursor(mode: CropEditMode, dragging: bool) -> egui::CursorIcon {
+    match mode {
+        CropEditMode::Move => {
+            if dragging {
+                egui::CursorIcon::Grabbing
+            } else {
+                egui::CursorIcon::Move
+            }
+        }
+        CropEditMode::Handle(CropHandle::TopLeft | CropHandle::BottomRight) => {
+            egui::CursorIcon::ResizeNwSe
+        }
+        CropEditMode::Handle(CropHandle::TopRight | CropHandle::BottomLeft) => {
+            egui::CursorIcon::ResizeNeSw
+        }
+        CropEditMode::Handle(CropHandle::Top | CropHandle::Bottom) => {
+            egui::CursorIcon::ResizeVertical
+        }
+        CropEditMode::Handle(CropHandle::Left | CropHandle::Right) => {
+            egui::CursorIcon::ResizeHorizontal
+        }
+    }
+}
+
+fn resize_or_move_crop_rect(
+    initial: Rect,
+    mode: CropEditMode,
+    start_doc: Point,
+    cursor: Point,
+    aspect: crate::settings::CropAspect,
+    doc_w: u32,
+    doc_h: u32,
+) -> Rect {
+    let max_x = doc_w as i32;
+    let max_y = doc_h as i32;
+    if max_x <= 0 || max_y <= 0 {
+        return initial;
+    }
+    let cursor = crop_doc_point(cursor, doc_w, doc_h);
+    match mode {
+        CropEditMode::Move => {
+            let dx = cursor.x - start_doc.x;
+            let dy = cursor.y - start_doc.y;
+            let limit_x = (max_x - initial.width as i32).max(0);
+            let limit_y = (max_y - initial.height as i32).max(0);
+            Rect::new(
+                (initial.x + dx).clamp(0, limit_x),
+                (initial.y + dy).clamp(0, limit_y),
+                initial.width,
+                initial.height,
+            )
+        }
+        CropEditMode::Handle(handle) => {
+            let x0 = initial.x.clamp(0, max_x);
+            let y0 = initial.y.clamp(0, max_y);
+            let x1 = initial.right().clamp(0, max_x);
+            let y1 = initial.bottom().clamp(0, max_y);
+            match handle {
+                CropHandle::TopLeft
+                | CropHandle::TopRight
+                | CropHandle::BottomRight
+                | CropHandle::BottomLeft => {
+                    let anchor = match handle {
+                        CropHandle::TopLeft => Point::new(x1, y1),
+                        CropHandle::TopRight => Point::new(x0, y1),
+                        CropHandle::BottomRight => Point::new(x0, y0),
+                        CropHandle::BottomLeft => Point::new(x1, y0),
+                        _ => unreachable!(),
+                    };
+                    crate::actions::apply_crop_aspect(anchor, cursor, aspect, doc_w, doc_h)
+                }
+                CropHandle::Left | CropHandle::Right => {
+                    let Some(ratio) = aspect.ratio(doc_w, doc_h) else {
+                        let (nx0, nx1) = if handle == CropHandle::Left {
+                            (cursor.x.clamp(0, (x1 - 1).max(0)), x1)
+                        } else {
+                            (x0, cursor.x.clamp((x0 + 1).min(max_x), max_x))
+                        };
+                        return Rect::new(
+                            nx0,
+                            y0,
+                            (nx1 - nx0).max(0) as u32,
+                            (y1 - y0).max(0) as u32,
+                        );
+                    };
+                    let avail_w = if handle == CropHandle::Left {
+                        x1
+                    } else {
+                        max_x - x0
+                    }
+                    .max(1);
+                    let req_w = if handle == CropHandle::Left {
+                        (x1 - cursor.x).clamp(1, avail_w)
+                    } else {
+                        (cursor.x - x0).clamp(1, avail_w)
+                    } as f32;
+                    let mut w_f = req_w;
+                    let mut h_f = w_f / ratio;
+                    if h_f > max_y as f32 {
+                        h_f = max_y as f32;
+                        w_f = (h_f * ratio).min(avail_w as f32);
+                    }
+                    let w_px = (w_f.round() as i32).clamp(1, avail_w);
+                    let h_px = (h_f.round() as i32).clamp(1, max_y);
+                    let cy = (y0 + y1) as f32 * 0.5;
+                    let ny0 = ((cy - h_px as f32 * 0.5).round() as i32).clamp(0, max_y - h_px);
+                    let nx0 = if handle == CropHandle::Left {
+                        (x1 - w_px).clamp(0, max_x - w_px)
+                    } else {
+                        x0.clamp(0, max_x - w_px)
+                    };
+                    Rect::new(nx0, ny0, w_px as u32, h_px as u32)
+                }
+                CropHandle::Top | CropHandle::Bottom => {
+                    let Some(ratio) = aspect.ratio(doc_w, doc_h) else {
+                        let (ny0, ny1) = if handle == CropHandle::Top {
+                            (cursor.y.clamp(0, (y1 - 1).max(0)), y1)
+                        } else {
+                            (y0, cursor.y.clamp((y0 + 1).min(max_y), max_y))
+                        };
+                        return Rect::new(
+                            x0,
+                            ny0,
+                            (x1 - x0).max(0) as u32,
+                            (ny1 - ny0).max(0) as u32,
+                        );
+                    };
+                    let avail_h = if handle == CropHandle::Top {
+                        y1
+                    } else {
+                        max_y - y0
+                    }
+                    .max(1);
+                    let req_h = if handle == CropHandle::Top {
+                        (y1 - cursor.y).clamp(1, avail_h)
+                    } else {
+                        (cursor.y - y0).clamp(1, avail_h)
+                    } as f32;
+                    let mut h_f = req_h;
+                    let mut w_f = h_f * ratio;
+                    if w_f > max_x as f32 {
+                        w_f = max_x as f32;
+                        h_f = (w_f / ratio).min(avail_h as f32);
+                    }
+                    let h_px = (h_f.round() as i32).clamp(1, avail_h);
+                    let w_px = (w_f.round() as i32).clamp(1, max_x);
+                    let cx = (x0 + x1) as f32 * 0.5;
+                    let nx0 = ((cx - w_px as f32 * 0.5).round() as i32).clamp(0, max_x - w_px);
+                    let ny0 = if handle == CropHandle::Top {
+                        (y1 - h_px).clamp(0, max_y - h_px)
+                    } else {
+                        y0.clamp(0, max_y - h_px)
+                    };
+                    Rect::new(nx0, ny0, w_px as u32, h_px as u32)
+                }
+            }
+        }
+    }
 }
 
 impl EditorApp {
@@ -436,7 +1002,8 @@ impl EditorApp {
                     || self.clone_stroke.is_some()
                     || self.recolor_stroke.is_some()
                     || self.pencil_last.is_some()
-                    || self.paste_drag.is_some();
+                    || self.paste_drag.is_some()
+                    || self.spacebar_pan_active(ctx);
                 if !canvas_interaction_active && let Some(close_rect) = ai_zone_close_rect {
                     let close_resp = ui
                         .interact(
@@ -458,6 +1025,153 @@ impl EditorApp {
                 }
                 self.interact_canvas(ctx, &response, rect);
             });
+    }
+
+    fn spacebar_pan_active(&self, ctx: &egui::Context) -> bool {
+        ctx.input(|i| i.key_down(egui::Key::Space))
+            && !ctx.wants_keyboard_input()
+            && !self.show_text_dialog
+            && !self.any_non_text_dialog_open()
+    }
+
+    fn commit_zoom_marquee(&mut self) {
+        let Some(DragState::ZoomMarquee { start, current }) = self.drag.take() else {
+            return;
+        };
+        let bounds = Rect::from_points(start, current);
+        if bounds.width < 4 || bounds.height < 4 {
+            return;
+        }
+        let rect = self.canvas_rect;
+        if rect.width() <= 0.0 || rect.height() <= 0.0 {
+            return;
+        }
+        let margin = 16.0_f32;
+        let avail = egui::vec2(
+            (rect.width() - margin * 2.0).max(16.0),
+            (rect.height() - margin * 2.0).max(16.0),
+        );
+        let width = bounds.width as f32;
+        let height = bounds.height as f32;
+        let zoom = (avail.x / width)
+            .min(avail.y / height)
+            .clamp(crate::app::MIN_ZOOM, crate::app::MAX_ZOOM);
+        self.zoom = zoom;
+        let center_x = (bounds.x as f32 + width * 0.5) * zoom;
+        let center_y = (bounds.y as f32 + height * 0.5) * zoom;
+        self.offset = egui::vec2(
+            rect.width() * 0.5 - center_x,
+            rect.height() * 0.5 - center_y,
+        );
+        self.status = format!(
+            "Zoomed to {}×{} at {:.0}%",
+            bounds.width,
+            bounds.height,
+            zoom * 100.0
+        );
+    }
+
+    fn draw_crop_overlay(
+        &self,
+        painter: &egui::Painter,
+        canvas_rect: egui::Rect,
+        image_rect: egui::Rect,
+    ) {
+        let (crop_rect, show_handles) = if let Some(DragState::Crop { start, current }) = &self.drag
+        {
+            let rect = crate::actions::apply_crop_aspect(
+                *start,
+                *current,
+                self.crop_aspect,
+                self.doc.width(),
+                self.doc.height(),
+            );
+            (Some(rect), false)
+        } else if self.tool == Tool::Crop {
+            (self.pending_crop, true)
+        } else {
+            (None, false)
+        };
+        let Some(crop_rect) = crop_rect.filter(|r| r.width > 0 && r.height > 0) else {
+            return;
+        };
+        let crop_screen = self.screen_rect(crop_rect).intersect(image_rect);
+        let clip = image_rect.intersect(canvas_rect);
+        if clip.width() > 0.0 && clip.height() > 0.0 {
+            let scrim_painter = painter.with_clip_rect(clip);
+            let scrim = egui::Color32::from_black_alpha(120);
+            let strips = [
+                egui::Rect::from_min_max(
+                    image_rect.left_top(),
+                    egui::pos2(image_rect.right(), crop_screen.top()),
+                ),
+                egui::Rect::from_min_max(
+                    egui::pos2(image_rect.left(), crop_screen.bottom()),
+                    image_rect.right_bottom(),
+                ),
+                egui::Rect::from_min_max(
+                    egui::pos2(image_rect.left(), crop_screen.top()),
+                    egui::pos2(crop_screen.left(), crop_screen.bottom()),
+                ),
+                egui::Rect::from_min_max(
+                    egui::pos2(crop_screen.right(), crop_screen.top()),
+                    egui::pos2(image_rect.right(), crop_screen.bottom()),
+                ),
+            ];
+            for strip in strips {
+                if strip.width() > 0.0 && strip.height() > 0.0 {
+                    scrim_painter.rect_filled(strip, 0.0, scrim);
+                }
+            }
+        }
+        // Subtle Rule-of-Thirds grid inside the crop frame.
+        if crop_screen.width() >= 9.0 && crop_screen.height() >= 9.0 {
+            let grid_stroke = egui::Stroke::new(1.0_f32, egui::Color32::from_white_alpha(110));
+            for i in 1..=2 {
+                let f = i as f32 / 3.0;
+                let x = crop_screen.left() + crop_screen.width() * f;
+                let y = crop_screen.top() + crop_screen.height() * f;
+                painter.line_segment(
+                    [
+                        egui::pos2(x, crop_screen.top()),
+                        egui::pos2(x, crop_screen.bottom()),
+                    ],
+                    grid_stroke,
+                );
+                painter.line_segment(
+                    [
+                        egui::pos2(crop_screen.left(), y),
+                        egui::pos2(crop_screen.right(), y),
+                    ],
+                    grid_stroke,
+                );
+            }
+        }
+        let accent = self.accent_color();
+        painter.rect_stroke(
+            crop_screen,
+            0.0,
+            egui::Stroke::new(2.5_f32, egui::Color32::from_black_alpha(150)),
+            egui::StrokeKind::Middle,
+        );
+        painter.rect_stroke(
+            crop_screen,
+            0.0,
+            egui::Stroke::new(1.5_f32, accent),
+            egui::StrokeKind::Middle,
+        );
+        if show_handles {
+            for (_, center) in crop_handle_positions(crop_screen) {
+                let handle_rect = egui::Rect::from_center_size(center, egui::vec2(9.0, 9.0));
+                painter.rect_filled(handle_rect, 1.0, egui::Color32::WHITE);
+                painter.rect_stroke(
+                    handle_rect,
+                    1.0,
+                    egui::Stroke::new(1.5_f32, accent),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
     }
 
     fn draw_canvas(
@@ -897,9 +1611,19 @@ impl EditorApp {
         if self.tool == Tool::FreeformShape && !self.freeform_points.is_empty() {
             let color = self.color;
             let tint = egui::Color32::from_rgba_unmultiplied(color.r, color.g, color.b, 90);
+            let stroke_color = if self.shape_style == ShapeStyle::FilledAndOutline {
+                self.color2
+            } else {
+                self.color
+            };
             let stroke = egui::Stroke::new(
                 (self.shape_stroke_width * self.zoom).max(1.0),
-                egui::Color32::from_rgba_unmultiplied(color.r, color.g, color.b, 220),
+                egui::Color32::from_rgba_unmultiplied(
+                    stroke_color.r,
+                    stroke_color.g,
+                    stroke_color.b,
+                    220,
+                ),
             );
             let mut screen: Vec<egui::Pos2> = self
                 .freeform_points
@@ -946,31 +1670,54 @@ impl EditorApp {
             let preview_rect = egui::Rect::from_two_pos(from, to);
             let color = self.color;
             let tint = egui::Color32::from_rgba_unmultiplied(color.r, color.g, color.b, 90);
+            let stroke_color = if self.shape_style == ShapeStyle::FilledAndOutline {
+                self.color2
+            } else {
+                self.color
+            };
             let stroke = egui::Stroke::new(
                 (self.shape_stroke_width * self.zoom).max(1.0),
-                egui::Color32::from_rgba_unmultiplied(color.r, color.g, color.b, 220),
+                egui::Color32::from_rgba_unmultiplied(
+                    stroke_color.r,
+                    stroke_color.g,
+                    stroke_color.b,
+                    220,
+                ),
             );
             match self.tool {
-                Tool::RectangleShape => {
-                    if self.shape_style == vpaint_core::ShapeStyle::Filled {
+                Tool::RectangleShape => match self.shape_style {
+                    ShapeStyle::Filled => {
                         painter.rect_filled(preview_rect, 0.0, tint);
-                    } else {
+                    }
+                    ShapeStyle::Outline => {
                         painter.rect_stroke(preview_rect, 0.0, stroke, egui::StrokeKind::Middle);
                     }
-                }
+                    ShapeStyle::FilledAndOutline => {
+                        painter.rect_filled(preview_rect, 0.0, tint);
+                        painter.rect_stroke(preview_rect, 0.0, stroke, egui::StrokeKind::Middle);
+                    }
+                },
                 Tool::EllipseShape => {
                     let center = preview_rect.center();
                     let radius = preview_rect.size() / 2.0;
-                    if self.shape_style == vpaint_core::ShapeStyle::Filled {
-                        painter.add(egui::Shape::ellipse_filled(center, radius, tint));
-                    } else {
-                        painter.add(egui::Shape::ellipse_stroke(center, radius, stroke));
+                    match self.shape_style {
+                        ShapeStyle::Filled => {
+                            painter.add(egui::Shape::ellipse_filled(center, radius, tint));
+                        }
+                        ShapeStyle::Outline => {
+                            painter.add(egui::Shape::ellipse_stroke(center, radius, stroke));
+                        }
+                        ShapeStyle::FilledAndOutline => {
+                            painter.add(egui::Shape::ellipse_filled(center, radius, tint));
+                            painter.add(egui::Shape::ellipse_stroke(center, radius, stroke));
+                        }
                     }
                 }
-                Tool::LineShape => {
-                    if self.shape_style == ShapeStyle::Filled {
+                Tool::LineShape => match self.shape_style {
+                    ShapeStyle::Filled => {
                         painter.line_segment([from, to], stroke);
-                    } else {
+                    }
+                    ShapeStyle::Outline => {
                         let delta = to - from;
                         let length = delta.length();
                         if length > 0.0 {
@@ -981,13 +1728,47 @@ impl EditorApp {
                             painter.line_segment([from - normal, to - normal], thin);
                         }
                     }
-                }
+                    ShapeStyle::FilledAndOutline => {
+                        let fill_stroke = egui::Stroke::new(
+                            (self.shape_stroke_width * self.zoom).max(1.0),
+                            egui::Color32::from_rgba_unmultiplied(color.r, color.g, color.b, 140),
+                        );
+                        painter.line_segment([from, to], fill_stroke);
+                        let delta = to - from;
+                        let length = delta.length();
+                        if length > 0.0 {
+                            let normal = egui::vec2(-delta.y, delta.x) / length
+                                * (self.shape_stroke_width * self.zoom / 2.0).max(1.0);
+                            let border =
+                                egui::Stroke::new((1.5_f32 * self.zoom).max(1.0), stroke.color);
+                            painter.line_segment([from + normal, to + normal], border);
+                            painter.line_segment([from - normal, to - normal], border);
+                        }
+                    }
+                },
                 Tool::RoundedRect => {
                     let radius = self.shape_corner_radius.max(0.0) * self.zoom;
-                    if self.shape_style == vpaint_core::ShapeStyle::Filled {
-                        painter.rect_filled(preview_rect, radius, tint);
-                    } else {
-                        painter.rect_stroke(preview_rect, radius, stroke, egui::StrokeKind::Middle);
+                    match self.shape_style {
+                        ShapeStyle::Filled => {
+                            painter.rect_filled(preview_rect, radius, tint);
+                        }
+                        ShapeStyle::Outline => {
+                            painter.rect_stroke(
+                                preview_rect,
+                                radius,
+                                stroke,
+                                egui::StrokeKind::Middle,
+                            );
+                        }
+                        ShapeStyle::FilledAndOutline => {
+                            painter.rect_filled(preview_rect, radius, tint);
+                            painter.rect_stroke(
+                                preview_rect,
+                                radius,
+                                stroke,
+                                egui::StrokeKind::Middle,
+                            );
+                        }
                     }
                 }
                 Tool::CurveShape => {
@@ -997,28 +1778,58 @@ impl EditorApp {
                             .map(|point| self.doc_to_screen(point))
                             .collect();
                     if preview.len() >= 2 {
-                        painter.add(egui::Shape::line(
-                            preview,
-                            if self.shape_style == ShapeStyle::Outline {
-                                egui::Stroke::new(1.0_f32, stroke.color)
-                            } else {
-                                stroke
-                            },
-                        ));
+                        match self.shape_style {
+                            ShapeStyle::Filled => {
+                                painter.add(egui::Shape::line(preview, stroke));
+                            }
+                            ShapeStyle::Outline => {
+                                painter.add(egui::Shape::line(
+                                    preview,
+                                    egui::Stroke::new(1.0_f32, stroke.color),
+                                ));
+                            }
+                            ShapeStyle::FilledAndOutline => {
+                                let outer = egui::Stroke::new(
+                                    ((self.shape_stroke_width + 2.0) * self.zoom).max(2.0),
+                                    stroke.color,
+                                );
+                                let inner = egui::Stroke::new(
+                                    (self.shape_stroke_width * self.zoom).max(1.0),
+                                    egui::Color32::from_rgba_unmultiplied(
+                                        color.r, color.g, color.b, 180,
+                                    ),
+                                );
+                                painter.add(egui::Shape::line(preview.clone(), outer));
+                                painter.add(egui::Shape::line(preview, inner));
+                            }
+                        }
                     }
                 }
                 _ => {}
             }
         }
 
-        if let Some(DragState::Crop { start, current }) = &self.drag {
-            let preview =
-                egui::Rect::from_two_pos(self.doc_to_screen(*start), self.doc_to_screen(*current));
+        // Interactive crop frame preview & pending crop handles/scrim/grid.
+        self.draw_crop_overlay(painter, rect, image_rect);
+
+        // Preview of the marquee zoom rectangle.
+        if let Some(DragState::ZoomMarquee { start, current }) = &self.drag {
+            let marquee = self.screen_rect(Rect::from_points(*start, *current));
+            let accent = self.accent_color();
+            let tint =
+                egui::Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 36);
+            painter.rect_filled(marquee, 0.0, tint);
             painter.rect_stroke(
-                preview,
+                marquee,
                 0.0,
-                egui::Stroke::new(1.5_f32, self.accent_color()),
-                egui::StrokeKind::Inside,
+                egui::Stroke::new(2.0_f32, egui::Color32::WHITE),
+                egui::StrokeKind::Middle,
+            );
+            painter.rect_stroke(
+                marquee,
+                0.0,
+                egui::Stroke::new(1.25_f32, accent),
+                egui::StrokeKind::Middle,
             );
         }
 
@@ -1113,14 +1924,16 @@ impl EditorApp {
         self.draw_path(painter);
         self.draw_paste_transform(painter);
         self.draw_rulers(painter, rect, image_rect);
-        if let Some(radius) = tool_brush_cursor_radius(
-            self.tool,
-            self.brush.radius,
-            self.liquify_options.radius,
-            self.zoom,
-        ) && let Some(pointer) = ctx
-            .input(|input| input.pointer.hover_pos())
-            .filter(|p| rect.contains(*p))
+        if !self.spacebar_pan_active(ctx)
+            && let Some(radius) = tool_brush_cursor_radius(
+                self.tool,
+                self.brush.radius,
+                self.liquify_options.radius,
+                self.zoom,
+            )
+            && let Some(pointer) = ctx
+                .input(|input| input.pointer.hover_pos())
+                .filter(|p| rect.contains(*p))
         {
             painter.circle_stroke(
                 pointer,
@@ -1527,6 +2340,24 @@ impl EditorApp {
         // Remember the cursor position in document coordinates.
         self.cursor_doc = response.hover_pos().map(|pos| self.screen_to_doc(pos));
 
+        // Spacebar-hold panning (global across all tools).
+        if self.spacebar_pan_active(ctx) {
+            if response.hovered() || response.dragged_by(egui::PointerButton::Primary) {
+                let dragging = response.dragged_by(egui::PointerButton::Primary)
+                    || response.dragged_by(egui::PointerButton::Middle);
+                ctx.set_cursor_icon(if dragging {
+                    egui::CursorIcon::Grabbing
+                } else {
+                    egui::CursorIcon::Grab
+                });
+            }
+            if response.dragged_by(egui::PointerButton::Primary) {
+                self.pan_by(response.drag_delta());
+            }
+            self.finish_released(ctx);
+            return;
+        }
+
         if self.paste_transform.is_some() {
             self.interact_paste_transform(ctx, response);
             return;
@@ -1567,8 +2398,19 @@ impl EditorApp {
                         }
                     }
                     Tool::MoveSelection => egui::CursorIcon::Move,
+                    Tool::Crop => {
+                        if let Some(DragState::CropEdit { mode, .. }) = self.drag {
+                            crop_edit_cursor(mode, true)
+                        } else if let Some(crop_rect) = self.pending_crop
+                            && let Some(hover) = response.hover_pos()
+                            && let Some(mode) = hit_test_crop(self.screen_rect(crop_rect), hover)
+                        {
+                            crop_edit_cursor(mode, false)
+                        } else {
+                            egui::CursorIcon::Crosshair
+                        }
+                    }
                     Tool::RoundedRect
-                    | Tool::Crop
                     | Tool::Smudge
                     | Tool::BlurBrush
                     | Tool::SharpenBrush
@@ -1754,17 +2596,45 @@ impl EditorApp {
             | Tool::LineShape
             | Tool::CurveShape
             | Tool::RoundedRect => {
+                let shift = ctx.input(|i| i.modifiers.shift);
+                let tool = self.tool;
                 if point_inside && response.drag_started_by(primary) {
+                    let press_start = ctx
+                        .input(|i| i.pointer.press_origin())
+                        .map(|p| {
+                            crate::ops::clamp_point_to_document(
+                                self.screen_to_doc(p),
+                                self.doc.width(),
+                                self.doc.height(),
+                            )
+                        })
+                        .unwrap_or(doc_point);
+                    let constrained = if shift {
+                        crate::actions::constrain_shape_drag(tool, press_start, doc_point)
+                    } else {
+                        doc_point
+                    };
                     self.drag = Some(DragState::Shape {
-                        start: doc_point,
-                        current: doc_point,
+                        start: press_start,
+                        current: constrained,
                     });
                 } else if response.dragged_by(primary)
-                    && let Some(DragState::Shape { current, .. }) = self.drag.as_mut()
+                    && let Some(DragState::Shape { start, current }) = self.drag.as_mut()
                 {
-                    *current = doc_point;
+                    *current = if shift {
+                        crate::actions::constrain_shape_drag(tool, *start, doc_point)
+                    } else {
+                        doc_point
+                    };
                 }
                 if response.drag_stopped_by(primary) {
+                    if let Some(DragState::Shape { start, current }) = self.drag.as_mut() {
+                        *current = if shift {
+                            crate::actions::constrain_shape_drag(tool, *start, doc_point)
+                        } else {
+                            doc_point
+                        };
+                    }
                     self.commit_shape();
                 } else if response.clicked_by(primary) {
                     self.status = "Shape: drag with the mouse button held.".to_owned();
@@ -1780,21 +2650,54 @@ impl EditorApp {
                 }
             }
             Tool::Gradient => {
+                let shift = ctx.input(|i| i.modifiers.shift);
                 if point_inside && response.drag_started_by(primary) {
+                    let press_start = ctx
+                        .input(|i| i.pointer.press_origin())
+                        .map(|p| {
+                            crate::ops::clamp_point_to_document(
+                                self.screen_to_doc(p),
+                                self.doc.width(),
+                                self.doc.height(),
+                            )
+                        })
+                        .unwrap_or(doc_point);
+                    let snapped = if shift {
+                        crate::actions::snap_gradient_point(press_start, doc_point)
+                    } else {
+                        doc_point
+                    };
                     self.drag = Some(DragState::Gradient {
-                        start: doc_point,
-                        current: doc_point,
+                        start: press_start,
+                        current: snapped,
                     });
+                    self.preview_gradient_drag(press_start, snapped);
                 } else if response.dragged_by(primary)
-                    && let Some(DragState::Gradient { current, .. }) = self.drag.as_mut()
+                    && let Some(DragState::Gradient { start, current }) = self.drag.as_mut()
                 {
-                    *current = doc_point;
+                    let start = *start;
+                    let snapped = if shift {
+                        crate::actions::snap_gradient_point(start, doc_point)
+                    } else {
+                        doc_point
+                    };
+                    if snapped != *current {
+                        *current = snapped;
+                        self.preview_gradient_drag(start, snapped);
+                    }
                 }
                 if response.drag_stopped_by(primary) {
-                    self.commit_gradient();
+                    if let Some(DragState::Gradient { start, current }) = self.drag.take() {
+                        let snapped = if shift {
+                            crate::actions::snap_gradient_point(start, current)
+                        } else {
+                            current
+                        };
+                        self.commit_gradient_drag(start, snapped);
+                    }
                 } else if point_inside && response.clicked_by(primary) {
                     // A click without a drag: point fill with the start color.
-                    self.paint_gradient_drag(doc_point, doc_point);
+                    self.commit_gradient_drag(doc_point, doc_point);
                 }
             }
             Tool::CloneStamp => {
@@ -1889,14 +2792,38 @@ impl EditorApp {
                 }
             }
             Tool::Eyedropper => {
-                if point_inside
-                    && (response.clicked_by(primary) || response.drag_started_by(primary))
-                {
-                    self.pick_color_at(doc_point);
+                if point_inside {
+                    if response.clicked_by(primary)
+                        || response.drag_started_by(primary)
+                        || response.dragged_by(primary)
+                    {
+                        self.pick_color_at_target(doc_point, false);
+                    } else if response.clicked_by(secondary)
+                        || response.drag_started_by(secondary)
+                        || response.dragged_by(secondary)
+                    {
+                        self.pick_color_at_target(doc_point, true);
+                    }
                 }
             }
             Tool::Zoom => {
-                if response.clicked_by(primary) {
+                if response.drag_started_by(primary) {
+                    let press_start = ctx
+                        .input(|i| i.pointer.press_origin())
+                        .map(|p| self.screen_to_doc(p))
+                        .unwrap_or(raw_doc_point);
+                    self.drag = Some(DragState::ZoomMarquee {
+                        start: press_start,
+                        current: raw_doc_point,
+                    });
+                } else if response.dragged_by(primary)
+                    && let Some(DragState::ZoomMarquee { current, .. }) = self.drag.as_mut()
+                {
+                    *current = raw_doc_point;
+                }
+                if response.drag_stopped_by(primary) {
+                    self.commit_zoom_marquee();
+                } else if response.clicked_by(primary) {
                     self.zoom_tool_at(pointer, 1.25);
                 } else if response.clicked_by(secondary) {
                     self.zoom_tool_at(pointer, 0.8);
@@ -2071,18 +2998,80 @@ impl EditorApp {
                 }
             }
             Tool::Crop => {
-                if response.drag_started_by(primary) {
-                    self.drag = Some(DragState::Crop {
-                        start: doc_point,
-                        current: doc_point,
-                    });
-                } else if response.dragged_by(primary)
-                    && let Some(DragState::Crop { current, .. }) = self.drag.as_mut()
+                let doc_w = self.doc.width();
+                let doc_h = self.doc.height();
+                let crop_cursor = crop_doc_point(raw_doc_point, doc_w, doc_h);
+                if response.double_clicked_by(primary)
+                    && let Some(crop_rect) = self.pending_crop
+                    && self.screen_rect(crop_rect).contains(pointer)
                 {
-                    *current = doc_point;
+                    self.drag = None;
+                    self.apply_pending_crop();
+                } else if response.drag_started_by(primary) {
+                    let press_origin = ctx.input(|i| i.pointer.press_origin()).unwrap_or(pointer);
+                    let start_doc = crop_doc_point(self.screen_to_doc(press_origin), doc_w, doc_h);
+                    if let Some(existing) = self.pending_crop
+                        && let Some(mode) = hit_test_crop(self.screen_rect(existing), press_origin)
+                    {
+                        self.drag = Some(DragState::CropEdit {
+                            mode,
+                            initial: existing,
+                            start_doc,
+                        });
+                        let updated = resize_or_move_crop_rect(
+                            existing,
+                            mode,
+                            start_doc,
+                            crop_cursor,
+                            self.crop_aspect,
+                            doc_w,
+                            doc_h,
+                        );
+                        if updated.width > 0 && updated.height > 0 {
+                            self.set_pending_crop(updated);
+                        }
+                    } else {
+                        self.pending_crop = None;
+                        self.drag = Some(DragState::Crop {
+                            start: start_doc,
+                            current: crop_cursor,
+                        });
+                    }
+                } else if response.dragged_by(primary) {
+                    match self.drag {
+                        Some(DragState::Crop { start, .. }) => {
+                            self.drag = Some(DragState::Crop {
+                                start,
+                                current: crop_cursor,
+                            });
+                        }
+                        Some(DragState::CropEdit {
+                            mode,
+                            initial,
+                            start_doc,
+                        }) => {
+                            let updated = resize_or_move_crop_rect(
+                                initial,
+                                mode,
+                                start_doc,
+                                crop_cursor,
+                                self.crop_aspect,
+                                doc_w,
+                                doc_h,
+                            );
+                            if updated.width > 0 && updated.height > 0 {
+                                self.set_pending_crop(updated);
+                            }
+                        }
+                        _ => {}
+                    }
                 }
                 if response.drag_stopped_by(primary) {
-                    self.commit_crop();
+                    if matches!(self.drag, Some(DragState::Crop { .. })) {
+                        self.commit_crop();
+                    } else if matches!(self.drag, Some(DragState::CropEdit { .. })) {
+                        self.drag = None;
+                    }
                 }
             }
             Tool::Brush | Tool::Eraser => {}
@@ -2375,13 +3364,17 @@ impl EditorApp {
             self.commit_shape();
         } else if matches!(self.drag, Some(DragState::Crop { .. })) {
             self.commit_crop();
+        } else if matches!(self.drag, Some(DragState::ZoomMarquee { .. })) {
+            self.commit_zoom_marquee();
         } else if matches!(self.drag, Some(DragState::Gradient { .. })) {
             self.commit_gradient();
         } else if matches!(self.drag, Some(DragState::MoveSelection { .. })) {
             self.end_move_selection();
         } else if matches!(
             self.drag,
-            Some(DragState::Guide { .. }) | Some(DragState::Measure { .. })
+            Some(DragState::Guide { .. })
+                | Some(DragState::Measure { .. })
+                | Some(DragState::CropEdit { .. })
         ) {
             self.drag = None;
         }

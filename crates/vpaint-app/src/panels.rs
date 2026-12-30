@@ -3296,7 +3296,35 @@ impl super::app::EditorApp {
                     ui.separator();
                     self.recolor_section(ui);
                 }
+                if matches!(self.tool, Tool::Dodge | Tool::Burn) {
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Range:");
+                        for range in vpaint_core::TonalRange::ALL {
+                            crate::theme::selectable_value(
+                                ui,
+                                &mut self.dodge_burn_range,
+                                range,
+                                range.label(),
+                            );
+                        }
+                    });
+                    crate::theme::note_slider(ui.ctx());
+                    ui.add(
+                        egui::Slider::new(&mut self.dodge_burn_exposure, 0.05..=1.0)
+                            .text("Exposure")
+                            .fixed_decimals(2),
+                    );
+                }
                 if self.tool == Tool::CloneStamp {
+                    ui.checkbox(&mut self.clone_aligned, "Aligned")
+                        .on_hover_text(
+                            "Keep the source-to-target offset locked across strokes. Uncheck to restart from the source anchor on each stroke.",
+                        );
+                    ui.checkbox(&mut self.clone_sample_all_layers, "Sample all layers")
+                        .on_hover_text(
+                            "Sample pixels from the composited image instead of only the active layer.",
+                        );
                     ui.label("Alt+click sets the source, dragging stamps.");
                 }
             }
@@ -3315,20 +3343,45 @@ impl super::app::EditorApp {
             }
             Tool::Text => self.text_tool_section(ui),
             Tool::Fill => {
-                ui.label("Click fills the connected area with the primary color.");
+                ui.label("Click fills matching pixels with the primary color.");
                 crate::theme::note_slider(ui.ctx());
                 ui.add(egui::Slider::new(&mut self.fill_tolerance, 0..=255).text("Threshold"));
                 ui.label("0 = exact seed color. Higher values accept similar RGB/A colors (maximum channel difference).");
+                ui.checkbox(&mut self.fill_contiguous, "Contiguous")
+                    .on_hover_text(
+                        "Fill only pixels connected to the clicked seed pixel. Uncheck to fill all matching pixels globally.",
+                    );
+                ui.checkbox(&mut self.fill_sample_all_layers, "Sample all layers")
+                    .on_hover_text(
+                        "Detect color boundaries across the composited image instead of only the active layer.",
+                    );
                 ui.checkbox(&mut self.fill_aggressive, "Aggressive fill")
                     .on_hover_text(
                         "Force every pixel in the selection — or the whole layer, if nothing is selected — to the primary color. Ignores threshold and partial blending.",
                     );
             }
             Tool::Eyedropper => {
-                ui.label("Click picks the color under the pointer as the primary color.");
+                ui.horizontal(|ui| {
+                    ui.label("Sample size:");
+                    for size in crate::settings::EyedropperSampleSize::ALL {
+                        crate::theme::selectable_value(
+                            ui,
+                            &mut self.eyedropper_sample_size,
+                            size,
+                            size.label(),
+                        );
+                    }
+                });
+                ui.checkbox(&mut self.eyedropper_all_layers, "Sample all layers")
+                    .on_hover_text(
+                        "Sample from the composited image instead of only the active layer.",
+                    );
+                ui.label(
+                    "Left-click/drag sets primary color; right-click/drag sets secondary color.",
+                );
             }
             Tool::Zoom => {
-                ui.label("Left-click zooms in, right-click zooms out.");
+                ui.label("Left-click zooms in, drag draws a zoom marquee, right-click zooms out.");
             }
             Tool::Pan => {
                 ui.label("Drag pans the view.");
@@ -3535,6 +3588,10 @@ impl super::app::EditorApp {
                 let stroke_slider = ui.add(
                     egui::Slider::new(&mut self.path_stroke_width, 1.0..=64.0).text("Stroke width"),
                 );
+                ui.checkbox(&mut self.path_draw_stroke, "Draw path stroke")
+                    .on_hover_text(
+                        "When unchecked and text is entered, only the text along the path is rendered.",
+                    );
                 crate::theme::note_slider(ui.ctx());
                 ui.add(egui::Slider::new(&mut self.path_text_size, 8.0..=256.0).text("Text size"));
                 crate::theme::note_slider(ui.ctx());
@@ -3570,7 +3627,65 @@ impl super::app::EditorApp {
                 });
             }
             Tool::Crop => {
-                ui.label("Drag out a rectangle. Releasing crops the document.");
+                let old_aspect = self.crop_aspect;
+                ui.horizontal(|ui| {
+                    ui.label("Aspect ratio:");
+                    egui::ComboBox::from_id_salt("vpaint_crop_aspect")
+                        .selected_text(self.crop_aspect.label())
+                        .show_ui(ui, |ui| {
+                            for aspect in crate::settings::CropAspect::ALL {
+                                crate::theme::selectable_value(
+                                    ui,
+                                    &mut self.crop_aspect,
+                                    aspect,
+                                    aspect.label(),
+                                );
+                            }
+                        });
+                });
+                if self.crop_aspect != old_aspect
+                    && let Some(rect) = self.pending_crop
+                    && self.crop_aspect != crate::settings::CropAspect::Free
+                {
+                    let anchor = vpaint_core::geom::Point::new(rect.x, rect.y);
+                    let cursor = vpaint_core::geom::Point::new(rect.right(), rect.bottom());
+                    let constrained = crate::actions::apply_crop_aspect(
+                        anchor,
+                        cursor,
+                        self.crop_aspect,
+                        self.doc.width(),
+                        self.doc.height(),
+                    );
+                    if constrained.width > 0 && constrained.height > 0 {
+                        self.set_pending_crop(constrained);
+                    }
+                }
+                if let Some(rect) = self.pending_crop {
+                    ui.label(format!(
+                        "{}×{} at ({}, {})",
+                        rect.width, rect.height, rect.x, rect.y
+                    ));
+                } else {
+                    ui.label("Drag to draw a crop frame. Adjust handles or drag inside to move.");
+                }
+                let has_crop = self.pending_crop.is_some();
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            has_crop,
+                            crate::theme::CornerButton::new("Apply Crop (Enter)"),
+                        )
+                        .clicked()
+                    {
+                        self.apply_pending_crop();
+                    }
+                    if ui
+                        .add_enabled(has_crop, crate::theme::CornerButton::new("Cancel (Esc)"))
+                        .clicked()
+                    {
+                        self.cancel_pending_crop();
+                    }
+                });
             }
             Tool::Measure => {
                 ui.checkbox(&mut self.show_guides, "Show guides");
@@ -4422,6 +4537,14 @@ impl super::app::EditorApp {
                 self.color2 = self.color2.with_alpha(alpha as u8);
             }
         });
+        ui.checkbox(&mut self.gradient_transparency_mode, "Transparency mode")
+            .on_hover_text(
+                "Interpolate only alpha (primary alpha → secondary alpha) while preserving existing RGB colors.",
+            );
+        if crate::theme::button(ui, "Reverse").clicked() {
+            self.reverse_gradient_colors();
+        }
+        ui.label("Drag for live preview. Hold Shift for 15° angle snap.");
         if !crate::app::can_paint_bitmap_layer(self.doc.layers(), &self.active_path()) {
             ui.label("Group active: gradient only works on bitmap layers.");
         }
@@ -4491,10 +4614,13 @@ impl super::app::EditorApp {
         });
         crate::theme::note_slider(ui.ctx());
         ui.add(
-            egui::Slider::new(&mut self.brush.radius, 1.0..=128.0)
-                .text("Radius")
-                .logarithmic(true)
-                .fixed_decimals(1),
+            egui::Slider::new(
+                &mut self.brush.radius,
+                1.0..=crate::settings::MAX_BRUSH_RADIUS,
+            )
+            .text("Radius")
+            .logarithmic(true)
+            .fixed_decimals(1),
         );
         crate::theme::note_slider(ui.ctx());
         ui.add(
@@ -4534,9 +4660,14 @@ impl super::app::EditorApp {
     }
 
     fn shape_section(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.radio_value(&mut self.shape_style, ShapeStyle::Filled, "Filled");
             ui.radio_value(&mut self.shape_style, ShapeStyle::Outline, "Outline");
+            ui.radio_value(
+                &mut self.shape_style,
+                ShapeStyle::FilledAndOutline,
+                "Filled + Outline",
+            );
         });
         crate::theme::note_slider(ui.ctx());
         ui.add(
@@ -4545,12 +4676,12 @@ impl super::app::EditorApp {
                 .fixed_decimals(1),
         );
         ui.label("Outline width applies to rectangle, ellipse, freeform, and curve. Lines use it as width.");
-        ui.label("While drawing or floating: F = Filled, O = Outline. Enter commits; Esc cancels. Handles move/scale/rotate.");
+        ui.label("While drawing or floating: F = Filled, O = Outline. Hold Shift for square, circle, or 45° line. Enter commits; Esc cancels. Handles move/scale/rotate.");
         ui.label("Line Outline is a hollow 1 px capsule border inside the selected line width; very thick ellipse/line outlines stay empty instead of becoming filled.");
         if self.tool == Tool::RoundedRect {
             crate::theme::note_slider(ui.ctx());
             ui.add(
-                egui::Slider::new(&mut self.shape_corner_radius, 0.0..=64.0)
+                egui::Slider::new(&mut self.shape_corner_radius, 0.0..=256.0)
                     .text("Corner radius")
                     .fixed_decimals(0),
             );
@@ -4721,6 +4852,7 @@ impl super::app::EditorApp {
             ui.separator();
             let old_tolerance = self.magic_wand_tolerance;
             let old_contiguous = self.magic_wand_contiguous;
+            let old_all_layers = self.magic_wand_sample_all_layers;
             crate::theme::note_slider(ui.ctx());
             ui.add(
                 egui::Slider::new(&mut self.magic_wand_tolerance, 0..=255)
@@ -4728,8 +4860,13 @@ impl super::app::EditorApp {
                     .integer(),
             );
             ui.checkbox(&mut self.magic_wand_contiguous, "Contiguous");
+            ui.checkbox(&mut self.magic_wand_sample_all_layers, "Sample all layers")
+                .on_hover_text(
+                    "Sample matching colors across the composited image instead of only the active layer.",
+                );
             if self.magic_wand_tolerance != old_tolerance
                 || self.magic_wand_contiguous != old_contiguous
+                || self.magic_wand_sample_all_layers != old_all_layers
             {
                 self.refresh_magic_wand_preview();
             }
@@ -8793,6 +8930,39 @@ mod tests {
                 seen.contains(&tool),
                 "TOOL_GROUPS is missing tool: {tool:?}"
             );
+        }
+    }
+
+    #[test]
+    fn tool_settings_section_renders_cleanly_for_all_tools() {
+        let mut app = crate::app::EditorApp::test_new(vpaint_core::Document::new(64, 64));
+        let ctx = egui::Context::default();
+        let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 900.0));
+        for tool in Tool::ALL {
+            app.tool = tool;
+            if tool == Tool::Crop {
+                app.set_pending_crop(vpaint_core::geom::Rect::new(4, 4, 32, 24));
+            }
+            if matches!(
+                tool,
+                Tool::RectangleShape
+                    | Tool::EllipseShape
+                    | Tool::LineShape
+                    | Tool::CurveShape
+                    | Tool::FreeformShape
+                    | Tool::RoundedRect
+            ) {
+                app.shape_style = ShapeStyle::FilledAndOutline;
+            }
+            let input = egui::RawInput {
+                screen_rect: Some(screen_rect),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::SidePanel::right("test_tool_settings").show(ctx, |ui| {
+                    app.tool_settings_section(ui);
+                });
+            });
         }
     }
 }

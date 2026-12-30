@@ -8,7 +8,7 @@ use eframe::egui;
 use vpaint_core::{
     CanvasAnchor, ContentFillOptions, Document, DocumentSnapshot, EffectSpec, GradientKind,
     History, Layer, LayerId, LiquifyMode, LiquifyOptions, Point, Rect, Rgba8, Selection,
-    SelectionCombineMode, ShapeStyle, Surface, Tool,
+    SelectionCombineMode, ShapeStyle, Surface, TonalRange, Tool,
     blend::BlendMode,
     brush::{BrushKind, BrushSettings},
     surface::ResampleFilter,
@@ -295,6 +295,7 @@ pub(crate) struct FloatingShapeKey {
     pub(crate) style: ShapeStyle,
     pub(crate) stroke_width: u32,
     pub(crate) color: [u8; 4],
+    pub(crate) color2: [u8; 4],
     pub(crate) corner_radius: u32,
     pub(crate) curve_bend: u32,
 }
@@ -691,6 +692,26 @@ pub(crate) enum AiZoneShape {
     Lasso,
 }
 
+/// Handle index on the interactive crop frame (4 corners + 4 edge midpoints).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CropHandle {
+    TopLeft,
+    Top,
+    TopRight,
+    Right,
+    BottomRight,
+    Bottom,
+    BottomLeft,
+    Left,
+}
+
+/// Active interaction mode while adjusting an existing pending crop box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CropEditMode {
+    Move,
+    Handle(CropHandle),
+}
+
 pub(crate) enum DragState {
     Select {
         start: Point,
@@ -730,6 +751,17 @@ pub(crate) enum DragState {
     },
     /// Crop to the dragged rectangle.
     Crop {
+        start: Point,
+        current: Point,
+    },
+    /// Interactive resize or move of an existing `pending_crop` frame.
+    CropEdit {
+        mode: CropEditMode,
+        initial: Rect,
+        start_doc: Point,
+    },
+    /// Marquee zoom rectangle (Tool::Zoom primary drag).
+    ZoomMarquee {
         start: Point,
         current: Point,
     },
@@ -1298,6 +1330,7 @@ pub(crate) fn shape_style_label(style: ShapeStyle) -> &'static str {
     match style {
         ShapeStyle::Filled => "filled",
         ShapeStyle::Outline => "Outline",
+        ShapeStyle::FilledAndOutline => "Filled + Outline",
     }
 }
 
@@ -1521,9 +1554,9 @@ pub(crate) fn effect_history_label(spec: &EffectSpec) -> String {
     format!("Effect: {}", spec.label())
 }
 
-/// Freeform fill: `true` for ShapeStyle::Filled.
+/// Freeform fill: `true` for ShapeStyle::Filled and ShapeStyle::FilledAndOutline.
 pub(crate) fn freeform_fill_enabled(style: ShapeStyle) -> bool {
-    style == ShapeStyle::Filled
+    matches!(style, ShapeStyle::Filled | ShapeStyle::FilledAndOutline)
 }
 
 /// Freeform stroke width (clamped to 1..=64).
@@ -2398,6 +2431,8 @@ pub(crate) struct EditorApp {
     pub(crate) curve_bend: f32,
     /// Gradient type for the gradient tool (G).
     pub(crate) gradient_kind: GradientKind,
+    /// When true, Gradient fades from primary color to transparent instead of secondary color.
+    pub(crate) gradient_transparency_mode: bool,
     /// Text tool: dialog, parameters and click position.
     pub(crate) show_text_dialog: bool,
     pub(crate) text_params: TextParams,
@@ -2491,6 +2526,12 @@ pub(crate) struct EditorApp {
     pub(crate) measure_unit: crate::settings::MeasureUnit,
     pub(crate) angle_snap: f32,
     pub(crate) healing_strength: f32,
+    pub(crate) dodge_burn_range: TonalRange,
+    pub(crate) dodge_burn_exposure: f32,
+    pub(crate) eyedropper_sample_size: crate::settings::EyedropperSampleSize,
+    pub(crate) eyedropper_all_layers: bool,
+    pub(crate) crop_aspect: crate::settings::CropAspect,
+    pub(crate) pending_crop: Option<Rect>,
     pub(crate) liquify_options: LiquifyOptions,
     pub(crate) liquify_mode: LiquifyMode,
     pub(crate) content_fill_options: ContentFillOptions,
@@ -2555,6 +2596,12 @@ pub(crate) struct EditorApp {
     pub(crate) stroke: Option<Stroke>,
     /// Alt+click source of the clone stamp (document coordinates).
     pub(crate) clone_source_anchor: Option<Point>,
+    /// Keep a constant source-to-destination offset across separate clone strokes.
+    pub(crate) clone_aligned: bool,
+    /// Sample the composite document instead of only the active layer for Clone Stamp.
+    pub(crate) clone_sample_all_layers: bool,
+    /// Remembered aligned offset (`anchor - first_destination`) between clone strokes.
+    pub(crate) clone_aligned_offset: Option<Point>,
     /// In-progress clone-stamp stroke.
     pub(crate) clone_stroke: Option<CloneStroke>,
     /// Recolor tool: sampled target color, tolerance and in-progress stroke.
@@ -2568,6 +2615,7 @@ pub(crate) struct EditorApp {
     pub(crate) freeform_cursor: Option<Point>,
     pub(crate) path_points: Vec<Point>,
     pub(crate) path_stroke_width: f32,
+    pub(crate) path_draw_stroke: bool,
     pub(crate) path_text: String,
     pub(crate) path_text_size: f32,
     pub(crate) path_offset: f32,
@@ -2970,6 +3018,10 @@ pub(crate) struct EditorApp {
     pub(crate) magic_wand_tolerance: u8,
     /// Fill bucket RGBA tolerance; zero preserves exact-seed matching.
     pub(crate) fill_tolerance: u8,
+    /// Fill bucket contiguous (scanline) vs. global color replacement.
+    pub(crate) fill_contiguous: bool,
+    /// Sample composite document across all layers when flood filling.
+    pub(crate) fill_sample_all_layers: bool,
     /// When set, Fill replaces every pixel in the selection (or the whole
     /// layer, if nothing is selected) with the primary color. Tolerance and
     /// coverage blending are ignored.
@@ -2978,6 +3030,8 @@ pub(crate) struct EditorApp {
     /// this empty; tests and a failed system clipboard can still drive Ctrl+V.
     pub(crate) clipboard_image_override: Option<crate::clipboard::ClipboardImage>,
     pub(crate) magic_wand_contiguous: bool,
+    /// Sample composite document across all layers for Magic Wand.
+    pub(crate) magic_wand_sample_all_layers: bool,
     /// Last magic-wand click for live updates of tolerance/contiguous.
     pub(crate) magic_wand_live: Option<MagicWandLive>,
     pub(crate) selection_preview: Option<SelectionPreview>,
@@ -3126,9 +3180,10 @@ impl EditorApp {
             color_hex_invalid: false,
             shape_style: settings.shape_style,
             shape_stroke_width: settings.shape_stroke_width,
-            shape_corner_radius: 12.0,
-            curve_bend: 0.0,
+            shape_corner_radius: settings.shape_corner_radius,
+            curve_bend: settings.curve_bend,
             gradient_kind: settings.gradient_kind,
+            gradient_transparency_mode: settings.gradient_transparency_mode,
             show_text_dialog: false,
             text_params: TextParams::default(),
             text_position: Point::ZERO,
@@ -3212,9 +3267,15 @@ impl EditorApp {
             edit_layer_mask: false,
             adjustment_choice: 0,
             adjustment_edit: false,
-            healing_strength: 0.8,
-            liquify_options: LiquifyOptions::default(),
-            liquify_mode: LiquifyMode::Push,
+            healing_strength: settings.healing_strength,
+            dodge_burn_range: settings.dodge_burn_range,
+            dodge_burn_exposure: settings.dodge_burn_exposure,
+            eyedropper_sample_size: settings.eyedropper_sample_size,
+            eyedropper_all_layers: settings.eyedropper_all_layers,
+            crop_aspect: settings.crop_aspect,
+            pending_crop: None,
+            liquify_options: settings.liquify_options,
+            liquify_mode: settings.liquify_mode,
             content_fill_options: ContentFillOptions::default(),
             side_open_width: 300.0,
             undo_memory_mb: settings.undo_memory_mb,
@@ -3252,15 +3313,19 @@ impl EditorApp {
             path,
             stroke: None,
             clone_source_anchor: None,
+            clone_aligned: settings.clone_aligned,
+            clone_sample_all_layers: settings.clone_sample_all_layers,
+            clone_aligned_offset: None,
             clone_stroke: None,
             recolor_target: None,
-            recolor_tolerance: DEFAULT_RECOLOR_TOLERANCE,
+            recolor_tolerance: settings.recolor_tolerance,
             recolor_stroke: None,
             pencil_last: None,
             freeform_points: Vec::new(),
             freeform_cursor: None,
             path_points: Vec::new(),
             path_stroke_width: 2.0,
+            path_draw_stroke: settings.path_draw_stroke,
             path_text: String::new(),
             path_text_size: 24.0,
             path_offset: 0.0,
@@ -3591,10 +3656,13 @@ impl EditorApp {
             feather_radius: DEFAULT_FEATHER_RADIUS,
             show_selection_transform_dialog: false,
             selection_transform_state: SelectionTransformDialogState::default(),
-            magic_wand_tolerance: 24,
-            fill_tolerance: 0,
-            fill_aggressive: false,
-            magic_wand_contiguous: true,
+            magic_wand_tolerance: settings.magic_wand_tolerance,
+            fill_tolerance: settings.fill_tolerance,
+            fill_contiguous: settings.fill_contiguous,
+            fill_sample_all_layers: settings.fill_sample_all_layers,
+            fill_aggressive: settings.fill_aggressive,
+            magic_wand_contiguous: settings.magic_wand_contiguous,
+            magic_wand_sample_all_layers: settings.magic_wand_sample_all_layers,
             magic_wand_live: None,
             selection_preview: None,
             recolor_live: None,
@@ -3880,6 +3948,28 @@ impl EditorApp {
             color: self.color.to_array(),
             secondary_color: self.color2.to_array(),
             gradient_kind: self.gradient_kind,
+            fill_tolerance: self.fill_tolerance,
+            fill_contiguous: self.fill_contiguous,
+            fill_sample_all_layers: self.fill_sample_all_layers,
+            fill_aggressive: self.fill_aggressive,
+            magic_wand_tolerance: self.magic_wand_tolerance,
+            magic_wand_contiguous: self.magic_wand_contiguous,
+            magic_wand_sample_all_layers: self.magic_wand_sample_all_layers,
+            recolor_tolerance: self.recolor_tolerance,
+            healing_strength: self.healing_strength,
+            clone_aligned: self.clone_aligned,
+            clone_sample_all_layers: self.clone_sample_all_layers,
+            dodge_burn_range: self.dodge_burn_range,
+            dodge_burn_exposure: self.dodge_burn_exposure,
+            eyedropper_sample_size: self.eyedropper_sample_size,
+            eyedropper_all_layers: self.eyedropper_all_layers,
+            liquify_mode: self.liquify_mode,
+            liquify_options: self.liquify_options,
+            shape_corner_radius: self.shape_corner_radius,
+            curve_bend: self.curve_bend,
+            gradient_transparency_mode: self.gradient_transparency_mode,
+            crop_aspect: self.crop_aspect,
+            path_draw_stroke: self.path_draw_stroke,
             undo_limit: self.undo_limit,
             checkerboard: self.checkerboard,
             checker_size: self.checker_size,
@@ -4716,7 +4806,10 @@ impl EditorApp {
     /// Central hook after drawing: without an open effect dialog a
     /// leftover live preview is reset (Esc/window close).
     pub(crate) fn finish_live_effect_preview(&mut self) {
-        if !self.any_effect_dialog_open() && self.live_effect_preview.is_some() {
+        if !self.any_effect_dialog_open()
+            && !matches!(self.drag, Some(DragState::Gradient { .. }))
+            && self.live_effect_preview.is_some()
+        {
             self.discard_live_effect_preview();
         }
     }
@@ -5022,7 +5115,7 @@ impl EditorApp {
 
     // ------------------------------------------------------- Eingabe-Hooks
 
-    fn any_non_text_dialog_open(&self) -> bool {
+    pub(crate) fn any_non_text_dialog_open(&self) -> bool {
         self.dialog.is_some()
             || self.pending.is_some()
             || self.pending_paste.is_some()
@@ -5267,6 +5360,7 @@ impl EditorApp {
                     _ if self.dialog.is_some() => self.dialog = None,
                     _ if self.pending.is_some() => self.pending = None,
                     _ if self.paste_transform.is_some() => self.cancel_paste_transform(),
+                    _ if self.pending_crop.is_some() => self.cancel_pending_crop(),
                     _ if self.cancel_magic_wand_live() => {}
                     _ if self.cancel_canvas_transients() => {}
                     _ if self.doc.selection().is_some() => self.deselect(),
@@ -5292,6 +5386,14 @@ impl EditorApp {
             if was_text {
                 self.show_text_dialog = false;
             }
+        } else if !path_open
+            && self.pending_crop.is_some()
+            && !self.any_non_text_dialog_open()
+            && !self.show_text_dialog
+            && self.dialog.is_none()
+            && ctx.input(|i| i.key_pressed(egui::Key::Enter))
+        {
+            self.apply_pending_crop();
         }
         if shortcut.close_tab {
             self.close_session(self.active_session);
@@ -9085,5 +9187,108 @@ mod tests {
             app.paste_transform.is_none(),
             "second Enter commits the floating shape"
         );
+    }
+
+    #[test]
+    fn persisted_tool_settings_roundtrip_through_editor_app() {
+        let ctx = egui::Context::default();
+        let custom = PersistedSettings {
+            brush_radius: 300.0,
+            fill_tolerance: 30,
+            fill_contiguous: false,
+            fill_sample_all_layers: true,
+            fill_aggressive: true,
+            magic_wand_tolerance: 48,
+            magic_wand_contiguous: false,
+            magic_wand_sample_all_layers: true,
+            recolor_tolerance: 40,
+            healing_strength: 0.45,
+            clone_aligned: true,
+            clone_sample_all_layers: true,
+            dodge_burn_range: TonalRange::Shadows,
+            dodge_burn_exposure: 0.7,
+            eyedropper_sample_size: crate::settings::EyedropperSampleSize::Average3x3,
+            eyedropper_all_layers: false,
+            liquify_mode: LiquifyMode::Pinch,
+            liquify_options: LiquifyOptions {
+                radius: 64.0,
+                strength: 0.75,
+                hardness: 0.25,
+            },
+            shape_corner_radius: 28.0,
+            curve_bend: 0.75,
+            gradient_transparency_mode: true,
+            crop_aspect: crate::settings::CropAspect::Ratio4x3,
+            path_draw_stroke: false,
+            ..PersistedSettings::default()
+        };
+        let mut app = EditorApp::from_loaded(
+            Document::new(32, 32),
+            GpuBridge::test_stub(),
+            None,
+            None,
+            String::new(),
+            None,
+            custom.clone(),
+            &ctx,
+        );
+        assert_eq!(app.current_settings(), custom.sanitized());
+
+        // Mutating a new tool setting makes current_settings differ from saved_settings.
+        app.fill_contiguous = true;
+        assert_ne!(app.current_settings(), app.saved_settings);
+    }
+
+    #[test]
+    fn pending_crop_enter_applies_escape_cancels_and_gradient_preview_stays_alive() {
+        let ctx = egui::Context::default();
+        let key_input = |key: egui::Key| egui::RawInput {
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+
+        let mut app = EditorApp::test_new(Document::new(40, 30));
+        app.select_tool(Tool::Crop);
+        app.set_pending_crop(Rect::new(5, 5, 20, 15));
+        assert_eq!(app.pending_crop, Some(Rect::new(5, 5, 20, 15)));
+
+        // Escape cancels pending crop without cropping the document.
+        let _ = ctx.run(key_input(egui::Key::Escape), |ctx| {
+            app.handle_shortcuts(ctx)
+        });
+        assert!(app.pending_crop.is_none());
+        assert_eq!((app.doc.width(), app.doc.height()), (40, 30));
+
+        // Enter applies pending crop when no modal dialog is open.
+        app.set_pending_crop(Rect::new(5, 5, 20, 15));
+        app.show_resize_dialog = true;
+        let _ = ctx.run(key_input(egui::Key::Enter), |ctx| app.handle_shortcuts(ctx));
+        assert!(
+            app.pending_crop.is_some(),
+            "modal dialog must block Enter crop"
+        );
+        app.show_resize_dialog = false;
+
+        let _ = ctx.run(key_input(egui::Key::Enter), |ctx| app.handle_shortcuts(ctx));
+        assert!(app.pending_crop.is_none());
+        assert_eq!((app.doc.width(), app.doc.height()), (20, 15));
+
+        // finish_live_effect_preview preserves gradient preview while DragState::Gradient is active.
+        app.drag = Some(DragState::Gradient {
+            start: Point::new(0, 0),
+            current: Point::new(10, 0),
+        });
+        app.preview_gradient_drag(Point::new(0, 0), Point::new(10, 0));
+        app.finish_live_effect_preview();
+        assert!(app.live_effect_preview.is_some());
+        app.drag = None;
+        app.finish_live_effect_preview();
+        assert!(app.live_effect_preview.is_none());
     }
 }

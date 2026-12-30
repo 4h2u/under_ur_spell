@@ -116,6 +116,7 @@ fn fill_candidate(
 ///
 /// Honors the selection mask. Returns `false` when there was nothing to fill
 /// (start point outside, not selected/covered, color already identical).
+#[cfg(test)]
 pub(crate) fn flood_fill(
     surface: &mut Surface,
     selection: Option<&Selection>,
@@ -123,15 +124,38 @@ pub(crate) fn flood_fill(
     color: Rgba8,
     tolerance: u8,
 ) -> bool {
+    flood_fill_ex(surface, None, selection, start, color, tolerance, true)
+}
+
+/// Extended flood fill supporting an optional external `sample_surface` (e.g.
+/// `doc.composite()` for sample-all-layers line-art fills) and non-contiguous
+/// (`contiguous == false`) global color replacement.
+///
+/// Pixels are matched against `sample_surface.unwrap_or(surface)` while
+/// `replacement` is always written to `surface` (honoring `selection`).
+pub(crate) fn flood_fill_ex(
+    surface: &mut Surface,
+    sample_surface: Option<&Surface>,
+    selection: Option<&Selection>,
+    start: Point,
+    replacement: Rgba8,
+    tolerance: u8,
+    contiguous: bool,
+) -> bool {
     let w = surface.width() as i32;
     let h = surface.height() as i32;
     if start.x < 0 || start.y < 0 || start.x >= w || start.y >= h {
         return false;
     }
-    let Some(seed) = surface.get(start) else {
+    if let Some(src) = sample_surface
+        && (src.width() != surface.width() || src.height() != surface.height())
+    {
+        return false;
+    }
+    let Some(seed) = sample_surface.map_or_else(|| surface.get(start), |src| src.get(start)) else {
         return false;
     };
-    if seed == color {
+    if sample_surface.is_none() && seed == replacement {
         return false;
     }
     if selection.is_some_and(|s| s.coverage(start) == 0) {
@@ -139,52 +163,86 @@ pub(crate) fn flood_fill(
     }
 
     let mut filled = false;
+    if !contiguous {
+        for y in 0..h {
+            for x in 0..w {
+                let pt = Point::new(x, y);
+                let cov = selection.map_or(255u8, |s| s.coverage(pt));
+                if cov == 0 {
+                    continue;
+                }
+                let Some(px) = sample_surface.map_or_else(|| surface.get(pt), |src| src.get(pt))
+                else {
+                    continue;
+                };
+                if !vpaint_core::recolor_matches(px, seed, tolerance) {
+                    continue;
+                }
+                let base = surface.get(pt).unwrap_or(Rgba8::TRANSPARENT);
+                let out = if cov == 255 {
+                    replacement
+                } else {
+                    blend_over(base, replacement, BlendMode::Normal, cov as f32 / 255.0)
+                };
+                if out != base && surface.set(pt, out) {
+                    filled = true;
+                }
+            }
+        }
+        return filled;
+    }
+
     let mut visited = vec![false; surface.pixels().len()];
     let mut stack: Vec<Point> = vec![start];
     while let Some(p) = stack.pop() {
-        if !fill_candidate(surface, selection, seed, tolerance, &visited, p) {
-            continue;
-        }
-        let mut xl = p.x;
-        while xl > 0
-            && fill_candidate(
-                surface,
-                selection,
-                seed,
-                tolerance,
-                &visited,
-                Point::new(xl - 1, p.y),
-            )
-        {
-            xl -= 1;
-        }
-        let mut xr = p.x;
-        while xr + 1 < w
-            && fill_candidate(
-                surface,
-                selection,
-                seed,
-                tolerance,
-                &visited,
-                Point::new(xr + 1, p.y),
-            )
-        {
-            xr += 1;
-        }
+        let (xl, xr) = {
+            let sample = sample_surface.unwrap_or(surface);
+            if !fill_candidate(sample, selection, seed, tolerance, &visited, p) {
+                continue;
+            }
+            let mut xl = p.x;
+            while xl > 0
+                && fill_candidate(
+                    sample,
+                    selection,
+                    seed,
+                    tolerance,
+                    &visited,
+                    Point::new(xl - 1, p.y),
+                )
+            {
+                xl -= 1;
+            }
+            let mut xr = p.x;
+            while xr + 1 < w
+                && fill_candidate(
+                    sample,
+                    selection,
+                    seed,
+                    tolerance,
+                    &visited,
+                    Point::new(xr + 1, p.y),
+                )
+            {
+                xr += 1;
+            }
+            (xl, xr)
+        };
         for x in xl..=xr {
             let pt = Point::new(x, p.y);
             let cov = selection.map_or(255u8, |s| s.coverage(pt));
+            let base = surface.get(pt).unwrap_or(Rgba8::TRANSPARENT);
             let out = if cov == 255 {
-                color
+                replacement
             } else {
-                let base = surface.get(pt).unwrap_or(Rgba8::TRANSPARENT);
-                blend_over(base, color, BlendMode::Normal, cov as f32 / 255.0)
+                blend_over(base, replacement, BlendMode::Normal, cov as f32 / 255.0)
             };
-            if surface.set(pt, out) {
+            if out != base && surface.set(pt, out) {
                 filled = true;
             }
             visited[surface.index(pt).unwrap_or(usize::MAX)] = true;
         }
+        let sample = sample_surface.unwrap_or(surface);
         for ny in [p.y - 1, p.y + 1] {
             if ny < 0 || ny >= h {
                 continue;
@@ -192,7 +250,7 @@ pub(crate) fn flood_fill(
             let mut x = xl;
             while x <= xr {
                 if fill_candidate(
-                    surface,
+                    sample,
                     selection,
                     seed,
                     tolerance,
@@ -202,7 +260,7 @@ pub(crate) fn flood_fill(
                     stack.push(Point::new(x, ny));
                     while x <= xr
                         && fill_candidate(
-                            surface,
+                            sample,
                             selection,
                             seed,
                             tolerance,
@@ -1229,5 +1287,82 @@ mod tests {
                 .coverage(Point::new(2, 2)),
             255
         );
+    }
+
+    #[test]
+    fn flood_fill_ex_non_contiguous_fills_across_barriers_and_respects_selection() {
+        let mut s = Surface::new(5, 3, Rgba8::WHITE);
+        for y in 0..3 {
+            s.set(Point::new(2, y), Rgba8::BLACK);
+        }
+        assert!(flood_fill_ex(
+            &mut s,
+            None,
+            None,
+            Point::new(0, 0),
+            Rgba8::RED,
+            0,
+            false
+        ));
+        assert_eq!(s.get(Point::new(0, 0)), Some(Rgba8::RED));
+        assert_eq!(s.get(Point::new(1, 2)), Some(Rgba8::RED));
+        assert_eq!(s.get(Point::new(2, 1)), Some(Rgba8::BLACK));
+        assert_eq!(s.get(Point::new(3, 0)), Some(Rgba8::RED));
+        assert_eq!(s.get(Point::new(4, 2)), Some(Rgba8::RED));
+
+        // Selection restricts non-contiguous fill as well.
+        let mut masked = Surface::new(5, 1, Rgba8::WHITE);
+        masked.set(Point::new(2, 0), Rgba8::BLACK);
+        let sel = Selection::rectangle(5, 1, Rect::new(0, 0, 4, 1));
+        assert!(flood_fill_ex(
+            &mut masked,
+            None,
+            Some(&sel),
+            Point::new(0, 0),
+            Rgba8::BLUE,
+            0,
+            false
+        ));
+        assert_eq!(masked.get(Point::new(0, 0)), Some(Rgba8::BLUE));
+        assert_eq!(masked.get(Point::new(2, 0)), Some(Rgba8::BLACK));
+        assert_eq!(masked.get(Point::new(3, 0)), Some(Rgba8::BLUE));
+        assert_eq!(masked.get(Point::new(4, 0)), Some(Rgba8::WHITE));
+    }
+
+    #[test]
+    fn flood_fill_ex_sample_surface_uses_composite_lineart_boundary() {
+        // Composite has a vertical black line-art barrier on a white background.
+        let mut composite = Surface::new(5, 3, Rgba8::WHITE);
+        for y in 0..3 {
+            composite.set(Point::new(2, y), Rgba8::BLACK);
+        }
+        // Target color layer starts completely transparent.
+        let mut target = Surface::transparent(5, 3);
+        assert!(flood_fill_ex(
+            &mut target,
+            Some(&composite),
+            None,
+            Point::new(0, 0),
+            Rgba8::WHITE,
+            0,
+            true
+        ));
+        // Left side is filled on the target layer (even though replacement == composite seed!).
+        assert_eq!(target.get(Point::new(0, 0)), Some(Rgba8::WHITE));
+        assert_eq!(target.get(Point::new(1, 2)), Some(Rgba8::WHITE));
+        // Barrier and right side stay untouched on the target layer.
+        assert_eq!(target.get(Point::new(2, 1)), Some(Rgba8::TRANSPARENT));
+        assert_eq!(target.get(Point::new(3, 0)), Some(Rgba8::TRANSPARENT));
+
+        // Repeating the exact same fill returns false (already filled).
+        assert!(!flood_fill_ex(
+            &mut target,
+            Some(&composite),
+            None,
+            Point::new(0, 0),
+            Rgba8::WHITE,
+            0,
+            true
+        ));
     }
 }

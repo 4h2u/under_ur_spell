@@ -1,3 +1,5 @@
+use serde::{Deserialize, Serialize};
+
 use crate::{
     blend::BlendMode,
     color::Rgba8,
@@ -465,6 +467,85 @@ fn paint_line_impl(
     dirty
 }
 
+/// Default exposure for dodge and burn filter strokes.
+pub const DEFAULT_TONAL_EXPOSURE: f32 = 0.5;
+
+/// Tonal range targeted by dodge and burn filter brushes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TonalRange {
+    Shadows,
+    #[default]
+    Midtones,
+    Highlights,
+}
+
+impl TonalRange {
+    pub const ALL: [Self; 3] = [Self::Shadows, Self::Midtones, Self::Highlights];
+
+    pub const COUNT: usize = Self::ALL.len();
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Shadows => "Shadows",
+            Self::Midtones => "Midtones",
+            Self::Highlights => "Highlights",
+        }
+    }
+
+    /// Tonal weight in `[0.0, 1.0]` for a normalised luminance `lum` in `[0.0, 1.0]`.
+    pub fn weight(self, lum: f32) -> f32 {
+        let lum = if lum.is_finite() {
+            lum.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        match self {
+            Self::Shadows => (1.0 - lum).powf(1.5),
+            Self::Midtones => 0.35 + 0.65 * (1.0 - (2.0 * lum - 1.0).abs()),
+            Self::Highlights => lum.powf(1.5),
+        }
+    }
+}
+
+impl std::fmt::Display for TonalRange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// Options controlling dodge/burn tonal range and exposure for filter brushes.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FilterBrushOptions {
+    pub tonal_range: TonalRange,
+    /// Strength in `[0.0, 1.0]` (default `0.5`).
+    pub exposure: f32,
+}
+
+impl Default for FilterBrushOptions {
+    fn default() -> Self {
+        Self {
+            tonal_range: TonalRange::default(),
+            exposure: DEFAULT_TONAL_EXPOSURE,
+        }
+    }
+}
+
+impl FilterBrushOptions {
+    /// Clamp `exposure` into `[0.0, 1.0]`; NaN falls back to [`DEFAULT_TONAL_EXPOSURE`].
+    pub fn sanitized(self) -> Self {
+        let exposure = if self.exposure.is_nan() {
+            DEFAULT_TONAL_EXPOSURE
+        } else {
+            self.exposure.clamp(0.0, 1.0)
+        };
+        Self {
+            tonal_range: self.tonal_range,
+            exposure,
+        }
+    }
+}
+
 /// Local filter applied by a brush stamp.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FilterBrush {
@@ -602,22 +683,40 @@ fn sharpen_at(patch: &Patch, point: Point) -> Option<Rgba8> {
     Some(Rgba8::new(sample(0), sample(1), sample(2), sample(3)))
 }
 
-fn filter_target(filter: FilterBrush, patch: &Patch, point: Point, source: Rgba8) -> Rgba8 {
+fn pixel_luminance(color: Rgba8) -> f32 {
+    (0.299 * f32::from(color.r) + 0.587 * f32::from(color.g) + 0.114 * f32::from(color.b)) / 255.0
+}
+
+fn filter_target(
+    filter: FilterBrush,
+    options: FilterBrushOptions,
+    patch: &Patch,
+    point: Point,
+    source: Rgba8,
+) -> Rgba8 {
     match filter {
         FilterBrush::Blur => blur_at(patch, point).unwrap_or(source),
         FilterBrush::Sharpen => sharpen_at(patch, point).unwrap_or(source),
-        FilterBrush::Dodge => Rgba8::new(
-            mix_u8(source.r, 255, 128),
-            mix_u8(source.g, 255, 128),
-            mix_u8(source.b, 255, 128),
-            source.a,
-        ),
-        FilterBrush::Burn => Rgba8::new(
-            mix_u8(source.r, 0, 128),
-            mix_u8(source.g, 0, 128),
-            mix_u8(source.b, 0, 128),
-            source.a,
-        ),
+        FilterBrush::Dodge => {
+            let strength = options.exposure * options.tonal_range.weight(pixel_luminance(source));
+            let t = coverage_byte(strength);
+            Rgba8::new(
+                mix_u8(source.r, 255, t),
+                mix_u8(source.g, 255, t),
+                mix_u8(source.b, 255, t),
+                source.a,
+            )
+        }
+        FilterBrush::Burn => {
+            let strength = options.exposure * options.tonal_range.weight(pixel_luminance(source));
+            let t = coverage_byte(strength);
+            Rgba8::new(
+                mix_u8(source.r, 0, t),
+                mix_u8(source.g, 0, t),
+                mix_u8(source.b, 0, t),
+                source.a,
+            )
+        }
     }
 }
 
@@ -730,9 +829,10 @@ pub fn paint_smudge_line(
     dirty
 }
 
-/// Blur, sharpen, dodge or burn along the segment. Alpha stays put for dodge
-/// and burn. A flat colour is an identity for blur and sharpen. Pixels outside
-/// the radius stay unchanged.
+/// Blur, sharpen, dodge or burn along the segment using default filter options
+/// (`TonalRange::Midtones`, `exposure = 0.5`). Alpha stays put for dodge and
+/// burn. A flat colour is an identity for blur and sharpen. Pixels outside the
+/// radius stay unchanged.
 pub fn paint_filter_line(
     surface: &mut Surface,
     selection: Option<&Selection>,
@@ -741,10 +841,34 @@ pub fn paint_filter_line(
     from: Point,
     to: Point,
 ) -> Option<Rect> {
+    paint_filter_line_with_options(
+        surface,
+        selection,
+        settings,
+        filter,
+        FilterBrushOptions::default(),
+        from,
+        to,
+    )
+}
+
+/// Blur, sharpen, dodge or burn along the segment with explicit tonal-range
+/// and exposure options. Alpha stays put for dodge and burn. A flat colour is
+/// an identity for blur and sharpen. Pixels outside the radius stay unchanged.
+pub fn paint_filter_line_with_options(
+    surface: &mut Surface,
+    selection: Option<&Selection>,
+    settings: &BrushSettings,
+    filter: FilterBrush,
+    options: FilterBrushOptions,
+    from: Point,
+    to: Point,
+) -> Option<Rect> {
     if surface.is_empty() {
         return None;
     }
     let settings = settings.sanitized();
+    let options = options.sanitized();
     let mut dirty: Option<Rect> = None;
     walk_stamps(from, to, &settings, |center| {
         let Some((geometry, bounds, patch)) = stamp_patch(surface, &settings, center) else {
@@ -772,7 +896,7 @@ pub fn paint_filter_line(
                 if t == 0 {
                     continue;
                 }
-                let target = filter_target(filter, &patch, point, source);
+                let target = filter_target(filter, options, &patch, point, source);
                 pixels[py as usize * width + px as usize] = mix_rgba(source, target, t);
                 wrote = true;
             }
@@ -1480,5 +1604,155 @@ mod tests {
         assert!(smear.get(Point::new(8, 8)).unwrap().a > 0);
         assert_eq!(smear.get(Point::new(0, 0)), Some(Rgba8::TRANSPARENT));
         assert!(carry.primed);
+    }
+
+    #[test]
+    fn tonal_range_metadata_and_serde_roundtrip() {
+        assert_eq!(TonalRange::ALL.len(), TonalRange::COUNT);
+        assert_eq!(TonalRange::COUNT, 3);
+        assert_eq!(TonalRange::default(), TonalRange::Midtones);
+        assert_eq!(TonalRange::Shadows.label(), "Shadows");
+        assert_eq!(TonalRange::Midtones.label(), "Midtones");
+        assert_eq!(format!("{}", TonalRange::Highlights), "Highlights");
+        assert_eq!(
+            serde_json::to_string(&TonalRange::Shadows).unwrap(),
+            "\"shadows\""
+        );
+        assert_eq!(
+            serde_json::to_string(&TonalRange::Midtones).unwrap(),
+            "\"midtones\""
+        );
+        assert_eq!(
+            serde_json::to_string(&TonalRange::Highlights).unwrap(),
+            "\"highlights\""
+        );
+        for range in TonalRange::ALL {
+            let json = serde_json::to_string(&range).unwrap();
+            assert_eq!(serde_json::from_str::<TonalRange>(&json).unwrap(), range);
+        }
+        let opts = FilterBrushOptions {
+            tonal_range: TonalRange::Highlights,
+            exposure: 0.75,
+        };
+        let json = serde_json::to_string(&opts).unwrap();
+        assert_eq!(
+            serde_json::from_str::<FilterBrushOptions>(&json).unwrap(),
+            opts
+        );
+        assert_eq!(
+            FilterBrushOptions {
+                tonal_range: TonalRange::Shadows,
+                exposure: f32::NAN,
+            }
+            .sanitized()
+            .exposure,
+            DEFAULT_TONAL_EXPOSURE
+        );
+    }
+
+    #[test]
+    fn dodge_and_burn_tonal_range_targets_shadows_and_highlights() {
+        let settings = hard_brush();
+        let dark_val: u8 = 45;
+        let bright_val: u8 = 210;
+        let center = Point::new(4, 4);
+
+        let stamp_delta = |initial: u8, filter: FilterBrush, range: TonalRange| -> u8 {
+            let mut surface = Surface::new(10, 10, Rgba8::new(initial, initial, initial, 255));
+            let opts = FilterBrushOptions {
+                tonal_range: range,
+                exposure: 0.5,
+            };
+            paint_filter_line_with_options(
+                &mut surface,
+                None,
+                &settings,
+                filter,
+                opts,
+                center,
+                center,
+            );
+            let out = surface.get(center).unwrap();
+            assert_eq!(out.a, 255);
+            out.r.abs_diff(initial)
+        };
+
+        // Shadows affects dark pixels significantly more than bright pixels.
+        let dodge_shadows_dark = stamp_delta(dark_val, FilterBrush::Dodge, TonalRange::Shadows);
+        let dodge_shadows_bright = stamp_delta(bright_val, FilterBrush::Dodge, TonalRange::Shadows);
+        assert!(
+            dodge_shadows_dark > dodge_shadows_bright * 4,
+            "dodge Shadows should lift dark ({dodge_shadows_dark}) much more than bright ({dodge_shadows_bright})"
+        );
+
+        let burn_shadows_dark = stamp_delta(dark_val, FilterBrush::Burn, TonalRange::Shadows);
+        let burn_shadows_bright = stamp_delta(bright_val, FilterBrush::Burn, TonalRange::Shadows);
+        assert!(
+            burn_shadows_dark > burn_shadows_bright * 2,
+            "burn Shadows should darken dark ({burn_shadows_dark}) much more than bright ({burn_shadows_bright})"
+        );
+
+        // Highlights affects bright pixels significantly more than dark pixels.
+        let dodge_highlights_dark =
+            stamp_delta(dark_val, FilterBrush::Dodge, TonalRange::Highlights);
+        let dodge_highlights_bright =
+            stamp_delta(bright_val, FilterBrush::Dodge, TonalRange::Highlights);
+        assert!(
+            dodge_highlights_bright > dodge_highlights_dark * 2,
+            "dodge Highlights should lift bright ({dodge_highlights_bright}) much more than dark ({dodge_highlights_dark})"
+        );
+
+        let burn_highlights_dark = stamp_delta(dark_val, FilterBrush::Burn, TonalRange::Highlights);
+        let burn_highlights_bright =
+            stamp_delta(bright_val, FilterBrush::Burn, TonalRange::Highlights);
+        assert!(
+            burn_highlights_bright > burn_highlights_dark * 4,
+            "burn Highlights should darken bright ({burn_highlights_bright}) much more than dark ({burn_highlights_dark})"
+        );
+    }
+
+    #[test]
+    fn dodge_and_burn_higher_exposure_is_stronger() {
+        let settings = hard_brush();
+        let center = Point::new(4, 4);
+        let initial = Rgba8::new(128, 128, 128, 255);
+
+        let apply = |filter: FilterBrush, exposure: f32| -> u8 {
+            let mut surface = Surface::new(10, 10, initial);
+            let opts = FilterBrushOptions {
+                tonal_range: TonalRange::Midtones,
+                exposure,
+            };
+            paint_filter_line_with_options(
+                &mut surface,
+                None,
+                &settings,
+                filter,
+                opts,
+                center,
+                center,
+            );
+            surface.get(center).unwrap().r
+        };
+
+        let dodge_zero = apply(FilterBrush::Dodge, 0.0);
+        let dodge_low = apply(FilterBrush::Dodge, 0.25);
+        let dodge_mid = apply(FilterBrush::Dodge, 0.5);
+        let dodge_high = apply(FilterBrush::Dodge, 0.9);
+        assert_eq!(dodge_zero, 128);
+        assert!(
+            dodge_zero < dodge_low && dodge_low < dodge_mid && dodge_mid < dodge_high,
+            "expected dodge to increase with exposure: {dodge_zero}, {dodge_low}, {dodge_mid}, {dodge_high}"
+        );
+
+        let burn_zero = apply(FilterBrush::Burn, 0.0);
+        let burn_low = apply(FilterBrush::Burn, 0.25);
+        let burn_mid = apply(FilterBrush::Burn, 0.5);
+        let burn_high = apply(FilterBrush::Burn, 0.9);
+        assert_eq!(burn_zero, 128);
+        assert!(
+            burn_zero > burn_low && burn_low > burn_mid && burn_mid > burn_high,
+            "expected burn to decrease with exposure: {burn_zero}, {burn_low}, {burn_mid}, {burn_high}"
+        );
     }
 }
