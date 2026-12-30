@@ -413,7 +413,7 @@ pub fn builtin_registry() -> Vec<PackManifest> {
                 "a159c623eddec6f0ad2784d74aedcc3bda0860d4ebbc343efdb7b7d4f45d9b47",
             )),
             https_url: Some(
-                "https://github.com/4h2u/vulkan-paint/releases/download/v0.1.0/vpaint-ai-sidecar-linux-x86_64"
+                "https://github.com/4h2u/vulkan-paint/releases/download/models/vpaint-ai-sidecar-linux-x86_64"
                     .to_owned(),
             ),
             runtime_id: None,
@@ -461,7 +461,7 @@ pub fn builtin_registry() -> Vec<PackManifest> {
                 "44131e079914050458a17e1f1822bbf735bb72f40b3879ab0a8a63c7e17b75d4",
             )),
             https_url: Some(
-                "https://github.com/4h2u/vulkan-paint/releases/download/v0.1.0/vpaint-ai-sidecar-colorize-v2-linux-x86_64"
+                "https://github.com/4h2u/vulkan-paint/releases/download/models/vpaint-ai-sidecar-colorize-v2-linux-x86_64"
                     .to_owned(),
             ),
             runtime_id: None,
@@ -509,7 +509,7 @@ pub fn builtin_registry() -> Vec<PackManifest> {
                 "cd2c4cc23a22660f47ddef42534a863f742e48fbc07a0f4e98dfe7c33f2be7a4",
             )),
             https_url: Some(
-                "https://github.com/4h2u/vulkan-paint/releases/download/v0.1.0/vpaint-ai-gpu-runtime-colorizers-linux-x86_64"
+                "https://github.com/4h2u/vulkan-paint/releases/download/models/vpaint-ai-gpu-runtime-colorizers-linux-x86_64"
                     .to_owned(),
             ),
             runtime_id: None,
@@ -556,7 +556,7 @@ pub fn builtin_registry() -> Vec<PackManifest> {
                 "6f1f3530a1a2324b19752018ce756088b07973cda8d7d890034ace5c8a48c40b",
             )),
             https_url: Some(
-                "https://huggingface.co/andraniksargsyan/migan/resolve/main/migan_pipeline_v2.onnx"
+                "https://github.com/4h2u/vulkan-paint/releases/download/models/vpaint-ai-model-migan.onnx"
                     .to_owned(),
             ),
             runtime_id: Some("cpu-sidecar"),
@@ -580,7 +580,7 @@ pub fn builtin_registry() -> Vec<PackManifest> {
                 "8d10d2f3bb75ae3b6d527c77944fc5e7dcd94b29809d47a739a7a728a912b491",
             )),
             https_url: Some(
-                "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2net.onnx"
+                "https://github.com/4h2u/vulkan-paint/releases/download/models/vpaint-ai-model-u2net.onnx"
                     .to_owned(),
             ),
             runtime_id: Some("cpu-sidecar"),
@@ -604,7 +604,7 @@ pub fn builtin_registry() -> Vec<PackManifest> {
                 "cd6f89ad14bdc5114e27fc11ca87c3fd8a9d2b6cd68eb00e140bb61543a3b3ae",
             )),
             https_url: Some(
-                "https://github.com/4h2u/vulkan-paint/releases/download/v0.1.0/vpaint-ai-model-u2net-ncnn.tar"
+                "https://github.com/4h2u/vulkan-paint/releases/download/models/vpaint-ai-model-u2net-ncnn.tar"
                     .to_owned(),
             ),
             runtime_id: Some("gpu-sidecar"),
@@ -628,7 +628,7 @@ pub fn builtin_registry() -> Vec<PackManifest> {
                 "f15622d853e8260172812b657053460e20806f04b9e05147d49af7bed31a6e99",
             )),
             https_url: Some(
-                "https://github.com/4h2u/vulkan-paint/releases/download/v0.3.0/vpaint-ai-model-isnet-anime.onnx"
+                "https://github.com/4h2u/vulkan-paint/releases/download/models/vpaint-ai-model-isnet-anime.onnx"
                     .to_owned(),
             ),
             runtime_id: Some("ai-sidecar"),
@@ -652,7 +652,7 @@ pub fn builtin_registry() -> Vec<PackManifest> {
                 "5600024376f572a557870a5eb0afb1e5961636bef4e1e22132025467d0f03333",
             )),
             https_url: Some(
-                "https://github.com/4h2u/vulkan-paint/releases/download/v0.3.0/vpaint-ai-model-birefnet-lite.onnx"
+                "https://github.com/4h2u/vulkan-paint/releases/download/models/vpaint-ai-model-birefnet-lite.onnx"
                     .to_owned(),
             ),
             runtime_id: Some("ai-sidecar"),
@@ -676,7 +676,7 @@ pub fn builtin_registry() -> Vec<PackManifest> {
                 "4f611f715db844b384a8207e7d42c6fd80ca99eae3177b0614c580f26308032b",
             )),
             https_url: Some(
-                "https://github.com/4h2u/vulkan-paint/releases/download/v0.1.0/vpaint-ai-model-migan-ncnn.tar"
+                "https://github.com/4h2u/vulkan-paint/releases/download/models/vpaint-ai-model-migan-ncnn.tar"
                     .to_owned(),
             ),
             runtime_id: Some("gpu-sidecar"),
@@ -700,7 +700,7 @@ pub fn builtin_registry() -> Vec<PackManifest> {
                 "530cff63af5ba9f8de1eca13af85adf1c6c0611b7ba69b94bfe3743bfebc9aac",
             )),
             https_url: Some(
-                "https://github.com/4h2u/vulkan-paint/releases/download/v0.1.0/vpaint-ai-model-ddcolor-ncnn.tar"
+                "https://github.com/4h2u/vulkan-paint/releases/download/models/vpaint-ai-model-ddcolor-ncnn.tar"
                     .to_owned(),
             ),
             runtime_id: Some("gpu-sidecar"),
@@ -724,7 +724,7 @@ pub fn builtin_registry() -> Vec<PackManifest> {
                 "6c9add17437b35d67235ea26edf180aa57e026b52029e2d433c5eb80ee411e08",
             )),
             https_url: Some(
-                "https://github.com/4h2u/vulkan-paint/releases/download/v0.1.0/vpaint-ai-model-zhang2016-ncnn.tar"
+                "https://github.com/4h2u/vulkan-paint/releases/download/models/vpaint-ai-model-zhang2016-ncnn.tar"
                     .to_owned(),
             ),
             runtime_id: Some("gpu-sidecar"),
@@ -748,7 +748,7 @@ pub fn builtin_registry() -> Vec<PackManifest> {
                 "f42a2938b39de88a2e8017256855e6bbded468fbc5c753ad06765227c4e95ff6",
             )),
             https_url: Some(
-                "https://github.com/4h2u/vulkan-paint/releases/download/v0.1.0/vpaint-ai-model-deoldify-ncnn.tar"
+                "https://github.com/4h2u/vulkan-paint/releases/download/models/vpaint-ai-model-deoldify-ncnn.tar"
                     .to_owned(),
             ),
             runtime_id: Some("gpu-sidecar"),
@@ -772,7 +772,7 @@ pub fn builtin_registry() -> Vec<PackManifest> {
                 "e4ecc2e8382be453de073b76912f2b381c3530a619b9415aec1f7534b69c9ad8",
             )),
             https_url: Some(
-                "https://github.com/4h2u/vulkan-paint/releases/download/v0.1.0/vpaint-ai-model-dacon-v1.1.tar"
+                "https://github.com/4h2u/vulkan-paint/releases/download/models/vpaint-ai-model-dacon-v1.1.tar"
                     .to_owned(),
             ),
             runtime_id: Some("dacon-sidecar"),
@@ -796,7 +796,7 @@ pub fn builtin_registry() -> Vec<PackManifest> {
                 "3c58a5c326b1e83000b1bf44080738efe32fd211c7a7f592b2f58c3058c35488",
             )),
             https_url: Some(
-                "https://github.com/4h2u/vulkan-paint/releases/download/v0.1.0/vpaint-ai-runtime-dacon-v1.4-linux-x86_64.tar.gz"
+                "https://github.com/4h2u/vulkan-paint/releases/download/models/vpaint-ai-runtime-dacon-v1.4-linux-x86_64.tar.gz"
                     .to_owned(),
             ),
             runtime_id: None,
@@ -820,7 +820,7 @@ pub fn builtin_registry() -> Vec<PackManifest> {
                 "40ff5091157701a76f05f630b40ce1de7de8d15f1abfa8c403947e4e4ebab73c",
             )),
             https_url: Some(
-                "https://huggingface.co/wavespeed/image-colorizer/resolve/main/ddcolor-fp16.onnx"
+                "https://github.com/4h2u/vulkan-paint/releases/download/models/vpaint-ai-model-ddcolor.onnx"
                     .to_owned(),
             ),
             runtime_id: Some("colorize-sidecar"),
@@ -845,7 +845,7 @@ pub fn builtin_registry() -> Vec<PackManifest> {
                 "7974dffaa0ee908736976267bb203bb0d5bcf5f7c337864df2c256c99c8a4192",
             )),
             https_url: Some(
-                "https://github.com/4h2u/vulkan-paint/releases/download/v0.3.0/vpaint-ai-sidecar-linux-x86_64-0.7.0"
+                "https://github.com/4h2u/vulkan-paint/releases/download/models/vpaint-ai-sidecar-linux-x86_64-0.7.0"
                     .to_owned(),
             ),
             runtime_id: None,
@@ -892,7 +892,7 @@ pub fn builtin_registry() -> Vec<PackManifest> {
                 "152a44621a7906878d0a580c0347e8bcce78bafeb949af99383fba13e81f253a",
             )),
             https_url: Some(
-                "https://github.com/4h2u/vulkan-paint/releases/download/v0.2.0/vpaint-ai-model-realesrgan-x4v3.onnx"
+                "https://github.com/4h2u/vulkan-paint/releases/download/models/vpaint-ai-model-realesrgan-x4v3.onnx"
                     .to_owned(),
             ),
             runtime_id: Some("ai-sidecar"),
@@ -916,7 +916,7 @@ pub fn builtin_registry() -> Vec<PackManifest> {
                 "35d016524a6eb7e9a99f192cfa81b6cf1f80fdf8f1b51605d77f0763f5ccba7f",
             )),
             https_url: Some(
-                "https://github.com/4h2u/vulkan-paint/releases/download/v0.2.0/vpaint-ai-model-realesrgan-x2plus.onnx"
+                "https://github.com/4h2u/vulkan-paint/releases/download/models/vpaint-ai-model-realesrgan-x2plus.onnx"
                     .to_owned(),
             ),
             runtime_id: Some("ai-sidecar"),
@@ -940,7 +940,7 @@ pub fn builtin_registry() -> Vec<PackManifest> {
                 "45bd54934aeabe8df744c8fdacb9e8846c9b55cb4e60c499db77405d1625a667",
             )),
             https_url: Some(
-                "https://github.com/4h2u/vulkan-paint/releases/download/v0.3.0/vpaint-ai-model-realesrgan-x4-anime.onnx"
+                "https://github.com/4h2u/vulkan-paint/releases/download/models/vpaint-ai-model-realesrgan-x4-anime.onnx"
                     .to_owned(),
             ),
             runtime_id: Some("ai-sidecar"),
@@ -964,7 +964,7 @@ pub fn builtin_registry() -> Vec<PackManifest> {
                 "580f5fb648ea1062c0aabc26217aed56921985f03f0cbbd852bba81d760cc749",
             )),
             https_url: Some(
-                "https://github.com/4h2u/vulkan-paint/releases/download/v0.2.0/vpaint-ai-model-mobilesam-encoder.onnx"
+                "https://github.com/4h2u/vulkan-paint/releases/download/models/vpaint-ai-model-mobilesam-encoder.onnx"
                     .to_owned(),
             ),
             runtime_id: Some("ai-sidecar"),
@@ -988,7 +988,7 @@ pub fn builtin_registry() -> Vec<PackManifest> {
                 "93915fc7c993ab9d59ab8c9ccd3bce37f7509c81ab4150a74abd4d2abbd8570d",
             )),
             https_url: Some(
-                "https://github.com/4h2u/vulkan-paint/releases/download/v0.2.0/vpaint-ai-model-mobilesam-decoder.onnx"
+                "https://github.com/4h2u/vulkan-paint/releases/download/models/vpaint-ai-model-mobilesam-decoder.onnx"
                     .to_owned(),
             ),
             runtime_id: Some("ai-sidecar"),
@@ -1012,7 +1012,7 @@ pub fn builtin_registry() -> Vec<PackManifest> {
                 "1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6",
             )),
             https_url: Some(
-                "https://github.com/4h2u/vulkan-paint/releases/download/v0.2.0/vpaint-ai-model-lama.onnx".to_owned(),
+                "https://github.com/4h2u/vulkan-paint/releases/download/models/vpaint-ai-model-lama.onnx".to_owned(),
             ),
             runtime_id: Some("ai-sidecar"),
             min_ram_mb: 4096,
@@ -1035,7 +1035,7 @@ pub fn builtin_registry() -> Vec<PackManifest> {
                 "65566f1462dac7f8d0806880a052491de585615705c8eb804e5c2178bf4ffd4a",
             )),
             https_url: Some(
-                "https://github.com/4h2u/vulkan-paint/releases/download/v0.2.0/vpaint-ai-model-lineart-anime.onnx"
+                "https://github.com/4h2u/vulkan-paint/releases/download/models/vpaint-ai-model-lineart-anime.onnx"
                     .to_owned(),
             ),
             runtime_id: Some("ai-sidecar"),
@@ -1059,7 +1059,7 @@ pub fn builtin_registry() -> Vec<PackManifest> {
                 "afb6a5c28f3b6bf1618c6e43f02073ef9dfdc70e937502d51603e57b0a1df10c",
             )),
             https_url: Some(
-                "https://github.com/4h2u/vulkan-paint/releases/download/v0.2.0/vpaint-ai-model-depth-anything-v2.onnx"
+                "https://github.com/4h2u/vulkan-paint/releases/download/models/vpaint-ai-model-depth-anything-v2.onnx"
                     .to_owned(),
             ),
             runtime_id: Some("ai-sidecar"),
@@ -1083,7 +1083,7 @@ pub fn builtin_registry() -> Vec<PackManifest> {
                 "00af5c38c2ed2cbe3412d9783da696db8daecef8e93b950b05489ddcf1b6162a",
             )),
             https_url: Some(
-                "https://github.com/4h2u/vulkan-paint/releases/download/v0.2.0/vpaint-ai-model-nafnet-deblur.onnx"
+                "https://github.com/4h2u/vulkan-paint/releases/download/models/vpaint-ai-model-nafnet-deblur.onnx"
                     .to_owned(),
             ),
             runtime_id: Some("ai-sidecar"),
@@ -1107,7 +1107,7 @@ pub fn builtin_registry() -> Vec<PackManifest> {
                 "cd7311b8d9e13cdb1e208b12363182da58c7bf45e26d1aa67bbeac4751aae92e",
             )),
             https_url: Some(
-                "https://github.com/4h2u/vulkan-paint/releases/download/v0.2.0/vpaint-ai-model-gfpgan-v1.4.onnx".to_owned(),
+                "https://github.com/4h2u/vulkan-paint/releases/download/models/vpaint-ai-model-gfpgan-v1.4.onnx".to_owned(),
             ),
             runtime_id: Some("ai-sidecar"),
             min_ram_mb: 4096,
@@ -1130,7 +1130,7 @@ pub fn builtin_registry() -> Vec<PackManifest> {
                 "76e4cef9ab42fa7dd4e8f6e4aba47462051e3faa969e4bca6479784fbab0ac6f",
             )),
             https_url: Some(
-                "https://github.com/4h2u/vulkan-paint/releases/download/v0.2.0/vpaint-ai-model-rife-v4.9.onnx"
+                "https://github.com/4h2u/vulkan-paint/releases/download/models/vpaint-ai-model-rife-v4.9.onnx"
                     .to_owned(),
             ),
             runtime_id: Some("ai-sidecar"),
@@ -2512,7 +2512,7 @@ mod tests {
         assert_eq!(
             anime_sr.https_url.as_deref(),
             Some(
-                "https://github.com/4h2u/vulkan-paint/releases/download/v0.3.0/vpaint-ai-model-realesrgan-x4-anime.onnx"
+                "https://github.com/4h2u/vulkan-paint/releases/download/models/vpaint-ai-model-realesrgan-x4-anime.onnx"
             )
         );
         assert_eq!(anime_sr.runtime_id, Some("ai-sidecar"));
@@ -2538,7 +2538,7 @@ mod tests {
         assert_eq!(
             isnet.https_url.as_deref(),
             Some(
-                "https://github.com/4h2u/vulkan-paint/releases/download/v0.3.0/vpaint-ai-model-isnet-anime.onnx"
+                "https://github.com/4h2u/vulkan-paint/releases/download/models/vpaint-ai-model-isnet-anime.onnx"
             )
         );
         assert_eq!(isnet.runtime_id, Some("ai-sidecar"));
@@ -2564,7 +2564,7 @@ mod tests {
         assert_eq!(
             birefnet.https_url.as_deref(),
             Some(
-                "https://github.com/4h2u/vulkan-paint/releases/download/v0.3.0/vpaint-ai-model-birefnet-lite.onnx"
+                "https://github.com/4h2u/vulkan-paint/releases/download/models/vpaint-ai-model-birefnet-lite.onnx"
             )
         );
         assert_eq!(birefnet.runtime_id, Some("ai-sidecar"));
