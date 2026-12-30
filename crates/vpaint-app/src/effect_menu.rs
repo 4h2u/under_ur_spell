@@ -829,6 +829,12 @@ impl EffectMenuId {
             .into_iter()
             .filter(move |id| id.category() == category)
     }
+
+    /// Utility entries such as the AI Model Installer are not image effects
+    /// and therefore do not show a favorite heart or enter the Favorites list.
+    pub(crate) const fn is_favoritable(self) -> bool {
+        !matches!(self, Self::AiModels)
+    }
 }
 
 /// Newest first, duplicates move to the front, capped at [`MAX_RECENT_EFFECTS`].
@@ -836,6 +842,21 @@ pub(crate) fn push_recent(recent: &mut Vec<EffectMenuId>, id: EffectMenuId) {
     recent.retain(|existing| *existing != id);
     recent.insert(0, id);
     recent.truncate(MAX_RECENT_EFFECTS);
+}
+
+/// Toggles `id` in `favorites` while preserving user insertion order.
+/// Non-favoritable utility entries are ignored and return `false`.
+pub(crate) fn toggle_favorite(favorites: &mut Vec<EffectMenuId>, id: EffectMenuId) -> bool {
+    if !id.is_favoritable() {
+        return false;
+    }
+    if let Some(pos) = favorites.iter().position(|existing| *existing == id) {
+        favorites.remove(pos);
+        false
+    } else {
+        favorites.push(id);
+        true
+    }
 }
 
 /// Settings list: drop unknown ids, drop duplicates, cap 5, order stays.
@@ -857,10 +878,46 @@ pub(crate) fn sanitize_recent_ids(ids: Vec<String>) -> Vec<String> {
     cleaned
 }
 
+/// Settings list: drop unknown, non-favoritable, and duplicate ids; order stays.
+pub(crate) fn sanitize_favorite_ids(ids: Vec<String>) -> Vec<String> {
+    let mut cleaned = Vec::with_capacity(ids.len().min(EffectMenuId::ALL.len()));
+    for id in ids {
+        let Some(parsed) = EffectMenuId::parse(&id) else {
+            continue;
+        };
+        if !parsed.is_favoritable() {
+            continue;
+        }
+        let token = parsed.as_str();
+        if cleaned.iter().any(|existing| existing == token) {
+            continue;
+        }
+        cleaned.push(token.to_owned());
+        if cleaned.len() >= EffectMenuId::ALL.len() {
+            break;
+        }
+    }
+    cleaned
+}
+
 pub(crate) fn ids_from_settings(ids: &[String]) -> Vec<EffectMenuId> {
     ids.iter()
         .filter_map(|id| EffectMenuId::parse(id))
         .collect()
+}
+
+pub(crate) fn favorite_ids_from_settings(ids: &[String]) -> Vec<EffectMenuId> {
+    let mut out = Vec::with_capacity(ids.len().min(EffectMenuId::ALL.len()));
+    for id in ids {
+        let Some(parsed) = EffectMenuId::parse(id) else {
+            continue;
+        };
+        if !parsed.is_favoritable() || out.contains(&parsed) {
+            continue;
+        }
+        out.push(parsed);
+    }
+    out
 }
 
 impl EditorApp {
@@ -870,6 +927,25 @@ impl EditorApp {
         if self.recent_effects != before {
             self.settings_dirty = true;
         }
+    }
+
+    pub(crate) fn is_favorite_effect(&self, id: EffectMenuId) -> bool {
+        self.favorite_effects.contains(&id)
+    }
+
+    pub(crate) fn toggle_favorite_effect(&mut self, id: EffectMenuId) -> bool {
+        if !id.is_favoritable() {
+            return false;
+        }
+        let now_favorite = toggle_favorite(&mut self.favorite_effects, id);
+        self.settings_dirty = true;
+        let clean_name = clean_effect_name(id.label());
+        self.status = if now_favorite {
+            format!("Added {clean_name} to Favorites.")
+        } else {
+            format!("Removed {clean_name} from Favorites.")
+        };
+        now_favorite
     }
 
     /// Menu or Recently click: remember it and trigger the same action as before.
@@ -1003,6 +1079,39 @@ impl EditorApp {
         }
     }
 
+    fn show_effect_menu_rows(&mut self, ui: &mut egui::Ui, ids: &[EffectMenuId], has_active: bool) {
+        let button_width = effect_row_button_width(ui, ids);
+        for &id in ids {
+            ui.push_id(id.as_str(), |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let can_invoke = has_active || !id.is_favoritable();
+                    if ui
+                        .add_enabled(
+                            can_invoke,
+                            crate::theme::CornerButton::new(id.label())
+                                .no_wrap()
+                                .min_width(button_width),
+                        )
+                        .clicked()
+                    {
+                        self.invoke_effect_menu(id);
+                        ui.close_menu();
+                    }
+                    if id.is_favoritable() {
+                        let is_fav = self.is_favorite_effect(id);
+                        // Keep the menu open when toggling favorites so users can
+                        // star or unstar multiple effects in one pass, and allow
+                        // organizing favorites even while a layer group is selected.
+                        if heart_toggle_button(ui, is_fav, id.label()).clicked() {
+                            self.toggle_favorite_effect(id);
+                        }
+                    }
+                });
+            });
+        }
+    }
+
     pub(crate) fn show_effects_menu(&mut self, ui: &mut egui::Ui) {
         let has_active = !self.active_is_group();
         let mut preview = self.show_effect_preview;
@@ -1021,28 +1130,40 @@ impl EditorApp {
             ui.add_enabled(false, crate::theme::CornerButton::new("None yet"));
         } else {
             let recent = self.recent_effects.clone();
-            for id in recent {
-                if ui
-                    .add_enabled(has_active, crate::theme::CornerButton::new(id.label()))
-                    .clicked()
-                {
-                    self.invoke_effect_menu(id);
-                    ui.close_menu();
-                }
-            }
+            self.show_effect_menu_rows(ui, &recent, has_active);
         }
+        ui.separator();
+        let favorites_label = if self.favorite_effects.is_empty() {
+            "Favorites".to_owned()
+        } else {
+            format!("Favorites ({})", self.favorite_effects.len())
+        };
+        ui.menu_button(favorites_label, |ui| {
+            let favorites = self.favorite_effects.clone();
+            if favorites.is_empty() {
+                ui.add_enabled(
+                    false,
+                    crate::theme::CornerButton::new(
+                        "None yet — click the heart next to any effect",
+                    )
+                    .no_wrap(),
+                );
+            } else if favorites.len() > 16 {
+                egui::ScrollArea::vertical()
+                    .max_height(520.0)
+                    .auto_shrink([true, true])
+                    .show(ui, |ui| {
+                        self.show_effect_menu_rows(ui, &favorites, has_active);
+                    });
+            } else {
+                self.show_effect_menu_rows(ui, &favorites, has_active);
+            }
+        });
         ui.separator();
         for category in EffectCategory::ALL {
             ui.menu_button(category.label(), |ui| {
-                for id in EffectMenuId::in_category(category) {
-                    if ui
-                        .add_enabled(has_active, crate::theme::CornerButton::new(id.label()))
-                        .clicked()
-                    {
-                        self.invoke_effect_menu(id);
-                        ui.close_menu();
-                    }
-                }
+                let ids: Vec<EffectMenuId> = EffectMenuId::in_category(category).collect();
+                self.show_effect_menu_rows(ui, &ids, has_active);
             });
         }
         ui.separator();
@@ -1058,6 +1179,168 @@ impl EditorApp {
         }
         ui.label("Applies to the active layer; a selection masks it.");
     }
+}
+
+/// Computes a uniform effect-button width for a menu section so every heart
+/// toggle aligns in a straight vertical column without frame-1 popup jitter.
+fn effect_row_button_width(ui: &egui::Ui, ids: &[EffectMenuId]) -> f32 {
+    let font_id = egui::TextStyle::Button.resolve(ui.style());
+    let text_color = ui.visuals().text_color();
+    let max_text_width = ui.fonts(|fonts| {
+        ids.iter()
+            .map(|id| {
+                fonts
+                    .layout_no_wrap(id.label().to_owned(), font_id.clone(), text_color)
+                    .size()
+                    .x
+            })
+            .fold(0.0_f32, f32::max)
+    });
+    // CornerButton uses 11 px horizontal padding on each side; add 4 px breathing room.
+    (max_text_width + 26.0).ceil().max(140.0)
+}
+
+/// Samples a smooth, star-convex heart outline centered at `center` with outer
+/// half-width `radius`.
+fn heart_outline_points(center: egui::Pos2, radius: f32) -> Vec<egui::Pos2> {
+    const SEGMENTS: usize = 36;
+    let mut points = Vec::with_capacity(SEGMENTS);
+    for i in 0..SEGMENTS {
+        let t = i as f32 * std::f32::consts::TAU / SEGMENTS as f32;
+        let sin_t = t.sin();
+        let x = 16.0 * sin_t * sin_t * sin_t;
+        let y = -(13.0 * t.cos() - 5.0 * (2.0 * t).cos() - 2.0 * (3.0 * t).cos() - (4.0 * t).cos());
+        // Vertical center of the parametric heart lies at y = +2.55 (range -11.9..+17.0).
+        let nx = x / 16.0;
+        let ny = (y - 2.55) / 16.0;
+        points.push(egui::pos2(center.x + nx * radius, center.y + ny * radius));
+    }
+    points
+}
+
+/// Paints a crisp vector heart: empty transparent interior + outline when
+/// `!filled`, or solid filled (via a star-convex triangle fan that preserves
+/// the concave top cleft) + anti-aliased outline when `filled`.
+fn paint_heart(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    radius: f32,
+    filled: bool,
+    stroke_color: egui::Color32,
+    fill_color: egui::Color32,
+) {
+    let points = heart_outline_points(center, radius);
+    if filled {
+        let mut mesh = egui::epaint::Mesh::default();
+        mesh.colored_vertex(center, fill_color);
+        for &pt in &points {
+            mesh.colored_vertex(pt, fill_color);
+        }
+        let n = points.len() as u32;
+        for i in 0..n {
+            let next = (i + 1) % n;
+            mesh.add_triangle(0, 1 + i, 1 + next);
+        }
+        painter.add(egui::Shape::mesh(mesh));
+        painter.add(egui::epaint::PathShape::closed_line(
+            points,
+            egui::Stroke::new(1.15_f32, fill_color),
+        ));
+    } else {
+        painter.add(egui::epaint::PathShape::closed_line(
+            points,
+            egui::Stroke::new(1.45_f32, stroke_color),
+        ));
+    }
+}
+
+/// Strips menu hotkey suffixes (`"    Ctrl+..."`) and trailing ellipsis (`"…"`)
+/// so favorite tooltips and status messages read cleanly.
+fn clean_effect_name(label: &str) -> &str {
+    label
+        .split("    ")
+        .next()
+        .unwrap_or(label)
+        .trim_end_matches('…')
+        .trim()
+}
+
+/// Interactive favorite heart button placed beside each effect in the menu.
+/// Outlined with an empty interior when unfavorited, filled when favorited.
+fn heart_toggle_button(ui: &mut egui::Ui, is_favorite: bool, label: &str) -> egui::Response {
+    let size = egui::vec2(27.0, 27.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = response.hovered() || response.highlighted();
+        let pressed = response.is_pointer_button_down_on();
+        let dark = ui.visuals().dark_mode;
+        let heart_rose = if dark {
+            egui::Color32::from_rgb(0xe8, 0x4b, 0x67)
+        } else {
+            egui::Color32::from_rgb(0xd4, 0x35, 0x56)
+        };
+        let chip_radius = egui::CornerRadius::same(7);
+        let painter = ui.painter();
+        if pressed {
+            painter.rect_filled(
+                rect,
+                chip_radius,
+                egui::Color32::from_rgba_unmultiplied(
+                    heart_rose.r(),
+                    heart_rose.g(),
+                    heart_rose.b(),
+                    64,
+                ),
+            );
+        } else if hovered {
+            painter.rect_filled(
+                rect,
+                chip_radius,
+                egui::Color32::from_rgba_unmultiplied(
+                    heart_rose.r(),
+                    heart_rose.g(),
+                    heart_rose.b(),
+                    if dark { 38 } else { 28 },
+                ),
+            );
+        }
+        if response.has_focus() {
+            painter.rect_stroke(
+                rect,
+                chip_radius,
+                egui::Stroke::new(1.5_f32, heart_rose),
+                egui::StrokeKind::Inside,
+            );
+        }
+
+        let scale = if pressed {
+            0.92
+        } else if hovered {
+            1.08
+        } else {
+            1.0
+        };
+        let outline_color = if hovered || pressed {
+            heart_rose
+        } else {
+            ui.visuals().text_color().gamma_multiply(0.58)
+        };
+        paint_heart(
+            painter,
+            rect.center(),
+            6.2 * scale,
+            is_favorite,
+            outline_color,
+            heart_rose,
+        );
+    }
+    let clean_name = clean_effect_name(label);
+    let tooltip = if is_favorite {
+        format!("Remove {clean_name} from Favorites")
+    } else {
+        format!("Add {clean_name} to Favorites")
+    };
+    response.on_hover_text(tooltip)
 }
 
 #[cfg(test)]
@@ -1232,5 +1515,124 @@ mod tests {
         ] {
             assert_eq!(id.category(), EffectCategory::Distort);
         }
+    }
+
+    #[test]
+    fn toggle_favorite_adds_removes_preserves_order_and_marks_dirty() {
+        let mut app = EditorApp::test_new(vpaint_core::Document::new(4, 4));
+        app.settings_dirty = false;
+
+        assert!(app.toggle_favorite_effect(EffectMenuId::Blur));
+        assert!(app.toggle_favorite_effect(EffectMenuId::FilmGrain));
+        assert!(app.toggle_favorite_effect(EffectMenuId::Invert));
+        assert!(app.settings_dirty);
+        assert_eq!(
+            app.favorite_effects,
+            vec![
+                EffectMenuId::Blur,
+                EffectMenuId::FilmGrain,
+                EffectMenuId::Invert,
+            ]
+        );
+        assert_eq!(
+            app.current_settings().favorite_effects,
+            vec![
+                "blur".to_owned(),
+                "film_grain".to_owned(),
+                "invert".to_owned(),
+            ]
+        );
+        assert!(app.is_favorite_effect(EffectMenuId::FilmGrain));
+        assert_eq!(app.status, "Added Invert to Favorites.");
+
+        // Non-favoritable utility entry is ignored cleanly.
+        app.settings_dirty = false;
+        assert!(!app.toggle_favorite_effect(EffectMenuId::AiModels));
+        assert!(!app.settings_dirty);
+        assert!(!app.is_favorite_effect(EffectMenuId::AiModels));
+
+        // Removing a middle favorite preserves the order of remaining favorites.
+        assert!(!app.toggle_favorite_effect(EffectMenuId::FilmGrain));
+        assert!(app.settings_dirty);
+        assert_eq!(
+            app.favorite_effects,
+            vec![EffectMenuId::Blur, EffectMenuId::Invert]
+        );
+        assert_eq!(app.status, "Removed Film Grain from Favorites.");
+    }
+
+    #[test]
+    fn sanitize_favorite_ids_drops_unknown_duplicates_and_non_favoritable() {
+        let cleaned = sanitize_favorite_ids(vec![
+            "nope".to_owned(),
+            "ai_models".to_owned(),
+            "blur".to_owned(),
+            "blur".to_owned(),
+            "halation".to_owned(),
+            "invert".to_owned(),
+            "sepia".to_owned(),
+            "clouds".to_owned(),
+            "emboss".to_owned(),
+            "noise".to_owned(),
+        ]);
+        // Unlike recent_effects (capped at 5), favorites are not capped at 5.
+        assert_eq!(
+            cleaned,
+            vec![
+                "blur", "halation", "invert", "sepia", "clouds", "emboss", "noise",
+            ]
+        );
+        assert_eq!(
+            favorite_ids_from_settings(&[
+                "ai_models".to_owned(),
+                "blur".to_owned(),
+                "blur".to_owned(),
+                "unknown".to_owned(),
+                "halation".to_owned(),
+            ]),
+            vec![EffectMenuId::Blur, EffectMenuId::Halation]
+        );
+    }
+
+    #[test]
+    fn heart_outline_is_strictly_star_convex_around_center() {
+        let center = egui::pos2(100.0, 100.0);
+        let pts = heart_outline_points(center, 10.0);
+        assert_eq!(pts.len(), 36);
+        for i in 0..pts.len() {
+            let a = pts[i] - center;
+            let b = pts[(i + 1) % pts.len()] - center;
+            // Positive 2D cross product in screen coords (Y down) confirms
+            // consistent clockwise winding around `center` without bridging the cleft.
+            let cross = a.x * b.y - a.y * b.x;
+            assert!(
+                cross > 0.0,
+                "segment {i} is not star-convex around center (cross={cross})"
+            );
+        }
+    }
+
+    #[test]
+    fn show_effects_menu_renders_cleanly_empty_and_populated() {
+        let mut app = EditorApp::test_new(vpaint_core::Document::new(8, 8));
+        let ctx = egui::Context::default();
+        // Empty favorites & recent pass.
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                app.show_effects_menu(ui);
+            });
+        });
+
+        // Populated recent + favorites (including >16 scrollable favorites).
+        app.note_recent_effect(EffectMenuId::Blur);
+        app.note_recent_effect(EffectMenuId::FilmGrain);
+        for id in EffectMenuId::ALL.iter().copied().take(20) {
+            app.toggle_favorite_effect(id);
+        }
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                app.show_effects_menu(ui);
+            });
+        });
     }
 }

@@ -508,6 +508,9 @@ pub(crate) struct PersistedSettings {
     pub(crate) recent_dirs: Vec<PathBuf>,
     /// Recently used effect-menu ids, newest first (max 5).
     pub(crate) recent_effects: Vec<String>,
+    /// User-favorited effect-menu ids, preserved in user order.
+    #[serde(default)]
+    pub(crate) favorite_effects: Vec<String>,
     /// Last opened/saved file (informational / MRU fallback).
     pub(crate) last_path: Option<PathBuf>,
     /// CAVA-style output visualizer. Off until the user enables it.
@@ -583,6 +586,7 @@ impl Default for PersistedSettings {
             recent_files: Vec::new(),
             recent_dirs: Vec::new(),
             recent_effects: Vec::new(),
+            favorite_effects: Vec::new(),
             last_path: None,
             visualizer: crate::visualizer::VisualizerSettings::default(),
         }
@@ -740,6 +744,7 @@ impl PersistedSettings {
             }
         }
         self.recent_effects = crate::effect_menu::sanitize_recent_ids(self.recent_effects);
+        self.favorite_effects = crate::effect_menu::sanitize_favorite_ids(self.favorite_effects);
         if self
             .last_path
             .as_ref()
@@ -1543,6 +1548,38 @@ mod tests {
         let loaded = load_from(&path);
         assert_eq!(loaded.brush_radius, 12.5);
         assert_eq!(loaded.gradient_kind, GradientKind::Conical);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn favorite_effects_roundtrip_and_missing_field_defaults_empty() {
+        let dir = temp_dir("favorite-effects");
+        let path = dir.join("settings.json");
+        let settings = PersistedSettings {
+            favorite_effects: vec![
+                "blur".to_owned(),
+                "ai_models".to_owned(),
+                "blur".to_owned(),
+                "unknown_effect".to_owned(),
+                "film_grain".to_owned(),
+            ],
+            ..PersistedSettings::default()
+        };
+        save_to(&path, &settings).expect("save");
+        let loaded = load_from(&path);
+        assert_eq!(
+            loaded.favorite_effects,
+            vec!["blur".to_owned(), "film_grain".to_owned()]
+        );
+
+        // Legacy settings.json without `favorite_effects` must deserialize cleanly.
+        let mut value = serde_json::to_value(PersistedSettings::default()).expect("to_value");
+        value
+            .as_object_mut()
+            .expect("object")
+            .remove("favorite_effects");
+        let parsed: PersistedSettings = serde_json::from_value(value).expect("parse legacy");
+        assert!(parsed.favorite_effects.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -915,6 +915,7 @@ pub(crate) struct CornerButton {
     small: bool,
     icon: bool,
     no_wrap: bool,
+    min_width: f32,
 }
 
 impl CornerButton {
@@ -924,11 +925,17 @@ impl CornerButton {
             small: false,
             icon: false,
             no_wrap: false,
+            min_width: 0.0,
         }
     }
 
     pub(crate) fn no_wrap(mut self) -> Self {
         self.no_wrap = true;
+        self
+    }
+
+    pub(crate) fn min_width(mut self, width: f32) -> Self {
+        self.min_width = width.max(0.0);
         self
     }
 
@@ -1038,6 +1045,7 @@ impl egui::Widget for CornerButton {
         };
         let galley = self.text.into_galley(ui, None, wrap, style);
         let mut size = galley.size() + padding * 2.0;
+        size.x = size.x.max(self.min_width);
         size.y = size.y.max(if self.small { 22.0 } else { 27.0 });
         let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
         if ui.is_rect_visible(rect) {

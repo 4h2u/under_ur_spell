@@ -2577,6 +2577,8 @@ pub(crate) struct EditorApp {
     pub(crate) last_effect: Option<EffectSpec>,
     /// Recently used effect-menu entries, newest first (max 5).
     pub(crate) recent_effects: Vec<crate::effect_menu::EffectMenuId>,
+    /// User-favorited effect-menu entries, preserved in insertion order.
+    pub(crate) favorite_effects: Vec<crate::effect_menu::EffectMenuId>,
     /// Active live preview (canvas) with the base document.
     pub(crate) live_effect_preview: Option<LiveEffectPreview>,
     /// “Layer properties” and “Image information” dialogs.
@@ -3090,6 +3092,8 @@ impl EditorApp {
         ctx.set_zoom_factor(0.7);
         let color_hex_input = crate::color_ui::format_hex(settings.color());
         let recent_effects = crate::effect_menu::ids_from_settings(&settings.recent_effects);
+        let favorite_effects =
+            crate::effect_menu::favorite_ids_from_settings(&settings.favorite_effects);
         let mut history = History::new(settings.undo_limit.max(1));
         history.set_memory_limit(undo_memory_limit_bytes(settings.undo_memory_mb));
         let animation_frames = vec![AnimationFrame {
@@ -3263,6 +3267,7 @@ impl EditorApp {
             last_tool_shortcut: None,
             last_effect: None,
             recent_effects,
+            favorite_effects,
             live_effect_preview: None,
             show_layer_properties_dialog: false,
             layer_properties: LayerPropertiesState::default(),
@@ -3942,6 +3947,11 @@ impl EditorApp {
             recent_dirs: self.recent_dirs.clone(),
             recent_effects: self
                 .recent_effects
+                .iter()
+                .map(|id| id.as_str().to_owned())
+                .collect(),
+            favorite_effects: self
+                .favorite_effects
                 .iter()
                 .map(|id| id.as_str().to_owned())
                 .collect(),
