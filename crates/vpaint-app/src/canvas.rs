@@ -198,6 +198,37 @@ fn paint_hollow_polyline_preview(
     }
 }
 
+/// Draws a closed polyline using individual segments (plus round corner dots for
+/// wide strokes) so sharp hairpin angles never trigger `epaint`'s unclamped
+/// miter-join spike explosion.
+fn paint_closed_polyline_safe(
+    painter: &egui::Painter,
+    points: &[egui::Pos2],
+    stroke: egui::Stroke,
+) {
+    if points.len() < 2 || stroke.width <= 0.0 {
+        return;
+    }
+    for pair in points.windows(2) {
+        if pair[0].distance_sq(pair[1]) >= 1e-4 {
+            painter.line_segment([pair[0], pair[1]], stroke);
+        }
+    }
+    if points.len() >= 3 {
+        let first = points[0];
+        let last = points[points.len() - 1];
+        if last.distance_sq(first) >= 1e-4 {
+            painter.line_segment([last, first], stroke);
+        }
+    }
+    if stroke.width > 2.0 {
+        let r = stroke.width * 0.5;
+        for &pt in points {
+            painter.circle_filled(pt, r, stroke.color);
+        }
+    }
+}
+
 /// Fills a simple (convex or concave) screen-space polygon into a single
 /// `egui::epaint::Mesh` via ear-clipping triangulation so concave shapes never
 /// exhibit `PathShape` fan glitches or semi-transparent spoke seams.
@@ -2459,10 +2490,7 @@ impl EditorApp {
             screen.push(self.doc_to_screen(*current));
             if screen.len() >= 2 {
                 let line = self.accent_color();
-                painter.add(egui::Shape::closed_line(
-                    screen,
-                    egui::Stroke::new(1.0_f32, line),
-                ));
+                paint_closed_polyline_safe(painter, &screen, egui::Stroke::new(1.0_f32, line));
             }
         }
 
@@ -2761,10 +2789,7 @@ impl EditorApp {
             screen.push(self.doc_to_screen(*current));
             if screen.len() >= 2 {
                 let accent = self.accent_color();
-                painter.add(egui::Shape::closed_line(
-                    screen,
-                    egui::Stroke::new(1.5_f32, accent),
-                ));
+                paint_closed_polyline_safe(painter, &screen, egui::Stroke::new(1.5_f32, accent));
             }
         }
 
@@ -2883,14 +2908,14 @@ impl EditorApp {
                 match self.shape_style {
                     ShapeStyle::Filled => {
                         paint_polygon_fill_mesh(painter, &screen, tint);
-                        painter.add(egui::Shape::closed_line(screen, guide_stroke));
+                        paint_closed_polyline_safe(painter, &screen, guide_stroke);
                     }
                     ShapeStyle::Outline => {
-                        painter.add(egui::Shape::closed_line(screen, stroke));
+                        paint_closed_polyline_safe(painter, &screen, stroke);
                     }
                     ShapeStyle::FilledAndOutline => {
                         paint_polygon_fill_mesh(painter, &screen, tint);
-                        painter.add(egui::Shape::closed_line(screen, stroke));
+                        paint_closed_polyline_safe(painter, &screen, stroke);
                     }
                 }
             } else if screen.len() == 2 {
