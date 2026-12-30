@@ -564,6 +564,7 @@ impl EditorApp {
     /// Record a snapshot before a mutation and set the dirty flags.
     pub(crate) fn record_before_labeled(&mut self, label: impl Into<String>) {
         self.recolor_live = None;
+        self.fill_live = None;
         self.selection_preview = None;
         self.paste_transform = None;
         self.paste_drag = None;
@@ -713,6 +714,7 @@ impl EditorApp {
         }
         self.cancel_selection_preview();
         self.recolor_live = None;
+        self.fill_live = None;
         self.magic_wand_live = None;
         self.paste_transform = None;
         self.paste_drag = None;
@@ -757,6 +759,7 @@ impl EditorApp {
         }
         self.cancel_selection_preview();
         self.recolor_live = None;
+        self.fill_live = None;
         self.magic_wand_live = None;
         self.paste_transform = None;
         self.paste_drag = None;
@@ -1365,56 +1368,138 @@ impl EditorApp {
     }
 
     pub(crate) fn flood_fill_at(&mut self, p: Point) {
+        self.fill_live = None;
         if self.active_bitmap_layer_mut("Fill").is_none() {
             return;
         }
         let color = self.color;
-        let Some(px) = self.doc.active_layer().surface.get(p) else {
+        if self.doc.active_layer().surface.get(p).is_none() {
             return;
-        };
+        }
         if self.doc.selection().is_some_and(|s| s.coverage(p) == 0) {
             self.status = "Fill: start point is outside the selection.".to_owned();
             return;
         }
-        if self.fill_aggressive {
-            let selection = self.doc.selection().cloned();
-            let mut trial = self.doc.active_layer().surface.clone();
-            let changed = ops::aggressive_fill(&mut trial, selection.as_ref(), p, color);
-            if !changed {
-                self.status = "Fill: area already has this color.".to_owned();
-                return;
-            }
-            self.record_before_labeled("Fill");
-            self.doc.active_layer_mut().surface = trial;
-            self.dirty = true;
-            self.gpu_dirty = true;
-            self.status = format!("Aggressively filled at ({}, {})", p.x, p.y);
-            return;
-        }
-        if !self.fill_sample_all_layers && self.fill_tolerance == 0 && px == color {
-            self.status = "Fill: area already has this color.".to_owned();
-            return;
-        }
-        let sample_surface = self.fill_sample_all_layers.then(|| self.doc.composite());
+        let layer_path = self.active_path();
+        let base_surface = self.doc.active_layer().surface.clone();
+        let base_composite = self.fill_sample_all_layers.then(|| self.doc.composite());
         let selection = self.doc.selection().cloned();
-        let mut trial = self.doc.active_layer().surface.clone();
-        let dirty = ops::flood_fill_ex(
-            &mut trial,
-            sample_surface.as_ref(),
-            selection.as_ref(),
-            p,
+        self.fill_live = Some(crate::app::FillLive {
+            layer_path,
+            seed: p,
             color,
-            self.fill_tolerance,
-            self.fill_contiguous,
-        );
-        if let Some(dirty_rect) = dirty {
-            self.record_before_labeled("Fill");
-            self.doc.active_layer_mut().surface = trial;
-            self.accumulate_partial_upload(Some(dirty_rect));
-            self.status = format!("Filled at ({}, {})", p.x, p.y);
-        } else {
-            self.status = "Fill: no change.".to_owned();
+            base_surface,
+            base_composite,
+            selection,
+            recorded: false,
+        });
+        self.apply_fill_live(true);
+    }
+
+    /// Recomputes the last flood-fill click from its original layer when
+    /// tolerance, contiguous, sample-all-layers, or aggressive changes,
+    /// without recording extra undo steps.
+    pub(crate) fn refresh_fill_preview(&mut self) {
+        self.apply_fill_live(false);
+    }
+
+    fn apply_fill_live(&mut self, initial: bool) {
+        let Some(mut live) = self.fill_live.take() else {
+            return;
+        };
+        if self.active_path() != live.layer_path || self.active_is_group() {
+            return;
         }
+        if self.fill_sample_all_layers && live.base_composite.is_none() {
+            // Compute the pre-fill composite once by temporarily swapping in the base surface.
+            std::mem::swap(&mut self.doc.active_layer_mut().surface, &mut live.base_surface);
+            let composite = self.doc.composite();
+            std::mem::swap(&mut self.doc.active_layer_mut().surface, &mut live.base_surface);
+            live.base_composite = Some(composite);
+        }
+
+        let mut trial = live.base_surface.clone();
+        let dirty = if self.fill_aggressive {
+            let changed = ops::aggressive_fill(
+                &mut trial,
+                live.selection.as_ref(),
+                live.seed,
+                live.color,
+            );
+            changed.then_some(vpaint_core::Rect::new(0, 0, trial.width(), trial.height()))
+        } else {
+            let sample_surface = self
+                .fill_sample_all_layers
+                .then_some(live.base_composite.as_ref())
+                .flatten();
+            ops::flood_fill_ex(
+                &mut trial,
+                sample_surface,
+                live.selection.as_ref(),
+                live.seed,
+                live.color,
+                self.fill_tolerance,
+                self.fill_contiguous,
+            )
+        };
+
+        if let Some(dirty_rect) = dirty {
+            if !live.recorded {
+                self.record_before_labeled("Fill");
+                live.recorded = true;
+            }
+            if self.doc.active_layer().surface != trial {
+                self.doc.active_layer_mut().surface = trial;
+                self.dirty = true;
+                self.gpu_dirty = true;
+                if initial {
+                    self.accumulate_partial_upload(Some(dirty_rect));
+                } else {
+                    self.clear_partial_upload();
+                }
+            }
+            if initial {
+                self.status = if self.fill_aggressive {
+                    format!("Aggressively filled at ({}, {})", live.seed.x, live.seed.y)
+                } else {
+                    format!("Filled at ({}, {})", live.seed.x, live.seed.y)
+                };
+            } else {
+                let kind = if self.fill_aggressive {
+                    "aggressive"
+                } else if self.fill_contiguous {
+                    "contiguous"
+                } else {
+                    "global"
+                };
+                self.status = format!(
+                    "Fill: tolerance {} ({kind}), live updated (one undo step)",
+                    self.fill_tolerance
+                );
+            }
+        } else {
+            if live.recorded && self.doc.active_layer().surface != live.base_surface {
+                self.doc.active_layer_mut().surface = live.base_surface.clone();
+                self.dirty = true;
+                self.gpu_dirty = true;
+                self.clear_partial_upload();
+            }
+            self.status = if initial {
+                if self.fill_aggressive
+                    || (!self.fill_sample_all_layers
+                        && self.fill_tolerance == 0
+                        && live.base_surface.get(live.seed) == Some(live.color))
+                {
+                    "Fill: area already has this color.".to_owned()
+                } else {
+                    "Fill: no change.".to_owned()
+                }
+            } else {
+                format!("Fill: tolerance {}, no pixels matched", self.fill_tolerance)
+            };
+        }
+
+        self.fill_live = Some(live);
     }
 
     pub(crate) fn magic_erase_at(&mut self, p: Point) {
@@ -3964,6 +4049,7 @@ impl EditorApp {
 
     pub(crate) fn set_active_path(&mut self, path: &[usize]) {
         self.recolor_live = None;
+        self.fill_live = None;
         self.magic_wand_live = None;
         self.commit_paste_transform();
         if !self.doc.set_active_path(path) {
@@ -4801,6 +4887,7 @@ impl EditorApp {
         self.clone_stroke = None;
         self.recolor_stroke = None;
         self.recolor_live = None;
+        self.fill_live = None;
         self.pencil_last = None;
         self.paste_drag = None;
         if had_transient {
@@ -4819,6 +4906,23 @@ impl EditorApp {
         true
     }
 
+    pub(crate) fn cancel_fill_live(&mut self) -> bool {
+        let Some(state) = self.fill_live.take() else {
+            return false;
+        };
+        if self.active_path() == state.layer_path
+            && !self.active_is_group()
+            && self.doc.active_layer().surface != state.base_surface
+        {
+            self.doc.active_layer_mut().surface = state.base_surface;
+            self.dirty = true;
+            self.gpu_dirty = true;
+            self.clear_partial_upload();
+        }
+        self.status = "Fill live preview cancelled".to_owned();
+        true
+    }
+
     /// Switches the tool, including cleanup of every open preview.
     pub(crate) fn select_tool(&mut self, tool: Tool) {
         if tool == self.tool {
@@ -4826,6 +4930,9 @@ impl EditorApp {
         }
         if tool != Tool::MagicWand {
             self.magic_wand_live = None;
+        }
+        if tool != Tool::Fill {
+            self.fill_live = None;
         }
         if tool != Tool::Crop {
             self.pending_crop = None;
@@ -9904,6 +10011,78 @@ mod tests {
         app.flood_fill_at(Point::new(0, 0));
         assert_eq!(app.history.undo_len(), 1);
         assert_eq!(app.status, "Fill: area already has this color.");
+    }
+
+    #[test]
+    fn fill_tolerance_updates_live_without_extra_history() {
+        let mut app = EditorApp::test_new(vpaint_core::Document::new(4, 1));
+        let c0 = Rgba8::opaque(100, 100, 100);
+        let c1 = Rgba8::opaque(108, 100, 100);
+        let c2 = Rgba8::opaque(135, 100, 100);
+        let c3 = Rgba8::opaque(100, 100, 100); // separated island matching seed
+        app.doc.active_layer_mut().surface.set(Point::new(0, 0), c0);
+        app.doc.active_layer_mut().surface.set(Point::new(1, 0), c1);
+        app.doc.active_layer_mut().surface.set(Point::new(2, 0), c2);
+        app.doc.active_layer_mut().surface.set(Point::new(3, 0), c3);
+
+        let fill_color = Rgba8::opaque(20, 180, 90);
+        app.color = fill_color;
+        app.fill_tolerance = 0;
+        app.fill_contiguous = true;
+        app.flood_fill_at(Point::new(0, 0));
+        assert_eq!(app.history.undo_len(), 1);
+        assert_eq!(app.doc.active_layer().surface.get(Point::new(0, 0)), Some(fill_color));
+        assert_eq!(app.doc.active_layer().surface.get(Point::new(1, 0)), Some(c1));
+        assert_eq!(app.doc.active_layer().surface.get(Point::new(2, 0)), Some(c2));
+        assert_eq!(app.doc.active_layer().surface.get(Point::new(3, 0)), Some(c3));
+
+        // Increasing tolerance expands live without adding history steps.
+        app.fill_tolerance = 10;
+        app.refresh_fill_preview();
+        assert_eq!(app.history.undo_len(), 1);
+        assert_eq!(app.doc.active_layer().surface.get(Point::new(1, 0)), Some(fill_color));
+        assert_eq!(app.doc.active_layer().surface.get(Point::new(2, 0)), Some(c2));
+
+        app.fill_tolerance = 40;
+        app.refresh_fill_preview();
+        assert_eq!(app.history.undo_len(), 1);
+        assert_eq!(app.doc.active_layer().surface.get(Point::new(2, 0)), Some(fill_color));
+        assert_eq!(app.doc.active_layer().surface.get(Point::new(3, 0)), Some(fill_color));
+
+        // Lowering tolerance back down shrinks live back to the original pixels.
+        app.fill_tolerance = 0;
+        app.refresh_fill_preview();
+        assert_eq!(app.history.undo_len(), 1);
+        assert_eq!(app.doc.active_layer().surface.get(Point::new(0, 0)), Some(fill_color));
+        assert_eq!(app.doc.active_layer().surface.get(Point::new(1, 0)), Some(c1));
+        assert_eq!(app.doc.active_layer().surface.get(Point::new(2, 0)), Some(c2));
+        assert_eq!(app.doc.active_layer().surface.get(Point::new(3, 0)), Some(c3));
+
+        // Toggling contiguous off fills the separated matching island live.
+        app.fill_contiguous = false;
+        app.refresh_fill_preview();
+        assert_eq!(app.history.undo_len(), 1);
+        assert_eq!(app.doc.active_layer().surface.get(Point::new(0, 0)), Some(fill_color));
+        assert_eq!(app.doc.active_layer().surface.get(Point::new(1, 0)), Some(c1));
+        assert_eq!(app.doc.active_layer().surface.get(Point::new(3, 0)), Some(fill_color));
+
+        // Single undo restores the entire original layer and clears fill_live.
+        app.undo();
+        assert!(app.fill_live.is_none());
+        assert_eq!(app.doc.active_layer().surface.get(Point::new(0, 0)), Some(c0));
+        assert_eq!(app.doc.active_layer().surface.get(Point::new(1, 0)), Some(c1));
+        assert_eq!(app.doc.active_layer().surface.get(Point::new(2, 0)), Some(c2));
+        assert_eq!(app.doc.active_layer().surface.get(Point::new(3, 0)), Some(c3));
+
+        // Escape cancel restores original pixels and clears fill_live.
+        app.fill_contiguous = true;
+        app.fill_tolerance = 10;
+        app.flood_fill_at(Point::new(0, 0));
+        assert!(app.fill_live.is_some());
+        assert!(app.cancel_fill_live());
+        assert!(app.fill_live.is_none());
+        assert_eq!(app.doc.active_layer().surface.get(Point::new(0, 0)), Some(c0));
+        assert_eq!(app.doc.active_layer().surface.get(Point::new(1, 0)), Some(c1));
     }
 
     #[test]

@@ -3687,6 +3687,10 @@ impl super::app::EditorApp {
             Tool::Text => self.text_tool_section(ui),
             Tool::Fill => {
                 ui.label("Click fills matching pixels with the primary color.");
+                let old_tolerance = self.fill_tolerance;
+                let old_contiguous = self.fill_contiguous;
+                let old_all_layers = self.fill_sample_all_layers;
+                let old_aggressive = self.fill_aggressive;
                 crate::theme::note_slider(ui.ctx());
                 ui.add(egui::Slider::new(&mut self.fill_tolerance, 0..=255).text("Tolerance"));
                 ui.label("0 = exact seed color. Higher values accept similar RGB/A colors (maximum channel difference).");
@@ -3702,6 +3706,13 @@ impl super::app::EditorApp {
                     .on_hover_text(
                         "Force every pixel in the selection — or the whole layer, if nothing is selected — to the primary color. Ignores tolerance and partial blending.",
                     );
+                if self.fill_tolerance != old_tolerance
+                    || self.fill_contiguous != old_contiguous
+                    || self.fill_sample_all_layers != old_all_layers
+                    || self.fill_aggressive != old_aggressive
+                {
+                    self.refresh_fill_preview();
+                }
             }
             Tool::Eyedropper => {
                 ui.horizontal(|ui| {

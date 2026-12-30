@@ -652,6 +652,19 @@ pub(crate) struct RecolorLive {
     pub(crate) settings: BrushSettings,
 }
 
+/// Finished flood-fill click from which tolerance/contiguous/sample-all-layers/aggressive
+/// can be recomputed live without recording extra undo steps.
+#[derive(Clone)]
+pub(crate) struct FillLive {
+    pub(crate) layer_path: Vec<usize>,
+    pub(crate) seed: Point,
+    pub(crate) color: Rgba8,
+    pub(crate) base_surface: Surface,
+    pub(crate) base_composite: Option<Surface>,
+    pub(crate) selection: Option<Selection>,
+    pub(crate) recorded: bool,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum PasteTransformDrag {
     Move {
@@ -3168,6 +3181,7 @@ pub(crate) struct EditorApp {
     pub(crate) magic_wand_live: Option<MagicWandLive>,
     pub(crate) selection_preview: Option<SelectionPreview>,
     pub(crate) recolor_live: Option<RecolorLive>,
+    pub(crate) fill_live: Option<FillLive>,
     /// “Canvas size…” dialog open (Image menu).
     pub(crate) show_canvas_size_dialog: bool,
     pub(crate) canvas_size_state: CanvasSizeDialogState,
@@ -3884,6 +3898,7 @@ impl EditorApp {
             magic_wand_live: None,
             selection_preview: None,
             recolor_live: None,
+            fill_live: None,
             show_canvas_size_dialog: false,
             canvas_size_state: CanvasSizeDialogState::new(1280, 800),
             show_rotate_dialog: false,
@@ -5755,6 +5770,7 @@ impl EditorApp {
                     _ if self.paste_transform.is_some() => self.cancel_paste_transform(),
                     _ if self.pending_crop.is_some() => self.cancel_pending_crop(),
                     _ if self.cancel_magic_wand_live() => {}
+                    _ if self.cancel_fill_live() => {}
                     _ if self.cancel_canvas_transients() => {}
                     _ if self.doc.selection().is_some() => self.deselect(),
                     _ => {}
@@ -6249,6 +6265,7 @@ impl EditorApp {
             self.tool = Tool::Move;
         }
         self.magic_wand_live = None;
+        self.fill_live = None;
         self.selection_preview = None;
         self.error = None;
         self.status = format!("Tab {}: {}", self.active_session + 1, self.doc.name);
