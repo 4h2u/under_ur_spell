@@ -950,6 +950,10 @@ impl EditorApp {
 
     /// Menu or Recently click: remember it and trigger the same action as before.
     pub(crate) fn invoke_effect_menu(&mut self, id: EffectMenuId) {
+        if self.any_effect_or_ai_dialog_open() {
+            self.status = "Bitte zuerst den offenen Effekt-Dialog schließen.".to_owned();
+            return;
+        }
         self.note_recent_effect(id);
         match id {
             EffectMenuId::Invert => self.request_direct_effect(EffectSpec::Invert),
@@ -1088,18 +1092,25 @@ impl EditorApp {
     ) {
         let button_width = effect_row_button_width(ui, ids);
         let accent = self.accent_color();
+        let dialog_open = self.any_effect_or_ai_dialog_open();
         for &id in ids {
             ui.push_id(id.as_str(), |ui| {
                 let row_id = ui.id();
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    let can_invoke = has_active || !id.is_favoritable();
-                    let effect_resp = ui.add_enabled(
-                        can_invoke,
-                        crate::theme::CornerButton::new(id.label())
-                            .no_wrap()
-                            .min_width(button_width),
-                    );
+                    let can_invoke = !dialog_open && (has_active || !id.is_favoritable());
+                    let effect_resp = ui
+                        .add_enabled(
+                            can_invoke,
+                            crate::theme::CornerButton::new(id.label())
+                                .no_wrap()
+                                .min_width(button_width),
+                        )
+                        .on_disabled_hover_text(if dialog_open {
+                            "Schließe zuerst den aktiven Effekt-Dialog."
+                        } else {
+                            "Benötigt eine aktive Bitmap-Ebene."
+                        });
                     if effect_resp.clicked() {
                         self.invoke_effect_menu(id);
                         ui.close_menu();
@@ -1133,6 +1144,14 @@ impl EditorApp {
 
     pub(crate) fn show_effects_menu(&mut self, ui: &mut egui::Ui) {
         let has_active = !self.active_is_group();
+        let dialog_open = self.any_effect_or_ai_dialog_open();
+        if dialog_open {
+            ui.colored_label(
+                self.accent_color(),
+                "Aktiver Effekt-Dialog offen — zuerst schließen.",
+            );
+            ui.separator();
+        }
         let mut preview = self.show_effect_preview;
         if ui
             .checkbox(&mut preview, "Preview before applying")
@@ -1188,9 +1207,14 @@ impl EditorApp {
         ui.separator();
         if ui
             .add_enabled(
-                has_active && self.last_effect.is_some(),
+                !dialog_open && has_active && self.last_effect.is_some(),
                 crate::theme::CornerButton::new("Repeat Last Effect    Ctrl+F"),
             )
+            .on_disabled_hover_text(if dialog_open {
+                "Schließe zuerst den aktiven Effekt-Dialog."
+            } else {
+                "Kein zuletzt verwendeter Effekt verfügbar."
+            })
             .clicked()
         {
             self.repeat_last_effect();
@@ -1824,6 +1848,8 @@ mod tests {
         app.invoke_effect_menu(EffectMenuId::Blur);
         assert_eq!(app.recent_effects, vec![EffectMenuId::Blur]);
         assert!(app.show_blur_dialog);
+        // Close the open dialog before invoking the next effect.
+        app.show_blur_dialog = false;
         app.invoke_effect_menu(EffectMenuId::Invert);
         assert_eq!(
             app.recent_effects,
@@ -1834,6 +1860,73 @@ mod tests {
             vec!["invert".to_owned(), "blur".to_owned()]
         );
         assert!(app.pending_direct_effect.is_some() || app.last_effect == Some(EffectSpec::Invert));
+    }
+
+    #[test]
+    fn invoke_effect_menu_blocks_second_dialog_while_one_is_open() {
+        let mut app = EditorApp::test_new(vpaint_core::Document::new(4, 4));
+        app.invoke_effect_menu(EffectMenuId::Blur);
+        assert!(app.show_blur_dialog);
+        assert!(app.any_effect_or_ai_dialog_open());
+
+        // Attempting to open another effect while Blur is open must be blocked.
+        app.invoke_effect_menu(EffectMenuId::Sharpen);
+        assert!(app.show_blur_dialog);
+        assert!(!app.show_sharpen_dialog);
+        assert_eq!(app.recent_effects, vec![EffectMenuId::Blur]);
+
+        // Also blocked while an AI effect dialog is open.
+        app.show_blur_dialog = false;
+        app.invoke_effect_menu(EffectMenuId::AiDenoise);
+        assert!(app.show_ai_denoise_dialog);
+        app.invoke_effect_menu(EffectMenuId::Blur);
+        assert!(!app.show_blur_dialog);
+    }
+
+    #[test]
+    fn save_dialog_prompts_overwrite_for_existing_file_and_handles_confirm_cancel() {
+        let dir = std::env::temp_dir().join(format!(
+            "vpaint_overwrite_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("existing.png");
+        let sentinel = b"original-sentinel-bytes";
+        std::fs::write(&path, sentinel).unwrap();
+
+        let mut app = EditorApp::test_new(vpaint_core::Document::new(4, 4));
+        app.path_input = path.display().to_string();
+        app.perform_dialog(crate::app::FileDialog::SaveAs);
+
+        // Existing file must NOT be overwritten yet; confirmation dialog must be pending.
+        assert_eq!(
+            app.pending_overwrite,
+            Some((crate::app::FileDialog::SaveAs, path.clone()))
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), sentinel);
+
+        // Cancelling re-opens SaveAs with path_input preserved and leaves file untouched.
+        app.cancel_overwrite();
+        assert!(app.pending_overwrite.is_none());
+        assert_eq!(app.dialog, Some(crate::app::FileDialog::SaveAs));
+        assert_eq!(app.path_input, path.display().to_string());
+        assert_eq!(std::fs::read(&path).unwrap(), sentinel);
+
+        // Re-submitting and confirming actually overwrites the file with valid PNG data.
+        app.perform_dialog(crate::app::FileDialog::SaveAs);
+        assert!(app.pending_overwrite.is_some());
+        app.confirm_overwrite();
+        assert!(app.pending_overwrite.is_none());
+        assert!(app.error.is_none(), "unexpected error: {:?}", app.error);
+        let written = std::fs::read(&path).unwrap();
+        assert_ne!(written, sentinel);
+        assert!(written.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

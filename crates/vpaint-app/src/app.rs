@@ -2803,6 +2803,8 @@ pub(crate) struct EditorApp {
     pub(crate) update_can_install: bool,
 
     pub(crate) dialog: Option<FileDialog>,
+    /// File save/export waiting for user confirmation before overwriting an existing file.
+    pub(crate) pending_overwrite: Option<(FileDialog, std::path::PathBuf)>,
     pub(crate) path_input: String,
     /// File-browser state (directory, entries, file name, error).
     pub(crate) browser_dir: std::path::PathBuf,
@@ -3589,6 +3591,7 @@ impl EditorApp {
             status,
             error,
             dialog: None,
+            pending_overwrite: None,
             path_input: String::new(),
             browser_dir: home_dir(),
             browser_entries: Vec::new(),
@@ -5176,6 +5179,29 @@ impl EditorApp {
             || self.pending_direct_effect.is_some()
     }
 
+    /// `true` while any standard, plugin, G'MIC, scribble, or AI effect dialog is open.
+    /// Used to prevent opening multiple effect dialogs simultaneously.
+    pub(crate) fn any_effect_or_ai_dialog_open(&self) -> bool {
+        self.any_effect_dialog_open()
+            || self.plugin_dialog.is_some()
+            || self.show_scribble_dialog
+            || self.show_gmic_dialog
+            || self.show_ai_upscale_dialog
+            || self.show_ai_denoise_dialog
+            || self.show_ai_sharpen_dialog
+            || self.show_ai_eraser_dialog
+            || self.show_ai_matte_dialog
+            || self.show_ai_superres_dialog
+            || self.show_ai_sam_dialog
+            || self.show_ai_lineart_dialog
+            || self.show_ai_depth_dialog
+            || self.show_ai_deblur_dialog
+            || self.show_ai_face_dialog
+            || self.show_ai_interpolate_dialog
+            || self.show_ai_colorize_dialog
+            || self.show_reference_colorize_dialog
+    }
+
     /// Drops the live preview and restores the base document.
     pub(crate) fn discard_live_effect_preview(&mut self) {
         if let Some(preview) = self.live_effect_preview.take() {
@@ -5606,6 +5632,7 @@ impl EditorApp {
 
     pub(crate) fn any_non_text_dialog_open(&self) -> bool {
         self.dialog.is_some()
+            || self.pending_overwrite.is_some()
             || self.pending.is_some()
             || self.pending_paste.is_some()
             || self.any_effect_dialog_open()
@@ -5642,7 +5669,7 @@ impl EditorApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.pending.is_some() {
+        if self.pending.is_some() || self.pending_overwrite.is_some() {
             return;
         }
         let text_focused = ctx

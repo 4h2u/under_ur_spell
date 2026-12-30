@@ -582,6 +582,10 @@ impl EditorApp {
 
     /// Opens the generic plugin dialog for effect `index`.
     pub(crate) fn open_plugin_dialog(&mut self, index: usize) {
+        if self.any_effect_or_ai_dialog_open() {
+            self.status = "Bitte zuerst den offenen Effekt-Dialog schließen.".to_owned();
+            return;
+        }
         let Some(effect) = self.plugin_host.effects().get(index) else {
             self.status = "Plugin effect not available.".to_owned();
             return;
@@ -603,6 +607,10 @@ impl EditorApp {
     }
 
     pub(crate) fn open_gmic_dialog(&mut self) {
+        if self.any_effect_or_ai_dialog_open() {
+            self.status = "Bitte zuerst den offenen Effekt-Dialog schließen.".to_owned();
+            return;
+        }
         self.show_gmic_dialog = true;
     }
 
@@ -5380,6 +5388,10 @@ impl EditorApp {
 
     /// Repeats the last applied effect (Ctrl+F).
     pub(crate) fn repeat_last_effect(&mut self) {
+        if self.any_effect_or_ai_dialog_open() {
+            self.status = "Bitte zuerst den offenen Effekt-Dialog schließen.".to_owned();
+            return;
+        }
         let Some(spec) = self.last_effect else {
             self.status = "No last effect available.".to_owned();
             return;
@@ -7024,32 +7036,68 @@ impl EditorApp {
         self.dialog = None;
         let mut path = PathBuf::from(raw);
         match kind {
-            FileDialog::Open => self.request_open(path),
-            FileDialog::SaveAs => {
+            FileDialog::SaveAs | FileDialog::Export => {
                 if path.extension().is_none() {
                     path.set_extension("png");
                 }
-                self.save_to(&path);
-            }
-            FileDialog::Export => {
-                if path.extension().is_none() {
-                    path.set_extension("png");
-                }
-                self.export_to(&path);
-            }
-            FileDialog::ImportLayer => {
-                self.import_layer_from_path(&path);
             }
             FileDialog::SavePdn => {
                 if path.extension().is_none() {
                     path.set_extension("pdn");
                 }
-                self.save_pdn_to(&path);
             }
             FileDialog::ExportPdf => {
                 if path.extension().is_none() {
                     path.set_extension("pdf");
                 }
+            }
+            FileDialog::ExportAnimation => {
+                if path.extension().is_none() {
+                    path.set_extension("gif");
+                }
+            }
+            FileDialog::Open
+            | FileDialog::ImportLayer
+            | FileDialog::ImportFont
+            | FileDialog::ReferenceImage => {}
+        }
+        if matches!(
+            kind,
+            FileDialog::SaveAs
+                | FileDialog::Export
+                | FileDialog::SavePdn
+                | FileDialog::ExportPdf
+                | FileDialog::ExportAnimation
+        ) && path.exists()
+        {
+            self.pending_overwrite = Some((kind, path));
+            return;
+        }
+        self.execute_file_dialog(kind, path);
+    }
+
+    pub(crate) fn confirm_overwrite(&mut self) {
+        if let Some((kind, path)) = self.pending_overwrite.take() {
+            self.execute_file_dialog(kind, path);
+        }
+    }
+
+    pub(crate) fn cancel_overwrite(&mut self) {
+        if let Some((kind, _)) = self.pending_overwrite.take() {
+            self.dialog = Some(kind);
+            self.browser_focus_name = true;
+            self.status = "Overwrite cancelled.".to_owned();
+        }
+    }
+
+    fn execute_file_dialog(&mut self, kind: FileDialog, path: PathBuf) {
+        match kind {
+            FileDialog::Open => self.request_open(path),
+            FileDialog::SaveAs => self.save_to(&path),
+            FileDialog::Export => self.export_to(&path),
+            FileDialog::ImportLayer => self.import_layer_from_path(&path),
+            FileDialog::SavePdn => self.save_pdn_to(&path),
+            FileDialog::ExportPdf => {
                 self.pdf_page = vpaint_io::PdfPageSize::A4;
                 self.pdf_margin = crate::app::DEFAULT_PDF_MARGIN_PT;
                 self.pdf_path = Some(path);
@@ -7062,9 +7110,6 @@ impl EditorApp {
                 self.ai_colorize_status = "Reference image selected.".to_owned();
             }
             FileDialog::ExportAnimation => {
-                if path.extension().is_none() {
-                    path.set_extension("gif");
-                }
                 self.animation_export_path = path.display().to_string();
                 self.export_animation();
             }

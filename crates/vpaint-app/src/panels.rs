@@ -969,8 +969,20 @@ impl super::app::EditorApp {
                     });
 
                     ui.menu_button("Effects", |ui| {
-                        if crate::theme::button(ui, "Scribble Colorize…")
-                            .on_hover_text("Paint strokes, then propagate color. The layer changes only on Apply.")
+                        let effect_dialog_open = self.any_effect_or_ai_dialog_open();
+                        if ui
+                            .add_enabled(
+                                !effect_dialog_open && !self.active_is_group(),
+                                crate::theme::CornerButton::new("Scribble Colorize…"),
+                            )
+                            .on_hover_text(
+                                "Paint strokes, then propagate color. The layer changes only on Apply.",
+                            )
+                            .on_disabled_hover_text(if effect_dialog_open {
+                                "Schließe zuerst den aktiven Effekt-Dialog."
+                            } else {
+                                "Benötigt eine aktive Bitmap-Ebene."
+                            })
                             .clicked()
                         {
                             self.open_scribble_dialog();
@@ -981,6 +993,7 @@ impl super::app::EditorApp {
 
                     ui.menu_button("Plugins", |ui| {
                         let has_active = !self.active_is_group();
+                        let effect_dialog_open = self.any_effect_or_ai_dialog_open();
                         let entries: Vec<(usize, String)> = self
                             .plugin_host
                             .effects()
@@ -997,7 +1010,15 @@ impl super::app::EditorApp {
                         } else {
                             for (index, label) in entries {
                                 if ui
-                                    .add_enabled(has_active, crate::theme::CornerButton::new(label))
+                                    .add_enabled(
+                                        !effect_dialog_open && has_active,
+                                        crate::theme::CornerButton::new(label),
+                                    )
+                                    .on_disabled_hover_text(if effect_dialog_open {
+                                        "Schließe zuerst den aktiven Effekt-Dialog."
+                                    } else {
+                                        "Benötigt eine aktive Bitmap-Ebene."
+                                    })
                                     .clicked()
                                 {
                                     self.open_plugin_dialog(index);
@@ -1017,15 +1038,22 @@ impl super::app::EditorApp {
 
                     for (plugin_name, entries) in self.plugin_host.top_level_menus() {
                         ui.menu_button(plugin_name, |ui| {
+                            let effect_dialog_open = self.any_effect_or_ai_dialog_open();
                             for (index, effect_name) in entries {
-                                let enabled = self
-                                    .plugin_host
-                                    .effects()
-                                    .get(index)
-                                    .is_some_and(|effect| effect.preview_composite)
-                                    || !self.active_is_group();
+                                let enabled = !effect_dialog_open
+                                    && (self
+                                        .plugin_host
+                                        .effects()
+                                        .get(index)
+                                        .is_some_and(|effect| effect.preview_composite)
+                                        || !self.active_is_group());
                                 if ui
                                     .add_enabled(enabled, crate::theme::CornerButton::new(effect_name))
+                                    .on_disabled_hover_text(if effect_dialog_open {
+                                        "Schließe zuerst den aktiven Effekt-Dialog."
+                                    } else {
+                                        "Benötigt eine aktive Bitmap-Ebene."
+                                    })
                                     .clicked()
                                 {
                                     self.open_plugin_dialog(index);
@@ -7428,6 +7456,9 @@ impl super::app::EditorApp {
         if let Some(kind) = self.dialog {
             self.path_dialog(ctx, kind);
         }
+        if self.pending_overwrite.is_some() {
+            self.overwrite_confirm_dialog(ctx);
+        }
         if self.show_pdf_dialog {
             self.pdf_options_dialog(ctx);
         }
@@ -7545,6 +7576,63 @@ impl super::app::EditorApp {
         }
         if self.show_shortcuts {
             self.shortcuts_window(ctx);
+        }
+    }
+
+    fn overwrite_confirm_dialog(&mut self, ctx: &egui::Context) {
+        let Some((_, path)) = self.pending_overwrite.as_ref() else {
+            return;
+        };
+        let filename = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("file")
+            .to_owned();
+        let full_path = path.display().to_string();
+        let mut window_open = true;
+        let mut confirm = false;
+        let mut cancel = false;
+        let accent = self.accent_color();
+        let mut frame = egui::Frame::window(&ctx.style());
+        frame.stroke = egui::Stroke::new(1.5_f32, accent);
+        egui::Window::new("Datei überschreiben?")
+            .id(egui::Id::new("vpaint_overwrite_confirm_dialog"))
+            .frame(frame)
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut window_open)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_min_width(420.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Die Datei \"{filename}\" existiert bereits."
+                    ))
+                    .strong(),
+                );
+                ui.label("Möchtest du die vorhandene Datei überschreiben?");
+                ui.add_space(4.0);
+                ui.small(full_path);
+                ui.add_space(8.0);
+                if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                    cancel = true;
+                }
+                ui.horizontal(|ui| {
+                    if crate::theme::button(ui, "Ja, überschreiben").clicked() {
+                        confirm = true;
+                    }
+                    if crate::theme::button(ui, "Nein").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if !window_open && !confirm {
+            cancel = true;
+        }
+        if confirm {
+            self.confirm_overwrite();
+        } else if cancel {
+            self.cancel_overwrite();
         }
     }
 

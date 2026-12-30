@@ -9,6 +9,10 @@ use crate::app::EditorApp;
 
 impl EditorApp {
     pub(crate) fn open_scribble_dialog(&mut self) {
+        if self.any_effect_or_ai_dialog_open() {
+            self.status = "Bitte zuerst den offenen Effekt-Dialog schließen.".to_owned();
+            return;
+        }
         if self.active_is_group() {
             self.status = "Scribble colorization needs a bitmap layer.".to_owned();
             return;
