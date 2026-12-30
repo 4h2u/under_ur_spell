@@ -3,12 +3,12 @@
 use std::f32::consts::TAU;
 
 use eframe::egui;
-use vpaint_core::Rgba8;
+use vpaint_core::{Rgba8, Tool};
 
 use crate::{
     app::EditorApp,
     color_ui::{ColorTarget, Hsv, PALETTE, format_hex, hsv_to_rgb, rgb_to_hsv},
-    settings::Theme,
+    settings::EraserMode,
 };
 
 const POPUP_WIDTH: f32 = 236.0;
@@ -152,7 +152,112 @@ fn paint_swatch_button(
     response
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PopupSizeTarget {
+    BrushRadius,
+    PencilSize,
+    ShapeStrokeWidth,
+    PathStrokeWidth,
+    LiquifyRadius,
+    TextSize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PopupOpacityTarget {
+    BrushOpacity,
+    ActiveColorAlpha,
+    TextColorAlpha,
+}
+
 impl EditorApp {
+    fn popup_size_target(&self) -> Option<PopupSizeTarget> {
+        match self.tool {
+            Tool::Brush
+            | Tool::Smudge
+            | Tool::BlurBrush
+            | Tool::SharpenBrush
+            | Tool::Dodge
+            | Tool::Burn
+            | Tool::CloneStamp
+            | Tool::Recolor
+            | Tool::Healing
+            | Tool::Sponge => Some(PopupSizeTarget::BrushRadius),
+            Tool::Eraser => match self.eraser_mode {
+                EraserMode::Brush => Some(PopupSizeTarget::BrushRadius),
+                EraserMode::MagicFlood => None,
+            },
+            Tool::Pencil => Some(PopupSizeTarget::PencilSize),
+            Tool::LineShape
+            | Tool::CurveShape
+            | Tool::RectangleShape
+            | Tool::RoundedRect
+            | Tool::EllipseShape
+            | Tool::PolygonShape
+            | Tool::FreeformShape => Some(PopupSizeTarget::ShapeStrokeWidth),
+            Tool::Path => Some(PopupSizeTarget::PathStrokeWidth),
+            Tool::Liquify => Some(PopupSizeTarget::LiquifyRadius),
+            Tool::Text => Some(PopupSizeTarget::TextSize),
+            Tool::Fill
+            | Tool::Gradient
+            | Tool::Eyedropper
+            | Tool::RectSelect
+            | Tool::EllipseSelect
+            | Tool::LassoSelect
+            | Tool::MagicWand
+            | Tool::MoveSelection
+            | Tool::AiZone
+            | Tool::Move
+            | Tool::Crop
+            | Tool::Zoom
+            | Tool::Pan
+            | Tool::Measure => None,
+        }
+    }
+
+    fn popup_opacity_target(&self) -> Option<PopupOpacityTarget> {
+        match self.tool {
+            Tool::Brush
+            | Tool::Smudge
+            | Tool::BlurBrush
+            | Tool::SharpenBrush
+            | Tool::Dodge
+            | Tool::Burn
+            | Tool::CloneStamp
+            | Tool::Recolor
+            | Tool::Healing
+            | Tool::Sponge => Some(PopupOpacityTarget::BrushOpacity),
+            Tool::Eraser => match self.eraser_mode {
+                EraserMode::Brush => Some(PopupOpacityTarget::BrushOpacity),
+                EraserMode::MagicFlood => None,
+            },
+            Tool::Text => Some(PopupOpacityTarget::TextColorAlpha),
+            Tool::Pencil
+            | Tool::Fill
+            | Tool::Gradient
+            | Tool::LineShape
+            | Tool::CurveShape
+            | Tool::RectangleShape
+            | Tool::RoundedRect
+            | Tool::EllipseShape
+            | Tool::PolygonShape
+            | Tool::FreeformShape
+            | Tool::Path => Some(PopupOpacityTarget::ActiveColorAlpha),
+            Tool::Liquify
+            | Tool::Eyedropper
+            | Tool::RectSelect
+            | Tool::EllipseSelect
+            | Tool::LassoSelect
+            | Tool::MagicWand
+            | Tool::MoveSelection
+            | Tool::AiZone
+            | Tool::Move
+            | Tool::Crop
+            | Tool::Zoom
+            | Tool::Pan
+            | Tool::Measure => None,
+        }
+    }
+
     /// Renders the Krita-style pop-up color palette on the Foreground layer when open.
     pub(crate) fn show_color_popup(&mut self, ctx: &egui::Context) {
         let Some(anchor) = self.color_popup_pos else {
@@ -175,16 +280,11 @@ impl EditorApp {
 
         let bg = crate::theme::surface_fill(self.theme);
         let accent = self.accent_color();
-        let border_color = match self.theme {
-            Theme::Dark => egui::Color32::from_gray(64),
-            Theme::Light => egui::Color32::from_gray(196),
-            Theme::Sakura => egui::Color32::from_rgb(0xe3, 0xb8, 0xc6),
-        };
         let frame = egui::Frame::NONE
             .fill(bg)
             .corner_radius(egui::CornerRadius::same(14))
             .inner_margin(egui::Margin::same(12))
-            .stroke(egui::Stroke::new(1.0_f32, border_color))
+            .stroke(egui::Stroke::new(1.5_f32, accent))
             .shadow(egui::epaint::Shadow {
                 offset: [0, 6],
                 blur: 18,
@@ -226,8 +326,8 @@ impl EditorApp {
                                 let dist = pos.distance(center);
                                 if sv_rect.expand(2.0).contains(pos) {
                                     self.color_popup_drag_mode = DRAG_SV_BOX;
-                                } else if dist >= HUE_INNER_RADIUS - 6.0
-                                    && dist <= HUE_OUTER_RADIUS + 6.0
+                                } else if (HUE_INNER_RADIUS - 6.0..=HUE_OUTER_RADIUS + 6.0)
+                                    .contains(&dist)
                                 {
                                     self.color_popup_drag_mode = DRAG_HUE_RING;
                                 } else {
@@ -391,34 +491,157 @@ impl EditorApp {
                         self.record_recent_color(swatch);
                     }
 
-                    // 4. Compact quick sliders (Size & Opacity).
-                    egui::Grid::new("vpaint_color_popup_sliders")
-                        .num_columns(2)
-                        .spacing(egui::vec2(8.0, 6.0))
-                        .show(ui, |ui| {
-                            ui.label(egui::RichText::new("Size").size(11.5));
-                            ui.add(
-                                egui::Slider::new(&mut self.brush.radius, 1.0..=200.0)
-                                    .logarithmic(true)
-                                    .suffix(" px"),
-                            );
-                            ui.end_row();
+                    // 4. Compact quick sliders (tool-aware Size & Opacity).
+                    let size_target = self.popup_size_target();
+                    let opacity_target = self.popup_opacity_target();
+                    if size_target.is_some() || opacity_target.is_some() {
+                        egui::Grid::new("vpaint_color_popup_sliders")
+                            .num_columns(2)
+                            .spacing(egui::vec2(8.0, 6.0))
+                            .show(ui, |ui| {
+                                if let Some(target) = size_target {
+                                    ui.label(egui::RichText::new("Size").size(11.5));
+                                    match target {
+                                        PopupSizeTarget::BrushRadius => {
+                                            ui.add(
+                                                egui::Slider::new(
+                                                    &mut self.brush.radius,
+                                                    1.0..=200.0,
+                                                )
+                                                .logarithmic(true)
+                                                .suffix(" px"),
+                                            );
+                                        }
+                                        PopupSizeTarget::PencilSize => {
+                                            ui.add(
+                                                egui::Slider::new(&mut self.pencil_size, 1..=32)
+                                                    .integer()
+                                                    .suffix(" px"),
+                                            );
+                                        }
+                                        PopupSizeTarget::ShapeStrokeWidth => {
+                                            ui.add(
+                                                egui::Slider::new(
+                                                    &mut self.shape_stroke_width,
+                                                    1.0..=64.0,
+                                                )
+                                                .fixed_decimals(1)
+                                                .suffix(" px"),
+                                            );
+                                        }
+                                        PopupSizeTarget::PathStrokeWidth => {
+                                            ui.add(
+                                                egui::Slider::new(
+                                                    &mut self.path_stroke_width,
+                                                    1.0..=64.0,
+                                                )
+                                                .fixed_decimals(1)
+                                                .suffix(" px"),
+                                            );
+                                        }
+                                        PopupSizeTarget::LiquifyRadius => {
+                                            ui.add(
+                                                egui::Slider::new(
+                                                    &mut self.liquify_options.radius,
+                                                    1.0..=512.0,
+                                                )
+                                                .logarithmic(true)
+                                                .suffix(" px"),
+                                            );
+                                        }
+                                        PopupSizeTarget::TextSize => {
+                                            ui.add(
+                                                egui::Slider::new(
+                                                    &mut self.text_params.size,
+                                                    crate::text::MIN_TEXT_SIZE
+                                                        ..=crate::text::MAX_TEXT_SIZE,
+                                                )
+                                                .fixed_decimals(0)
+                                                .suffix(" px"),
+                                            );
+                                        }
+                                    }
+                                    ui.end_row();
+                                }
 
-                            ui.label(egui::RichText::new("Opacity").size(11.5));
-                            let mut opacity_pct =
-                                (self.brush.opacity * 100.0).round().clamp(0.0, 100.0);
-                            if ui
-                                .add(
-                                    egui::Slider::new(&mut opacity_pct, 0.0..=100.0)
-                                        .fixed_decimals(0)
-                                        .suffix("%"),
-                                )
-                                .changed()
-                            {
-                                self.brush.opacity = (opacity_pct / 100.0).clamp(0.0, 1.0);
-                            }
-                            ui.end_row();
-                        });
+                                if let Some(target) = opacity_target {
+                                    ui.label(egui::RichText::new("Opacity").size(11.5));
+                                    match target {
+                                        PopupOpacityTarget::BrushOpacity => {
+                                            let mut opacity_pct = (self.brush.opacity * 100.0)
+                                                .round()
+                                                .clamp(0.0, 100.0);
+                                            if ui
+                                                .add(
+                                                    egui::Slider::new(
+                                                        &mut opacity_pct,
+                                                        0.0..=100.0,
+                                                    )
+                                                    .fixed_decimals(0)
+                                                    .suffix("%"),
+                                                )
+                                                .changed()
+                                            {
+                                                self.brush.opacity =
+                                                    (opacity_pct / 100.0).clamp(0.0, 1.0);
+                                            }
+                                        }
+                                        PopupOpacityTarget::ActiveColorAlpha => {
+                                            let cur = self.active_popup_color();
+                                            let mut opacity_pct = ((f32::from(cur.a) / 255.0)
+                                                * 100.0)
+                                                .round()
+                                                .clamp(0.0, 100.0);
+                                            if ui
+                                                .add(
+                                                    egui::Slider::new(
+                                                        &mut opacity_pct,
+                                                        0.0..=100.0,
+                                                    )
+                                                    .fixed_decimals(0)
+                                                    .suffix("%"),
+                                                )
+                                                .changed()
+                                            {
+                                                let alpha = ((opacity_pct / 100.0) * 255.0)
+                                                    .round()
+                                                    .clamp(0.0, 255.0)
+                                                    as u8;
+                                                self.set_active_popup_color(Rgba8::new(
+                                                    cur.r, cur.g, cur.b, alpha,
+                                                ));
+                                            }
+                                        }
+                                        PopupOpacityTarget::TextColorAlpha => {
+                                            let cur = self.text_params.color;
+                                            let mut opacity_pct = ((f32::from(cur.a) / 255.0)
+                                                * 100.0)
+                                                .round()
+                                                .clamp(0.0, 100.0);
+                                            if ui
+                                                .add(
+                                                    egui::Slider::new(
+                                                        &mut opacity_pct,
+                                                        0.0..=100.0,
+                                                    )
+                                                    .fixed_decimals(0)
+                                                    .suffix("%"),
+                                                )
+                                                .changed()
+                                            {
+                                                let alpha = ((opacity_pct / 100.0) * 255.0)
+                                                    .round()
+                                                    .clamp(0.0, 255.0)
+                                                    as u8;
+                                                self.text_params.color =
+                                                    Rgba8::new(cur.r, cur.g, cur.b, alpha);
+                                            }
+                                        }
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                    }
                 });
             });
 
@@ -444,6 +667,7 @@ impl EditorApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::Theme;
     use vpaint_core::Document;
 
     fn run_frame(
@@ -651,6 +875,153 @@ mod tests {
             app.theme = theme;
             app.color_popup_pos = Some(egui::pos2(300.0, 300.0));
             app.color_popup_hue = rgb_to_hsv(app.active_popup_color()).h;
+            run_frame(&mut app, &ctx, Vec::new());
+            assert!(app.color_popup_pos.is_some());
+        }
+    }
+
+    #[test]
+    fn middle_mouse_wheel_while_held_pans_and_does_not_open_popup() {
+        let (mut app, ctx) = setup_canvas_app();
+        let pos = egui::pos2(200.0, 200.0);
+        let before_offset = app.offset;
+        let before_zoom = app.zoom;
+
+        run_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(pos)]);
+        run_frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Middle,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        // Simulate laptop touchpad / TrackPoint on-button scrolling while middle button is held.
+        run_frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(18.0, -24.0),
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        run_frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Middle,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+
+        assert_eq!(
+            app.offset - before_offset,
+            egui::vec2(18.0, -24.0),
+            "MouseWheel while middle button is held must pan directly"
+        );
+        assert_eq!(
+            app.zoom, before_zoom,
+            "MouseWheel while middle button is held must NOT zoom"
+        );
+        assert!(
+            app.color_popup_pos.is_none(),
+            "middle-button wheel pan must NOT open color_popup_pos on release"
+        );
+    }
+
+    #[test]
+    fn popup_sliders_bind_to_active_tool_size_and_opacity() {
+        let mut app = EditorApp::test_new(Document::new(64, 64));
+        let ctx = egui::Context::default();
+
+        app.tool = Tool::Brush;
+        assert_eq!(app.popup_size_target(), Some(PopupSizeTarget::BrushRadius));
+        assert_eq!(
+            app.popup_opacity_target(),
+            Some(PopupOpacityTarget::BrushOpacity)
+        );
+
+        app.tool = Tool::Pencil;
+        assert_eq!(app.popup_size_target(), Some(PopupSizeTarget::PencilSize));
+        assert_eq!(
+            app.popup_opacity_target(),
+            Some(PopupOpacityTarget::ActiveColorAlpha)
+        );
+
+        app.tool = Tool::RectangleShape;
+        assert_eq!(
+            app.popup_size_target(),
+            Some(PopupSizeTarget::ShapeStrokeWidth)
+        );
+        assert_eq!(
+            app.popup_opacity_target(),
+            Some(PopupOpacityTarget::ActiveColorAlpha)
+        );
+
+        app.tool = Tool::Path;
+        assert_eq!(
+            app.popup_size_target(),
+            Some(PopupSizeTarget::PathStrokeWidth)
+        );
+        assert_eq!(
+            app.popup_opacity_target(),
+            Some(PopupOpacityTarget::ActiveColorAlpha)
+        );
+
+        app.tool = Tool::Liquify;
+        assert_eq!(
+            app.popup_size_target(),
+            Some(PopupSizeTarget::LiquifyRadius)
+        );
+        assert_eq!(app.popup_opacity_target(), None);
+
+        app.tool = Tool::Text;
+        assert_eq!(app.popup_size_target(), Some(PopupSizeTarget::TextSize));
+        assert_eq!(
+            app.popup_opacity_target(),
+            Some(PopupOpacityTarget::TextColorAlpha)
+        );
+
+        app.tool = Tool::Fill;
+        assert_eq!(app.popup_size_target(), None);
+        assert_eq!(
+            app.popup_opacity_target(),
+            Some(PopupOpacityTarget::ActiveColorAlpha)
+        );
+
+        app.tool = Tool::Eraser;
+        app.eraser_mode = EraserMode::Brush;
+        assert_eq!(app.popup_size_target(), Some(PopupSizeTarget::BrushRadius));
+        assert_eq!(
+            app.popup_opacity_target(),
+            Some(PopupOpacityTarget::BrushOpacity)
+        );
+        app.eraser_mode = EraserMode::MagicFlood;
+        assert_eq!(app.popup_size_target(), None);
+        assert_eq!(app.popup_opacity_target(), None);
+
+        app.tool = Tool::Pan;
+        assert_eq!(app.popup_size_target(), None);
+        assert_eq!(app.popup_opacity_target(), None);
+
+        // Render the popup cleanly across representative tool categories.
+        for tool in [
+            Tool::Pencil,
+            Tool::Brush,
+            Tool::RectangleShape,
+            Tool::Path,
+            Tool::Liquify,
+            Tool::Text,
+            Tool::Fill,
+            Tool::Pan,
+        ] {
+            app.tool = tool;
+            app.color_popup_pos = Some(egui::pos2(300.0, 300.0));
             run_frame(&mut app, &ctx, Vec::new());
             assert!(app.color_popup_pos.is_some());
         }

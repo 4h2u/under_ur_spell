@@ -4016,40 +4016,108 @@ impl EditorApp {
         response: &egui::Response,
         rect: egui::Rect,
     ) {
-        // Robust middle-mouse pan (drag > 4 px) vs. short-click Krita-style color popup toggle.
+        // Robust middle-mouse pan (drag > 4 px or middle+scroll) vs. short-click Krita-style color popup toggle.
         let modal_blocking = self.any_non_text_dialog_open() || self.show_text_dialog;
-        let (middle_pressed, middle_down, middle_released, middle_delta, middle_pos) =
-            ctx.input(|i| {
-                (
-                    i.pointer.button_pressed(egui::PointerButton::Middle),
-                    i.pointer.button_down(egui::PointerButton::Middle),
-                    i.pointer.button_released(egui::PointerButton::Middle),
-                    i.pointer.delta(),
-                    i.pointer.interact_pos().or(i.pointer.hover_pos()),
-                )
-            });
-        if middle_pressed && response.hovered() && !modal_blocking {
-            self.middle_press_origin = response
-                .interact_pointer_pos()
-                .or(response.hover_pos())
-                .or(middle_pos);
+        let (
+            middle_pressed,
+            middle_down,
+            middle_released,
+            middle_delta,
+            middle_pos,
+            middle_wheel_pan,
+        ) = ctx.input(|i| {
+            let mut wheel_pan = egui::Vec2::ZERO;
+            if i.pointer.button_down(egui::PointerButton::Middle) {
+                for event in &i.events {
+                    if let egui::Event::MouseWheel { unit, delta, .. } = event {
+                        wheel_pan += match unit {
+                            egui::MouseWheelUnit::Point => *delta,
+                            egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => {
+                                *delta * 24.0
+                            }
+                        };
+                    }
+                }
+            }
+            (
+                i.pointer.button_pressed(egui::PointerButton::Middle),
+                i.pointer.button_down(egui::PointerButton::Middle),
+                i.pointer.button_released(egui::PointerButton::Middle),
+                i.pointer.delta(),
+                i.pointer
+                    .interact_pos()
+                    .or(i.pointer.hover_pos())
+                    .or(i.pointer.latest_pos()),
+                wheel_pan,
+            )
+        });
+        let middle_start_pos = response
+            .interact_pointer_pos()
+            .or(response.hover_pos())
+            .or(middle_pos);
+        let middle_over_canvas =
+            response.hovered() || response.dragged_by(egui::PointerButton::Middle);
+        if (middle_pressed || (middle_down && self.middle_press_origin.is_none()))
+            && middle_over_canvas
+            && !modal_blocking
+        {
+            self.middle_press_origin = middle_start_pos;
+            self.middle_last_pos = middle_start_pos;
             self.middle_dragged = false;
         }
         if let Some(origin) = self.middle_press_origin {
             if middle_down {
+                let pos_delta = middle_pos
+                    .zip(self.middle_last_pos)
+                    .map_or(egui::Vec2::ZERO, |(pos, prev)| pos - prev);
+                let frame_delta = if pos_delta != egui::Vec2::ZERO {
+                    pos_delta
+                } else if middle_delta != egui::Vec2::ZERO {
+                    middle_delta
+                } else if response.dragged_by(egui::PointerButton::Middle) {
+                    response.drag_delta()
+                } else {
+                    egui::Vec2::ZERO
+                };
                 let moved_past_threshold = middle_pos.is_some_and(|p| p.distance(origin) > 4.0);
-                if moved_past_threshold || (middle_delta.length() > 0.0 && self.middle_dragged) {
+                let wheel_panned = middle_wheel_pan.length_sq() > 0.0;
+
+                if !self.middle_dragged && (moved_past_threshold || wheel_panned) {
                     self.middle_dragged = true;
                     self.color_popup_pos = None;
                     self.color_popup_drag_mode = 0;
-                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-                    self.pan_by(middle_delta);
+                    if let Some(pos) = middle_pos {
+                        let initial_pan = pos - origin;
+                        if initial_pan != egui::Vec2::ZERO {
+                            self.pan_by(initial_pan);
+                        }
+                        self.middle_last_pos = Some(pos);
+                    } else if frame_delta != egui::Vec2::ZERO {
+                        self.pan_by(frame_delta);
+                    }
+                    if wheel_panned {
+                        self.pan_by(middle_wheel_pan);
+                    }
                 } else if self.middle_dragged {
+                    if frame_delta != egui::Vec2::ZERO {
+                        self.pan_by(frame_delta);
+                    }
+                    if wheel_panned {
+                        self.pan_by(middle_wheel_pan);
+                    }
+                    if let Some(pos) = middle_pos {
+                        self.middle_last_pos = Some(pos);
+                    }
+                }
+
+                if self.middle_dragged {
                     ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                    return;
                 }
             }
             if middle_released || !middle_down {
                 let origin = self.middle_press_origin.take().unwrap_or(origin);
+                self.middle_last_pos = None;
                 if !self.middle_dragged {
                     if self.color_popup_pos.is_some() {
                         self.color_popup_pos = None;

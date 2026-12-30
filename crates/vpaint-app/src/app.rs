@@ -2463,6 +2463,8 @@ pub(crate) struct EditorApp {
     pub(crate) color_hex_invalid: bool,
     /// Middle-mouse press origin on the canvas (for pan vs. short-click popup detection).
     pub(crate) middle_press_origin: Option<egui::Pos2>,
+    /// Last pointer position observed while middle mouse is held (for reliable delta panning).
+    pub(crate) middle_last_pos: Option<egui::Pos2>,
     /// True once a middle-mouse drag has exceeded the click threshold (> 4 px).
     pub(crate) middle_dragged: bool,
     /// Screen-space anchor of the Krita-style pop-up color palette, if open.
@@ -3309,6 +3311,7 @@ impl EditorApp {
             color_hex_input,
             color_hex_invalid: false,
             middle_press_origin: None,
+            middle_last_pos: None,
             middle_dragged: false,
             color_popup_pos: None,
             color_popup_hue: 0.0,
