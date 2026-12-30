@@ -2461,6 +2461,18 @@ pub(crate) struct EditorApp {
     pub(crate) color_hex_input: String,
     /// The last hex input was invalid (the color stays unchanged).
     pub(crate) color_hex_invalid: bool,
+    /// Middle-mouse press origin on the canvas (for pan vs. short-click popup detection).
+    pub(crate) middle_press_origin: Option<egui::Pos2>,
+    /// True once a middle-mouse drag has exceeded the click threshold (> 4 px).
+    pub(crate) middle_dragged: bool,
+    /// Screen-space anchor of the Krita-style pop-up color palette, if open.
+    pub(crate) color_popup_pos: Option<egui::Pos2>,
+    /// Preserved Hue (0..360) for the pop-up color wheel so dragging to black/white keeps Hue stable.
+    pub(crate) color_popup_hue: f32,
+    /// Active drag region in the pop-up color wheel (`0 = None`, `1 = HueRing`, `2 = SvBox`).
+    pub(crate) color_popup_drag_mode: u8,
+    /// Most recently used colors (deduplicated, newest first, up to 10).
+    pub(crate) recent_colors: Vec<Rgba8>,
 
     /// Shape options for rectangle/ellipse/line.
     pub(crate) shape_style: ShapeStyle,
@@ -3296,6 +3308,12 @@ impl EditorApp {
             color_target: crate::color_ui::ColorTarget::Primary,
             color_hex_input,
             color_hex_invalid: false,
+            middle_press_origin: None,
+            middle_dragged: false,
+            color_popup_pos: None,
+            color_popup_hue: 0.0,
+            color_popup_drag_mode: 0,
+            recent_colors: Vec::new(),
             shape_style: settings.shape_style,
             shape_stroke_width: settings.shape_stroke_width,
             shape_corner_radius: settings.shape_corner_radius,
@@ -5257,8 +5275,11 @@ impl EditorApp {
             || self.show_image_info_dialog
             || self.show_mcp_workchains_dialog
             || self.show_sprite_sheet_dialog
-            || self.show_tween_dialog;
+            || self.show_tween_dialog
+            || self.color_popup_pos.is_some();
         if any {
+            self.color_popup_pos = None;
+            self.color_popup_drag_mode = 0;
             self.show_sprite_sheet_dialog = false;
             self.show_tween_dialog = false;
             self.show_brightness_contrast = false;
@@ -5387,6 +5408,31 @@ impl EditorApp {
             self.show_mcp_workchains_dialog = false;
         }
         any
+    }
+
+    /// Records a color in `recent_colors`, deduplicating and keeping up to 10 most recent entries.
+    pub(crate) fn record_recent_color(&mut self, color: Rgba8) {
+        self.recent_colors.retain(|&existing| existing != color);
+        self.recent_colors.insert(0, color);
+        self.recent_colors.truncate(10);
+    }
+
+    /// Returns the currently targeted color (`color` or `color2`) for the pop-up palette.
+    pub(crate) fn active_popup_color(&self) -> Rgba8 {
+        match self.color_target {
+            crate::color_ui::ColorTarget::Primary => self.color,
+            crate::color_ui::ColorTarget::Secondary => self.color2,
+        }
+    }
+
+    /// Updates the currently targeted color (`color` or `color2`) and syncs `color_hex_input`.
+    pub(crate) fn set_active_popup_color(&mut self, color: Rgba8) {
+        match self.color_target {
+            crate::color_ui::ColorTarget::Primary => self.color = color,
+            crate::color_ui::ColorTarget::Secondary => self.color2 = color,
+        }
+        self.color_hex_input = crate::color_ui::format_hex(color);
+        self.color_hex_invalid = false;
     }
 
     // -------------------------------------------------------- Koordinaten
@@ -6863,6 +6909,7 @@ impl eframe::App for EditorApp {
         self.side_ruler_extension(ctx);
         self.floating_panels(ctx);
         self.show_windows(ctx);
+        self.show_color_popup(ctx);
         self.update_notice_banner(ctx);
         self.ai_install_notice_banner(ctx);
         self.window_resize_handles(ctx);

@@ -38,6 +38,7 @@ mod ai_upscale_ui;
 mod app;
 mod canvas;
 mod clipboard;
+mod color_popup;
 mod color_ui;
 mod crash;
 mod edit_lock;

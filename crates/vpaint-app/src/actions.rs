@@ -1349,7 +1349,16 @@ impl EditorApp {
     }
 
     pub(crate) fn end_stroke(&mut self) {
-        if self.stroke.take().is_some() {
+        if let Some(stroke) = self.stroke.take() {
+            if matches!(stroke.kind, BrushKind::Paint)
+                && !stroke.healing
+                && !stroke.spot_healing
+                && !stroke.liquify
+                && stroke.filter.is_none()
+                && stroke.smudge.is_none()
+            {
+                self.record_recent_color(stroke.color);
+            }
             self.clone_stroke = None;
             self.status = "Stroke finished".to_owned();
         }
@@ -1558,6 +1567,7 @@ impl EditorApp {
                 color.r, color.g, color.b, color.a
             );
         }
+        self.record_recent_color(color);
     }
 
     // ------------------------------------------------------------ Selection
@@ -2757,6 +2767,7 @@ impl EditorApp {
 
     pub(crate) fn end_pencil(&mut self) {
         if self.pencil_last.take().is_some() {
+            self.record_recent_color(self.color);
             self.status = "Pencil: stroke finished.".to_owned();
         }
     }

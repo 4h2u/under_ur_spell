@@ -4016,9 +4016,53 @@ impl EditorApp {
         response: &egui::Response,
         rect: egui::Rect,
     ) {
-        // Pan per Mittelmaustaste.
-        if response.dragged_by(egui::PointerButton::Middle) {
-            self.pan_by(response.drag_delta());
+        // Robust middle-mouse pan (drag > 4 px) vs. short-click Krita-style color popup toggle.
+        let modal_blocking = self.any_non_text_dialog_open() || self.show_text_dialog;
+        let (middle_pressed, middle_down, middle_released, middle_delta, middle_pos) =
+            ctx.input(|i| {
+                (
+                    i.pointer.button_pressed(egui::PointerButton::Middle),
+                    i.pointer.button_down(egui::PointerButton::Middle),
+                    i.pointer.button_released(egui::PointerButton::Middle),
+                    i.pointer.delta(),
+                    i.pointer.interact_pos().or(i.pointer.hover_pos()),
+                )
+            });
+        if middle_pressed && response.hovered() && !modal_blocking {
+            self.middle_press_origin = response
+                .interact_pointer_pos()
+                .or(response.hover_pos())
+                .or(middle_pos);
+            self.middle_dragged = false;
+        }
+        if let Some(origin) = self.middle_press_origin {
+            if middle_down {
+                let moved_past_threshold = middle_pos.is_some_and(|p| p.distance(origin) > 4.0);
+                if moved_past_threshold || (middle_delta.length() > 0.0 && self.middle_dragged) {
+                    self.middle_dragged = true;
+                    self.color_popup_pos = None;
+                    self.color_popup_drag_mode = 0;
+                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                    self.pan_by(middle_delta);
+                } else if self.middle_dragged {
+                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                }
+            }
+            if middle_released || !middle_down {
+                let origin = self.middle_press_origin.take().unwrap_or(origin);
+                if !self.middle_dragged {
+                    if self.color_popup_pos.is_some() {
+                        self.color_popup_pos = None;
+                        self.color_popup_drag_mode = 0;
+                    } else {
+                        self.color_popup_pos = Some(origin);
+                        self.color_popup_hue =
+                            crate::color_ui::rgb_to_hsv(self.active_popup_color()).h;
+                        self.color_popup_drag_mode = 0;
+                    }
+                }
+                self.middle_dragged = false;
+            }
         }
 
         // Vertical: two-finger zoom. Horizontal: pan the surface.
@@ -4162,7 +4206,7 @@ impl EditorApp {
         if self.spacebar_pan_active(ctx) {
             if response.hovered() || response.dragged_by(egui::PointerButton::Primary) {
                 let dragging = response.dragged_by(egui::PointerButton::Primary)
-                    || response.dragged_by(egui::PointerButton::Middle);
+                    || self.middle_dragged;
                 ctx.set_cursor_icon(if dragging {
                     egui::CursorIcon::Grabbing
                 } else {
@@ -4183,7 +4227,7 @@ impl EditorApp {
 
         // Cursor-Icon.
         if response.hovered() {
-            let moved = response.dragged_by(egui::PointerButton::Middle);
+            let moved = self.middle_dragged;
             let dragging_sym_axis = matches!(self.drag, Some(DragState::SymmetryAxis));
             let hover_sym_axis_with_alt = self.symmetry_active_for_tool()
                 && ctx.input(|i| i.modifiers.alt)
