@@ -1079,31 +1079,50 @@ impl EditorApp {
         }
     }
 
-    fn show_effect_menu_rows(&mut self, ui: &mut egui::Ui, ids: &[EffectMenuId], has_active: bool) {
+    fn show_effect_menu_rows(
+        &mut self,
+        ui: &mut egui::Ui,
+        ids: &[EffectMenuId],
+        has_active: bool,
+        always_show_icons: bool,
+    ) {
         let button_width = effect_row_button_width(ui, ids);
+        let accent = self.accent_color();
         for &id in ids {
             ui.push_id(id.as_str(), |ui| {
+                let row_id = ui.id();
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     let can_invoke = has_active || !id.is_favoritable();
-                    if ui
-                        .add_enabled(
-                            can_invoke,
-                            crate::theme::CornerButton::new(id.label())
-                                .no_wrap()
-                                .min_width(button_width),
-                        )
-                        .clicked()
-                    {
+                    let effect_resp = ui.add_enabled(
+                        can_invoke,
+                        crate::theme::CornerButton::new(id.label())
+                            .no_wrap()
+                            .min_width(button_width),
+                    );
+                    if effect_resp.clicked() {
                         self.invoke_effect_menu(id);
                         ui.close_menu();
                     }
                     if id.is_favoritable() {
                         let is_fav = self.is_favorite_effect(id);
+                        let icon = CategoryIcon::for_category(id.category());
                         // Keep the menu open when toggling favorites so users can
                         // star or unstar multiple effects in one pass, and allow
                         // organizing favorites even while a layer group is selected.
-                        if heart_toggle_button(ui, is_fav, id.label()).clicked() {
+                        if favorite_icon_toggle_button(
+                            ui,
+                            row_id,
+                            icon,
+                            is_fav,
+                            always_show_icons,
+                            effect_resp.rect,
+                            effect_resp.hovered() || effect_resp.has_focus(),
+                            accent,
+                            id.label(),
+                        )
+                        .clicked()
+                        {
                             self.toggle_favorite_effect(id);
                         }
                     }
@@ -1130,7 +1149,7 @@ impl EditorApp {
             ui.add_enabled(false, crate::theme::CornerButton::new("None yet"));
         } else {
             let recent = self.recent_effects.clone();
-            self.show_effect_menu_rows(ui, &recent, has_active);
+            self.show_effect_menu_rows(ui, &recent, has_active, false);
         }
         ui.separator();
         let favorites_label = if self.favorite_effects.is_empty() {
@@ -1144,7 +1163,7 @@ impl EditorApp {
                 ui.add_enabled(
                     false,
                     crate::theme::CornerButton::new(
-                        "None yet — click the heart next to any effect",
+                        "None yet — hover any effect and click its icon",
                     )
                     .no_wrap(),
                 );
@@ -1153,17 +1172,17 @@ impl EditorApp {
                     .max_height(520.0)
                     .auto_shrink([true, true])
                     .show(ui, |ui| {
-                        self.show_effect_menu_rows(ui, &favorites, has_active);
+                        self.show_effect_menu_rows(ui, &favorites, has_active, true);
                     });
             } else {
-                self.show_effect_menu_rows(ui, &favorites, has_active);
+                self.show_effect_menu_rows(ui, &favorites, has_active, true);
             }
         });
         ui.separator();
         for category in EffectCategory::ALL {
             ui.menu_button(category.label(), |ui| {
                 let ids: Vec<EffectMenuId> = EffectMenuId::in_category(category).collect();
-                self.show_effect_menu_rows(ui, &ids, has_active);
+                self.show_effect_menu_rows(ui, &ids, has_active, false);
             });
         }
         ui.separator();
@@ -1181,8 +1200,8 @@ impl EditorApp {
     }
 }
 
-/// Computes a uniform effect-button width for a menu section so every heart
-/// toggle aligns in a straight vertical column without frame-1 popup jitter.
+/// Computes a uniform effect-button width for a menu section so every favorite
+/// icon aligns in a straight vertical column without frame-1 popup jitter.
 fn effect_row_button_width(ui: &egui::Ui, ids: &[EffectMenuId]) -> f32 {
     let font_id = egui::TextStyle::Button.resolve(ui.style());
     let text_color = ui.visuals().text_color();
@@ -1200,57 +1219,393 @@ fn effect_row_button_width(ui: &egui::Ui, ids: &[EffectMenuId]) -> f32 {
     (max_text_width + 26.0).ceil().max(140.0)
 }
 
-/// Samples a smooth, star-convex heart outline centered at `center` with outer
-/// half-width `radius`.
-fn heart_outline_points(center: egui::Pos2, radius: f32) -> Vec<egui::Pos2> {
-    const SEGMENTS: usize = 36;
-    let mut points = Vec::with_capacity(SEGMENTS);
-    for i in 0..SEGMENTS {
-        let t = i as f32 * std::f32::consts::TAU / SEGMENTS as f32;
-        let sin_t = t.sin();
-        let x = 16.0 * sin_t * sin_t * sin_t;
-        let y = -(13.0 * t.cos() - 5.0 * (2.0 * t).cos() - 2.0 * (3.0 * t).cos() - (4.0 * t).cos());
-        // Vertical center of the parametric heart lies at y = +2.55 (range -11.9..+17.0).
-        let nx = x / 16.0;
-        let ny = (y - 2.55) / 16.0;
-        points.push(egui::pos2(center.x + nx * radius, center.y + ny * radius));
-    }
-    points
+/// Distinct Japanese line-art motif assigned 1-to-1 to each [`EffectCategory`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum CategoryIcon {
+    Sakura,
+    Lantern,
+    Fan,
+    Fuji,
+    Daruma,
+    Shuriken,
+    Ramen,
+    OrigamiCrane,
+    Wave,
+    Pagoda,
+    Torii,
 }
 
-/// Paints a crisp vector heart: empty transparent interior + outline when
-/// `!filled`, or solid filled (via a star-convex triangle fan that preserves
-/// the concave top cleft) + anti-aliased outline when `filled`.
-fn paint_heart(
+impl CategoryIcon {
+    const fn for_category(category: EffectCategory) -> Self {
+        match category {
+            EffectCategory::Color => Self::Sakura,
+            EffectCategory::Tone => Self::Lantern,
+            EffectCategory::Blur => Self::Fan,
+            EffectCategory::Photo => Self::Fuji,
+            EffectCategory::Stylize => Self::Daruma,
+            EffectCategory::Glitch => Self::Shuriken,
+            EffectCategory::Dither => Self::Ramen,
+            EffectCategory::LineArt => Self::OrigamiCrane,
+            EffectCategory::Distort => Self::Wave,
+            EffectCategory::Render => Self::Pagoda,
+            EffectCategory::Ai => Self::Torii,
+        }
+    }
+}
+
+/// Helper to fill a simple convex or star-convex polygon around `pivot` using a
+/// single `Mesh` triangle fan (avoids seam lines on concave motifs like Sakura,
+/// Shuriken, and Origami Crane).
+fn paint_star_mesh(
     painter: &egui::Painter,
+    pivot: egui::Pos2,
+    points: &[egui::Pos2],
+    fill_color: egui::Color32,
+) {
+    if points.len() < 3 {
+        return;
+    }
+    let mut mesh = egui::epaint::Mesh::default();
+    mesh.colored_vertex(pivot, fill_color);
+    for &pt in points {
+        mesh.colored_vertex(pt, fill_color);
+    }
+    let n = points.len() as u32;
+    for i in 0..n {
+        let next = (i + 1) % n;
+        mesh.add_triangle(0, 1 + i, 1 + next);
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Paints a crisp Japanese motif for `icon` centered at `center` with outer
+/// half-extent `r`. Unfilled draws clean line-art; filled fills the silhouette
+/// with `fill_color` and draws interior accents in `detail_color`.
+fn paint_category_icon(
+    painter: &egui::Painter,
+    icon: CategoryIcon,
     center: egui::Pos2,
-    radius: f32,
+    r: f32,
     filled: bool,
     stroke_color: egui::Color32,
     fill_color: egui::Color32,
+    detail_color: egui::Color32,
 ) {
-    let points = heart_outline_points(center, radius);
-    if filled {
-        let mut mesh = egui::epaint::Mesh::default();
-        mesh.colored_vertex(center, fill_color);
-        for &pt in &points {
-            mesh.colored_vertex(pt, fill_color);
+    let pt = |nx: f32, ny: f32| egui::pos2(center.x + nx * r, center.y + ny * r);
+    let outline = egui::Stroke::new(1.25_f32, if filled { fill_color } else { stroke_color });
+    let detail = egui::Stroke::new(1.05_f32, if filled { detail_color } else { stroke_color });
+
+    match icon {
+        CategoryIcon::Sakura => {
+            // 5 notched cherry-blossom petals around a tiny center ring.
+            let mut contour = Vec::with_capacity(25);
+            for i in 0..5 {
+                let base = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::TAU / 5.0;
+                let offsets = [
+                    (-0.44_f32, 0.34_f32),
+                    (-0.22_f32, 0.96_f32),
+                    (0.0_f32, 0.78_f32),
+                    (0.22_f32, 0.96_f32),
+                    (0.44_f32, 0.34_f32),
+                ];
+                for (da, rad) in offsets {
+                    let a = base + da;
+                    contour.push(pt(a.cos() * rad, a.sin() * rad));
+                }
+            }
+            if filled {
+                paint_star_mesh(painter, center, &contour, fill_color);
+            }
+            painter.add(egui::epaint::PathShape::closed_line(contour, outline));
+            if filled {
+                painter.circle_filled(center, r * 0.22, detail_color);
+            } else {
+                painter.circle_stroke(center, r * 0.20, detail);
+            }
         }
-        let n = points.len() as u32;
-        for i in 0..n {
-            let next = (i + 1) % n;
-            mesh.add_triangle(0, 1 + i, 1 + next);
+        CategoryIcon::Lantern => {
+            // Chōchin paper lantern: top/bottom caps + rounded barrel + vertical ribs.
+            let body = egui::Rect::from_min_max(pt(-0.62, -0.64), pt(0.62, 0.64));
+            let top_cap = egui::Rect::from_min_max(pt(-0.30, -0.92), pt(0.30, -0.64));
+            let bot_cap = egui::Rect::from_min_max(pt(-0.30, 0.64), pt(0.30, 0.88));
+            let body_r = egui::CornerRadius::same((r * 0.42).round() as u8);
+            let cap_r = egui::CornerRadius::same(2);
+            if filled {
+                painter.rect_filled(body, body_r, fill_color);
+                painter.rect_filled(top_cap, cap_r, fill_color);
+                painter.rect_filled(bot_cap, cap_r, fill_color);
+            }
+            painter.rect_stroke(body, body_r, outline, egui::StrokeKind::Middle);
+            painter.rect_stroke(top_cap, cap_r, outline, egui::StrokeKind::Middle);
+            painter.rect_stroke(bot_cap, cap_r, outline, egui::StrokeKind::Middle);
+            // Curved interior ribs
+            for side in [-1.0_f32, 1.0_f32] {
+                let rib = vec![
+                    pt(side * 0.16, -0.60),
+                    pt(side * 0.32, 0.0),
+                    pt(side * 0.16, 0.60),
+                ];
+                painter.add(egui::epaint::PathShape::line(rib, detail));
+            }
+            painter.line_segment([pt(0.0, -0.60), pt(0.0, 0.60)], detail);
         }
-        painter.add(egui::Shape::mesh(mesh));
-        painter.add(egui::epaint::PathShape::closed_line(
-            points,
-            egui::Stroke::new(1.15_f32, fill_color),
-        ));
-    } else {
-        painter.add(egui::epaint::PathShape::closed_line(
-            points,
-            egui::Stroke::new(1.45_f32, stroke_color),
-        ));
+        CategoryIcon::Fan => {
+            // Folding fan (Sensu): 130° upper arc + pivot handle + radial ribs.
+            let pivot = pt(0.0, 0.68);
+            let start_a = -std::f32::consts::FRAC_PI_2 - 1.12;
+            let end_a = -std::f32::consts::FRAC_PI_2 + 1.12;
+            const STEPS: usize = 12;
+            let mut fan = Vec::with_capacity(STEPS + 2);
+            fan.push(pivot);
+            for i in 0..=STEPS {
+                let a = start_a + (end_a - start_a) * (i as f32 / STEPS as f32);
+                fan.push(egui::pos2(
+                    pivot.x + a.cos() * r * 1.15,
+                    pivot.y + a.sin() * r * 1.15,
+                ));
+            }
+            if filled {
+                paint_star_mesh(painter, pivot, &fan, fill_color);
+            }
+            painter.add(egui::epaint::PathShape::closed_line(fan, outline));
+            for i in 1..4 {
+                let a = start_a + (end_a - start_a) * (i as f32 / 4.0);
+                painter.line_segment(
+                    [
+                        pivot,
+                        egui::pos2(pivot.x + a.cos() * r * 1.10, pivot.y + a.sin() * r * 1.10),
+                    ],
+                    detail,
+                );
+            }
+            painter.circle_filled(
+                pivot,
+                r * 0.14,
+                if filled { fill_color } else { stroke_color },
+            );
+        }
+        CategoryIcon::Fuji => {
+            // Mt. Fuji with rising sun behind the right shoulder + snow-cap zigzag.
+            let sun_center = pt(0.36, -0.34);
+            let sun_r = r * 0.34;
+            if filled {
+                painter.circle_filled(sun_center, sun_r, fill_color.gamma_multiply(0.75));
+            } else {
+                painter.circle_stroke(sun_center, sun_r, outline);
+            }
+            let mountain = vec![
+                pt(-0.96, 0.72),
+                pt(-0.24, -0.34),
+                pt(0.24, -0.34),
+                pt(0.96, 0.72),
+            ];
+            if filled {
+                painter.add(egui::Shape::convex_polygon(
+                    mountain.clone(),
+                    fill_color,
+                    egui::Stroke::NONE,
+                ));
+            }
+            painter.add(egui::epaint::PathShape::closed_line(mountain, outline));
+            let snow = vec![
+                pt(-0.40, -0.08),
+                pt(-0.18, 0.06),
+                pt(0.0, -0.08),
+                pt(0.18, 0.06),
+                pt(0.40, -0.08),
+            ];
+            painter.add(egui::epaint::PathShape::line(snow, detail));
+        }
+        CategoryIcon::Daruma => {
+            // Daruma tumbler doll: round body + face oval + bold eyes.
+            let body = egui::Rect::from_min_max(pt(-0.82, -0.82), pt(0.82, 0.84));
+            let body_r = egui::CornerRadius::same((r * 0.72).round() as u8);
+            if filled {
+                painter.rect_filled(body, body_r, fill_color);
+            }
+            painter.rect_stroke(body, body_r, outline, egui::StrokeKind::Middle);
+            let face = egui::Rect::from_min_max(pt(-0.52, -0.52), pt(0.52, 0.14));
+            let face_r = egui::CornerRadius::same((r * 0.30).round() as u8);
+            if filled {
+                painter.rect_filled(face, face_r, detail_color);
+            } else {
+                painter.rect_stroke(face, face_r, detail, egui::StrokeKind::Middle);
+            }
+            let eye_col = if filled { fill_color } else { stroke_color };
+            painter.circle_filled(pt(-0.22, -0.22), r * 0.13, eye_col);
+            painter.circle_filled(pt(0.22, -0.22), r * 0.13, eye_col);
+            painter.line_segment([pt(-0.36, 0.56), pt(0.36, 0.56)], detail);
+        }
+        CategoryIcon::Shuriken => {
+            // 4-pointed Japanese shuriken with center hole.
+            let mut star = Vec::with_capacity(8);
+            for i in 0..8 {
+                let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::FRAC_PI_4;
+                let rad = if i % 2 == 0 { 0.96 } else { 0.34 };
+                star.push(pt(a.cos() * rad, a.sin() * rad));
+            }
+            if filled {
+                paint_star_mesh(painter, center, &star, fill_color);
+            }
+            painter.add(egui::epaint::PathShape::closed_line(star, outline));
+            if filled {
+                painter.circle_filled(center, r * 0.18, detail_color);
+            } else {
+                painter.circle_stroke(center, r * 0.16, detail);
+            }
+        }
+        CategoryIcon::Ramen => {
+            // Ramen bowl + chopsticks + 2 tiny steam wisps.
+            let mut bowl = Vec::with_capacity(11);
+            bowl.push(pt(-0.88, 0.04));
+            bowl.push(pt(0.88, 0.04));
+            for i in 0..=8 {
+                let a = i as f32 * std::f32::consts::PI / 8.0;
+                bowl.push(pt(a.cos() * 0.84, 0.04 + a.sin() * 0.72));
+            }
+            if filled {
+                paint_star_mesh(painter, pt(0.0, 0.24), &bowl, fill_color);
+            }
+            painter.add(egui::epaint::PathShape::closed_line(bowl, outline));
+            // Foot
+            painter.line_segment([pt(-0.36, 0.84), pt(0.36, 0.84)], outline);
+            // Chopsticks
+            painter.line_segment([pt(-0.30, -0.24), pt(0.88, -0.58)], outline);
+            painter.line_segment([pt(-0.22, -0.06), pt(0.90, -0.32)], outline);
+            // Steam lines
+            painter.line_segment([pt(-0.46, -0.38), pt(-0.46, -0.78)], outline);
+            painter.line_segment([pt(-0.16, -0.48), pt(-0.16, -0.84)], outline);
+        }
+        CategoryIcon::OrigamiCrane => {
+            // Geometric folded paper crane (Orizuru).
+            let wing = vec![pt(-0.28, 0.18), pt(0.04, -0.92), pt(0.36, 0.12)];
+            let body = vec![
+                pt(-0.88, 0.52),
+                pt(-0.28, 0.18),
+                pt(0.36, 0.12),
+                pt(0.08, 0.54),
+            ];
+            let neck = vec![
+                pt(0.28, 0.16),
+                pt(0.68, -0.46),
+                pt(0.94, -0.24),
+                pt(0.46, 0.22),
+            ];
+            if filled {
+                painter.add(egui::Shape::convex_polygon(
+                    wing.clone(),
+                    fill_color,
+                    egui::Stroke::NONE,
+                ));
+                painter.add(egui::Shape::convex_polygon(
+                    body.clone(),
+                    fill_color,
+                    egui::Stroke::NONE,
+                ));
+                painter.add(egui::Shape::convex_polygon(
+                    neck.clone(),
+                    fill_color,
+                    egui::Stroke::NONE,
+                ));
+            }
+            painter.add(egui::epaint::PathShape::closed_line(wing, outline));
+            painter.add(egui::epaint::PathShape::closed_line(body, outline));
+            painter.add(egui::epaint::PathShape::closed_line(neck, outline));
+            // Tail line & fold crease
+            painter.line_segment([pt(-0.28, 0.18), pt(-0.88, -0.42)], outline);
+            painter.line_segment([pt(-0.28, 0.18), pt(0.36, 0.12)], detail);
+        }
+        CategoryIcon::Wave => {
+            // Stylized Japanese Seigaiha concentric wave arcs.
+            let origin = pt(0.0, 0.54);
+            let outer_r = r * 1.05;
+            let mut fan = Vec::with_capacity(14);
+            fan.push(origin);
+            for i in 0..=12 {
+                let a = std::f32::consts::PI + i as f32 * std::f32::consts::PI / 12.0;
+                fan.push(egui::pos2(
+                    origin.x + a.cos() * outer_r,
+                    origin.y + a.sin() * outer_r,
+                ));
+            }
+            if filled {
+                paint_star_mesh(painter, origin, &fan, fill_color);
+            }
+            painter.add(egui::epaint::PathShape::closed_line(fan, outline));
+            for frac in [0.68_f32, 0.36_f32] {
+                let mut arc = Vec::with_capacity(11);
+                for i in 0..=10 {
+                    let a = std::f32::consts::PI + i as f32 * std::f32::consts::PI / 10.0;
+                    arc.push(egui::pos2(
+                        origin.x + a.cos() * outer_r * frac,
+                        origin.y + a.sin() * outer_r * frac,
+                    ));
+                }
+                painter.add(egui::epaint::PathShape::line(arc, detail));
+            }
+        }
+        CategoryIcon::Pagoda => {
+            // 3-tier Japanese pagoda with spire finial.
+            painter.line_segment([pt(0.0, -0.96), pt(0.0, -0.58)], outline);
+            let tiers = [
+                (-0.58_f32, -0.26_f32, 0.44_f32, 0.28_f32),
+                (-0.20_f32, 0.18_f32, 0.66_f32, 0.42_f32),
+                (0.24_f32, 0.72_f32, 0.88_f32, 0.56_f32),
+            ];
+            for (y_top, y_bot, eave_w, wall_w) in tiers {
+                let roof = vec![
+                    pt(-eave_w, y_top + 0.10),
+                    pt(-wall_w * 0.7, y_top - 0.04),
+                    pt(wall_w * 0.7, y_top - 0.04),
+                    pt(eave_w, y_top + 0.10),
+                ];
+                let wall = egui::Rect::from_min_max(pt(-wall_w, y_top + 0.10), pt(wall_w, y_bot));
+                if filled {
+                    painter.add(egui::Shape::convex_polygon(
+                        roof.clone(),
+                        fill_color,
+                        egui::Stroke::NONE,
+                    ));
+                    painter.rect_filled(wall, 0.0, fill_color);
+                }
+                painter.add(egui::epaint::PathShape::closed_line(roof, outline));
+                painter.rect_stroke(wall, 0.0, outline, egui::StrokeKind::Middle);
+            }
+            painter.line_segment([pt(-0.82, 0.76), pt(0.82, 0.76)], outline);
+            if filled {
+                painter.line_segment([pt(-0.52, -0.10), pt(0.52, -0.10)], detail);
+                painter.line_segment([pt(-0.68, 0.34), pt(0.68, 0.34)], detail);
+            }
+        }
+        CategoryIcon::Torii => {
+            // Iconic Japanese Torii gate: curved kasagi lintel, nuki beam, 2 pillars.
+            let lintel = vec![
+                pt(-0.96, -0.80),
+                pt(0.0, -0.68),
+                pt(0.96, -0.80),
+                pt(0.86, -0.54),
+                pt(0.0, -0.50),
+                pt(-0.86, -0.54),
+            ];
+            let nuki = egui::Rect::from_min_max(pt(-0.74, -0.28), pt(0.74, -0.10));
+            let left_pillar = egui::Rect::from_min_max(pt(-0.58, -0.52), pt(-0.34, 0.84));
+            let right_pillar = egui::Rect::from_min_max(pt(0.34, -0.52), pt(0.58, 0.84));
+            if filled {
+                paint_star_mesh(painter, pt(0.0, -0.62), &lintel, fill_color);
+                painter.rect_filled(nuki, 0.0, fill_color);
+                painter.rect_filled(left_pillar, 0.0, fill_color);
+                painter.rect_filled(right_pillar, 0.0, fill_color);
+                painter.rect_filled(
+                    egui::Rect::from_min_max(pt(-0.10, -0.50), pt(0.10, -0.10)),
+                    0.0,
+                    fill_color,
+                );
+            }
+            painter.add(egui::epaint::PathShape::closed_line(lintel, outline));
+            painter.rect_stroke(nuki, 0.0, outline, egui::StrokeKind::Middle);
+            painter.rect_stroke(left_pillar, 0.0, outline, egui::StrokeKind::Middle);
+            painter.rect_stroke(right_pillar, 0.0, outline, egui::StrokeKind::Middle);
+        }
     }
 }
 
@@ -1265,42 +1620,92 @@ fn clean_effect_name(label: &str) -> &str {
         .trim()
 }
 
-/// Interactive favorite heart button placed beside each effect in the menu.
-/// Outlined with an empty interior when unfavorited, filled when favorited.
-fn heart_toggle_button(ui: &mut egui::Ui, is_favorite: bool, label: &str) -> egui::Response {
+/// Interactive category-themed favorite icon placed beside each effect in the menu.
+/// - In `Favorites` (`always_visible == true`), always shown filled in the theme accent color.
+/// - In normal effect categories, revealed smoothly when hovering the effect row (including
+///   the gap between the effect button and icon so moving across never flickers).
+/// - On hover, fills with the theme accent color and paints a soft glowing background.
+#[allow(clippy::too_many_arguments)]
+fn favorite_icon_toggle_button(
+    ui: &mut egui::Ui,
+    row_id: egui::Id,
+    icon: CategoryIcon,
+    is_favorite: bool,
+    always_visible: bool,
+    effect_rect: egui::Rect,
+    effect_hovered: bool,
+    accent: egui::Color32,
+    label: &str,
+) -> egui::Response {
     let size = egui::vec2(27.0, 27.0);
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
-    if ui.is_rect_visible(rect) {
-        let hovered = response.hovered() || response.highlighted();
+    let icon_hovered = response.hovered() || response.highlighted();
+    let row_rect = effect_rect.union(rect);
+    let pointer_in_row = ui
+        .ctx()
+        .input(|i| i.pointer.hover_pos())
+        .is_some_and(|pos| row_rect.contains(pos));
+    let show_icon =
+        always_visible || effect_hovered || icon_hovered || response.has_focus() || pointer_in_row;
+    let visibility = if always_visible {
+        1.0
+    } else {
+        ui.ctx()
+            .animate_bool_with_time(row_id.with("fav_icon_reveal"), show_icon, 0.12)
+    };
+
+    if ui.is_rect_visible(rect) && visibility > 0.01 {
         let pressed = response.is_pointer_button_down_on();
         let dark = ui.visuals().dark_mode;
-        let heart_rose = if dark {
-            egui::Color32::from_rgb(0xe8, 0x4b, 0x67)
-        } else {
-            egui::Color32::from_rgb(0xd4, 0x35, 0x56)
-        };
         let chip_radius = egui::CornerRadius::same(7);
         let painter = ui.painter();
-        if pressed {
+
+        // Soft theme-colored glow behind the icon on hover (and subtle glow when favorited).
+        if icon_hovered || pressed {
+            let outer_alpha = ((if pressed {
+                44.0
+            } else if dark {
+                34.0
+            } else {
+                26.0
+            }) * visibility) as u8;
+            let inner_alpha = ((if pressed {
+                82.0
+            } else if dark {
+                58.0
+            } else {
+                44.0
+            }) * visibility) as u8;
             painter.rect_filled(
-                rect,
-                chip_radius,
+                rect.expand(2.5),
+                egui::CornerRadius::same(9),
                 egui::Color32::from_rgba_unmultiplied(
-                    heart_rose.r(),
-                    heart_rose.g(),
-                    heart_rose.b(),
-                    64,
+                    accent.r(),
+                    accent.g(),
+                    accent.b(),
+                    outer_alpha,
                 ),
             );
-        } else if hovered {
             painter.rect_filled(
                 rect,
                 chip_radius,
                 egui::Color32::from_rgba_unmultiplied(
-                    heart_rose.r(),
-                    heart_rose.g(),
-                    heart_rose.b(),
-                    if dark { 38 } else { 28 },
+                    accent.r(),
+                    accent.g(),
+                    accent.b(),
+                    inner_alpha,
+                ),
+            );
+        } else if is_favorite {
+            let subtle_alpha = ((if dark { 20.0 } else { 14.0 }) * visibility) as u8;
+            painter.rect_filled(
+                rect,
+                chip_radius,
+                egui::Color32::from_rgba_unmultiplied(
+                    accent.r(),
+                    accent.g(),
+                    accent.b(),
+                    subtle_alpha,
                 ),
             );
         }
@@ -1308,30 +1713,35 @@ fn heart_toggle_button(ui: &mut egui::Ui, is_favorite: bool, label: &str) -> egu
             painter.rect_stroke(
                 rect,
                 chip_radius,
-                egui::Stroke::new(1.5_f32, heart_rose),
+                egui::Stroke::new(1.5_f32, accent),
                 egui::StrokeKind::Inside,
             );
         }
 
         let scale = if pressed {
             0.92
-        } else if hovered {
+        } else if icon_hovered {
             1.08
         } else {
             1.0
         };
-        let outline_color = if hovered || pressed {
-            heart_rose
+        let filled = is_favorite || icon_hovered || pressed;
+        let fill_color = accent.gamma_multiply(visibility);
+        let stroke_color = if icon_hovered || pressed {
+            fill_color
         } else {
-            ui.visuals().text_color().gamma_multiply(0.58)
+            ui.visuals().text_color().gamma_multiply(0.68 * visibility)
         };
-        paint_heart(
+        let detail_color = ui.visuals().panel_fill.gamma_multiply(visibility);
+        paint_category_icon(
             painter,
+            icon,
             rect.center(),
-            6.2 * scale,
-            is_favorite,
-            outline_color,
-            heart_rose,
+            8.2 * scale,
+            filled,
+            stroke_color,
+            fill_color,
+            detail_color,
         );
     }
     let clean_name = clean_effect_name(label);
@@ -1595,21 +2005,49 @@ mod tests {
     }
 
     #[test]
-    fn heart_outline_is_strictly_star_convex_around_center() {
-        let center = egui::pos2(100.0, 100.0);
-        let pts = heart_outline_points(center, 10.0);
-        assert_eq!(pts.len(), 36);
-        for i in 0..pts.len() {
-            let a = pts[i] - center;
-            let b = pts[(i + 1) % pts.len()] - center;
-            // Positive 2D cross product in screen coords (Y down) confirms
-            // consistent clockwise winding around `center` without bridging the cleft.
-            let cross = a.x * b.y - a.y * b.x;
+    fn every_effect_category_has_a_unique_icon_and_renders_cleanly() {
+        let mut seen = std::collections::HashSet::new();
+        for category in EffectCategory::ALL {
+            let icon = CategoryIcon::for_category(category);
             assert!(
-                cross > 0.0,
-                "segment {i} is not star-convex around center (cross={cross})"
+                seen.insert(icon),
+                "category {:?} shares duplicate icon {:?}",
+                category,
+                icon
             );
         }
+        assert_eq!(seen.len(), EffectCategory::ALL.len());
+
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let painter = ui.painter();
+                for (index, category) in EffectCategory::ALL.iter().enumerate() {
+                    let icon = CategoryIcon::for_category(*category);
+                    let y = 24.0 + index as f32 * 28.0;
+                    paint_category_icon(
+                        painter,
+                        icon,
+                        egui::pos2(24.0, y),
+                        8.2,
+                        false,
+                        egui::Color32::WHITE,
+                        egui::Color32::from_rgb(0xe7, 0xa3, 0xb4),
+                        egui::Color32::from_rgb(24, 24, 28),
+                    );
+                    paint_category_icon(
+                        painter,
+                        icon,
+                        egui::pos2(60.0, y),
+                        8.2,
+                        true,
+                        egui::Color32::WHITE,
+                        egui::Color32::from_rgb(0xe7, 0xa3, 0xb4),
+                        egui::Color32::from_rgb(24, 24, 28),
+                    );
+                }
+            });
+        });
     }
 
     #[test]
