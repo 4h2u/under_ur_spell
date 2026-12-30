@@ -638,14 +638,20 @@ impl EditorApp {
         let settings = crate::ops::dynamic_brush_settings(&self.brush, from, to);
         let selection = self.doc.selection().cloned();
         let dirty_rect = if liquify {
-            vpaint_core::liquify_dab(
+            vpaint_core::liquify_line(
                 &mut self.doc.active_layer_mut().surface,
+                selection.as_ref(),
+                from,
                 to,
-                Point::new(to.x - from.x, to.y - from.y),
                 self.liquify_mode,
                 self.liquify_options,
             )
-        } else if self.edit_layer_mask && self.doc.active_layer().mask.is_some() {
+        } else if self.edit_layer_mask
+            && self.doc.active_layer().mask.is_some()
+            && !healing
+            && !smudging
+            && filter.is_none()
+        {
             let mask_color = if kind == BrushKind::Erase {
                 Rgba8::BLACK
             } else {
@@ -670,9 +676,13 @@ impl EditorApp {
             };
             let source = clone.source.clone();
             let offset = clone.offset;
-            let source_origin = Point::new(to.x + offset.x, to.y + offset.y);
+            let source_origin = Point::new(
+                from.x.saturating_add(offset.x),
+                from.y.saturating_add(offset.y),
+            );
             vpaint_core::healing_line(
                 &mut self.doc.active_layer_mut().surface,
+                selection.as_ref(),
                 &source,
                 source_origin,
                 from,
@@ -779,8 +789,10 @@ impl EditorApp {
         if self.active_bitmap_layer_mut("Healing").is_none() {
             return;
         }
-        let source_point = self.clone_source_anchor.unwrap_or(p);
-        self.clone_source_anchor = Some(source_point);
+        let Some(source_point) = self.clone_source_anchor else {
+            self.status = "Healing: Alt+click to set a source point first.".to_owned();
+            return;
+        };
         self.record_before_labeled("Healing");
         self.stroke = Some(crate::app::Stroke {
             last: p,
@@ -805,6 +817,10 @@ impl EditorApp {
         if self.active_bitmap_layer_mut("Liquify").is_none() {
             return;
         }
+        if !self.liquify_options.strength.is_finite() || self.liquify_options.strength <= 0.0 {
+            self.status = "Liquify: strength is 0.".to_owned();
+            return;
+        }
         self.record_before_labeled("Liquify");
         self.stroke = Some(crate::app::Stroke {
             last: p,
@@ -815,6 +831,12 @@ impl EditorApp {
             healing: false,
             liquify: true,
         });
+        if matches!(
+            self.liquify_mode,
+            vpaint_core::LiquifyMode::Twirl | vpaint_core::LiquifyMode::Pinch
+        ) {
+            self.paint_segment(p, p);
+        }
         self.status = "Liquify stroke".to_owned();
     }
 
@@ -855,20 +877,22 @@ impl EditorApp {
         let Some(px) = self.doc.active_layer().surface.get(p) else {
             return;
         };
-        if px == color {
+        if self.fill_tolerance == 0 && px == color {
             self.status = "Fill: area already has this color.".to_owned();
             return;
         }
-        self.record_before_labeled("Fill");
         let selection = self.doc.selection().cloned();
+        let mut trial = self.doc.active_layer().surface.clone();
         let changed = ops::flood_fill(
-            &mut self.doc.active_layer_mut().surface,
+            &mut trial,
             selection.as_ref(),
             p,
             color,
             self.fill_tolerance,
         );
         if changed {
+            self.record_before_labeled("Fill");
+            self.doc.active_layer_mut().surface = trial;
             self.status = format!("Filled at ({}, {})", p.x, p.y);
         } else {
             self.status = "Fill: no change.".to_owned();
@@ -1047,6 +1071,12 @@ impl EditorApp {
 
     /// Magic-wand selection on the active layer, combined with the mode.
     pub(crate) fn apply_magic_wand(&mut self, seed: Point, mode: SelectionCombineMode) {
+        if self.active_is_group() {
+            self.magic_wand_live = None;
+            self.status =
+                "Magic wand: active selection is a group — bitmap action not possible.".to_owned();
+            return;
+        }
         let candidate = {
             let surface = &self.doc.active_layer().surface;
             selection_ui::magic_wand_candidate(
@@ -1075,6 +1105,10 @@ impl EditorApp {
     /// current tolerance/contiguous values, without a new click and
     /// without recording an extra history step per slider move.
     pub(crate) fn refresh_magic_wand_preview(&mut self) {
+        if self.active_is_group() {
+            self.magic_wand_live = None;
+            return;
+        }
         let Some(state) = self.magic_wand_live.as_ref() else {
             return;
         };
@@ -2104,6 +2138,7 @@ impl EditorApp {
             }
             self.dirty = true;
             self.gpu_dirty = true;
+            self.accumulate_partial_upload(rect);
         }
     }
 
@@ -2447,6 +2482,7 @@ impl EditorApp {
 
     pub(crate) fn set_active_path(&mut self, path: &[usize]) {
         self.recolor_live = None;
+        self.magic_wand_live = None;
         self.commit_paste_transform();
         if !self.doc.set_active_path(path) {
             self.status = "Invalid layer selection.".to_owned();
@@ -3261,6 +3297,12 @@ impl EditorApp {
     /// Changes the brush radius by `factor` (Paint.NET: [ and ]).
     pub(crate) fn adjust_brush_radius(&mut self, factor: f32) {
         if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        if self.tool == Tool::Liquify {
+            let radius = (self.liquify_options.radius * factor).clamp(1.0, 512.0);
+            self.liquify_options.radius = radius;
+            self.status = format!("Liquify radius: {radius:.1}");
             return;
         }
         let radius = (self.brush.radius * factor).clamp(1.0, 128.0);
@@ -9980,6 +10022,243 @@ mod tests {
             (64, 40),
             "edge text must not resize the document"
         );
+    }
+
+    #[test]
+    fn mask_edit_mode_only_applies_to_brush_and_eraser() {
+        let mut app = crate::app::EditorApp::test_new(Document::new(8, 8));
+        app.doc.active_layer_mut().surface = Surface::new(8, 8, Rgba8::new(120, 80, 40, 255));
+        app.doc
+            .active_layer_mut()
+            .surface
+            .set(Point::new(5, 5), Rgba8::RED);
+        app.doc.active_layer_mut().mask = Some(vpaint_core::LayerMask::from_selection(
+            &Selection::empty(8, 8),
+        ));
+        let initial_mask = app
+            .doc
+            .active_layer()
+            .mask
+            .as_ref()
+            .unwrap()
+            .surface
+            .clone();
+        app.edit_layer_mask = true;
+        app.brush.radius = 2.0;
+        app.brush.hardness = 1.0;
+        app.brush.opacity = 1.0;
+
+        // Smudge, filter brushes, and healing must NOT paint white onto the layer mask.
+        app.begin_smudge(Point::new(2, 2));
+        app.continue_paint(Point::new(4, 2));
+        app.end_stroke();
+        for filter in [
+            FilterBrush::Blur,
+            FilterBrush::Sharpen,
+            FilterBrush::Dodge,
+            FilterBrush::Burn,
+        ] {
+            app.begin_filter(Point::new(2, 2), filter);
+            app.end_stroke();
+        }
+        app.clone_source_anchor = Some(Point::new(5, 5));
+        app.begin_healing(Point::new(2, 2));
+        app.end_stroke();
+
+        let mask = &app.doc.active_layer().mask.as_ref().unwrap().surface;
+        assert_eq!(
+            *mask, initial_mask,
+            "retouch/healing tools must not paint onto the layer mask"
+        );
+
+        // Brush still paints white onto the mask when edit_layer_mask is active.
+        app.begin_paint(Point::new(2, 2), BrushKind::Paint, Rgba8::BLUE);
+        app.end_stroke();
+        assert_eq!(
+            app.doc
+                .active_layer()
+                .mask
+                .as_ref()
+                .unwrap()
+                .surface
+                .get(Point::new(2, 2)),
+            Some(Rgba8::WHITE)
+        );
+    }
+
+    #[test]
+    fn healing_requires_source_preserves_offset_and_respects_selection() {
+        let mut app = crate::app::EditorApp::test_new(Document::new(14, 4));
+        for x in 0..14 {
+            app.doc
+                .active_layer_mut()
+                .surface
+                .set(Point::new(x, 0), Rgba8::opaque((x * 18) as u8, 10, 20));
+        }
+        app.brush.radius = 0.5;
+        app.brush.hardness = 1.0;
+        app.brush.opacity = 1.0;
+        app.brush.spacing = 0.5;
+        app.healing_strength = 1.0;
+
+        // (a) Unset source is a no-op with no undo entry.
+        let before = app.doc.active_layer().surface.clone();
+        app.clone_source_anchor = None;
+        app.begin_healing(Point::new(0, 0));
+        assert!(app.stroke.is_none());
+        assert_eq!(app.history.undo_len(), 0);
+        assert_eq!(app.doc.active_layer().surface, before);
+        assert!(app.status.contains("Alt+click"));
+
+        // (b) Dragging from x=0 to x=4 with source anchor at x=6 keeps offset +6 (no double-shift).
+        let source_snapshot = before.clone();
+        app.clone_source_anchor = Some(Point::new(6, 0));
+        app.begin_healing(Point::new(0, 0));
+        app.continue_paint(Point::new(4, 0));
+        app.end_stroke();
+        assert_eq!(app.history.undo_len(), 1);
+        for x in 0..=4 {
+            assert_eq!(
+                app.doc.active_layer().surface.get(Point::new(x, 0)),
+                source_snapshot.get(Point::new(x + 6, 0)),
+                "dragged healing pixel at x={x} must sample x+6 without double offset"
+            );
+        }
+
+        // (c) Selection mask clips healing.
+        app.undo();
+        app.doc
+            .set_selection(Some(Selection::rectangle(14, 4, Rect::new(0, 0, 2, 4))));
+        app.clone_source_anchor = Some(Point::new(6, 0));
+        app.begin_healing(Point::new(0, 0));
+        app.continue_paint(Point::new(4, 0));
+        app.end_stroke();
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(0, 0)),
+            source_snapshot.get(Point::new(6, 0))
+        );
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(3, 0)),
+            source_snapshot.get(Point::new(3, 0)),
+            "unselected pixel x=3 must remain untouched by healing"
+        );
+    }
+
+    #[test]
+    fn liquify_brackets_resize_radius_and_selection_clips_liquify() {
+        let mut app = crate::app::EditorApp::test_new(Document::new(16, 16));
+        for y in 0..16 {
+            for x in 0..16 {
+                app.doc
+                    .active_layer_mut()
+                    .surface
+                    .set(Point::new(x, y), Rgba8::opaque((x * 15) as u8, 0, 0));
+            }
+        }
+        // Brackets resize liquify_options.radius when Tool::Liquify is active.
+        app.tool = Tool::Liquify;
+        let orig_brush_radius = app.brush.radius;
+        app.liquify_options.radius = 20.0;
+        app.adjust_brush_radius(2.0);
+        assert_eq!(app.liquify_options.radius, 40.0);
+        assert_eq!(app.brush.radius, orig_brush_radius);
+        app.adjust_brush_radius(100.0);
+        assert_eq!(app.liquify_options.radius, 512.0);
+
+        // strength == 0 is a no-op with no undo entry.
+        app.liquify_options.strength = 0.0;
+        app.begin_liquify(Point::new(8, 8));
+        assert!(app.stroke.is_none());
+        assert_eq!(app.history.undo_len(), 0);
+
+        // Selection clips liquify and Twirl stamps an initial dab on begin_liquify.
+        let before = app.doc.active_layer().surface.clone();
+        app.doc
+            .set_selection(Some(Selection::rectangle(16, 16, Rect::new(0, 0, 8, 16))));
+        app.liquify_mode = vpaint_core::LiquifyMode::Twirl;
+        app.liquify_options = vpaint_core::LiquifyOptions {
+            radius: 6.0,
+            strength: 1.0,
+            hardness: 1.0,
+        };
+        app.begin_liquify(Point::new(8, 8));
+        app.end_stroke();
+        assert_eq!(app.history.undo_len(), 1);
+        for y in 0..16 {
+            for x in 8..16 {
+                assert_eq!(
+                    app.doc.active_layer().surface.get(Point::new(x, y)),
+                    before.get(Point::new(x, y)),
+                    "unselected pixel ({x}, {y}) must stay unchanged"
+                );
+            }
+        }
+        assert_ne!(
+            app.doc.active_layer().surface,
+            before,
+            "selected side should be warped by Twirl single-click dab"
+        );
+    }
+
+    #[test]
+    fn flood_fill_noop_with_tolerance_records_no_empty_undo() {
+        let mut app = crate::app::EditorApp::test_new(Document::new(4, 1));
+        app.doc.active_layer_mut().surface.fill(Rgba8::RED);
+        app.color = Rgba8::RED;
+        app.fill_tolerance = 15;
+        app.flood_fill_at(Point::new(0, 0));
+        assert_eq!(app.history.undo_len(), 0);
+        assert!(!app.dirty);
+        assert_eq!(app.status, "Fill: no change.");
+    }
+
+    #[test]
+    fn magic_wand_rejects_groups_and_clears_live_preview_on_layer_switch() {
+        let mut app = crate::app::EditorApp::test_new(Document::new(4, 2));
+        app.doc.active_layer_mut().surface.fill(Rgba8::RED);
+        app.add_layer();
+        app.doc.active_layer_mut().surface.fill(Rgba8::BLUE);
+        app.set_active_path(&[0]);
+
+        app.magic_wand_tolerance = 0;
+        app.apply_magic_wand(Point::new(0, 0), SelectionCombineMode::Replace);
+        assert!(app.magic_wand_live.is_some());
+
+        // Switching layer clears live magic wand state so tolerance updates don't recompute on the new layer.
+        app.set_active_path(&[1]);
+        assert!(app.magic_wand_live.is_none());
+
+        // Group layer is rejected cleanly.
+        app.add_group();
+        assert!(app.active_is_group());
+        app.apply_magic_wand(Point::new(0, 0), SelectionCombineMode::Replace);
+        assert!(app.magic_wand_live.is_none());
+        assert!(app.status.contains("group"));
+    }
+
+    #[test]
+    fn clone_stamp_continue_accumulates_partial_upload_rect() {
+        let mut app = crate::app::EditorApp::test_new(Document::new(24, 12));
+        app.doc.active_layer_mut().surface.fill(Rgba8::WHITE);
+        for x in 0..24 {
+            app.doc
+                .active_layer_mut()
+                .surface
+                .set(Point::new(x, 0), Rgba8::RED);
+        }
+        app.brush.radius = 1.0;
+        app.brush.hardness = 1.0;
+        app.brush.opacity = 1.0;
+        app.clone_source_anchor = Some(Point::new(2, 0));
+        app.begin_clone_stroke(Point::new(2, 6));
+        let first_rect = app.gpu_partial_upload.expect("first partial upload").1;
+        app.continue_clone_stroke(Point::new(14, 6));
+        let combined_rect = app.gpu_partial_upload.expect("combined partial upload").1;
+        assert!(
+            combined_rect.right() > first_rect.right() && combined_rect.right() >= 15,
+            "continue_clone_stroke must expand gpu_partial_upload ({first_rect:?} -> {combined_rect:?})"
+        );
+        app.end_clone_stroke();
     }
 }
 

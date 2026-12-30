@@ -681,6 +681,7 @@ pub fn paint_smudge_line(
         return None;
     }
     let settings = settings.sanitized();
+    let geometry = DabGeometry::new(&settings);
     let mut dirty: Option<Rect> = None;
     walk_stamps(from, to, &settings, |center| {
         let Some(pixel) = surface.get(center) else {
@@ -690,11 +691,11 @@ pub fn paint_smudge_line(
             carry.color = pixel;
             carry.primed = true;
         }
-        let Some((geometry, bounds, _)) = stamp_patch(surface, &settings, center) else {
+        let bounds = geometry.bounds(center);
+        if bounds.is_empty() {
             return;
-        };
-        let clip = bounds.intersect(surface.bounds());
-        let Some(clip) = clip else {
+        }
+        let Some(clip) = bounds.intersect(surface.bounds()) else {
             return;
         };
         let width = surface.width() as usize;

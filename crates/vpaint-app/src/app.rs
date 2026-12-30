@@ -4594,10 +4594,8 @@ impl EditorApp {
         // Commit any active text transform before opening a new dialog.
         self.commit_paste_transform();
         self.text_position = position;
-        self.text_params = TextParams {
-            color: self.color,
-            ..TextParams::default()
-        };
+        self.text_params.text.clear();
+        self.text_params.color = self.color;
         self.show_text_dialog = true;
     }
 
@@ -5024,6 +5022,41 @@ impl EditorApp {
 
     // ------------------------------------------------------- Eingabe-Hooks
 
+    fn any_non_text_dialog_open(&self) -> bool {
+        self.dialog.is_some()
+            || self.pending.is_some()
+            || self.pending_paste.is_some()
+            || self.any_effect_dialog_open()
+            || self.show_scribble_dialog
+            || self.show_resize_dialog
+            || self.show_canvas_size_dialog
+            || self.show_rotate_dialog
+            || self.show_layer_transform_dialog
+            || self.show_feather_dialog
+            || self.show_selection_transform_dialog
+            || self.plugin_dialog.is_some()
+            || self.show_pdf_dialog
+            || self.show_print_dialog
+            || self.show_layer_properties_dialog
+            || self.show_image_info_dialog
+            || self.show_mcp_workchains_dialog
+            || self.show_settings_dialog
+            || self.show_ai_upscale_dialog
+            || self.show_ai_denoise_dialog
+            || self.show_ai_sharpen_dialog
+            || self.show_ai_eraser_dialog
+            || self.show_ai_matte_dialog
+            || self.show_ai_superres_dialog
+            || self.show_ai_sam_dialog
+            || self.show_ai_lineart_dialog
+            || self.show_ai_depth_dialog
+            || self.show_ai_deblur_dialog
+            || self.show_ai_face_dialog
+            || self.show_ai_interpolate_dialog
+            || self.show_ai_models_dialog
+            || self.show_reference_colorize_dialog
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         if self.pending.is_some() {
             return;
@@ -5246,6 +5279,19 @@ impl EditorApp {
             && ctx.input(|i| i.key_pressed(egui::Key::Enter))
         {
             self.close_freeform_shape();
+        } else if !path_open
+            && self.paste_transform.is_some()
+            && !self.any_non_text_dialog_open()
+            && ctx.input(|i| i.key_pressed(egui::Key::Enter))
+        {
+            let was_text = self
+                .paste_transform
+                .as_ref()
+                .is_some_and(|state| state.is_text);
+            self.commit_paste_transform();
+            if was_text {
+                self.show_text_dialog = false;
+            }
         }
         if shortcut.close_tab {
             self.close_session(self.active_session);
@@ -5336,9 +5382,6 @@ impl EditorApp {
             } else {
                 self.deselect();
             }
-        }
-        if shortcut.delete {
-            self.delete_selection();
         }
         if shortcut.crop {
             self.crop_to_selection();
@@ -8917,5 +8960,130 @@ mod tests {
             &ctx,
         );
         assert_eq!(app.theme, crate::settings::Theme::Light);
+    }
+
+    #[test]
+    fn delete_key_removes_soft_selection_once_with_single_undo() {
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::test_new(Document::new(4, 4));
+        app.doc.active_layer_mut().surface.fill(Rgba8::RED);
+        let mut sel = vpaint_core::Selection::empty(4, 4);
+        assert!(sel.set_coverage(Point::new(1, 1), 128));
+        app.doc.set_selection(Some(sel));
+
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Delete,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.handle_shortcuts(ctx));
+
+        assert_eq!(
+            app.history.undo_len(),
+            1,
+            "single Delete keypress must record exactly one undo step"
+        );
+        let alpha = app
+            .doc
+            .active_layer()
+            .surface
+            .get(Point::new(1, 1))
+            .unwrap()
+            .a;
+        assert!(
+            (126..=129).contains(&alpha),
+            "soft selection (cov=128) must be cleared once (~127), not twice (~63); got {alpha}"
+        );
+    }
+
+    #[test]
+    fn open_text_dialog_preserves_style_settings_and_resets_text() {
+        let mut app = EditorApp::test_new(Document::new(64, 64));
+        app.color = Rgba8::BLUE;
+        app.text_params = TextParams {
+            text: "Previous".to_owned(),
+            size: 48.0,
+            color: Rgba8::BLACK,
+            bold: true,
+            italic: true,
+            align: crate::text::TextAlign::Right,
+            family: "Lato".to_owned(),
+        };
+
+        app.open_text_dialog(Point::new(10, 12));
+
+        assert!(app.show_text_dialog);
+        assert_eq!(app.text_position, Point::new(10, 12));
+        assert!(app.text_params.text.is_empty());
+        assert_eq!(app.text_params.color, Rgba8::BLUE);
+        assert_eq!(app.text_params.size, 48.0);
+        assert!(app.text_params.bold);
+        assert!(app.text_params.italic);
+        assert_eq!(app.text_params.align, crate::text::TextAlign::Right);
+        assert_eq!(app.text_params.family, "Lato");
+    }
+
+    #[test]
+    fn enter_key_commits_paste_transform_and_floating_shape() {
+        let ctx = egui::Context::default();
+        let enter = || egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+
+        // 1. Floating shape commits on Enter.
+        let mut app = EditorApp::test_new(Document::new(32, 32));
+        app.tool = Tool::RectangleShape;
+        app.color = Rgba8::RED;
+        app.shape_style = ShapeStyle::Filled;
+        app.drag = Some(DragState::Shape {
+            start: Point::new(2, 2),
+            current: Point::new(12, 12),
+        });
+        app.commit_shape();
+        assert!(app.floating_shape.is_some());
+        assert!(app.paste_transform.is_some());
+
+        // While a non-text modal dialog is open, Enter must not commit paste_transform.
+        app.show_resize_dialog = true;
+        let _ = ctx.run(enter(), |ctx| app.handle_shortcuts(ctx));
+        assert!(app.paste_transform.is_some());
+        app.show_resize_dialog = false;
+
+        let _ = ctx.run(enter(), |ctx| app.handle_shortcuts(ctx));
+        assert!(app.paste_transform.is_none());
+        assert!(app.floating_shape.is_none());
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(6, 6)),
+            Some(Rgba8::RED)
+        );
+
+        // 2. Open FreeformShape claims the first Enter (creating floating shape),
+        // and the second Enter commits the floating shape.
+        app.doc.set_selection(None);
+        app.tool = Tool::FreeformShape;
+        app.freeform_points = vec![Point::new(16, 16), Point::new(28, 16), Point::new(22, 28)];
+        let _ = ctx.run(enter(), |ctx| app.handle_shortcuts(ctx));
+        assert!(app.freeform_points.is_empty());
+        assert!(
+            app.paste_transform.is_some(),
+            "first Enter closes freeform into floating shape"
+        );
+        let _ = ctx.run(enter(), |ctx| app.handle_shortcuts(ctx));
+        assert!(
+            app.paste_transform.is_none(),
+            "second Enter commits the floating shape"
+        );
     }
 }

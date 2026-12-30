@@ -147,7 +147,7 @@ pub use history::{DEFAULT_HISTORY_LABEL, History};
 pub use layer::{
     AdjustmentRevision, Layer, LayerId, LayerMask, LayerMaskRevision, LayerMeta, LayerRevision,
 };
-pub use liquify::{LiquifyMode, LiquifyOptions, liquify_dab};
+pub use liquify::{LiquifyMode, LiquifyOptions, liquify_dab, liquify_line};
 pub use recolor::{recolor_line, recolor_matches, recolor_stamp};
 pub use recolor_effects::{
     color_transfer, gradient_map, gradient_map_lut, histogram_match, oklch_tint, palette_map,

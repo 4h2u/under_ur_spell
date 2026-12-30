@@ -9,6 +9,67 @@ use vpaint_core::{
 
 use crate::app::{FileDialog, PasteCanvasChoice, PendingAction, ResizeDialogState};
 
+const TOOL_GROUPS: &[(&str, &str, &[Tool])] = &[
+    (
+        "PAINT",
+        "筆",
+        &[
+            Tool::Brush,
+            Tool::Eraser,
+            Tool::Pencil,
+            Tool::Fill,
+            Tool::Gradient,
+            Tool::CloneStamp,
+            Tool::Recolor,
+            Tool::Eyedropper,
+        ],
+    ),
+    (
+        "SELECT",
+        "選択",
+        &[
+            Tool::RectSelect,
+            Tool::EllipseSelect,
+            Tool::LassoSelect,
+            Tool::MagicWand,
+            Tool::MoveSelection,
+            Tool::AiZone,
+        ],
+    ),
+    (
+        "SHAPES",
+        "形",
+        &[
+            Tool::LineShape,
+            Tool::CurveShape,
+            Tool::RectangleShape,
+            Tool::RoundedRect,
+            Tool::EllipseShape,
+            Tool::FreeformShape,
+            Tool::Text,
+            Tool::Path,
+        ],
+    ),
+    (
+        "RETOUCH",
+        "修正",
+        &[
+            Tool::Smudge,
+            Tool::BlurBrush,
+            Tool::SharpenBrush,
+            Tool::Dodge,
+            Tool::Burn,
+            Tool::Healing,
+            Tool::Liquify,
+        ],
+    ),
+    (
+        "NAVIGATE",
+        "移動",
+        &[Tool::Move, Tool::Crop, Tool::Zoom, Tool::Pan, Tool::Measure],
+    ),
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConfirmShortcut {
     Save,
@@ -1402,35 +1463,27 @@ impl super::app::EditorApp {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                        for tool in Tool::ALL {
-                            let group = match tool {
-                                Tool::Brush => Some(("PAINT", "筆")),
-                                Tool::RectSelect => Some(("SELECT", "選択")),
-                                Tool::RectangleShape => Some(("SHAPES", "形")),
-                                Tool::Zoom => Some(("NAVIGATE", "移動")),
-                                Tool::Smudge => Some(("RETOUCH", "修正")),
-                                _ => None,
-                            };
-                            if let Some((en, jp)) = group {
-                                ui.add_space(5.0);
-                                crate::theme::tool_group_heading(ui, en, jp);
-                            }
-                            let hint = match tool.shortcut() {
-                                Some(key) if tool.shortcut_group().is_some() => format!(
-                                    "{} (group: press repeatedly, Shift backwards) — {}",
-                                    key.to_ascii_uppercase(),
-                                    tool.label()
-                                ),
-                                Some(key) => {
-                                    format!("{} — {}", key.to_ascii_uppercase(), tool.label())
+                        for &(en, jp, tools) in TOOL_GROUPS {
+                            ui.add_space(5.0);
+                            crate::theme::tool_group_heading(ui, en, jp);
+                            for &tool in tools {
+                                let hint = match tool.shortcut() {
+                                    Some(key) if tool.shortcut_group().is_some() => format!(
+                                        "{} (group: press repeatedly, Shift backwards) — {}",
+                                        key.to_ascii_uppercase(),
+                                        tool.label()
+                                    ),
+                                    Some(key) => {
+                                        format!("{} — {}", key.to_ascii_uppercase(), tool.label())
+                                    }
+                                    None => format!("{} (drag)", tool.label()),
+                                };
+                                if crate::tool_icon::tool_row(ui, self.tool == tool, tool)
+                                    .on_hover_text(hint)
+                                    .clicked()
+                                {
+                                    self.select_tool(tool);
                                 }
-                                None => format!("{} (drag)", tool.label()),
-                            };
-                            if crate::tool_icon::tool_row(ui, self.tool == tool, tool)
-                                .on_hover_text(hint)
-                                .clicked()
-                            {
-                                self.select_tool(tool);
                             }
                         }
                     });
@@ -3229,7 +3282,8 @@ impl super::app::EditorApp {
             | Tool::CloneStamp
             | Tool::Recolor
             | Tool::Healing => {
-                self.brush_section(ui);
+                let supports_dynamics = !matches!(self.tool, Tool::CloneStamp | Tool::Recolor);
+                self.brush_section(ui, supports_dynamics);
                 if self.tool == Tool::Healing {
                     crate::theme::note_slider(ui.ctx());
                     ui.add(
@@ -3381,7 +3435,7 @@ impl super::app::EditorApp {
                         "Lasso",
                     );
                 });
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label("Mode:");
                     crate::theme::selectable_value(
                         ui,
@@ -3400,6 +3454,18 @@ impl super::app::EditorApp {
                         &mut self.ai_zone_combine,
                         SelectionCombineMode::Subtract,
                         "Subtract",
+                    );
+                    crate::theme::selectable_value(
+                        ui,
+                        &mut self.ai_zone_combine,
+                        SelectionCombineMode::Intersect,
+                        "Intersect",
+                    );
+                    crate::theme::selectable_value(
+                        ui,
+                        &mut self.ai_zone_combine,
+                        SelectionCombineMode::Xor,
+                        "XOR",
                     );
                 });
                 ui.horizontal(|ui| {
@@ -4400,7 +4466,7 @@ impl super::app::EditorApp {
         }
     }
 
-    fn brush_section(&mut self, ui: &mut egui::Ui) {
+    fn brush_section(&mut self, ui: &mut egui::Ui, supports_dynamics: bool) {
         ui.horizontal(|ui| {
             ui.label("Preset:");
             egui::ComboBox::from_id_salt("brush_presets")
@@ -4454,12 +4520,14 @@ impl super::app::EditorApp {
                 .text("Flow")
                 .fixed_decimals(2),
         );
-        ui.checkbox(&mut self.brush.airbrush, "Airbrush");
-        ui.checkbox(&mut self.brush.dynamics_size, "Dynamics: size by speed");
-        ui.checkbox(
-            &mut self.brush.dynamics_opacity,
-            "Dynamics: opacity by speed",
-        );
+        if supports_dynamics {
+            ui.checkbox(&mut self.brush.airbrush, "Airbrush");
+            ui.checkbox(&mut self.brush.dynamics_size, "Dynamics: size by speed");
+            ui.checkbox(
+                &mut self.brush.dynamics_opacity,
+                "Dynamics: opacity by speed",
+            );
+        }
         if crate::theme::small_button(ui, "Reset").clicked() {
             self.apply_brush_preset(0);
         }
@@ -7143,7 +7211,8 @@ impl super::app::EditorApp {
                 ui.horizontal(|ui| {
                     ui.label("Font:");
                     let families = crate::text::system_families();
-                    let family_response = egui::ComboBox::from_id_salt("vpaint_text_family")
+                    let previous_family = self.text_params.family.clone();
+                    egui::ComboBox::from_id_salt("vpaint_text_family")
                         .selected_text(self.text_params.family.clone())
                         .width(240.0)
                         .show_ui(ui, |ui| {
@@ -7156,7 +7225,7 @@ impl super::app::EditorApp {
                                 );
                             }
                         });
-                    if family_response.response.changed() {
+                    if self.text_params.family != previous_family {
                         params_changed = true;
                     }
                     if !families
@@ -8698,5 +8767,32 @@ mod tests {
                 .count(),
             0
         );
+    }
+
+    #[test]
+    fn tool_groups_cover_all_tools_exactly_once() {
+        let mut seen = Vec::new();
+        for &(_, _, tools) in TOOL_GROUPS {
+            for &tool in tools {
+                assert!(
+                    !seen.contains(&tool),
+                    "TOOL_GROUPS contains duplicate tool: {tool:?}"
+                );
+                seen.push(tool);
+            }
+        }
+        assert_eq!(
+            seen.len(),
+            Tool::ALL.len(),
+            "TOOL_GROUPS count ({}) must match Tool::ALL count ({})",
+            seen.len(),
+            Tool::ALL.len()
+        );
+        for tool in Tool::ALL {
+            assert!(
+                seen.contains(&tool),
+                "TOOL_GROUPS is missing tool: {tool:?}"
+            );
+        }
     }
 }

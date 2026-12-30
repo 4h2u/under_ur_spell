@@ -168,6 +168,8 @@ impl Tool {
                 | Self::SharpenBrush
                 | Self::Dodge
                 | Self::Burn
+                | Self::Healing
+                | Self::Liquify
         )
     }
 
@@ -360,6 +362,8 @@ mod tests {
         assert!(Tool::Fill.is_paint());
         assert!(Tool::Gradient.is_paint());
         assert!(Tool::CloneStamp.is_paint());
+        assert!(Tool::Healing.is_paint());
+        assert!(Tool::Liquify.is_paint());
         assert!(!Tool::CloneStamp.is_selection());
         assert!(Tool::Recolor.is_paint());
         assert_eq!(Tool::Recolor.shortcut(), Some('r'));

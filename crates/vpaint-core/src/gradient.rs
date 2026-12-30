@@ -35,7 +35,7 @@ pub enum GradientKind {
     Linear,
     /// Absolute projection along the `from -> to` axis (mirrored at the middle).
     LinearReflected,
-    /// Manhattan distance from `from` in axes of the gradient direction.
+    /// Axis-aligned Manhattan distance from `from`, normalized by `|to - from|`.
     Diamond,
     /// Distance from `from`, normalized by `|to - from|`.
     Radial,

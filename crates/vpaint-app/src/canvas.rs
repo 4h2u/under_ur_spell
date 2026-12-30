@@ -12,17 +12,306 @@ fn midpoint(a: egui::Pos2, b: egui::Pos2) -> egui::Pos2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vpaint_core::{Document, LiquifyMode, Rgba8, geom::Point};
+
+    fn run_canvas_click(
+        app: &mut EditorApp,
+        ctx: &egui::Context,
+        doc_point: Point,
+        button: egui::PointerButton,
+        modifiers: egui::Modifiers,
+    ) {
+        let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 400.0));
+        let base_time = ctx.input(|i| i.time) + 0.05;
+        // Initial frame so layout/canvas_rect settles.
+        let mut init = egui::RawInput {
+            screen_rect: Some(screen_rect),
+            ..Default::default()
+        };
+        init.time = Some(base_time);
+        let _ = ctx.run(init, |ctx| app.canvas(ctx));
+
+        let pos = app.doc_to_screen(doc_point) + egui::vec2(0.5 * app.zoom, 0.5 * app.zoom);
+        let mut move_input = egui::RawInput {
+            screen_rect: Some(screen_rect),
+            modifiers,
+            events: vec![egui::Event::PointerMoved(pos)],
+            ..Default::default()
+        };
+        move_input.time = Some(base_time + 0.05);
+        let _ = ctx.run(move_input, |ctx| app.canvas(ctx));
+
+        let mut press_input = egui::RawInput {
+            screen_rect: Some(screen_rect),
+            modifiers,
+            events: vec![egui::Event::PointerButton {
+                pos,
+                button,
+                pressed: true,
+                modifiers,
+            }],
+            ..Default::default()
+        };
+        press_input.time = Some(base_time + 0.10);
+        let _ = ctx.run(press_input, |ctx| app.canvas(ctx));
+
+        let mut release_input = egui::RawInput {
+            screen_rect: Some(screen_rect),
+            modifiers,
+            events: vec![egui::Event::PointerButton {
+                pos,
+                button,
+                pressed: false,
+                modifiers,
+            }],
+            ..Default::default()
+        };
+        release_input.time = Some(base_time + 0.15);
+        let _ = ctx.run(release_input, |ctx| app.canvas(ctx));
+    }
+
     #[test]
     fn brush_cursor_geometry_is_scaled_and_tool_scoped() {
         assert_eq!(brush_cursor_screen_radius(8.0, 2.0), Some(16.0));
         assert_eq!(brush_cursor_screen_radius(0.01, 1.0), Some(0.5));
         assert_eq!(brush_cursor_screen_radius(0.0, 1.0), None);
         assert_eq!(brush_cursor_screen_radius(f32::NAN, 1.0), None);
-        assert!(tool_brush_cursor_radius(Tool::Brush, 8.0).is_some());
-        assert!(tool_brush_cursor_radius(Tool::Eraser, 8.0).is_some());
-        assert!(tool_brush_cursor_radius(Tool::BlurBrush, 8.0).is_some());
-        assert!(tool_brush_cursor_radius(Tool::RectSelect, 8.0).is_none());
-        assert!(tool_brush_cursor_radius(Tool::Fill, 8.0).is_none());
+        assert_eq!(
+            tool_brush_cursor_radius(Tool::Brush, 8.0, 24.0, 1.0),
+            Some(8.0)
+        );
+        assert_eq!(
+            tool_brush_cursor_radius(Tool::Eraser, 8.0, 24.0, 2.0),
+            Some(16.0)
+        );
+        assert_eq!(
+            tool_brush_cursor_radius(Tool::BlurBrush, 8.0, 24.0, 1.0),
+            Some(8.0)
+        );
+        assert_eq!(
+            tool_brush_cursor_radius(Tool::Liquify, 8.0, 24.0, 1.0),
+            Some(24.0)
+        );
+        assert_eq!(
+            tool_brush_cursor_radius(Tool::Liquify, 8.0, 24.0, 2.0),
+            Some(48.0)
+        );
+        assert!(tool_brush_cursor_radius(Tool::RectSelect, 8.0, 24.0, 1.0).is_none());
+        assert!(tool_brush_cursor_radius(Tool::Fill, 8.0, 24.0, 1.0).is_none());
+    }
+
+    #[test]
+    fn right_click_eyedropper_excludes_path_and_ai_zone() {
+        assert!(!tool_allows_right_click_eyedropper(Tool::Path));
+        assert!(!tool_allows_right_click_eyedropper(Tool::AiZone));
+        assert!(!tool_allows_right_click_eyedropper(Tool::Brush));
+        assert!(!tool_allows_right_click_eyedropper(Tool::RectSelect));
+        assert!(tool_allows_right_click_eyedropper(Tool::Fill));
+        assert!(tool_allows_right_click_eyedropper(Tool::RectangleShape));
+
+        // Verify via headless egui that right-click in Tool::Path and Tool::AiZone
+        // does not pick the canvas pixel color.
+        let mut doc = Document::new(32, 32);
+        doc.active_layer_mut()
+            .surface
+            .fill(Rgba8::opaque(10, 200, 30));
+        let initial_color = Rgba8::opaque(255, 0, 0);
+
+        for tool in [Tool::Path, Tool::AiZone] {
+            let mut app = EditorApp::test_new(doc.clone());
+            app.fit_pending = false;
+            app.fit_retry_frames = 0;
+            app.show_rulers = false;
+            app.zoom = 4.0;
+            app.offset = egui::vec2(20.0, 20.0);
+            app.tool = tool;
+            app.color = initial_color;
+            let ctx = egui::Context::default();
+            run_canvas_click(
+                &mut app,
+                &ctx,
+                Point::new(8, 8),
+                egui::PointerButton::Secondary,
+                egui::Modifiers::NONE,
+            );
+            assert_eq!(
+                app.color, initial_color,
+                "right-click in {tool:?} must not trigger eyedropper"
+            );
+        }
+    }
+
+    #[test]
+    fn single_click_paints_for_pencil_filter_and_liquify_twirl() {
+        let ctx = egui::Context::default();
+
+        // Pencil single click paints a pixel at the clicked point.
+        let mut app = EditorApp::test_new(Document::new(32, 32));
+        app.fit_pending = false;
+        app.fit_retry_frames = 0;
+        app.show_rulers = false;
+        app.zoom = 4.0;
+        app.offset = egui::vec2(20.0, 20.0);
+        app.tool = Tool::Pencil;
+        app.color = Rgba8::opaque(220, 40, 80);
+        run_canvas_click(
+            &mut app,
+            &ctx,
+            Point::new(10, 10),
+            egui::PointerButton::Primary,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(10, 10)),
+            Some(Rgba8::opaque(220, 40, 80))
+        );
+        assert!(app.pencil_last.is_none());
+
+        // Dodge single click lightens the clicked pixel.
+        let mut doc = Document::new(32, 32);
+        doc.active_layer_mut()
+            .surface
+            .fill(Rgba8::opaque(100, 100, 100));
+        let mut app = EditorApp::test_new(doc);
+        app.fit_pending = false;
+        app.fit_retry_frames = 0;
+        app.show_rulers = false;
+        app.zoom = 4.0;
+        app.offset = egui::vec2(20.0, 20.0);
+        app.tool = Tool::Dodge;
+        app.brush.radius = 6.0;
+        app.brush.opacity = 1.0;
+        app.brush.flow = 1.0;
+        let ctx = egui::Context::default();
+        run_canvas_click(
+            &mut app,
+            &ctx,
+            Point::new(16, 16),
+            egui::PointerButton::Primary,
+            egui::Modifiers::NONE,
+        );
+        let dodged = app
+            .doc
+            .active_layer()
+            .surface
+            .get(Point::new(16, 16))
+            .unwrap();
+        assert!(
+            dodged.r > 100,
+            "Dodge single-click should lighten pixel: {dodged:?}"
+        );
+        assert!(app.stroke.is_none());
+
+        // Liquify Twirl single click warps the image; Liquify Push single click does not record undo.
+        let mut doc = Document::new(32, 32);
+        for y in 0..32 {
+            for x in 0..32 {
+                let c = if x < 16 {
+                    Rgba8::opaque(255, 0, 0)
+                } else {
+                    Rgba8::opaque(0, 0, 255)
+                };
+                doc.active_layer_mut().surface.set(Point::new(x, y), c);
+            }
+        }
+        let mut app_push = EditorApp::test_new(doc.clone());
+        app_push.fit_pending = false;
+        app_push.fit_retry_frames = 0;
+        app_push.show_rulers = false;
+        app_push.zoom = 4.0;
+        app_push.offset = egui::vec2(20.0, 20.0);
+        app_push.tool = Tool::Liquify;
+        app_push.liquify_mode = LiquifyMode::Push;
+        let ctx = egui::Context::default();
+        run_canvas_click(
+            &mut app_push,
+            &ctx,
+            Point::new(16, 16),
+            egui::PointerButton::Primary,
+            egui::Modifiers::NONE,
+        );
+        assert!(
+            !app_push.history.can_undo(),
+            "Liquify Push single-click should not record an empty undo entry"
+        );
+
+        let mut app_twirl = EditorApp::test_new(doc);
+        app_twirl.fit_pending = false;
+        app_twirl.fit_retry_frames = 0;
+        app_twirl.show_rulers = false;
+        app_twirl.zoom = 4.0;
+        app_twirl.offset = egui::vec2(20.0, 20.0);
+        app_twirl.tool = Tool::Liquify;
+        app_twirl.liquify_mode = LiquifyMode::Twirl;
+        app_twirl.liquify_options.radius = 10.0;
+        app_twirl.liquify_options.strength = 0.8;
+        let before = app_twirl.doc.active_layer().surface.clone();
+        let ctx = egui::Context::default();
+        run_canvas_click(
+            &mut app_twirl,
+            &ctx,
+            Point::new(16, 16),
+            egui::PointerButton::Primary,
+            egui::Modifiers::NONE,
+        );
+        assert!(app_twirl.history.can_undo());
+        assert_ne!(
+            app_twirl.doc.active_layer().surface.as_bytes(),
+            before.as_bytes(),
+            "Liquify Twirl single-click should warp pixels"
+        );
+        assert!(app_twirl.stroke.is_none());
+    }
+
+    #[test]
+    fn paste_transform_commits_on_click_outside_only() {
+        let mut doc = Document::new(64, 64);
+        doc.active_layer_mut()
+            .surface
+            .fill(Rgba8::opaque(40, 80, 120));
+        let mut app = EditorApp::test_new(doc);
+        app.fit_pending = false;
+        app.fit_retry_frames = 0;
+        app.show_rulers = false;
+        app.zoom = 2.0;
+        app.offset = egui::vec2(20.0, 20.0);
+
+        // Create a small floating transform at (8..24, 8..24).
+        let sel = vpaint_core::Selection::rectangle(
+            64,
+            64,
+            vpaint_core::geom::Rect::from_points(Point::new(8, 8), Point::new(24, 24)),
+        );
+        app.doc.set_selection(Some(sel));
+        assert!(app.start_selection_transform());
+        assert!(app.paste_transform.is_some());
+
+        let ctx = egui::Context::default();
+        // Clicking inside the transform frame must NOT commit.
+        run_canvas_click(
+            &mut app,
+            &ctx,
+            Point::new(16, 16),
+            egui::PointerButton::Primary,
+            egui::Modifiers::NONE,
+        );
+        assert!(
+            app.paste_transform.is_some(),
+            "clicking inside the transform frame must keep it active"
+        );
+
+        // Clicking outside the transform frame and handles MUST commit.
+        run_canvas_click(
+            &mut app,
+            &ctx,
+            Point::new(56, 56),
+            egui::PointerButton::Primary,
+            egui::Modifiers::NONE,
+        );
+        assert!(
+            app.paste_transform.is_none(),
+            "clicking outside the transform frame must commit it"
+        );
     }
 }
 
@@ -33,7 +322,13 @@ fn brush_cursor_screen_radius(radius: f32, zoom: f32) -> Option<f32> {
         None
     }
 }
-fn tool_brush_cursor_radius(tool: Tool, radius: f32) -> Option<f32> {
+
+fn tool_brush_cursor_radius(
+    tool: Tool,
+    brush_radius: f32,
+    liquify_radius: f32,
+    zoom: f32,
+) -> Option<f32> {
     match tool {
         Tool::Brush
         | Tool::Eraser
@@ -44,9 +339,29 @@ fn tool_brush_cursor_radius(tool: Tool, radius: f32) -> Option<f32> {
         | Tool::Burn
         | Tool::Healing
         | Tool::CloneStamp
-        | Tool::Recolor => brush_cursor_screen_radius(radius, 1.0),
+        | Tool::Recolor => brush_cursor_screen_radius(brush_radius, zoom),
+        Tool::Liquify => brush_cursor_screen_radius(liquify_radius, zoom),
         _ => None,
     }
+}
+
+fn tool_allows_right_click_eyedropper(tool: Tool) -> bool {
+    !tool.is_selection()
+        && !matches!(
+            tool,
+            Tool::Brush
+                | Tool::Eraser
+                | Tool::MagicWand
+                | Tool::CloneStamp
+                | Tool::Recolor
+                | Tool::Pencil
+                | Tool::FreeformShape
+                | Tool::Zoom
+                | Tool::Pan
+                | Tool::MoveSelection
+                | Tool::Path
+                | Tool::AiZone
+        )
 }
 
 impl EditorApp {
@@ -120,7 +435,8 @@ impl EditorApp {
                     || self.drag.is_some()
                     || self.clone_stroke.is_some()
                     || self.recolor_stroke.is_some()
-                    || self.pencil_last.is_some();
+                    || self.pencil_last.is_some()
+                    || self.paste_drag.is_some();
                 if !canvas_interaction_active && let Some(close_rect) = ai_zone_close_rect {
                     let close_resp = ui
                         .interact(
@@ -323,13 +639,31 @@ impl EditorApp {
             let accent = self.accent_color();
             let tint =
                 egui::Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 48);
-            painter.rect_filled(preview, 0.0, tint);
-            painter.rect_stroke(
-                preview,
-                0.0,
-                egui::Stroke::new(1.0_f32, accent),
-                egui::StrokeKind::Middle,
-            );
+            if self.tool == Tool::EllipseSelect {
+                let center = preview.center();
+                let rx = preview.width() * 0.5;
+                let ry = preview.height() * 0.5;
+                let steps = 48usize;
+                let pts: Vec<egui::Pos2> = (0..steps)
+                    .map(|i| {
+                        let a = (i as f32 / steps as f32) * std::f32::consts::TAU;
+                        egui::pos2(center.x + rx * a.cos(), center.y + ry * a.sin())
+                    })
+                    .collect();
+                painter.add(egui::Shape::convex_polygon(
+                    pts,
+                    tint,
+                    egui::Stroke::new(1.0_f32, accent),
+                ));
+            } else {
+                painter.rect_filled(preview, 0.0, tint);
+                painter.rect_stroke(
+                    preview,
+                    0.0,
+                    egui::Stroke::new(1.0_f32, accent),
+                    egui::StrokeKind::Middle,
+                );
+            }
         }
 
         // Preview of the lasso selection.
@@ -564,7 +898,7 @@ impl EditorApp {
             let color = self.color;
             let tint = egui::Color32::from_rgba_unmultiplied(color.r, color.g, color.b, 90);
             let stroke = egui::Stroke::new(
-                self.shape_stroke_width.max(1.0),
+                (self.shape_stroke_width * self.zoom).max(1.0),
                 egui::Color32::from_rgba_unmultiplied(color.r, color.g, color.b, 220),
             );
             let mut screen: Vec<egui::Pos2> = self
@@ -613,7 +947,7 @@ impl EditorApp {
             let color = self.color;
             let tint = egui::Color32::from_rgba_unmultiplied(color.r, color.g, color.b, 90);
             let stroke = egui::Stroke::new(
-                self.shape_stroke_width.max(1.0),
+                (self.shape_stroke_width * self.zoom).max(1.0),
                 egui::Color32::from_rgba_unmultiplied(color.r, color.g, color.b, 220),
             );
             match self.tool {
@@ -720,8 +1054,8 @@ impl EditorApp {
             );
         }
 
-        // Clone stamp: anchor marker + source crosshair (source of the stroke).
-        if self.tool == Tool::CloneStamp {
+        // Clone stamp / healing: anchor marker + source crosshair (source of the stroke).
+        if matches!(self.tool, Tool::CloneStamp | Tool::Healing) {
             if let Some(anchor) = self.clone_source_anchor {
                 let anchor_screen = self.doc_to_screen(anchor);
                 painter.circle_stroke(
@@ -779,10 +1113,14 @@ impl EditorApp {
         self.draw_path(painter);
         self.draw_paste_transform(painter);
         self.draw_rulers(painter, rect, image_rect);
-        if let Some(radius) = tool_brush_cursor_radius(self.tool, self.brush.radius * self.zoom)
-            && let Some(pointer) = ctx
-                .input(|input| input.pointer.hover_pos())
-                .filter(|p| rect.contains(*p))
+        if let Some(radius) = tool_brush_cursor_radius(
+            self.tool,
+            self.brush.radius,
+            self.liquify_options.radius,
+            self.zoom,
+        ) && let Some(pointer) = ctx
+            .input(|input| input.pointer.hover_pos())
+            .filter(|p| rect.contains(*p))
         {
             painter.circle_stroke(
                 pointer,
@@ -1411,7 +1749,11 @@ impl EditorApp {
                     self.deselect();
                 }
             }
-            Tool::RectangleShape | Tool::EllipseShape | Tool::LineShape | Tool::CurveShape => {
+            Tool::RectangleShape
+            | Tool::EllipseShape
+            | Tool::LineShape
+            | Tool::CurveShape
+            | Tool::RoundedRect => {
                 if point_inside && response.drag_started_by(primary) {
                     self.drag = Some(DragState::Shape {
                         start: doc_point,
@@ -1498,6 +1840,10 @@ impl EditorApp {
                 }
                 if response.drag_stopped_by(primary) {
                     self.end_pencil();
+                } else if point_inside && response.clicked_by(primary) && self.pencil_last.is_none()
+                {
+                    self.begin_pencil(doc_point);
+                    self.end_pencil();
                 }
             }
             Tool::FreeformShape => {
@@ -1579,6 +1925,9 @@ impl EditorApp {
                 }
                 if response.drag_stopped_by(primary) {
                     self.end_stroke();
+                } else if point_inside && response.clicked_by(primary) && self.stroke.is_none() {
+                    self.begin_smudge(doc_point);
+                    self.end_stroke();
                 }
             }
             Tool::BlurBrush | Tool::SharpenBrush | Tool::Dodge | Tool::Burn => {
@@ -1594,6 +1943,9 @@ impl EditorApp {
                     self.continue_paint(doc_point);
                 }
                 if response.drag_stopped_by(primary) {
+                    self.end_stroke();
+                } else if point_inside && response.clicked_by(primary) && self.stroke.is_none() {
+                    self.begin_filter(doc_point, filter);
                     self.end_stroke();
                 }
             }
@@ -1613,18 +1965,25 @@ impl EditorApp {
                 }
             }
             Tool::Healing => {
+                let alt = ctx.input(|input| input.modifiers.alt);
                 if point_inside
-                    && response.clicked_by(primary)
-                    && ctx.input(|input| input.modifiers.alt)
+                    && alt
+                    && (response.drag_started_by(primary) || response.clicked_by(primary))
                 {
-                    self.clone_source_anchor = Some(doc_point);
-                    self.status = "Healing source set".to_owned();
+                    self.set_clone_source(doc_point);
                 } else if point_inside && response.drag_started_by(primary) {
                     self.begin_healing(doc_point);
                 } else if response.dragged_by(primary) {
                     self.continue_paint(doc_point);
                 }
                 if response.drag_stopped_by(primary) {
+                    self.end_stroke();
+                } else if point_inside
+                    && response.clicked_by(primary)
+                    && !alt
+                    && self.stroke.is_none()
+                {
+                    self.begin_healing(doc_point);
                     self.end_stroke();
                 }
             }
@@ -1644,6 +2003,13 @@ impl EditorApp {
                     self.continue_paint(doc_point);
                 }
                 if response.drag_stopped_by(primary) {
+                    self.end_stroke();
+                } else if point_inside
+                    && response.clicked_by(primary)
+                    && self.stroke.is_none()
+                    && self.liquify_mode != vpaint_core::LiquifyMode::Push
+                {
+                    self.begin_liquify(doc_point);
                     self.end_stroke();
                 }
             }
@@ -1719,39 +2085,11 @@ impl EditorApp {
                     self.commit_crop();
                 }
             }
-            Tool::RoundedRect => {
-                if point_inside && response.drag_started_by(primary) {
-                    self.drag = Some(DragState::Shape {
-                        start: doc_point,
-                        current: doc_point,
-                    });
-                } else if response.dragged_by(primary)
-                    && let Some(DragState::Shape { current, .. }) = self.drag.as_mut()
-                {
-                    *current = doc_point;
-                }
-                if response.drag_stopped_by(primary) {
-                    self.commit_shape();
-                }
-            }
             Tool::Brush | Tool::Eraser => {}
         }
 
-        // Right-click picks a color for every tool except brush/eraser.
-        if !self.tool.is_selection()
-            && !matches!(
-                self.tool,
-                Tool::Brush
-                    | Tool::Eraser
-                    | Tool::MagicWand
-                    | Tool::CloneStamp
-                    | Tool::Recolor
-                    | Tool::Pencil
-                    | Tool::FreeformShape
-                    | Tool::Zoom
-                    | Tool::Pan
-                    | Tool::MoveSelection
-            )
+        // Right-click picks a color for every tool that doesn't consume right-click.
+        if tool_allows_right_click_eyedropper(self.tool)
             && response.clicked_by(secondary)
             && point_inside
         {
@@ -1918,6 +2256,15 @@ impl EditorApp {
                 }
                 None => {}
             }
+        } else if response.clicked_by(primary)
+            && !response.drag_stopped_by(primary)
+            && self.paste_drag.is_none()
+            && let Some(pointer) = response
+                .interact_pointer_pos()
+                .or_else(|| ctx.input(|input| input.pointer.press_origin()))
+            && hit(pointer).is_none()
+        {
+            self.commit_paste_transform();
         }
         if response.drag_stopped_by(primary) {
             let moving = matches!(
