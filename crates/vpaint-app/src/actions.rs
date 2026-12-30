@@ -903,6 +903,7 @@ impl EditorApp {
             self.stabilizer_distance,
         );
         self.active_stabilizer.reset(p.x as f32, p.y as f32);
+        self.krita_suite.stroke_origin_doc = Some((p.x as f32, p.y as f32));
         self.stroke_alpha_snapshot =
             if self.doc.active_layer().alpha_lock && !self.edit_layer_mask {
                 Some(self.doc.active_layer().surface.clone())
@@ -1278,6 +1279,20 @@ impl EditorApp {
                 return;
             };
             Point::new(sx.round() as i32, sy.round() as i32)
+        } else {
+            p
+        };
+        let p = if self.krita_suite.assistants_snap && !self.krita_suite.assistants.is_empty() {
+            let origin = self
+                .krita_suite
+                .stroke_origin_doc
+                .unwrap_or((p.x as f32, p.y as f32));
+            let (ax, ay) = vpaint_core::snap_to_assistants(
+                &self.krita_suite.assistants,
+                origin,
+                (p.x as f32, p.y as f32),
+            );
+            Point::new(ax.round() as i32, ay.round() as i32)
         } else {
             p
         };

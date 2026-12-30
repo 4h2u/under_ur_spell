@@ -3571,6 +3571,7 @@ impl EditorApp {
                 egui::Stroke::new(1.5_f32, accent),
             );
         }
+        self.paint_assistants_overlay(painter, canvas_rect);
         if !self.symmetry_active_for_tool() {
             return;
         }

@@ -14,6 +14,7 @@ pub mod ai_framework;
 pub mod ai_models;
 pub mod ai_restore;
 pub mod ai_upscale;
+pub mod assistants;
 pub mod blend;
 pub mod brush;
 pub mod clone_stamp;
@@ -30,6 +31,7 @@ pub mod history;
 pub mod layer;
 pub mod lineart;
 pub mod liquify;
+pub mod manga;
 pub mod photo_effects;
 pub mod recolor;
 pub mod recolor_effects;
@@ -181,6 +183,11 @@ pub use shapes::{
 };
 pub use surface::{ResampleFilter, Surface, SurfaceRevision};
 pub use tool::Tool;
+pub use assistants::{AssistantKind, DrawingAssistant, snap_to_assistants};
+pub use manga::{
+    MangaPanelTemplate, ScreentoneKind, SpeechBubbleStyle, render_manga_panels, render_screentone,
+    render_speech_bubble,
+};
 pub use transform::{
     cage_transform, perspective_transform, solve_homography, warp_mesh_transform,
 };

@@ -64,6 +64,37 @@ impl Default for AdvancedTransformState {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct MangaStudioState {
+    pub(crate) open: bool,
+    pub(crate) panel_template: vpaint_core::MangaPanelTemplate,
+    pub(crate) panel_margin: u32,
+    pub(crate) panel_border: u32,
+    pub(crate) screentone_kind: vpaint_core::ScreentoneKind,
+    pub(crate) screentone_spacing: f32,
+    pub(crate) screentone_density: f32,
+    pub(crate) screentone_angle: f32,
+    pub(crate) bubble_style: vpaint_core::SpeechBubbleStyle,
+    pub(crate) bubble_border: u32,
+}
+
+impl Default for MangaStudioState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            panel_template: vpaint_core::MangaPanelTemplate::ShonenPage,
+            panel_margin: 24,
+            panel_border: 4,
+            screentone_kind: vpaint_core::ScreentoneKind::Dots,
+            screentone_spacing: 8.0,
+            screentone_density: 0.45,
+            screentone_angle: 45.0,
+            bubble_style: vpaint_core::SpeechBubbleStyle::Oval,
+            bubble_border: 3,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct KritaSuiteState {
     pub(crate) show_reference_docker: bool,
@@ -71,6 +102,11 @@ pub(crate) struct KritaSuiteState {
     pub(crate) active_reference: usize,
     pub(crate) ref_path_input: String,
     pub(crate) transform: AdvancedTransformState,
+    pub(crate) show_assistants_docker: bool,
+    pub(crate) assistants: Vec<vpaint_core::DrawingAssistant>,
+    pub(crate) assistants_snap: bool,
+    pub(crate) stroke_origin_doc: Option<(f32, f32)>,
+    pub(crate) manga: MangaStudioState,
 }
 
 fn surface_to_color_image(surface: &Surface, grayscale: bool) -> egui::ColorImage {
@@ -97,6 +133,8 @@ impl EditorApp {
     pub(crate) fn show_krita_suite_windows(&mut self, ctx: &egui::Context) {
         self.show_reference_images_docker(ctx);
         self.show_advanced_transform_dialog(ctx);
+        self.show_drawing_assistants_docker(ctx);
+        self.show_manga_studio_docker(ctx);
     }
 
     pub(crate) fn add_reference_surface(&mut self, name: impl Into<String>, surface: Surface) {
@@ -452,5 +490,404 @@ impl EditorApp {
         self.dirty = true;
         self.gpu_dirty = true;
         self.status = format!("{label} applied");
+    }
+
+    fn show_drawing_assistants_docker(&mut self, ctx: &egui::Context) {
+        if !self.krita_suite.show_assistants_docker {
+            return;
+        }
+        let mut open = true;
+        let accent = self.accent_color();
+        let w = self.doc.width().max(1) as f32;
+        let h = self.doc.height().max(1) as f32;
+        egui::Window::new("Drawing Assistants")
+            .id(egui::Id::new("vpaint_drawing_assistants_docker"))
+            .open(&mut open)
+            .default_width(300.0)
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .stroke(egui::Stroke::new(1.5_f32, accent)),
+            )
+            .show(ctx, |ui| {
+                ui.checkbox(
+                    &mut self.krita_suite.assistants_snap,
+                    "Snap brush strokes to assistants",
+                );
+                ui.separator();
+                ui.label("Add Assistant:");
+                ui.horizontal_wrapped(|ui| {
+                    if crate::theme::small_button(ui, "+ Ruler").clicked() {
+                        self.krita_suite.assistants.push(vpaint_core::DrawingAssistant {
+                            name: format!("Ruler {}", self.krita_suite.assistants.len() + 1),
+                            kind: vpaint_core::AssistantKind::Ruler {
+                                a: (w * 0.15, h * 0.5),
+                                b: (w * 0.85, h * 0.5),
+                            },
+                            visible: true,
+                            snap_enabled: true,
+                        });
+                    }
+                    if crate::theme::small_button(ui, "+ Parallel").clicked() {
+                        self.krita_suite.assistants.push(vpaint_core::DrawingAssistant {
+                            name: format!("Parallel {}", self.krita_suite.assistants.len() + 1),
+                            kind: vpaint_core::AssistantKind::ParallelRuler {
+                                a: (w * 0.2, h * 0.2),
+                                b: (w * 0.8, h * 0.4),
+                            },
+                            visible: true,
+                            snap_enabled: true,
+                        });
+                    }
+                    if crate::theme::small_button(ui, "+ Vanishing Pt").clicked() {
+                        self.krita_suite.assistants.push(vpaint_core::DrawingAssistant {
+                            name: format!("VP {}", self.krita_suite.assistants.len() + 1),
+                            kind: vpaint_core::AssistantKind::VanishingPoint {
+                                vp: (w * 0.5, h * 0.42),
+                            },
+                            visible: true,
+                            snap_enabled: true,
+                        });
+                    }
+                    if crate::theme::small_button(ui, "+ 2-Pt Persp").clicked() {
+                        self.krita_suite.assistants.push(vpaint_core::DrawingAssistant {
+                            name: format!("2-Pt {}", self.krita_suite.assistants.len() + 1),
+                            kind: vpaint_core::AssistantKind::TwoPointPerspective {
+                                vp_left: (w * 0.08, h * 0.45),
+                                vp_right: (w * 0.92, h * 0.45),
+                            },
+                            visible: true,
+                            snap_enabled: true,
+                        });
+                    }
+                    if crate::theme::small_button(ui, "+ Ellipse").clicked() {
+                        self.krita_suite.assistants.push(vpaint_core::DrawingAssistant {
+                            name: format!("Ellipse {}", self.krita_suite.assistants.len() + 1),
+                            kind: vpaint_core::AssistantKind::Ellipse {
+                                center: (w * 0.5, h * 0.5),
+                                rx: w * 0.28,
+                                ry: h * 0.2,
+                                angle_deg: 0.0,
+                            },
+                            visible: true,
+                            snap_enabled: true,
+                        });
+                    }
+                    if crate::theme::small_button(ui, "+ Concentric").clicked() {
+                        self.krita_suite.assistants.push(vpaint_core::DrawingAssistant {
+                            name: format!("Concentric {}", self.krita_suite.assistants.len() + 1),
+                            kind: vpaint_core::AssistantKind::ConcentricCircles {
+                                center: (w * 0.5, h * 0.5),
+                            },
+                            visible: true,
+                            snap_enabled: true,
+                        });
+                    }
+                });
+                ui.separator();
+                let mut remove_idx = None;
+                for (i, a) in self.krita_suite.assistants.iter_mut().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut a.visible, "");
+                        ui.checkbox(&mut a.snap_enabled, "Snap");
+                        ui.label(format!("{} ({})", a.name, a.label()));
+                        if crate::theme::small_button(ui, "✕").clicked() {
+                            remove_idx = Some(i);
+                        }
+                    });
+                }
+                if let Some(i) = remove_idx {
+                    self.krita_suite.assistants.remove(i);
+                }
+                if !self.krita_suite.assistants.is_empty()
+                    && crate::theme::small_button(ui, "Clear All Assistants").clicked()
+                {
+                    self.krita_suite.assistants.clear();
+                }
+            });
+        if !open {
+            self.krita_suite.show_assistants_docker = false;
+        }
+    }
+
+    fn show_manga_studio_docker(&mut self, ctx: &egui::Context) {
+        if !self.krita_suite.manga.open {
+            return;
+        }
+        let mut open = true;
+        let accent = self.accent_color();
+        let mut create_panels = false;
+        let mut create_screentone = false;
+        let mut create_bubble = false;
+        egui::Window::new("Manga & Comic Studio (漫画)")
+            .id(egui::Id::new("vpaint_manga_studio_docker"))
+            .open(&mut open)
+            .default_width(320.0)
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .stroke(egui::Stroke::new(1.5_f32, accent)),
+            )
+            .show(ctx, |ui| {
+                ui.strong("Panel Templates");
+                egui::ComboBox::from_id_salt("vpaint_manga_panel_tpl")
+                    .selected_text(self.krita_suite.manga.panel_template.label())
+                    .show_ui(ui, |ui| {
+                        for tpl in vpaint_core::MangaPanelTemplate::ALL {
+                            crate::theme::selectable_value(
+                                ui,
+                                &mut self.krita_suite.manga.panel_template,
+                                tpl,
+                                tpl.label(),
+                            );
+                        }
+                    });
+                ui.add(
+                    egui::Slider::new(&mut self.krita_suite.manga.panel_margin, 0..=120)
+                        .text("Page margin (px)"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut self.krita_suite.manga.panel_border, 1..=16)
+                        .text("Frame border (px)"),
+                );
+                if crate::theme::button(ui, "Add Manga Panels Layer").clicked() {
+                    create_panels = true;
+                }
+
+                ui.separator();
+                ui.strong("Screentones & Speed Lines");
+                egui::ComboBox::from_id_salt("vpaint_manga_screentone_kind")
+                    .selected_text(self.krita_suite.manga.screentone_kind.label())
+                    .show_ui(ui, |ui| {
+                        for k in vpaint_core::ScreentoneKind::ALL {
+                            crate::theme::selectable_value(
+                                ui,
+                                &mut self.krita_suite.manga.screentone_kind,
+                                k,
+                                k.label(),
+                            );
+                        }
+                    });
+                ui.add(
+                    egui::Slider::new(&mut self.krita_suite.manga.screentone_spacing, 3.0..=32.0)
+                        .text("Spacing")
+                        .fixed_decimals(1),
+                );
+                ui.add(
+                    egui::Slider::new(&mut self.krita_suite.manga.screentone_density, 0.1..=0.9)
+                        .text("Density")
+                        .fixed_decimals(2),
+                );
+                ui.add(
+                    egui::Slider::new(&mut self.krita_suite.manga.screentone_angle, -90.0..=90.0)
+                        .text("Angle")
+                        .suffix("°")
+                        .fixed_decimals(0),
+                );
+                if crate::theme::button(ui, "Add Screentone Layer").clicked() {
+                    create_screentone = true;
+                }
+
+                ui.separator();
+                ui.strong("Speech Bubbles");
+                egui::ComboBox::from_id_salt("vpaint_manga_bubble_style")
+                    .selected_text(self.krita_suite.manga.bubble_style.label())
+                    .show_ui(ui, |ui| {
+                        for s in vpaint_core::SpeechBubbleStyle::ALL {
+                            crate::theme::selectable_value(
+                                ui,
+                                &mut self.krita_suite.manga.bubble_style,
+                                s,
+                                s.label(),
+                            );
+                        }
+                    });
+                ui.add(
+                    egui::Slider::new(&mut self.krita_suite.manga.bubble_border, 1..=12)
+                        .text("Outline (px)"),
+                );
+                if crate::theme::button(ui, "Stamp Speech Bubble on Active Layer").clicked() {
+                    create_bubble = true;
+                }
+            });
+
+        if create_panels {
+            let w = self.doc.width();
+            let h = self.doc.height();
+            let surf = vpaint_core::render_manga_panels(
+                w,
+                h,
+                self.krita_suite.manga.panel_template,
+                self.krita_suite.manga.panel_margin,
+                self.krita_suite.manga.panel_border,
+                self.color,
+                Rgba8::TRANSPARENT,
+            );
+            self.record_before_labeled("Manga: add panels");
+            let idx = self.doc.add_layer(format!(
+                "Panels ({})",
+                self.krita_suite.manga.panel_template.label()
+            ));
+            self.doc.layers_mut()[idx].surface = surf;
+            self.dirty = true;
+            self.gpu_dirty = true;
+            self.status = "Manga panels layer added".to_owned();
+        }
+        if create_screentone {
+            let w = self.doc.width();
+            let h = self.doc.height();
+            let surf = vpaint_core::render_screentone(
+                w,
+                h,
+                self.krita_suite.manga.screentone_kind,
+                self.krita_suite.manga.screentone_spacing,
+                self.krita_suite.manga.screentone_density,
+                self.krita_suite.manga.screentone_angle,
+                self.color,
+            );
+            self.record_before_labeled("Manga: add screentone");
+            let idx = self.doc.add_layer(format!(
+                "Tone ({})",
+                self.krita_suite.manga.screentone_kind.label()
+            ));
+            self.doc.layers_mut()[idx].surface = surf;
+            self.dirty = true;
+            self.gpu_dirty = true;
+            self.status = "Manga screentone layer added".to_owned();
+        }
+        if create_bubble && !self.doc.active_layer().is_group() {
+            let w = self.doc.width();
+            let h = self.doc.height();
+            let rect = self.doc.selection().and_then(|s| s.bounds()).unwrap_or_else(|| {
+                vpaint_core::Rect::new(
+                    (w / 4) as i32,
+                    (h / 5) as i32,
+                    (w / 2).max(32),
+                    (h / 3).max(24),
+                )
+            });
+            let tail = (self.krita_suite.manga.bubble_style
+                != vpaint_core::SpeechBubbleStyle::NarrationBox)
+                .then_some(vpaint_core::Point::new(
+                    rect.x + (rect.width as i32 / 3),
+                    rect.bottom() + (rect.height as i32 / 3),
+                ));
+            self.record_before_labeled("Manga: speech bubble");
+            vpaint_core::render_speech_bubble(
+                &mut self.doc.active_layer_mut().surface,
+                rect,
+                self.krita_suite.manga.bubble_style,
+                tail,
+                Rgba8::WHITE,
+                self.color,
+                self.krita_suite.manga.bubble_border,
+            );
+            self.dirty = true;
+            self.gpu_dirty = true;
+            self.status = "Speech bubble stamped".to_owned();
+        }
+        if !open {
+            self.krita_suite.manga.open = false;
+        }
+    }
+
+    pub(crate) fn paint_assistants_overlay(
+        &self,
+        painter: &egui::Painter,
+        canvas_rect: egui::Rect,
+    ) {
+        if self.krita_suite.assistants.is_empty() {
+            return;
+        }
+        let p = painter.with_clip_rect(canvas_rect);
+        let accent = self.accent_color();
+        let guide = egui::Stroke::new(
+            1.2_f32,
+            egui::Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 190),
+        );
+        let faint = egui::Stroke::new(
+            1.0_f32,
+            egui::Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 95),
+        );
+        let doc_w = self.doc.width().max(1) as f32;
+        let doc_h = self.doc.height().max(1) as f32;
+
+        for a in &self.krita_suite.assistants {
+            if !a.visible {
+                continue;
+            }
+            match a.kind {
+                vpaint_core::AssistantKind::Ruler { a: pa, b: pb }
+                | vpaint_core::AssistantKind::ParallelRuler { a: pa, b: pb } => {
+                    let sa = self.doc_pos_to_screen(pa.0, pa.1);
+                    let sb = self.doc_pos_to_screen(pb.0, pb.1);
+                    let dir = (sb - sa).normalized();
+                    let span = canvas_rect.width().hypot(canvas_rect.height());
+                    p.line_segment([sa - dir * span, sb + dir * span], guide);
+                    p.circle_stroke(sa, 4.0_f32, guide);
+                    p.circle_stroke(sb, 4.0_f32, guide);
+                }
+                vpaint_core::AssistantKind::VanishingPoint { vp } => {
+                    let svp = self.doc_pos_to_screen(vp.0, vp.1);
+                    p.circle_stroke(svp, 5.0_f32, guide);
+                    for i in 0..12 {
+                        let ang = (i as f32 / 12.0) * std::f32::consts::TAU;
+                        let (s, c) = ang.sin_cos();
+                        let end = self.doc_pos_to_screen(
+                            vp.0 + c * doc_w.max(doc_h),
+                            vp.1 + s * doc_w.max(doc_h),
+                        );
+                        p.line_segment([svp, end], faint);
+                    }
+                }
+                vpaint_core::AssistantKind::TwoPointPerspective { vp_left, vp_right } => {
+                    let sl = self.doc_pos_to_screen(vp_left.0, vp_left.1);
+                    let sr = self.doc_pos_to_screen(vp_right.0, vp_right.1);
+                    p.line_segment([sl, sr], guide);
+                    for vp in [vp_left, vp_right] {
+                        let svp = self.doc_pos_to_screen(vp.0, vp.1);
+                        p.circle_stroke(svp, 5.0_f32, guide);
+                        for i in 0..8 {
+                            let ang = (i as f32 / 8.0) * std::f32::consts::TAU;
+                            let (s, c) = ang.sin_cos();
+                            let end = self.doc_pos_to_screen(
+                                vp.0 + c * doc_w.max(doc_h),
+                                vp.1 + s * doc_w.max(doc_h),
+                            );
+                            p.line_segment([svp, end], faint);
+                        }
+                    }
+                }
+                vpaint_core::AssistantKind::Ellipse {
+                    center,
+                    rx,
+                    ry,
+                    angle_deg,
+                } => {
+                    let (sin_a, cos_a) = angle_deg.to_radians().sin_cos();
+                    let steps = 48;
+                    let mut prev = None;
+                    for i in 0..=steps {
+                        let th = (i as f32 / steps as f32) * std::f32::consts::TAU;
+                        let ex = rx * th.cos();
+                        let ey = ry * th.sin();
+                        let pt = self.doc_pos_to_screen(
+                            center.0 + ex * cos_a - ey * sin_a,
+                            center.1 + ex * sin_a + ey * cos_a,
+                        );
+                        if let Some(pr) = prev {
+                            p.line_segment([pr, pt], guide);
+                        }
+                        prev = Some(pt);
+                    }
+                }
+                vpaint_core::AssistantKind::ConcentricCircles { center } => {
+                    let sc = self.doc_pos_to_screen(center.0, center.1);
+                    p.circle_stroke(sc, 4.0_f32, guide);
+                    for r_frac in [0.15_f32, 0.3, 0.45] {
+                        let r_screen = r_frac * doc_w.min(doc_h) * self.zoom;
+                        p.circle_stroke(sc, r_screen, faint);
+                    }
+                }
+            }
+        }
     }
 }
