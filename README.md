@@ -1,9 +1,5 @@
 <p align="center">
-  <img src="assets/vpaint-left.jpg" width="120" alt="Vulkan Paint sketch">
-  &nbsp;&nbsp;
-  <img src="assets/vpaint-mascot.png" width="220" alt="Vulkan Paint mascot">
-  &nbsp;&nbsp;
-  <img src="assets/vpaint-right.jpg" width="140" alt="Vulkan Paint winged figure">
+  <img src="assets/vpaint-hero.png" width="640" alt="Vulkan Paint hero artwork">
 </p>
 
 <h1 align="center">Vulkan Paint</h1>
