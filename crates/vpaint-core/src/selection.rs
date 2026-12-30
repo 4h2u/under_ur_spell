@@ -770,6 +770,8 @@ impl Selection {
     }
 
     /// Expand (dilate) the selection outward by `radius` pixels using a circular kernel.
+    /// Uses $O(W \cdot H)$ 2-pass Euclidean Distance Transform for binary masks and
+    /// multi-core parallel execution for soft/feathered masks.
     pub fn grow(&self, radius: u32) -> Selection {
         let r = radius.min(256) as i32;
         if r == 0 || self.width == 0 || self.height == 0 || self.is_empty() {
@@ -778,9 +780,20 @@ impl Selection {
         let w = self.width as usize;
         let h = self.height as usize;
         let src = self.mask();
+        let is_binary = src.iter().all(|&v| v == 0 || v == 255);
+        if is_binary {
+            let mask: Vec<bool> = src.iter().map(|&v| v == 255).collect();
+            let dist_sq = crate::parallel::euclidean_distance_sq_2d(&mask, w, h);
+            let r2 = (r as f32) * (r as f32) + 1e-3;
+            let out: Vec<u8> = dist_sq
+                .into_iter()
+                .map(|d2| if d2 <= r2 { 255 } else { 0 })
+                .collect();
+            return Selection::from_mask(self.width, self.height, out).expect("dimensions match");
+        }
         let mut out = vec![0u8; w * h];
         let offsets = circular_kernel_offsets(r);
-        for y in 0..h {
+        crate::parallel::par_rows_mut(&mut out, w, h, |y, row_out| {
             for x in 0..w {
                 let mut best = 0u8;
                 for &(dx, dy) in &offsets {
@@ -796,14 +809,15 @@ impl Selection {
                         }
                     }
                 }
-                out[y * w + x] = best;
+                row_out[x] = best;
             }
-        }
+        });
         Selection::from_mask(self.width, self.height, out).expect("dimensions match")
     }
 
     /// Contract (erode) the selection inward by `radius` pixels using a circular kernel.
     /// Pixels outside the canvas are treated as unselected (`0`).
+    /// Uses $O(W \cdot H)$ 2-pass EDT for binary masks and multi-core parallel execution for soft masks.
     pub fn shrink(&self, radius: u32) -> Selection {
         let r = radius.min(256) as i32;
         if r == 0 || self.width == 0 || self.height == 0 || self.is_empty() {
@@ -812,9 +826,34 @@ impl Selection {
         let w = self.width as usize;
         let h = self.height as usize;
         let src = self.mask();
+        let is_binary = src.iter().all(|&v| v == 0 || v == 255);
+        if is_binary {
+            // Pad by 1 pixel of unselected border so canvas edges erode inward identically.
+            let pw = w + 2;
+            let ph = h + 2;
+            let mut bg = vec![true; pw * ph];
+            for y in 0..h {
+                for x in 0..w {
+                    if src[y * w + x] == 255 {
+                        bg[(y + 1) * pw + (x + 1)] = false;
+                    }
+                }
+            }
+            let dist_sq = crate::parallel::euclidean_distance_sq_2d(&bg, pw, ph);
+            let r2 = (r as f32) * (r as f32) + 1e-3;
+            let mut out = vec![0u8; w * h];
+            for y in 0..h {
+                for x in 0..w {
+                    if dist_sq[(y + 1) * pw + (x + 1)] > r2 {
+                        out[y * w + x] = 255;
+                    }
+                }
+            }
+            return Selection::from_mask(self.width, self.height, out).expect("dimensions match");
+        }
         let mut out = vec![0u8; w * h];
         let offsets = circular_kernel_offsets(r);
-        for y in 0..h {
+        crate::parallel::par_rows_mut(&mut out, w, h, |y, row_out| {
             for x in 0..w {
                 let mut least = 255u8;
                 for &(dx, dy) in &offsets {
@@ -832,9 +871,9 @@ impl Selection {
                         }
                     }
                 }
-                out[y * w + x] = least;
+                row_out[x] = least;
             }
-        }
+        });
         Selection::from_mask(self.width, self.height, out).expect("dimensions match")
     }
 

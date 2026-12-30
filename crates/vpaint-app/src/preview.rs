@@ -164,11 +164,13 @@ impl PreviewKey {
     }
 }
 
-/// Cache for the egui preview texture.
+/// Cache for the egui preview texture and downscaled source surface/mask.
 #[derive(Default)]
 pub(crate) struct EffectPreview {
     key: Option<PreviewKey>,
     texture: Option<egui::TextureHandle>,
+    cached_base: Option<(vpaint_core::SurfaceRevision, (u32, u32), Surface)>,
+    cached_selection: Option<(Option<vpaint_core::SelectionRevision>, (u32, u32), Option<Selection>)>,
 }
 
 impl EffectPreview {
@@ -187,7 +189,34 @@ impl EffectPreview {
         {
             return Some(texture.id());
         }
-        let preview = build_preview(base, selection, spec)?;
+        if base.width() == 0 || base.height() == 0 {
+            return None;
+        }
+        let dims = preview_dimensions(base.width(), base.height());
+        let base_rev = base.revision();
+        let small = match &self.cached_base {
+            Some((rev, d, surf)) if *rev == base_rev && *d == dims => surf,
+            _ => {
+                let resampled = base.resampled(dims.0, dims.1, ResampleFilter::Bilinear);
+                self.cached_base = Some((base_rev, dims, resampled));
+                &self.cached_base.as_ref().expect("cached base").2
+            }
+        };
+        let sel_rev = selection.map(Selection::revision);
+        let scaled_selection = match &self.cached_selection {
+            Some((rev, d, sel)) if *rev == sel_rev && *d == dims => sel.as_ref(),
+            _ => {
+                let resampled = selection.and_then(|mask| resample_selection(mask, dims.0, dims.1));
+                self.cached_selection = Some((sel_rev, dims, resampled));
+                self.cached_selection
+                    .as_ref()
+                    .expect("cached selection")
+                    .2
+                    .as_ref()
+            }
+        };
+        let effected = apply_effect(small, spec);
+        let preview = apply_masked(small, &effected, scaled_selection);
         let size = [preview.width() as usize, preview.height() as usize];
         let image = egui::ColorImage::from_rgba_unmultiplied(size, preview.as_bytes());
         match &mut self.texture {
@@ -219,6 +248,8 @@ impl EffectPreview {
     pub(crate) fn clear(&mut self) {
         self.key = None;
         self.texture = None;
+        self.cached_base = None;
+        self.cached_selection = None;
     }
 }
 

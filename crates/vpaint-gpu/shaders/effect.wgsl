@@ -1483,6 +1483,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         out = bit_crush_rgb(coord.x, coord.y);
     } else if (params.mode == 94u) {
         out = signal_dropout_rgb(coord.x, coord.y);
+    } else if (params.mode == 107u) {
+        let r = c.r;
+        let g = c.g;
+        let b = c.b;
+        let nr = clamp(r * aux[0] + g * aux[1] + b * aux[2], 0.0, 1.0);
+        if (params.p0 > 0.5) {
+            out = vec3<f32>(nr, nr, nr);
+        } else {
+            let ng = clamp(r * aux[3] + g * aux[4] + b * aux[5], 0.0, 1.0);
+            let nb = clamp(r * aux[6] + g * aux[7] + b * aux[8], 0.0, 1.0);
+            out = vec3<f32>(nr, ng, nb);
+        }
     } else {
         // GaussianBlur (mode 4) goes through blur.wgsl and Pixelate/EdgeDetect
         // (modes 7/8) through neighborhood.wgsl. Modes 84 (Neonfy) and 86 (PixelSort)

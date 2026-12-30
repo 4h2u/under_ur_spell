@@ -135,11 +135,11 @@ pub fn perspective_transform(src: &Surface, dst_quad: [(f32, f32); 4]) -> Surfac
     let Some(inv) = solve_homography(dst_quad, src_quad) else {
         return src.clone();
     };
-    let out_px = out.pixels_mut();
-    let stride = w as usize;
-    for y in 0..h {
+    let wu = w as usize;
+    let hu = h as usize;
+    crate::parallel::par_rows_mut(out.pixels_mut(), wu, hu, |y, row_out| {
         let yf = y as f64;
-        for x in 0..w {
+        for (x, slot) in row_out.iter_mut().enumerate() {
             let xf = x as f64;
             let denom = inv[6] * xf + inv[7] * yf + inv[8];
             if denom.abs() < 1e-9 {
@@ -147,9 +147,9 @@ pub fn perspective_transform(src: &Surface, dst_quad: [(f32, f32); 4]) -> Surfac
             }
             let sx = ((inv[0] * xf + inv[1] * yf + inv[2]) / denom) as f32;
             let sy = ((inv[3] * xf + inv[4] * yf + inv[5]) / denom) as f32;
-            out_px[y as usize * stride + x as usize] = sample_bilinear(src, sx, sy);
+            *slot = sample_bilinear(src, sx, sy);
         }
-    }
+    });
     out
 }
 

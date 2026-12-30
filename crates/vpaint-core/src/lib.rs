@@ -34,6 +34,7 @@ pub mod layer_styles;
 pub mod lineart;
 pub mod liquify;
 pub mod manga;
+pub mod parallel;
 pub mod photo_effects;
 pub mod recolor;
 pub mod recolor_effects;

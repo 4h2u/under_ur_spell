@@ -1572,6 +1572,225 @@ impl GpuEngine {
     ///
     /// The output has the same dimensions as `input`; the effect never changes
     /// alpha (matching `vpaint_core::effects::apply_effect`).
+    #[inline(never)]
+    fn try_apply_gpu_photo_blur_effect(
+        &mut self,
+        input: &Surface,
+        sanitized: &EffectSpec,
+        width: u32,
+        height: u32,
+        padded_row: u64,
+        readback_size: u64,
+    ) -> Option<Result<Surface, GpuError>> {
+        match *sanitized {
+            EffectSpec::GaussianBlur { radius } => Some(self.apply_gaussian_blur(
+                input,
+                width,
+                height,
+                padded_row,
+                readback_size,
+                radius,
+            )),
+            EffectSpec::UnsharpMask {
+                radius,
+                amount,
+                threshold,
+            } => {
+                let (radius, amount, threshold) =
+                    vpaint_core::photo_effects::sanitize_unsharp_mask(radius, amount, threshold);
+                if radius <= 0.0 || amount <= 0.0 {
+                    return Some(Ok(input.clone()));
+                }
+                Some(
+                    self.apply_gaussian_blur(
+                        input,
+                        width,
+                        height,
+                        padded_row,
+                        readback_size,
+                        radius,
+                    )
+                    .map(|blurred| {
+                        vpaint_core::photo_effects::unsharp_mask_with_blurred(
+                            input, &blurred, amount, threshold,
+                        )
+                    }),
+                )
+            }
+            EffectSpec::HighPass { radius, strength } => {
+                let (radius, strength) =
+                    vpaint_core::photo_effects::sanitize_high_pass(radius, strength);
+                if radius <= 0.0 || strength <= 0.0 {
+                    return Some(Ok(input.clone()));
+                }
+                Some(
+                    self.apply_gaussian_blur(
+                        input,
+                        width,
+                        height,
+                        padded_row,
+                        readback_size,
+                        radius,
+                    )
+                    .map(|blurred| {
+                        vpaint_core::photo_effects::high_pass_with_blurred(
+                            input, &blurred, strength,
+                        )
+                    }),
+                )
+            }
+            EffectSpec::Clarity { amount, radius } => {
+                let (amount, radius) =
+                    vpaint_core::photo_effects::sanitize_clarity(amount, radius);
+                if amount == 0.0 {
+                    return Some(Ok(input.clone()));
+                }
+                Some(
+                    self.apply_gaussian_blur(
+                        input,
+                        width,
+                        height,
+                        padded_row,
+                        readback_size,
+                        radius,
+                    )
+                    .map(|blurred| {
+                        vpaint_core::photo_effects::clarity_with_blurred(input, &blurred, amount)
+                    }),
+                )
+            }
+            EffectSpec::InnerShadow {
+                offset_x,
+                offset_y,
+                radius,
+                opacity,
+                color,
+            } => {
+                let (ox, oy, radius, opacity) = vpaint_core::photo_effects::sanitize_inner_shadow(
+                    offset_x, offset_y, radius, opacity,
+                );
+                if opacity <= 0.0 || color.a == 0 {
+                    return Some(Ok(input.clone()));
+                }
+                let inv_mask = vpaint_core::photo_effects::inner_shadow_mask(input, ox, oy);
+                let blurred = if radius > 0.0 {
+                    match self.apply_gaussian_blur(
+                        &inv_mask,
+                        width,
+                        height,
+                        padded_row,
+                        readback_size,
+                        radius,
+                    ) {
+                        Ok(b) => b,
+                        Err(e) => return Some(Err(e)),
+                    }
+                } else {
+                    inv_mask
+                };
+                Some(Ok(vpaint_core::photo_effects::inner_shadow_with_blurred(
+                    input, &blurred, opacity, color,
+                )))
+            }
+            EffectSpec::InnerGlow {
+                radius,
+                opacity,
+                color,
+            } => {
+                let (radius, opacity) =
+                    vpaint_core::photo_effects::sanitize_inner_glow(radius, opacity);
+                if radius <= 0.0 || opacity <= 0.0 || color.a == 0 {
+                    return Some(Ok(input.clone()));
+                }
+                let inv_mask = vpaint_core::photo_effects::inner_glow_mask(input);
+                Some(
+                    self.apply_gaussian_blur(
+                        &inv_mask,
+                        width,
+                        height,
+                        padded_row,
+                        readback_size,
+                        radius,
+                    )
+                    .map(|blurred| {
+                        vpaint_core::photo_effects::inner_glow_with_blurred(
+                            input, &blurred, opacity, color,
+                        )
+                    }),
+                )
+            }
+            EffectSpec::TiltShift {
+                focus_y,
+                band_width,
+                angle_degrees,
+                radius,
+            } => {
+                let (focus_y, band_width, angle_degrees, radius) =
+                    vpaint_core::photo_effects::sanitize_tilt_shift(
+                        focus_y,
+                        band_width,
+                        angle_degrees,
+                        radius,
+                    );
+                if radius <= 0.0 {
+                    return Some(Ok(input.clone()));
+                }
+                let run = |this: &mut Self, r: f32| {
+                    this.apply_gaussian_blur(input, width, height, padded_row, readback_size, r)
+                };
+                let b1 = match run(self, radius * 0.25) {
+                    Ok(b) => b,
+                    Err(e) => return Some(Err(e)),
+                };
+                let b2 = match run(self, radius * 0.5) {
+                    Ok(b) => b,
+                    Err(e) => return Some(Err(e)),
+                };
+                let b3 = match run(self, radius * 0.75) {
+                    Ok(b) => b,
+                    Err(e) => return Some(Err(e)),
+                };
+                let b4 = match run(self, radius) {
+                    Ok(b) => b,
+                    Err(e) => return Some(Err(e)),
+                };
+                Some(Ok(vpaint_core::photo_effects::tilt_shift_with_blurs(
+                    input,
+                    [&b1, &b2, &b3, &b4],
+                    focus_y,
+                    band_width,
+                    angle_degrees,
+                )))
+            }
+            EffectSpec::Halation {
+                threshold,
+                radius,
+                intensity,
+            } => {
+                let (threshold, radius, intensity) =
+                    vpaint_core::photo_effects::sanitize_halation(threshold, radius, intensity);
+                if intensity <= 0.0 {
+                    return Some(Ok(input.clone()));
+                }
+                let bright = vpaint_core::photo_effects::halation_bright_mask(input, threshold);
+                Some(
+                    self.apply_gaussian_blur(
+                        &bright,
+                        width,
+                        height,
+                        padded_row,
+                        readback_size,
+                        radius,
+                    )
+                    .map(|halo| {
+                        vpaint_core::photo_effects::halation_with_blurred(input, &halo, intensity)
+                    }),
+                )
+            }
+            _ => None,
+        }
+    }
+
     pub fn apply_effect(
         &mut self,
         input: &Surface,
@@ -1621,18 +1840,18 @@ impl GpuEngine {
             });
         }
 
-        // Dispatch the separable Gaussian blur to its own two-pass path; every
-        // other spec is a pointwise pass.
+        // Dispatch the separable Gaussian blur (and GPU-blur-backed Photo Effects)
+        // to the two-pass Vulkan compute blur pipeline.
         let sanitized = spec.sanitized();
-        if let EffectSpec::GaussianBlur { radius } = sanitized {
-            return self.apply_gaussian_blur(
-                input,
-                width,
-                height,
-                padded_row,
-                readback_size,
-                radius,
-            );
+        if let Some(res) = self.try_apply_gpu_photo_blur_effect(
+            input,
+            &sanitized,
+            width,
+            height,
+            padded_row,
+            readback_size,
+        ) {
+            return res;
         }
 
         // Neighborhood effects need neighbour sampling, so they run through
@@ -2112,6 +2331,27 @@ impl GpuEngine {
                 params.p2 = zoom;
                 params.seed = vpaint_core::MANDELBROT_ITERATIONS;
                 aux_data = fractal_axis_maps(width, height, zoom);
+            }
+            EffectSpec::ChannelMixer {
+                red,
+                green,
+                blue,
+                monochrome,
+            } => {
+                let r = vpaint_core::photo_effects::sanitize_channel_row(
+                    *red,
+                    vpaint_core::photo_effects::CHANNEL_MIXER_IDENTITY_RED,
+                );
+                let g = vpaint_core::photo_effects::sanitize_channel_row(
+                    *green,
+                    vpaint_core::photo_effects::CHANNEL_MIXER_IDENTITY_GREEN,
+                );
+                let b = vpaint_core::photo_effects::sanitize_channel_row(
+                    *blue,
+                    vpaint_core::photo_effects::CHANNEL_MIXER_IDENTITY_BLUE,
+                );
+                params.p0 = if *monochrome { 1.0 } else { 0.0 };
+                aux_data = vec![r[0], r[1], r[2], g[0], g[1], g[2], b[0], b[1], b[2]];
             }
             _ => {}
         }

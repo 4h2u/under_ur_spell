@@ -4661,17 +4661,9 @@ impl EffectSpec {
                 | Self::Atkinson { .. }
                 | Self::FloydSteinberg { .. }
                 | Self::PaletteDither { .. }
-                | Self::UnsharpMask { .. }
-                | Self::HighPass { .. }
-                | Self::Clarity { .. }
                 | Self::Dehaze { .. }
-                | Self::InnerShadow { .. }
-                | Self::InnerGlow { .. }
-                | Self::TiltShift { .. }
                 | Self::LensBlur { .. }
-                | Self::ChannelMixer { .. }
                 | Self::FilmGrain { .. }
-                | Self::Halation { .. }
                 | Self::PolarCoordinates { .. }
                 | Self::DisplacementMap { .. }
         )
@@ -6369,9 +6361,9 @@ pub fn gaussian_blur(input: &Surface, radius: f32) -> Surface {
 
     // Horizontal pass: f32 RGB accumulator per pixel (no intermediate rounding).
     let mut temp = vec![[0.0f32; 3]; width * height];
-    for y in 0..height {
+    crate::parallel::par_rows_mut(&mut temp, width, height, |y, row_out| {
         let row = y * width;
-        for x in 0..width {
+        for (x, slot) in row_out.iter_mut().enumerate() {
             let mut acc = [0.0f32; 3];
             for (k, &weight) in kernel.iter().enumerate() {
                 let left = row + edge_index(x as i64 - k as i64, width);
@@ -6387,33 +6379,34 @@ pub fn gaussian_blur(input: &Surface, radius: f32) -> Surface {
                     acc[2] += b1 * weight;
                 }
             }
-            temp[row + x] = acc;
+            *slot = acc;
         }
-    }
+    });
 
     // Vertical pass: sample the scratch rows, then write with the original alpha.
     let dst = out.pixels_mut();
-    for y in 0..height {
-        for x in 0..width {
+    let temp_ref = &temp;
+    crate::parallel::par_rows_mut(dst, width, height, |y, row_out| {
+        let row = y * width;
+        for (x, slot) in row_out.iter_mut().enumerate() {
             let mut acc = [0.0f32; 3];
             for (k, &weight) in kernel.iter().enumerate() {
                 let top = edge_index(y as i64 - k as i64, height) * width + x;
-                acc[0] += temp[top][0] * weight;
-                acc[1] += temp[top][1] * weight;
-                acc[2] += temp[top][2] * weight;
+                acc[0] += temp_ref[top][0] * weight;
+                acc[1] += temp_ref[top][1] * weight;
+                acc[2] += temp_ref[top][2] * weight;
                 if k > 0 {
                     let bottom = edge_index(y as i64 + k as i64, height) * width + x;
-                    acc[0] += temp[bottom][0] * weight;
-                    acc[1] += temp[bottom][1] * weight;
-                    acc[2] += temp[bottom][2] * weight;
+                    acc[0] += temp_ref[bottom][0] * weight;
+                    acc[1] += temp_ref[bottom][1] * weight;
+                    acc[2] += temp_ref[bottom][2] * weight;
                 }
             }
-            let alpha = pixels[y * width + x].a;
-            dst[y * width + x] =
-                Rgba8::from_f32([acc[0], acc[1], acc[2], f32::from(alpha) / 255.0])
-                    .with_alpha(alpha);
+            let alpha = pixels[row + x].a;
+            *slot = Rgba8::from_f32([acc[0], acc[1], acc[2], f32::from(alpha) / 255.0])
+                .with_alpha(alpha);
         }
-    }
+    });
     out
 }
 
