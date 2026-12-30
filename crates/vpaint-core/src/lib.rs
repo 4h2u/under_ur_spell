@@ -1171,7 +1171,7 @@ mod api_contract {
         ];
 
         // Enum contract
-        assert_eq!(BlendMode::ALL.len(), 21);
+        assert_eq!(BlendMode::ALL.len(), 32);
         assert_eq!(EffectSpec::ALL.len(), EffectSpec::COUNT);
         assert_eq!(EffectSpec::COUNT, 112);
         assert_eq!(EffectSpec::GaussianBlur { radius: 0.0 }.mode_id(), 4);
