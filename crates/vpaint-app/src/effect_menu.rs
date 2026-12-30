@@ -1223,15 +1223,15 @@ fn effect_row_button_width(ui: &egui::Ui, ids: &[EffectMenuId]) -> f32 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum CategoryIcon {
     Sakura,
-    Lantern,
-    Fan,
+    Mikazuki,
+    Kumo,
     Fuji,
-    Daruma,
+    Hanabishi,
     Shuriken,
-    Ramen,
-    OrigamiCrane,
-    Wave,
-    Pagoda,
+    Onigiri,
+    Sumi,
+    Enso,
+    Kitsune,
     Torii,
 }
 
@@ -1239,23 +1239,22 @@ impl CategoryIcon {
     const fn for_category(category: EffectCategory) -> Self {
         match category {
             EffectCategory::Color => Self::Sakura,
-            EffectCategory::Tone => Self::Lantern,
-            EffectCategory::Blur => Self::Fan,
+            EffectCategory::Tone => Self::Mikazuki,
+            EffectCategory::Blur => Self::Kumo,
             EffectCategory::Photo => Self::Fuji,
-            EffectCategory::Stylize => Self::Daruma,
+            EffectCategory::Stylize => Self::Hanabishi,
             EffectCategory::Glitch => Self::Shuriken,
-            EffectCategory::Dither => Self::Ramen,
-            EffectCategory::LineArt => Self::OrigamiCrane,
-            EffectCategory::Distort => Self::Wave,
-            EffectCategory::Render => Self::Pagoda,
+            EffectCategory::Dither => Self::Onigiri,
+            EffectCategory::LineArt => Self::Sumi,
+            EffectCategory::Distort => Self::Enso,
+            EffectCategory::Render => Self::Kitsune,
             EffectCategory::Ai => Self::Torii,
         }
     }
 }
 
 /// Helper to fill a simple convex or star-convex polygon around `pivot` using a
-/// single `Mesh` triangle fan (avoids seam lines on concave motifs like Sakura,
-/// Shuriken, and Origami Crane).
+/// single `Mesh` triangle fan (avoids seam lines on concave motifs).
 fn paint_star_mesh(
     painter: &egui::Painter,
     pivot: egui::Pos2,
@@ -1278,9 +1277,48 @@ fn paint_star_mesh(
     painter.add(egui::Shape::mesh(mesh));
 }
 
-/// Paints a crisp Japanese motif for `icon` centered at `center` with outer
-/// half-extent `r`. Unfilled draws clean line-art; filled fills the silhouette
-/// with `fill_color` and draws interior accents in `detail_color`.
+/// Draws a clean open stroke with smooth circular end-caps (TikTok/modern UI icon feel).
+fn paint_rounded_polyline(painter: &egui::Painter, points: Vec<egui::Pos2>, stroke: egui::Stroke) {
+    if points.len() < 2 || stroke.width <= 0.0 {
+        return;
+    }
+    let cap_r = stroke.width * 0.5;
+    let first = points[0];
+    let last = points[points.len() - 1];
+    painter.add(egui::epaint::PathShape::line(points, stroke));
+    painter.circle_filled(first, cap_r, stroke.color);
+    painter.circle_filled(last, cap_r, stroke.color);
+}
+
+/// Draws a single line segment with smooth rounded end-caps.
+fn paint_rounded_segment(
+    painter: &egui::Painter,
+    a: egui::Pos2,
+    b: egui::Pos2,
+    stroke: egui::Stroke,
+) {
+    if stroke.width <= 0.0 {
+        return;
+    }
+    let cap_r = stroke.width * 0.5;
+    painter.line_segment([a, b], stroke);
+    painter.circle_filled(a, cap_r, stroke.color);
+    painter.circle_filled(b, cap_r, stroke.color);
+}
+
+/// Evaluates a quadratic Bézier curve `p0 -> ctrl -> p1` at `t`.
+fn quad_bezier(p0: egui::Pos2, ctrl: egui::Pos2, p1: egui::Pos2, t: f32) -> egui::Pos2 {
+    let inv = 1.0 - t;
+    egui::pos2(
+        inv * inv * p0.x + 2.0 * inv * t * ctrl.x + t * t * p1.x,
+        inv * inv * p0.y + 2.0 * inv * t * ctrl.y + t * t * p1.y,
+    )
+}
+
+/// Paints a clean, bold, minimalist Japanese motif for `icon` centered at
+/// `center` with outer half-extent `r`. Styled with uniform rounded strokes
+/// and crisp negative-space cutouts when filled.
+#[allow(clippy::too_many_arguments)]
 fn paint_category_icon(
     painter: &egui::Painter,
     icon: CategoryIcon,
@@ -1292,319 +1330,328 @@ fn paint_category_icon(
     detail_color: egui::Color32,
 ) {
     let pt = |nx: f32, ny: f32| egui::pos2(center.x + nx * r, center.y + ny * r);
-    let outline = egui::Stroke::new(1.25_f32, if filled { fill_color } else { stroke_color });
-    let detail = egui::Stroke::new(1.05_f32, if filled { detail_color } else { stroke_color });
+    let active_color = if filled { fill_color } else { stroke_color };
+    let outline = egui::Stroke::new(1.75_f32, active_color);
+    let fill_edge = egui::Stroke::new(0.8_f32, fill_color);
+    let cutout = egui::Stroke::new(1.55_f32, if filled { detail_color } else { stroke_color });
 
     match icon {
         CategoryIcon::Sakura => {
-            // 5 notched cherry-blossom petals around a tiny center ring.
-            let mut contour = Vec::with_capacity(25);
-            for i in 0..5 {
-                let base = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::TAU / 5.0;
-                let offsets = [
-                    (-0.44_f32, 0.34_f32),
-                    (-0.22_f32, 0.96_f32),
-                    (0.0_f32, 0.78_f32),
-                    (0.22_f32, 0.96_f32),
-                    (0.44_f32, 0.34_f32),
-                ];
-                for (da, rad) in offsets {
-                    let a = base + da;
-                    contour.push(pt(a.cos() * rad, a.sin() * rad));
-                }
+            // Smooth 5-petal sakura blossom (plump rounded petals + clean center dot).
+            const SAMPLES: usize = 60;
+            let mut contour = Vec::with_capacity(SAMPLES);
+            for i in 0..SAMPLES {
+                let a = -std::f32::consts::FRAC_PI_2
+                    + i as f32 * std::f32::consts::TAU / SAMPLES as f32;
+                let lobe = (5.0 * (a + std::f32::consts::FRAC_PI_2)).cos();
+                let rad = 0.67 + 0.27 * lobe;
+                contour.push(pt(a.cos() * rad, a.sin() * rad));
             }
             if filled {
                 paint_star_mesh(painter, center, &contour, fill_color);
-            }
-            painter.add(egui::epaint::PathShape::closed_line(contour, outline));
-            if filled {
-                painter.circle_filled(center, r * 0.22, detail_color);
+                painter.add(egui::epaint::PathShape::closed_line(contour, fill_edge));
+                painter.circle_filled(center, r * 0.24, detail_color);
             } else {
-                painter.circle_stroke(center, r * 0.20, detail);
+                painter.add(egui::epaint::PathShape::closed_line(contour, outline));
+                painter.circle_filled(center, r * 0.18, stroke_color);
             }
         }
-        CategoryIcon::Lantern => {
-            // Chōchin paper lantern: top/bottom caps + rounded barrel + vertical ribs.
-            let body = egui::Rect::from_min_max(pt(-0.62, -0.64), pt(0.62, 0.64));
-            let top_cap = egui::Rect::from_min_max(pt(-0.30, -0.92), pt(0.30, -0.64));
-            let bot_cap = egui::Rect::from_min_max(pt(-0.30, 0.64), pt(0.30, 0.88));
-            let body_r = egui::CornerRadius::same((r * 0.42).round() as u8);
-            let cap_r = egui::CornerRadius::same(2);
+        CategoryIcon::Mikazuki => {
+            // Clean minimalist Japanese crescent moon (Mikazuki).
+            // Built as a smooth outer circular arc + smooth inner crescent arc.
+            const ARC_STEPS: usize = 20;
+            let outer_start = -0.82_f32;
+            let outer_end = 1.08_f32 - std::f32::consts::TAU; // sweeps left side
+            let mut outer = Vec::with_capacity(ARC_STEPS + 1);
+            for i in 0..=ARC_STEPS {
+                let t = i as f32 / ARC_STEPS as f32;
+                let a = outer_start + (outer_end - outer_start) * t;
+                outer.push(pt(a.cos() * 0.88, a.sin() * 0.88));
+            }
+            let tip_top = outer[0];
+            let tip_bot = outer[ARC_STEPS];
+            let inner_ctrl = pt(-0.08, -0.05);
+            let mut inner = Vec::with_capacity(ARC_STEPS + 1);
+            for i in 0..=ARC_STEPS {
+                let t = i as f32 / ARC_STEPS as f32;
+                inner.push(quad_bezier(tip_top, inner_ctrl, tip_bot, t));
+            }
             if filled {
-                painter.rect_filled(body, body_r, fill_color);
-                painter.rect_filled(top_cap, cap_r, fill_color);
-                painter.rect_filled(bot_cap, cap_r, fill_color);
+                // True crescent strip mesh so the cutout is genuinely transparent over the hover glow.
+                let mut mesh = egui::epaint::Mesh::default();
+                for i in 0..=ARC_STEPS {
+                    mesh.colored_vertex(outer[i], fill_color);
+                    mesh.colored_vertex(inner[i], fill_color);
+                }
+                for i in 0..ARC_STEPS as u32 {
+                    let o0 = i * 2;
+                    let i0 = o0 + 1;
+                    let o1 = o0 + 2;
+                    let i1 = o0 + 3;
+                    mesh.add_triangle(o0, o1, i1);
+                    mesh.add_triangle(o0, i1, i0);
+                }
+                painter.add(egui::Shape::mesh(mesh));
             }
-            painter.rect_stroke(body, body_r, outline, egui::StrokeKind::Middle);
-            painter.rect_stroke(top_cap, cap_r, outline, egui::StrokeKind::Middle);
-            painter.rect_stroke(bot_cap, cap_r, outline, egui::StrokeKind::Middle);
-            // Curved interior ribs
-            for side in [-1.0_f32, 1.0_f32] {
-                let rib = vec![
-                    pt(side * 0.16, -0.60),
-                    pt(side * 0.32, 0.0),
-                    pt(side * 0.16, 0.60),
-                ];
-                painter.add(egui::epaint::PathShape::line(rib, detail));
+            let mut contour = Vec::with_capacity(ARC_STEPS * 2);
+            contour.extend_from_slice(&outer);
+            for i in (1..ARC_STEPS).rev() {
+                contour.push(inner[i]);
             }
-            painter.line_segment([pt(0.0, -0.60), pt(0.0, 0.60)], detail);
+            painter.add(egui::epaint::PathShape::closed_line(
+                contour,
+                if filled { fill_edge } else { outline },
+            ));
         }
-        CategoryIcon::Fan => {
-            // Folding fan (Sensu): 130° upper arc + pivot handle + radial ribs.
-            let pivot = pt(0.0, 0.68);
-            let start_a = -std::f32::consts::FRAC_PI_2 - 1.12;
-            let end_a = -std::f32::consts::FRAC_PI_2 + 1.12;
-            const STEPS: usize = 12;
-            let mut fan = Vec::with_capacity(STEPS + 2);
-            fan.push(pivot);
-            for i in 0..=STEPS {
-                let a = start_a + (end_a - start_a) * (i as f32 / STEPS as f32);
-                fan.push(egui::pos2(
-                    pivot.x + a.cos() * r * 1.15,
-                    pivot.y + a.sin() * r * 1.15,
-                ));
+        CategoryIcon::Kumo => {
+            // Minimalist rounded Japanese cloud (Kumo): flat pill base + 2 smooth domes.
+            let mut pts = Vec::with_capacity(34);
+            // Bottom-left corner arc
+            for i in 0..=6 {
+                let a = std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 6.0;
+                pts.push(pt(-0.52 + a.cos() * 0.36, 0.24 + a.sin() * 0.36));
+            }
+            // Left dome up to center peak
+            for i in 1..=10 {
+                let a = std::f32::consts::PI + i as f32 * std::f32::consts::PI / 10.0;
+                pts.push(pt(-0.06 + a.cos() * 0.44, -0.08 + a.sin() * 0.48));
+            }
+            // Right lower dome to bottom-right
+            for i in 0..=8 {
+                let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 8.0;
+                pts.push(pt(0.48 + a.cos() * 0.38, 0.22 + a.sin() * 0.38));
             }
             if filled {
-                paint_star_mesh(painter, pivot, &fan, fill_color);
+                paint_star_mesh(painter, pt(0.0, 0.20), &pts, fill_color);
+                painter.add(egui::epaint::PathShape::closed_line(pts, fill_edge));
+            } else {
+                painter.add(egui::epaint::PathShape::closed_line(pts, outline));
             }
-            painter.add(egui::epaint::PathShape::closed_line(fan, outline));
-            for i in 1..4 {
-                let a = start_a + (end_a - start_a) * (i as f32 / 4.0);
-                painter.line_segment(
-                    [
-                        pivot,
-                        egui::pos2(pivot.x + a.cos() * r * 1.10, pivot.y + a.sin() * r * 1.10),
-                    ],
-                    detail,
-                );
-            }
-            painter.circle_filled(
-                pivot,
-                r * 0.14,
-                if filled { fill_color } else { stroke_color },
-            );
         }
         CategoryIcon::Fuji => {
-            // Mt. Fuji with rising sun behind the right shoulder + snow-cap zigzag.
-            let sun_center = pt(0.36, -0.34);
-            let sun_r = r * 0.34;
-            if filled {
-                painter.circle_filled(sun_center, sun_r, fill_color.gamma_multiply(0.75));
-            } else {
-                painter.circle_stroke(sun_center, sun_r, outline);
+            // Sleek Mt. Fuji silhouette with graceful concave slopes + single clean snow arc.
+            let mut pts = Vec::with_capacity(26);
+            let bl = pt(-0.90, 0.66);
+            let tl = pt(-0.24, -0.58);
+            let tr = pt(0.24, -0.58);
+            let br = pt(0.90, 0.66);
+            for i in 0..=8 {
+                let t = i as f32 / 8.0;
+                pts.push(quad_bezier(bl, pt(-0.42, 0.28), tl, t));
             }
-            let mountain = vec![
-                pt(-0.96, 0.72),
-                pt(-0.24, -0.34),
-                pt(0.24, -0.34),
-                pt(0.96, 0.72),
-            ];
+            pts.push(tr);
+            for i in 1..=8 {
+                let t = i as f32 / 8.0;
+                pts.push(quad_bezier(tr, pt(0.42, 0.28), br, t));
+            }
             if filled {
-                painter.add(egui::Shape::convex_polygon(
-                    mountain.clone(),
-                    fill_color,
-                    egui::Stroke::NONE,
+                paint_star_mesh(painter, pt(0.0, 0.20), &pts, fill_color);
+                painter.add(egui::epaint::PathShape::closed_line(pts, fill_edge));
+            } else {
+                painter.add(egui::epaint::PathShape::closed_line(pts, outline));
+            }
+            // Single clean curved snowline arc (no jagged zigzag).
+            let mut snow = Vec::with_capacity(9);
+            for i in 0..=8 {
+                let t = i as f32 / 8.0;
+                snow.push(quad_bezier(
+                    pt(-0.34, -0.14),
+                    pt(0.0, 0.06),
+                    pt(0.34, -0.14),
+                    t,
                 ));
             }
-            painter.add(egui::epaint::PathShape::closed_line(mountain, outline));
-            let snow = vec![
-                pt(-0.40, -0.08),
-                pt(-0.18, 0.06),
-                pt(0.0, -0.08),
-                pt(0.18, 0.06),
-                pt(0.40, -0.08),
-            ];
-            painter.add(egui::epaint::PathShape::line(snow, detail));
+            paint_rounded_polyline(painter, snow, cutout);
         }
-        CategoryIcon::Daruma => {
-            // Daruma tumbler doll: round body + face oval + bold eyes.
-            let body = egui::Rect::from_min_max(pt(-0.82, -0.82), pt(0.82, 0.84));
-            let body_r = egui::CornerRadius::same((r * 0.72).round() as u8);
-            if filled {
-                painter.rect_filled(body, body_r, fill_color);
+        CategoryIcon::Hanabishi => {
+            // Modern Japanese 4-point Kamon spark crest (clean smooth concave diamond).
+            let corners = [
+                pt(0.0, -0.94),
+                pt(0.94, 0.0),
+                pt(0.0, 0.94),
+                pt(-0.94, 0.0),
+            ];
+            let ctrl = [
+                pt(0.20, -0.20),
+                pt(0.20, 0.20),
+                pt(-0.20, 0.20),
+                pt(-0.20, -0.20),
+            ];
+            let mut pts = Vec::with_capacity(32);
+            for side in 0..4 {
+                let a = corners[side];
+                let b = corners[(side + 1) % 4];
+                for i in 0..8 {
+                    let t = i as f32 / 8.0;
+                    pts.push(quad_bezier(a, ctrl[side], b, t));
+                }
             }
-            painter.rect_stroke(body, body_r, outline, egui::StrokeKind::Middle);
-            let face = egui::Rect::from_min_max(pt(-0.52, -0.52), pt(0.52, 0.14));
-            let face_r = egui::CornerRadius::same((r * 0.30).round() as u8);
             if filled {
-                painter.rect_filled(face, face_r, detail_color);
+                paint_star_mesh(painter, center, &pts, fill_color);
+                painter.circle_filled(center, r * 0.20, detail_color);
             } else {
-                painter.rect_stroke(face, face_r, detail, egui::StrokeKind::Middle);
+                painter.add(egui::epaint::PathShape::closed_line(pts, outline));
             }
-            let eye_col = if filled { fill_color } else { stroke_color };
-            painter.circle_filled(pt(-0.22, -0.22), r * 0.13, eye_col);
-            painter.circle_filled(pt(0.22, -0.22), r * 0.13, eye_col);
-            painter.line_segment([pt(-0.36, 0.56), pt(0.36, 0.56)], detail);
         }
         CategoryIcon::Shuriken => {
-            // 4-pointed Japanese shuriken with center hole.
-            let mut star = Vec::with_capacity(8);
-            for i in 0..8 {
-                let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::FRAC_PI_4;
-                let rad = if i % 2 == 0 { 0.96 } else { 0.34 };
-                star.push(pt(a.cos() * rad, a.sin() * rad));
+            // Sleek 4-blade ninja star with swept blades + circular center cutout.
+            let mut pts = Vec::with_capacity(20);
+            for i in 0..4 {
+                let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::FRAC_PI_2;
+                let tip = pt(a.cos() * 0.94, a.sin() * 0.94);
+                let inner_a = a + 0.56;
+                let notch = pt(inner_a.cos() * 0.34, inner_a.sin() * 0.34);
+                let sweep_ctrl = pt((a + 0.22).cos() * 0.58, (a + 0.22).sin() * 0.58);
+                for s in 0..4 {
+                    pts.push(quad_bezier(tip, sweep_ctrl, notch, s as f32 / 4.0));
+                }
+                pts.push(notch);
             }
             if filled {
-                paint_star_mesh(painter, center, &star, fill_color);
-            }
-            painter.add(egui::epaint::PathShape::closed_line(star, outline));
-            if filled {
-                painter.circle_filled(center, r * 0.18, detail_color);
+                paint_star_mesh(painter, center, &pts, fill_color);
+                painter.circle_filled(center, r * 0.22, detail_color);
             } else {
-                painter.circle_stroke(center, r * 0.16, detail);
+                painter.add(egui::epaint::PathShape::closed_line(pts, outline));
+                painter.circle_filled(center, r * 0.16, stroke_color);
             }
         }
-        CategoryIcon::Ramen => {
-            // Ramen bowl + chopsticks + 2 tiny steam wisps.
-            let mut bowl = Vec::with_capacity(11);
-            bowl.push(pt(-0.88, 0.04));
-            bowl.push(pt(0.88, 0.04));
+        CategoryIcon::Onigiri => {
+            // Clean rounded Onigiri (rice ball) + crisp bottom nori band.
+            let mut pts = Vec::with_capacity(21);
+            let v_top_l = pt(-0.22, -0.66);
+            let v_top_r = pt(0.22, -0.66);
+            let v_br_u = pt(0.78, 0.34);
+            let v_br_l = pt(0.54, 0.72);
+            let v_bl_r = pt(-0.54, 0.72);
+            let v_bl_u = pt(-0.78, 0.34);
+            for i in 0..=6 {
+                pts.push(quad_bezier(v_top_l, pt(0.0, -0.92), v_top_r, i as f32 / 6.0));
+            }
+            for i in 1..=6 {
+                pts.push(quad_bezier(v_br_u, pt(0.92, 0.72), v_br_l, i as f32 / 6.0));
+            }
+            for i in 1..=6 {
+                pts.push(quad_bezier(v_bl_r, pt(-0.92, 0.72), v_bl_u, i as f32 / 6.0));
+            }
+            if filled {
+                paint_star_mesh(painter, pt(0.0, 0.14), &pts, fill_color);
+                painter.add(egui::epaint::PathShape::closed_line(pts, fill_edge));
+                // Clean negative-space nori band cutout at bottom center.
+                let nori = egui::Rect::from_min_max(pt(-0.32, 0.24), pt(0.32, 0.74));
+                painter.rect_filled(nori, egui::CornerRadius::same(2), detail_color);
+            } else {
+                painter.add(egui::epaint::PathShape::closed_line(pts, outline));
+                let nori = egui::Rect::from_min_max(pt(-0.30, 0.28), pt(0.30, 0.70));
+                painter.rect_filled(nori, egui::CornerRadius::same(2), stroke_color);
+            }
+        }
+        CategoryIcon::Sumi => {
+            // Minimalist calligraphy ink drop (Sumi) — sleek teardrop + single sheen arc.
+            const STEPS: usize = 24;
+            let mut pts = Vec::with_capacity(STEPS + 1);
+            let tip = pt(0.0, -0.92);
+            let right_mid = pt(0.68, 0.20);
+            let left_mid = pt(-0.68, 0.20);
             for i in 0..=8 {
-                let a = i as f32 * std::f32::consts::PI / 8.0;
-                bowl.push(pt(a.cos() * 0.84, 0.04 + a.sin() * 0.72));
+                pts.push(quad_bezier(tip, pt(0.56, -0.26), right_mid, i as f32 / 8.0));
+            }
+            for i in 1..=10 {
+                let a = i as f32 * std::f32::consts::PI / 10.0;
+                pts.push(pt(a.cos() * 0.68, 0.20 + a.sin() * 0.66));
+            }
+            for i in 1..8 {
+                pts.push(quad_bezier(left_mid, pt(-0.56, -0.26), tip, i as f32 / 8.0));
             }
             if filled {
-                paint_star_mesh(painter, pt(0.0, 0.24), &bowl, fill_color);
-            }
-            painter.add(egui::epaint::PathShape::closed_line(bowl, outline));
-            // Foot
-            painter.line_segment([pt(-0.36, 0.84), pt(0.36, 0.84)], outline);
-            // Chopsticks
-            painter.line_segment([pt(-0.30, -0.24), pt(0.88, -0.58)], outline);
-            painter.line_segment([pt(-0.22, -0.06), pt(0.90, -0.32)], outline);
-            // Steam lines
-            painter.line_segment([pt(-0.46, -0.38), pt(-0.46, -0.78)], outline);
-            painter.line_segment([pt(-0.16, -0.48), pt(-0.16, -0.84)], outline);
-        }
-        CategoryIcon::OrigamiCrane => {
-            // Geometric folded paper crane (Orizuru).
-            let wing = vec![pt(-0.28, 0.18), pt(0.04, -0.92), pt(0.36, 0.12)];
-            let body = vec![
-                pt(-0.88, 0.52),
-                pt(-0.28, 0.18),
-                pt(0.36, 0.12),
-                pt(0.08, 0.54),
-            ];
-            let neck = vec![
-                pt(0.28, 0.16),
-                pt(0.68, -0.46),
-                pt(0.94, -0.24),
-                pt(0.46, 0.22),
-            ];
-            if filled {
-                painter.add(egui::Shape::convex_polygon(
-                    wing.clone(),
-                    fill_color,
-                    egui::Stroke::NONE,
-                ));
-                painter.add(egui::Shape::convex_polygon(
-                    body.clone(),
-                    fill_color,
-                    egui::Stroke::NONE,
-                ));
-                painter.add(egui::Shape::convex_polygon(
-                    neck.clone(),
-                    fill_color,
-                    egui::Stroke::NONE,
-                ));
-            }
-            painter.add(egui::epaint::PathShape::closed_line(wing, outline));
-            painter.add(egui::epaint::PathShape::closed_line(body, outline));
-            painter.add(egui::epaint::PathShape::closed_line(neck, outline));
-            // Tail line & fold crease
-            painter.line_segment([pt(-0.28, 0.18), pt(-0.88, -0.42)], outline);
-            painter.line_segment([pt(-0.28, 0.18), pt(0.36, 0.12)], detail);
-        }
-        CategoryIcon::Wave => {
-            // Stylized Japanese Seigaiha concentric wave arcs.
-            let origin = pt(0.0, 0.54);
-            let outer_r = r * 1.05;
-            let mut fan = Vec::with_capacity(14);
-            fan.push(origin);
-            for i in 0..=12 {
-                let a = std::f32::consts::PI + i as f32 * std::f32::consts::PI / 12.0;
-                fan.push(egui::pos2(
-                    origin.x + a.cos() * outer_r,
-                    origin.y + a.sin() * outer_r,
-                ));
-            }
-            if filled {
-                paint_star_mesh(painter, origin, &fan, fill_color);
-            }
-            painter.add(egui::epaint::PathShape::closed_line(fan, outline));
-            for frac in [0.68_f32, 0.36_f32] {
-                let mut arc = Vec::with_capacity(11);
-                for i in 0..=10 {
-                    let a = std::f32::consts::PI + i as f32 * std::f32::consts::PI / 10.0;
-                    arc.push(egui::pos2(
-                        origin.x + a.cos() * outer_r * frac,
-                        origin.y + a.sin() * outer_r * frac,
-                    ));
+                paint_star_mesh(painter, pt(0.0, 0.16), &pts, fill_color);
+                painter.add(egui::epaint::PathShape::closed_line(pts, fill_edge));
+                // Clean curved highlight cutout on the lower-left belly.
+                let mut sheen = Vec::with_capacity(7);
+                for i in 0..=6 {
+                    let a = 2.15 + i as f32 * 0.85 / 6.0;
+                    sheen.push(pt(a.cos() * 0.36, 0.20 + a.sin() * 0.36));
                 }
-                painter.add(egui::epaint::PathShape::line(arc, detail));
+                paint_rounded_polyline(painter, sheen, cutout);
+            } else {
+                painter.add(egui::epaint::PathShape::closed_line(pts, outline));
             }
         }
-        CategoryIcon::Pagoda => {
-            // 3-tier Japanese pagoda with spire finial.
-            painter.line_segment([pt(0.0, -0.96), pt(0.0, -0.58)], outline);
-            let tiers = [
-                (-0.58_f32, -0.26_f32, 0.44_f32, 0.28_f32),
-                (-0.20_f32, 0.18_f32, 0.66_f32, 0.42_f32),
-                (0.24_f32, 0.72_f32, 0.88_f32, 0.56_f32),
-            ];
-            for (y_top, y_bot, eave_w, wall_w) in tiers {
-                let roof = vec![
-                    pt(-eave_w, y_top + 0.10),
-                    pt(-wall_w * 0.7, y_top - 0.04),
-                    pt(wall_w * 0.7, y_top - 0.04),
-                    pt(eave_w, y_top + 0.10),
-                ];
-                let wall = egui::Rect::from_min_max(pt(-wall_w, y_top + 0.10), pt(wall_w, y_bot));
-                if filled {
-                    painter.add(egui::Shape::convex_polygon(
-                        roof.clone(),
-                        fill_color,
-                        egui::Stroke::NONE,
-                    ));
-                    painter.rect_filled(wall, 0.0, fill_color);
-                }
-                painter.add(egui::epaint::PathShape::closed_line(roof, outline));
-                painter.rect_stroke(wall, 0.0, outline, egui::StrokeKind::Middle);
+        CategoryIcon::Enso => {
+            // Zen Ensō circle — bold open brush ring with clean rounded tips & center dot.
+            const STEPS: usize = 28;
+            let start = -0.55_f32;
+            let sweep = std::f32::consts::TAU * 0.80;
+            let mut arc = Vec::with_capacity(STEPS + 1);
+            for i in 0..=STEPS {
+                let a = start + sweep * (i as f32 / STEPS as f32);
+                arc.push(pt(a.cos() * 0.74, a.sin() * 0.74));
             }
-            painter.line_segment([pt(-0.82, 0.76), pt(0.82, 0.76)], outline);
+            let ring_stroke =
+                egui::Stroke::new(if filled { 2.35_f32 } else { 1.85_f32 }, active_color);
+            paint_rounded_polyline(painter, arc, ring_stroke);
+            painter.circle_filled(center, r * if filled { 0.24 } else { 0.18 }, active_color);
+        }
+        CategoryIcon::Kitsune => {
+            // Clean geometric Kitsune (fox mask) silhouette: ears + rounded chin + sleek eye slits.
+            let mut pts = Vec::with_capacity(28);
+            let left_ear_tip = pt(-0.74, -0.84);
+            let right_ear_tip = pt(0.74, -0.84);
+            let forehead = pt(0.0, -0.44);
+            let left_cheek = pt(-0.78, 0.14);
+            let right_cheek = pt(0.78, 0.14);
+            let chin = pt(0.0, 0.84);
+            pts.push(left_ear_tip);
+            for i in 1..=5 {
+                pts.push(quad_bezier(left_ear_tip, pt(-0.34, -0.52), forehead, i as f32 / 5.0));
+            }
+            for i in 1..=5 {
+                pts.push(quad_bezier(forehead, pt(0.34, -0.52), right_ear_tip, i as f32 / 5.0));
+            }
+            for i in 1..=5 {
+                pts.push(quad_bezier(right_ear_tip, pt(0.92, -0.24), right_cheek, i as f32 / 5.0));
+            }
+            for i in 1..=5 {
+                pts.push(quad_bezier(right_cheek, pt(0.46, 0.64), chin, i as f32 / 5.0));
+            }
+            for i in 1..=5 {
+                pts.push(quad_bezier(chin, pt(-0.46, 0.64), left_cheek, i as f32 / 5.0));
+            }
+            for i in 1..5 {
+                pts.push(quad_bezier(left_cheek, pt(-0.92, -0.24), left_ear_tip, i as f32 / 5.0));
+            }
             if filled {
-                painter.line_segment([pt(-0.52, -0.10), pt(0.52, -0.10)], detail);
-                painter.line_segment([pt(-0.68, 0.34), pt(0.68, 0.34)], detail);
+                paint_star_mesh(painter, pt(0.0, 0.04), &pts, fill_color);
+                painter.add(egui::epaint::PathShape::closed_line(pts, fill_edge));
+            } else {
+                painter.add(egui::epaint::PathShape::closed_line(pts, outline));
             }
+            // Two sleek angled fox-mask eye slits.
+            paint_rounded_segment(painter, pt(-0.42, 0.02), pt(-0.16, 0.14), cutout);
+            paint_rounded_segment(painter, pt(0.42, 0.02), pt(0.16, 0.14), cutout);
         }
         CategoryIcon::Torii => {
-            // Iconic Japanese Torii gate: curved kasagi lintel, nuki beam, 2 pillars.
-            let lintel = vec![
-                pt(-0.96, -0.80),
-                pt(0.0, -0.68),
-                pt(0.96, -0.80),
-                pt(0.86, -0.54),
-                pt(0.0, -0.50),
-                pt(-0.86, -0.54),
-            ];
-            let nuki = egui::Rect::from_min_max(pt(-0.74, -0.28), pt(0.74, -0.10));
-            let left_pillar = egui::Rect::from_min_max(pt(-0.58, -0.52), pt(-0.34, 0.84));
-            let right_pillar = egui::Rect::from_min_max(pt(0.34, -0.52), pt(0.58, 0.84));
-            if filled {
-                paint_star_mesh(painter, pt(0.0, -0.62), &lintel, fill_color);
-                painter.rect_filled(nuki, 0.0, fill_color);
-                painter.rect_filled(left_pillar, 0.0, fill_color);
-                painter.rect_filled(right_pillar, 0.0, fill_color);
-                painter.rect_filled(
-                    egui::Rect::from_min_max(pt(-0.10, -0.50), pt(0.10, -0.10)),
-                    0.0,
-                    fill_color,
-                );
+            // Ultra-clean minimalist Torii gate using uniform bold rounded strokes.
+            let bar_stroke =
+                egui::Stroke::new(if filled { 2.25_f32 } else { 1.85_f32 }, active_color);
+            let sub_stroke =
+                egui::Stroke::new(if filled { 1.95_f32 } else { 1.65_f32 }, active_color);
+            // Gently upturned top kasagi curve.
+            let mut kasagi = Vec::with_capacity(11);
+            for i in 0..=10 {
+                let t = i as f32 / 10.0;
+                kasagi.push(quad_bezier(
+                    pt(-0.88, -0.68),
+                    pt(0.0, -0.44),
+                    pt(0.88, -0.68),
+                    t,
+                ));
             }
-            painter.add(egui::epaint::PathShape::closed_line(lintel, outline));
-            painter.rect_stroke(nuki, 0.0, outline, egui::StrokeKind::Middle);
-            painter.rect_stroke(left_pillar, 0.0, outline, egui::StrokeKind::Middle);
-            painter.rect_stroke(right_pillar, 0.0, outline, egui::StrokeKind::Middle);
+            paint_rounded_polyline(painter, kasagi, bar_stroke);
+            // Straight secondary nuki beam.
+            paint_rounded_segment(painter, pt(-0.68, -0.18), pt(0.68, -0.18), sub_stroke);
+            // Two clean vertical pillars.
+            paint_rounded_segment(painter, pt(-0.42, -0.48), pt(-0.46, 0.78), sub_stroke);
+            paint_rounded_segment(painter, pt(0.42, -0.48), pt(0.46, 0.78), sub_stroke);
         }
     }
 }

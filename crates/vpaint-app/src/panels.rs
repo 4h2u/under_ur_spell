@@ -1932,8 +1932,26 @@ impl super::app::EditorApp {
         });
     }
 
+    fn theme_color_picker(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Theme color:");
+            let mut rgb = self.theme_accent;
+            if ui.color_edit_button_srgb(&mut rgb).changed() {
+                self.theme_accent = rgb;
+                self.status = "Theme color updated".to_owned();
+            }
+            if crate::theme::button(ui, "Sakura")
+                .on_hover_text("Reset theme color to Sakura rose")
+                .clicked()
+            {
+                self.theme_accent = crate::settings::DEFAULT_THEME_ACCENT;
+                self.status = "Theme color reset to Sakura".to_owned();
+            }
+        });
+    }
+
     fn selection_fill_transparency_slider(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Selection marker transparency:");
             crate::theme::note_slider(ui.ctx());
             let mut transparency = self.selection_fill_transparency.min(100);
@@ -1961,21 +1979,7 @@ impl super::app::EditorApp {
                     }
                 });
         });
-        ui.horizontal(|ui| {
-            ui.label("Theme color:");
-            let mut rgb = self.theme_accent;
-            if ui.color_edit_button_srgb(&mut rgb).changed() {
-                self.theme_accent = rgb;
-                self.status = "Theme color updated".to_owned();
-            }
-            if crate::theme::button(ui, "Sakura")
-                .on_hover_text("Reset theme color to Sakura rose")
-                .clicked()
-            {
-                self.theme_accent = crate::settings::DEFAULT_THEME_ACCENT;
-                self.status = "Theme color reset to Sakura".to_owned();
-            }
-        });
+        self.theme_color_picker(ui);
         self.font_selector(ui, "vpaint_font");
         self.vector_zoom_content(ui, "dialog");
         self.selection_fill_transparency_slider(ui);
@@ -3469,6 +3473,9 @@ impl super::app::EditorApp {
     }
 
     fn tool_settings_section_inner(&mut self, ui: &mut egui::Ui, use_primary_path_id: bool) {
+        self.theme_color_picker(ui);
+        self.selection_fill_transparency_slider(ui);
+        ui.separator();
         crate::theme::heading(ui, self.tool.label());
         match self.tool {
             Tool::Brush
@@ -10156,7 +10163,7 @@ mod tests {
             .data(|data| data.get_temp::<f32>(egui::Id::new("vpaint_path_text_top")))
             .expect("path text box rendered in docked side_panel");
         assert!(
-            path_top < 160.0,
+            path_top < 240.0,
             "Path tool settings must appear near the top of the docked sidebar without scrolling, got y={path_top}"
         );
     }
