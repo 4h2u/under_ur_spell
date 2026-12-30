@@ -295,13 +295,24 @@ configure_fast_build_env() {
     case "${RUSTFLAGS:-}" in
         *-fuse-ld=*|*linker=*) return 0 ;;
     esac
-    local linker=""
-    if command -v mold >/dev/null 2>&1 && cc -fuse-ld=mold -Wl,--version >/dev/null 2>&1; then
+    local cc_bin="" linker="" probe_out="" cand
+    for cand in cc gcc clang; do
+        if command -v "$cand" >/dev/null 2>&1; then
+            cc_bin=$cand
+            break
+        fi
+    done
+    [ -n "$cc_bin" ] || return 0
+    probe_out=$(mktemp "${TMPDIR:-/tmp}/vpaint-ld-probe.XXXXXX" 2>/dev/null || true)
+    [ -n "$probe_out" ] || return 0
+    if command -v mold >/dev/null 2>&1 \
+        && printf 'int main(void){return 0;}\n' | "$cc_bin" -x c - -fuse-ld=mold -o "$probe_out" >/dev/null 2>&1; then
         linker=mold
     elif { command -v lld >/dev/null 2>&1 || command -v ld.lld >/dev/null 2>&1; } \
-        && cc -fuse-ld=lld -Wl,--version >/dev/null 2>&1; then
+        && printf 'int main(void){return 0;}\n' | "$cc_bin" -x c - -fuse-ld=lld -o "$probe_out" >/dev/null 2>&1; then
         linker=lld
     fi
+    rm -f -- "$probe_out"
     if [ -n "$linker" ]; then
         export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C link-arg=-fuse-ld=${linker}"
         echo "[install] Fast linker: $linker"
@@ -313,7 +324,7 @@ cargo_fetch_if_needed() {
     local stamp_file="$REPO_ROOT/target/.cargo-lock.sha256"
     local current_sha="" cached_sha=""
     if command -v sha256sum >/dev/null 2>&1 && [ -f "$lock_file" ]; then
-        current_sha=$(sha256sum "$lock_file" | awk '{print $1}')
+        current_sha="$(sha256sum "$lock_file" | awk '{print $1}'):${CARGO_HOME:-}"
         if [ -f "$stamp_file" ]; then
             cached_sha=$(cat "$stamp_file" 2>/dev/null || true)
         fi
@@ -369,7 +380,7 @@ if ! check_runtime_deps && [ "$RUN" -eq 1 ]; then
     fail "vpaint cannot be started without the Vulkan loader."
 fi
 
-VPAINT_BUILD_PROFILE="$BUILD_PROFILE" PREFIX="$PREFIX" "$REPO_ROOT/scripts/install-local.sh"
+VPAINT_SKIP_BUILD=1 VPAINT_BUILD_PROFILE="$BUILD_PROFILE" PREFIX="$PREFIX" "$REPO_ROOT/scripts/install-local.sh"
 
 if [ "$RUN" -eq 1 ]; then
     exec "$PREFIX/bin/vpaint"

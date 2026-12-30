@@ -323,6 +323,22 @@ if ($Uninstall) {
     exit 0
 }
 
+function Test-LldLinkWorks {
+    if ($null -eq (Get-Command lld-link -ErrorAction SilentlyContinue)) {
+        return $false
+    }
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $null = & lld-link --version 2>$null
+        return ($LASTEXITCODE -eq 0)
+    } catch {
+        return $false
+    } finally {
+        $ErrorActionPreference = $prevPref
+    }
+}
+
 function Initialize-CargoBuildEnv {
     if ([string]::IsNullOrWhiteSpace($env:RUSTC_WRAPPER) -and
         $null -ne (Get-Command sccache -ErrorAction SilentlyContinue)) {
@@ -337,7 +353,7 @@ function Initialize-CargoBuildEnv {
         -not [string]::IsNullOrWhiteSpace($env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER)) {
         return
     }
-    if ($null -ne (Get-Command lld-link -ErrorAction SilentlyContinue)) {
+    if (Test-LldLinkWorks) {
         $env:RUSTFLAGS = if ([string]::IsNullOrWhiteSpace($existingFlags)) {
             '-C linker=lld-link'
         } else {
@@ -374,7 +390,8 @@ if (-not $NoBuild) {
     if ($null -eq $nasmCmd) {
         Fail 'nasm was not found in PATH (required to build the AVIF decoder). Install it via "winget install NASM.NASM" or from https://nasm.us and re-run this script.'
     }
-    Initialize-CargoBuildEnv
+    $prevRustcWrapper = $env:RUSTC_WRAPPER
+    $prevRustFlags = $env:RUSTFLAGS
     $buildArgs = @('build', '--locked')
     if ($BuildProfile -eq 'release') {
         $buildArgs += '--release'
@@ -385,10 +402,13 @@ if (-not $NoBuild) {
     Write-Output "[install] Building binary and plugins ($BuildProfile)..."
     Push-Location $RepoRoot
     try {
+        Initialize-CargoBuildEnv
         & cargo @buildArgs
         $buildExit = $LASTEXITCODE
     } finally {
         Pop-Location
+        $env:RUSTC_WRAPPER = $prevRustcWrapper
+        $env:RUSTFLAGS = $prevRustFlags
     }
     if ($buildExit -ne 0) {
         Fail "cargo build failed with exit code $buildExit."

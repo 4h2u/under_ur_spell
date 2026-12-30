@@ -3113,7 +3113,7 @@ impl super::app::EditorApp {
                             .id_salt("vpaint_radial_tool_options_scroll")
                             .max_height(520.0)
                             .show(ui, |ui| {
-                                self.tool_settings_section(ui);
+                                self.settings_content(ui);
                             });
                     });
                 if !open {

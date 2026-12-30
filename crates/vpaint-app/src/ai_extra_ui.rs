@@ -1254,11 +1254,16 @@ mod tests {
     }
 
     fn release_sidecar_bin() -> Option<PathBuf> {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()?
             .parent()?
-            .join("target/release/vpaint-ai-sidecar");
-        path.is_file().then_some(path)
+            .to_path_buf();
+        [
+            root.join("target/release/vpaint-ai-sidecar"),
+            root.join("target/release-fast/vpaint-ai-sidecar"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file())
     }
 
     fn has_arg_pair(args: &[String], flag: &str, value: &str) -> bool {

@@ -2336,16 +2336,22 @@ mod tests {
         let script = dir.join("matte-sidecar");
         // Minimal POSIX sh script that delegates to python3/or copies input? No, we can't rely on python3/PIL;
         // use the real built sidecar if present, or skip if not built, and test with matte-luma fixture!
-        let sidecar_bin = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        let workspace_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
             .parent()
             .unwrap()
-            .join("target/release/vpaint-ai-sidecar");
-        if !sidecar_bin.is_file() {
+            .to_path_buf();
+        let sidecar_bin = [
+            workspace_root.join("target/release/vpaint-ai-sidecar"),
+            workspace_root.join("target/release-fast/vpaint-ai-sidecar"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file());
+        let Some(sidecar_bin) = sidecar_bin else {
             let _ = std::fs::remove_dir_all(dir);
             return;
-        }
+        };
         let model = dir.join("matte-luma.txt");
         std::fs::write(&model, "vpaint-ai-fixture\nkind=matte-luma\n").unwrap();
         let mut app = EditorApp::test_new(Document::new(4, 2));

@@ -354,8 +354,11 @@ function Start-InstalledApp {
 }
 
 # Validate mutually exclusive options.
-if ($Rollback -and ($Check -or $NoPull)) {
-    Fail '-Rollback cannot be combined with -Check or -NoPull.' 2
+if ($Rollback -and ($Check -or $NoPull -or $Force -or $FullRelease -or $PruneCache)) {
+    Fail '-Rollback cannot be combined with -Check, -NoPull, -Force, -FullRelease, or -PruneCache.' 2
+}
+if ($Check -and ($Force -or $FullRelease -or $PruneCache)) {
+    Fail '-Check cannot be combined with -Force, -FullRelease, or -PruneCache.' 2
 }
 if ($Check -and $Run) {
     Fail '-Check cannot be combined with -Run.' 2
@@ -497,6 +500,22 @@ if ($cmp.SourceCommit -eq 'none') {
     Fail 'Could not determine source git HEAD commit.'
 }
 
+function Test-LldLinkWorks {
+    if ($null -eq (Get-Command lld-link -ErrorAction SilentlyContinue)) {
+        return $false
+    }
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $null = & lld-link --version 2>$null
+        return ($LASTEXITCODE -eq 0)
+    } catch {
+        return $false
+    } finally {
+        $ErrorActionPreference = $prevPref
+    }
+}
+
 function Initialize-CargoBuildEnv {
     if ([string]::IsNullOrWhiteSpace($env:RUSTC_WRAPPER) -and
         $null -ne (Get-Command sccache -ErrorAction SilentlyContinue)) {
@@ -511,13 +530,43 @@ function Initialize-CargoBuildEnv {
         -not [string]::IsNullOrWhiteSpace($env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER)) {
         return
     }
-    if ($null -ne (Get-Command lld-link -ErrorAction SilentlyContinue)) {
+    if (Test-LldLinkWorks) {
         $env:RUSTFLAGS = if ([string]::IsNullOrWhiteSpace($existingFlags)) {
             '-C linker=lld-link'
         } else {
             "$existingFlags -C linker=lld-link"
         }
         Write-Output '[update] Fast linker: lld-link'
+    }
+}
+
+function Install-UpdatedFileSafe {
+    param(
+        [string]$Source,
+        [string]$Destination
+    )
+    $tmp = "$Destination.tmp"
+    $prev = "$Destination.prev"
+    if (Test-Path -LiteralPath $tmp -PathType Leaf) {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    }
+    Copy-Item -LiteralPath $Source -Destination $tmp -Force
+    $backedUp = $false
+    try {
+        # Rename-aside works even when vpaint.exe currently has plugin DLLs loaded
+        # via LoadLibraryW or an MCP client has vpaint-mcp*.exe open.
+        $backedUp = Move-AsideIfExists -Path $Destination -BackupPath $prev
+        Move-Item -LiteralPath $tmp -Destination $Destination -Force -ErrorAction Stop
+    } catch {
+        if (Test-Path -LiteralPath $tmp -PathType Leaf) {
+            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        }
+        if ($backedUp -and
+            (Test-Path -LiteralPath $prev -PathType Leaf) -and
+            -not (Test-Path -LiteralPath $Destination -PathType Leaf)) {
+            Move-Item -LiteralPath $prev -Destination $Destination -Force -ErrorAction SilentlyContinue
+        }
+        throw
     }
 }
 
@@ -531,7 +580,11 @@ function Invoke-CleanupStaleInstallLeftovers {
         'vpaint.exe.tmp',
         'vpaint-mcp.exe.tmp',
         'vpaint-mcp-live.exe.tmp',
+        'vpaint-mcp.exe.prev',
+        'vpaint-mcp-live.exe.prev',
+        'vpaint-ai-sidecar.exe.prev',
         'update.ps1.tmp',
+        'update.ps1.prev',
         'installed-commit.prev.tmp',
         'vpaint.exe.rollback',
         'installed-commit.rollback'
@@ -545,10 +598,26 @@ function Invoke-CleanupStaleInstallLeftovers {
             }
         }
     }
+    # Clean up unlocked `*.prev.old.<timestamp>` files created by earlier running-binary swaps
+    # (never touches `vpaint.exe.prev` or `installed-commit.prev` needed for `-Rollback`).
+    $staleOldBackups = @(Get-ChildItem -LiteralPath $InstallDir -Filter '*.prev.old.*' -File -ErrorAction SilentlyContinue)
+    foreach ($f in $staleOldBackups) {
+        Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue
+        if (-not (Test-Path -LiteralPath $f.FullName -PathType Leaf)) {
+            $removed++
+        }
+    }
     $pluginsDir = Join-Path $InstallDir 'plugins'
     if (Test-Path -LiteralPath $pluginsDir -PathType Container) {
-        $stalePluginTemps = @(Get-ChildItem -LiteralPath $pluginsDir -Filter '*.tmp' -File -ErrorAction SilentlyContinue)
-        foreach ($f in $stalePluginTemps) {
+        $stalePluginFiles = @(
+            Get-ChildItem -LiteralPath $pluginsDir -File -ErrorAction SilentlyContinue |
+                Where-Object {
+                    $_.Name.EndsWith('.tmp', [System.StringComparison]::OrdinalIgnoreCase) -or
+                    $_.Name.EndsWith('.dll.prev', [System.StringComparison]::OrdinalIgnoreCase) -or
+                    $_.Name -like '*.prev.old.*'
+                }
+        )
+        foreach ($f in $stalePluginFiles) {
             Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue
             if (-not (Test-Path -LiteralPath $f.FullName -PathType Leaf)) {
                 $removed++
@@ -556,7 +625,7 @@ function Invoke-CleanupStaleInstallLeftovers {
         }
     }
     if ($removed -gt 0) {
-        Write-Output "[update] Removed $removed orphaned temporary/rollback file(s) from '$InstallDir'."
+        Write-Output "[update] Removed $removed orphaned temporary/backup file(s) from '$InstallDir'."
     }
 }
 
@@ -630,8 +699,6 @@ if ($null -eq $cargoCmd) {
     Fail 'cargo was not found in PATH. Install Rust via rustup from https://rustup.rs and re-run this script.'
 }
 
-Initialize-CargoBuildEnv
-
 $buildArgs = @('build', '--locked')
 if ($BuildProfile -eq 'release') {
     $buildArgs += '--release'
@@ -652,13 +719,18 @@ if (Test-Path -LiteralPath $pluginsDest -PathType Container) {
     $buildArgs += @('-p', 'vpaint-plugin-sepia', '-p', 'vpaint-plugin-ascii-wake')
 }
 
+$prevRustcWrapper = $env:RUSTC_WRAPPER
+$prevRustFlags = $env:RUSTFLAGS
 Write-Output "[update] Building ($BuildProfile)..."
 Push-Location $ResolvedSource
 try {
+    Initialize-CargoBuildEnv
     & cargo @buildArgs
     $buildExit = $LASTEXITCODE
 } finally {
     Pop-Location
+    $env:RUSTC_WRAPPER = $prevRustcWrapper
+    $env:RUSTFLAGS = $prevRustFlags
 }
 if ($buildExit -ne 0) {
     Fail "cargo build failed with exit code $buildExit."
@@ -700,23 +772,26 @@ try {
     Fail "Failed to install new binary: $($_.Exception.Message)"
 }
 
-# Sync updated MCP binaries and plugins when present in the build output.
+# Sync updated MCP binaries and plugins safely via rename-aside so loaded DLLs or
+# running MCP processes never fail with Windows file-lock errors.
 foreach ($mcpExe in @('vpaint-mcp.exe', 'vpaint-mcp-live.exe')) {
     $builtMcp = Join-Path $BuildOutDir $mcpExe
     if (Test-Path -LiteralPath $builtMcp -PathType Leaf) {
-        $destMcp = Join-Path $ResolvedPrefix $mcpExe
-        $tmpMcp = "$destMcp.tmp"
-        Copy-Item -LiteralPath $builtMcp -Destination $tmpMcp -Force
-        Move-Item -LiteralPath $tmpMcp -Destination $destMcp -Force
+        try {
+            Install-UpdatedFileSafe -Source $builtMcp -Destination (Join-Path $ResolvedPrefix $mcpExe)
+        } catch {
+            Write-Warning "Could not update '$mcpExe' ($($_.Exception.Message)); vpaint.exe was updated."
+        }
     }
 }
 if (Test-Path -LiteralPath $pluginsDest -PathType Container) {
     $pluginDlls = @(Get-ChildItem -LiteralPath $BuildOutDir -Filter 'vpaint_plugin_*.dll' -File -ErrorAction SilentlyContinue)
     foreach ($dll in $pluginDlls) {
-        $destDll = Join-Path $pluginsDest $dll.Name
-        $tmpDll = "$destDll.tmp"
-        Copy-Item -LiteralPath $dll.FullName -Destination $tmpDll -Force
-        Move-Item -LiteralPath $tmpDll -Destination $destDll -Force
+        try {
+            Install-UpdatedFileSafe -Source $dll.FullName -Destination (Join-Path $pluginsDest $dll.Name)
+        } catch {
+            Write-Warning "Could not update plugin '$($dll.Name)' ($($_.Exception.Message)); vpaint.exe was updated."
+        }
     }
 }
 

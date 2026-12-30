@@ -2252,10 +2252,16 @@ pub(crate) fn advance_update_progress(progress: &mut UpdateInstallProgress, line
         return;
     }
 
+    if trimmed.starts_with("[install] Building (") || trimmed.starts_with("[update] Building (") {
+        apply(0.35, "Building vpaint…".to_owned(), false);
+        return;
+    }
+
     if trimmed.contains("Updating crates.io")
         || trimmed.starts_with("Locking")
         || trimmed.starts_with("Downloading")
         || trimmed.contains(" Downloading ")
+        || trimmed.starts_with("[install] Fetching Cargo")
     {
         apply(0.34, "Fetching crates…".to_owned(), false);
         return;
