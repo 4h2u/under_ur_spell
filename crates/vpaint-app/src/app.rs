@@ -2518,6 +2518,10 @@ pub(crate) struct EditorApp {
     pub(crate) radial_resize_start_distance: f32,
     pub(crate) radial_click_button: crate::settings::RadialClickButton,
     pub(crate) radial_palette: Option<Vec<Rgba8>>,
+    /// Non-modal Radial popover flags (intentionally excluded from
+    /// `any_non_text_dialog_open()` so Spacebar pan & Enter commit keep working).
+    pub(crate) show_radial_tool_options: bool,
+    pub(crate) show_radial_color_editor: bool,
     pub(crate) display_profile: Option<PathBuf>,
     pub(crate) softproof_profile: Option<PathBuf>,
     pub(crate) display_profile_input: String,
@@ -3247,7 +3251,7 @@ impl EditorApp {
             show_side_panel: settings.show_side_panel,
             window_design: settings.window_design,
             panel_geometry: settings.panel_geometry,
-            floating_tools_manual_size: [false, false],
+            floating_tools_manual_size: settings.floating_tools_manual_size,
             radial_pages: [0; 5],
             radial_outer_radius: settings.radial_outer_radius,
             radial_radii: settings.radial_radii,
@@ -3266,6 +3270,8 @@ impl EditorApp {
                     .map(|rgb| Rgba8::opaque(rgb[0], rgb[1], rgb[2]))
                     .collect()
             }),
+            show_radial_tool_options: false,
+            show_radial_color_editor: false,
             display_profile_input: settings
                 .display_profile
                 .as_ref()
@@ -4047,6 +4053,7 @@ impl EditorApp {
             show_side_panel: self.show_side_panel,
             window_design: self.window_design,
             panel_geometry: self.panel_geometry,
+            floating_tools_manual_size: self.floating_tools_manual_size,
             radial_outer_radius: self.radial_outer_radius,
             radial_radii: self.radial_radii,
             radial_click_button: self.radial_click_button,
@@ -4365,6 +4372,12 @@ impl EditorApp {
     pub(crate) fn set_window_design(&mut self, design: crate::settings::WindowDesign) {
         if self.window_design != design {
             self.window_design = design;
+            self.fit_pending = true;
+            self.fit_retry_frames = 2;
+            if design != crate::settings::WindowDesign::Radial {
+                self.show_radial_tool_options = false;
+                self.show_radial_color_editor = false;
+            }
             self.status = format!("Window design: {}", design.label());
             self.settings_dirty = true;
         }
@@ -4393,6 +4406,15 @@ impl EditorApp {
         }
     }
 
+    /// Updates only the screen position (`x`, `y`) of a panel, preserving its
+    /// stored floating `width` and `height` (used by Radial drag/resize).
+    pub(crate) fn set_panel_pos(&mut self, panel: PanelKind, x: f32, y: f32) {
+        let mut rect = self.panel_rect(panel);
+        rect.x = x;
+        rect.y = y;
+        self.set_panel_rect(panel, rect);
+    }
+
     pub(crate) fn effective_radial_palette(&self) -> Vec<Rgba8> {
         self.radial_palette
             .clone()
@@ -4415,15 +4437,11 @@ impl EditorApp {
         }
         self.radial_outer_radius = radius;
         self.radial_radii = [radius; 5];
-        let diameter = (radius + 16.0) * 2.0;
-        for geometry in &mut self.panel_geometry {
-            geometry.width = diameter;
-            geometry.height = diameter;
-        }
         self.settings_dirty = true;
     }
 
-    /// Sets the size of exactly one radial wheel (edge drag).
+    /// Sets the size of exactly one radial wheel (edge drag), without
+    /// clobbering the panel's Floating `width` / `height`.
     pub(crate) fn set_radial_panel_radius(&mut self, panel: PanelKind, radius: f32) {
         let radius = if radius.is_finite() {
             radius.clamp(
@@ -4438,9 +4456,6 @@ impl EditorApp {
             return;
         }
         self.radial_radii[index] = radius;
-        let diameter = (radius + 16.0) * 2.0;
-        self.panel_geometry[index].width = diameter;
-        self.panel_geometry[index].height = diameter;
         self.settings_dirty = true;
     }
 
@@ -8521,12 +8536,13 @@ mod tests {
     #[test]
     fn radial_settings_are_live_coherent_and_resettable() {
         let mut app = EditorApp::test_new(Document::new(4, 4));
+        let before_geometry = app.panel_geometry;
         app.set_radial_outer_radius(200.0);
         assert_eq!(app.radial_outer_radius, 200.0);
-        assert!(
-            app.panel_geometry
-                .iter()
-                .all(|rect| rect.width == 432.0 && rect.height == 432.0)
+        assert_eq!(app.radial_radii, [200.0; 5]);
+        assert_eq!(
+            app.panel_geometry, before_geometry,
+            "changing radial outer radius must not clobber Floating panel width/height"
         );
         app.set_radial_click_button(crate::settings::RadialClickButton::Right);
         app.set_radial_palette(vec![Rgba8::RED, Rgba8::RED, Rgba8::BLUE]);
@@ -8552,6 +8568,86 @@ mod tests {
         );
         assert!(app.radial_palette.is_none());
         assert_eq!(app.effective_radial_palette(), crate::color_ui::PALETTE);
+        assert_eq!(app.panel_geometry, before_geometry);
+    }
+
+    #[test]
+    fn set_window_design_refits_canvas_and_clears_radial_popovers() {
+        let mut app = EditorApp::test_new(Document::new(32, 32));
+        app.fit_pending = false;
+        app.fit_retry_frames = 0;
+
+        app.set_window_design(crate::settings::WindowDesign::Radial);
+        assert!(app.fit_pending);
+        assert_eq!(app.fit_retry_frames, 2);
+
+        app.show_radial_tool_options = true;
+        app.show_radial_color_editor = true;
+        assert!(
+            !app.any_non_text_dialog_open(),
+            "non-modal radial popovers must not block Spacebar pan or Enter commit"
+        );
+
+        // No-op when re-selecting the active design.
+        app.fit_pending = false;
+        app.fit_retry_frames = 0;
+        app.set_window_design(crate::settings::WindowDesign::Radial);
+        assert!(!app.fit_pending);
+        assert!(app.show_radial_tool_options);
+        assert!(app.show_radial_color_editor);
+
+        // Switching away from Radial clears both radial popovers and requests a re-fit.
+        app.set_window_design(crate::settings::WindowDesign::Floating);
+        assert!(app.fit_pending);
+        assert_eq!(app.fit_retry_frames, 2);
+        assert!(!app.show_radial_tool_options);
+        assert!(!app.show_radial_color_editor);
+
+        app.fit_pending = false;
+        app.fit_retry_frames = 0;
+        app.set_window_design(crate::settings::WindowDesign::Docked);
+        assert!(app.fit_pending);
+        assert_eq!(app.fit_retry_frames, 2);
+    }
+
+    #[test]
+    fn radial_panel_resize_and_move_preserve_floating_dimensions() {
+        let mut app = EditorApp::test_new(Document::new(32, 32));
+        let floating_rect = crate::settings::PanelWindowRect::new(40.0, 90.0, 310.0, 480.0);
+        app.set_panel_rect(PanelKind::Layers, floating_rect);
+
+        app.set_radial_panel_radius(PanelKind::Layers, 190.0);
+        assert_eq!(app.radial_radii[PanelKind::Layers as usize], 190.0);
+        assert_eq!(app.panel_rect(PanelKind::Layers), floating_rect);
+
+        app.set_panel_pos(PanelKind::Layers, 250.0, 140.0);
+        let moved = app.panel_rect(PanelKind::Layers);
+        assert_eq!(moved.x, 250.0);
+        assert_eq!(moved.y, 140.0);
+        assert_eq!(moved.width, floating_rect.width);
+        assert_eq!(moved.height, floating_rect.height);
+    }
+
+    #[test]
+    fn floating_tools_manual_size_roundtrips_through_editor_app() {
+        let ctx = egui::Context::default();
+        let mut settings = crate::settings::PersistedSettings::default();
+        settings.floating_tools_manual_size = [true, false];
+        let app = EditorApp::from_loaded(
+            Document::new(8, 8),
+            GpuBridge::test_stub(),
+            None,
+            None,
+            "Test".to_owned(),
+            None,
+            settings,
+            &ctx,
+        );
+        assert_eq!(app.floating_tools_manual_size, [true, false]);
+        assert_eq!(
+            app.current_settings().floating_tools_manual_size,
+            [true, false]
+        );
     }
 
     #[test]

@@ -500,11 +500,13 @@ pub(crate) fn default_radial_radii() -> [f32; 5] {
 
 pub(crate) fn default_panel_geometry() -> [PanelWindowRect; 5] {
     [
-        PanelWindowRect::new(16.0, 80.0, 220.0, 520.0),
-        PanelWindowRect::new(260.0, 100.0, 340.0, 420.0),
-        PanelWindowRect::new(620.0, 80.0, 360.0, 540.0),
-        PanelWindowRect::new(940.0, 120.0, 320.0, 420.0),
-        PanelWindowRect::new(300.0, 60.0, 460.0, 680.0),
+        // Tools (left edge), History (bottom-left), Layers (top-right),
+        // Colors (bottom-right), Settings (upper right-of-center).
+        PanelWindowRect::new(16.0, 80.0, 96.0, 620.0),
+        PanelWindowRect::new(128.0, 520.0, 280.0, 320.0),
+        PanelWindowRect::new(1084.0, 80.0, 340.0, 420.0),
+        PanelWindowRect::new(1084.0, 520.0, 340.0, 320.0),
+        PanelWindowRect::new(728.0, 80.0, 340.0, 520.0),
     ]
 }
 
@@ -703,6 +705,10 @@ pub(crate) struct PersistedSettings {
     pub(crate) window_design: WindowDesign,
     /// Tools, History, Layers, Colors, Settings (in this order).
     pub(crate) panel_geometry: [PanelWindowRect; 5],
+    /// Tracks whether the user manually resized the Floating Tools window on
+    /// `[width, height]`, so manual sizing survives restarts.
+    #[serde(default)]
+    pub(crate) floating_tools_manual_size: [bool; 2],
     pub(crate) radial_outer_radius: f32,
     /// Per panel (Tools/History/Layers/Colors/Settings) stored
     /// radial size, independent of the global slider.
@@ -836,6 +842,7 @@ impl Default for PersistedSettings {
             show_side_panel: DEFAULT_SHOW_SIDE_PANEL,
             window_design: WindowDesign::Docked,
             panel_geometry: default_panel_geometry(),
+            floating_tools_manual_size: [false, false],
             radial_outer_radius: DEFAULT_RADIAL_OUTER_RADIUS,
             radial_radii: default_radial_radii(),
             radial_click_button: RadialClickButton::Left,
@@ -1543,10 +1550,56 @@ mod tests {
             serde_json::from_slice(br#"{"version":1}"#).expect("legacy settings");
         assert_eq!(legacy.window_design, WindowDesign::Docked);
         assert_eq!(legacy.panel_geometry, defaults);
+        assert_eq!(legacy.floating_tools_manual_size, [false, false]);
         assert_eq!(legacy.radial_outer_radius, DEFAULT_RADIAL_OUTER_RADIUS);
         assert_eq!(legacy.radial_radii, default_radial_radii());
         assert_eq!(legacy.radial_click_button, RadialClickButton::Left);
         assert!(legacy.radial_palette.is_none());
+    }
+
+    #[test]
+    fn floating_tools_manual_size_roundtrips_and_defaults_false_for_legacy_json() {
+        let legacy: PersistedSettings =
+            serde_json::from_slice(br#"{"version":1,"window_design":"floating"}"#)
+                .expect("legacy json without floating_tools_manual_size");
+        assert_eq!(legacy.floating_tools_manual_size, [false, false]);
+
+        let settings = PersistedSettings {
+            floating_tools_manual_size: [true, false],
+            ..PersistedSettings::default()
+        };
+        let encoded = serde_json::to_vec(&settings).expect("serialize");
+        let decoded: PersistedSettings = serde_json::from_slice(&encoded).expect("deserialize");
+        assert_eq!(decoded.floating_tools_manual_size, [true, false]);
+
+        let both = PersistedSettings {
+            floating_tools_manual_size: [true, true],
+            ..PersistedSettings::default()
+        };
+        let encoded_both = serde_json::to_vec(&both).expect("serialize");
+        let decoded_both: PersistedSettings =
+            serde_json::from_slice(&encoded_both).expect("deserialize");
+        assert_eq!(decoded_both.floating_tools_manual_size, [true, true]);
+    }
+
+    #[test]
+    fn default_panel_geometry_fits_1440x900_without_overlapping() {
+        let rects = default_panel_geometry();
+        for (i, a) in rects.iter().enumerate() {
+            assert!(a.x >= 0.0 && a.y >= 0.0);
+            assert!(a.x + a.width <= 1440.0, "panel {i} exceeds 1440 width");
+            assert!(a.y + a.height <= 900.0, "panel {i} exceeds 900 height");
+            for (j, b) in rects.iter().enumerate().skip(i + 1) {
+                let overlaps = a.x < b.x + b.width
+                    && a.x + a.width > b.x
+                    && a.y < b.y + b.height
+                    && a.y + a.height > b.y;
+                assert!(
+                    !overlaps,
+                    "default panels {i} ({a:?}) and {j} ({b:?}) should not overlap"
+                );
+            }
+        }
     }
 
     #[test]

@@ -22,16 +22,9 @@ pub(crate) fn tool_row(ui: &mut egui::Ui, selected: bool, tool: Tool) -> egui::R
         egui::vec2(16.0 * scale, 16.0 * scale),
     );
     paint(ui.painter(), icon, tool, icon_color);
-    ui.painter().text(
-        rect.min + egui::vec2(22.0 * scale, 3.0 * scale),
-        egui::Align2::LEFT_TOP,
-        tool.label(),
-        egui::FontId::proportional(12.5 * scale),
-        text_color,
-    );
-    // Show the keyboard shortcut next to the tool while hovering. Tooltips
-    // already carry the full explanation (including group cycling).
-    if response.hovered()
+    // Measure the hover shortcut badge first so long tool labels can be clipped
+    // cleanly to the left of the badge instead of overlapping it.
+    let hover_badge = if response.hovered()
         && let Some(key) = tool.shortcut()
     {
         let label = if tool.shortcut_group().is_some() {
@@ -50,6 +43,30 @@ pub(crate) fn tool_row(ui: &mut egui::Ui, selected: bool, tool: Tool) -> egui::R
             ),
             galley.size() + egui::vec2(8.0 * scale, 4.0 * scale),
         );
+        Some((badge, label, font))
+    } else {
+        None
+    };
+    let label_left = rect.left() + 22.0 * scale;
+    let label_right = hover_badge
+        .as_ref()
+        .map_or(rect.right() - 2.0 * scale, |(badge, _, _)| {
+            (badge.left() - 4.0 * scale).max(label_left)
+        });
+    let label_clip = ui.painter().clip_rect().intersect(egui::Rect::from_min_max(
+        egui::pos2(label_left, rect.top()),
+        egui::pos2(label_right, rect.bottom()),
+    ));
+    ui.painter().with_clip_rect(label_clip).text(
+        rect.min + egui::vec2(22.0 * scale, 3.0 * scale),
+        egui::Align2::LEFT_TOP,
+        tool.label(),
+        egui::FontId::proportional(12.5 * scale),
+        text_color,
+    );
+    // Show the keyboard shortcut next to the tool while hovering. Tooltips
+    // already carry the full explanation (including group cycling).
+    if let Some((badge, label, font)) = hover_badge {
         ui.painter()
             .rect_filled(badge, 3.0 * scale, accent.gamma_multiply(0.16));
         ui.painter().text(

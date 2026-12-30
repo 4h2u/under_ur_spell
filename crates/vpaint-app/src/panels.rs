@@ -72,6 +72,27 @@ const TOOL_GROUPS: &[(&str, &str, &[Tool])] = &[
     ),
 ];
 
+/// Flattened tool order matching [`TOOL_GROUPS`] so Floating and Radial tool
+/// palettes group related tools (selection, shapes, retouch, navigation) together.
+const fn ordered_tools() -> [Tool; Tool::COUNT] {
+    let mut out = [Tool::Brush; Tool::COUNT];
+    let mut idx = 0;
+    let mut group_idx = 0;
+    while group_idx < TOOL_GROUPS.len() {
+        let tools = TOOL_GROUPS[group_idx].2;
+        let mut tool_idx = 0;
+        while tool_idx < tools.len() {
+            out[idx] = tools[tool_idx];
+            idx += 1;
+            tool_idx += 1;
+        }
+        group_idx += 1;
+    }
+    out
+}
+
+const ORDERED_TOOLS: [Tool; Tool::COUNT] = ordered_tools();
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConfirmShortcut {
     Save,
@@ -282,9 +303,14 @@ fn layer_icon_button(
 fn radial_action_hotkey(action: &crate::radial::RadialAction) -> Option<String> {
     use crate::radial::RadialAction;
     match action {
-        RadialAction::Tool(tool) => tool
-            .shortcut()
-            .map(|key| key.to_ascii_uppercase().to_string()),
+        RadialAction::Tool(tool) => tool.shortcut().map(|key| {
+            let upper = key.to_ascii_uppercase();
+            if tool.shortcut_group().is_some() {
+                format!("{upper} ⇄")
+            } else {
+                upper.to_string()
+            }
+        }),
         RadialAction::Undo => Some("Ctrl+Z".to_owned()),
         RadialAction::Redo => Some("Ctrl+Y".to_owned()),
         RadialAction::AddLayer => Some("Ctrl+Shift+N".to_owned()),
@@ -292,6 +318,68 @@ fn radial_action_hotkey(action: &crate::radial::RadialAction) -> Option<String> 
         RadialAction::DeleteLayer => Some("Ctrl+Shift+Del".to_owned()),
         RadialAction::SettingsDialog => Some("Alt+X".to_owned()),
         _ => None,
+    }
+}
+
+/// Concise, unambiguous label for radial tool segments so long tool names
+/// (e.g. "Ellipse Select" vs "Ellipse") never truncate into collisions.
+fn radial_tool_label(tool: Tool) -> &'static str {
+    match tool {
+        Tool::Brush => "Brush",
+        Tool::Eraser => "Eraser",
+        Tool::Pencil => "Pencil",
+        Tool::Fill => "Fill",
+        Tool::Gradient => "Gradient",
+        Tool::CloneStamp => "Clone",
+        Tool::Recolor => "Recolor",
+        Tool::Eyedropper => "Dropper",
+        Tool::RectSelect => "Rect Sel",
+        Tool::EllipseSelect => "Ellip Sel",
+        Tool::LassoSelect => "Lasso",
+        Tool::MagicWand => "Wand",
+        Tool::MoveSelection => "Move Sel",
+        Tool::AiZone => "AI Zone",
+        Tool::LineShape => "Line",
+        Tool::CurveShape => "Curve",
+        Tool::RectangleShape => "Rect",
+        Tool::RoundedRect => "Round Rect",
+        Tool::EllipseShape => "Ellipse",
+        Tool::PolygonShape => "Polygon",
+        Tool::FreeformShape => "Freeform",
+        Tool::Text => "Text",
+        Tool::Path => "Path",
+        Tool::Smudge => "Smudge",
+        Tool::BlurBrush => "Blur",
+        Tool::SharpenBrush => "Sharpen",
+        Tool::Dodge => "Dodge",
+        Tool::Burn => "Burn",
+        Tool::Sponge => "Sponge",
+        Tool::Healing => "Healing",
+        Tool::Liquify => "Liquify",
+        Tool::Move => "Move",
+        Tool::Crop => "Crop",
+        Tool::Zoom => "Zoom",
+        Tool::Pan => "Pan",
+        Tool::Measure => "Measure",
+    }
+}
+
+/// Computes the center text and optional hotkey for a radial wheel. When a
+/// segment is hovered, ONLY that segment's hotkey is shown (never falling back
+/// to the currently selected item's hotkey).
+fn radial_center_display(
+    model: &crate::radial::RadialPanelModel,
+    hovered_item: Option<&crate::radial::RadialItem>,
+) -> (String, Option<String>) {
+    if let Some(item) = hovered_item {
+        (item.label.clone(), radial_action_hotkey(&item.action))
+    } else {
+        let selected_hotkey = model
+            .items
+            .iter()
+            .find(|item| item.selected)
+            .and_then(|item| radial_action_hotkey(&item.action));
+        (model.center_label.clone(), selected_hotkey)
     }
 }
 
@@ -1478,7 +1566,7 @@ impl super::app::EditorApp {
                                     Some(key) => {
                                         format!("{} — {}", key.to_ascii_uppercase(), tool.label())
                                     }
-                                    None => format!("{} (drag)", tool.label()),
+                                    None => tool.label().to_owned(),
                                 };
                                 if crate::tool_icon::tool_row(ui, self.tool == tool, tool)
                                     .on_hover_text(hint)
@@ -1515,17 +1603,18 @@ impl super::app::EditorApp {
         let grid_width = columns as f32 * cell + (columns - 1) as f32 * gap;
         let rows = Tool::COUNT.div_ceil(columns) as f32;
         let grid_height = rows * cell + (rows - 1.0) * gap;
-        // Straight top-down layout: icon grid first, then the vertical zoom
-        // controls. The old bottom-up wrapper let the vertical zoom column
-        // overlap the grid and collapsed the scroll area to a few rows.
+        // Straight top-down layout: icon grid first, then the zoom controls.
+        // Measure the real available height BEFORE allocating any container so
+        // shortening the floating window actually scrolls the tool grid while
+        // keeping all four zoom buttons visible at the bottom.
         let zoom_widths = ui
             .ctx()
             .data(|data| data.get_temp::<[f32; 4]>(egui::Id::new("vpaint_tools_zoom_widths")))
-            .unwrap_or([18.0, 18.0, 28.0, 26.0]);
+            .unwrap_or([18.0 * scale, 18.0 * scale, 28.0 * scale, 26.0 * scale]);
         let zoom_heights = ui
             .ctx()
             .data(|data| data.get_temp::<[f32; 4]>(egui::Id::new("vpaint_tools_zoom_heights")))
-            .unwrap_or([22.0; 4]);
+            .unwrap_or([22.0 * scale; 4]);
         let zoom_columns = if columns <= 2 {
             1
         } else {
@@ -1553,15 +1642,23 @@ impl super::app::EditorApp {
             }
         }
         zoom_height += zoom_row_height;
+        let item_spacing_y = ui.spacing().item_spacing.y;
+        let separator_height = 6.0_f32.max(item_spacing_y);
+        let zoom_reserve = zoom_height + separator_height + 2.0 * item_spacing_y;
+        let avail_h = ui.available_height();
+        let max_grid_height = if scrollable {
+            (avail_h - zoom_reserve).max(cell).min(grid_height)
+        } else {
+            grid_height
+        };
+        let natural_height = grid_height + zoom_reserve;
         ui.allocate_ui_with_layout(
-            egui::vec2(grid_width, grid_height + zoom_height + 2.0 * gap),
+            egui::vec2(grid_width, max_grid_height + zoom_reserve),
             egui::Layout::top_down(egui::Align::Min),
             |ui| {
-                let content_top = ui.min_rect().top();
-                let max_grid_height = ui.available_height().max(2.0 * cell).min(grid_height);
                 let mut grid = |ui: &mut egui::Ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
-                    for chunk in Tool::ALL.chunks(columns) {
+                    for chunk in ORDERED_TOOLS.chunks(columns) {
                         let row_width =
                             chunk.len() as f32 * cell + chunk.len().saturating_sub(1) as f32 * gap;
                         ui.allocate_ui_with_layout(
@@ -1581,7 +1678,7 @@ impl super::app::EditorApp {
                                             key.to_ascii_uppercase(),
                                             tool.label()
                                         ),
-                                        None => format!("{} (drag)", tool.label()),
+                                        None => tool.label().to_owned(),
                                     };
                                     let response = crate::tool_icon::tool_icon_button(
                                         ui,
@@ -1621,7 +1718,9 @@ impl super::app::EditorApp {
                 } else {
                     grid(ui);
                 }
-                ui.add(egui::Separator::default().shrink(ui.available_width() - grid_width));
+                ui.add(
+                    egui::Separator::default().shrink((ui.available_width() - grid_width).max(0.0)),
+                );
                 let zoom = ui.allocate_ui_with_layout(
                     egui::vec2(grid_width, zoom_height),
                     egui::Layout::top_down(egui::Align::Min),
@@ -1704,10 +1803,7 @@ impl super::app::EditorApp {
                         egui::Id::new("vpaint_tools_zoom_height"),
                         zoom.response.rect.height(),
                     );
-                    data.insert_temp(
-                        egui::Id::new("vpaint_tools_natural_height"),
-                        zoom.response.rect.bottom() - content_top,
-                    );
+                    data.insert_temp(egui::Id::new("vpaint_tools_natural_height"), natural_height);
                 });
             },
         );
@@ -1765,24 +1861,38 @@ impl super::app::EditorApp {
             }
             ui.separator();
             egui::ScrollArea::vertical().show(ui, |ui| {
+                let mut need_sep = false;
                 if self.show_side_panel {
-                    self.theme_and_font_content(ui);
-                    ui.separator();
+                    self.tool_settings_section(ui);
+                    need_sep = true;
                 }
                 if self.show_layers_panel {
+                    if need_sep {
+                        ui.separator();
+                    }
                     self.layers_section(ui);
                     ui.separator();
                     self.layer_properties_section(ui);
-                    ui.separator();
+                    need_sep = true;
                 }
                 if self.show_colors_panel {
+                    if need_sep {
+                        ui.separator();
+                    }
                     self.color_section(ui);
+                    need_sep = true;
                 }
                 if self.show_side_panel {
-                    self.tool_settings_section(ui);
+                    if need_sep {
+                        ui.separator();
+                    }
+                    self.theme_and_font_content(ui);
+                    need_sep = true;
                 }
                 if self.show_history_panel {
-                    ui.separator();
+                    if need_sep {
+                        ui.separator();
+                    }
                     self.history_section(ui);
                 }
             });
@@ -1890,6 +2000,8 @@ impl super::app::EditorApp {
     }
 
     fn settings_content(&mut self, ui: &mut egui::Ui) {
+        self.tool_settings_section(ui);
+        ui.separator();
         if crate::theme::button(ui, "Audio Visualizer…")
             .on_hover_text("Open the visualizer settings. Enabled by default.")
             .clicked()
@@ -1898,12 +2010,12 @@ impl super::app::EditorApp {
         }
         ui.separator();
         self.theme_and_font_content(ui);
-        ui.separator();
-        self.radial_settings_section(ui, "sidebar");
+        if self.window_design == crate::settings::WindowDesign::Radial {
+            ui.separator();
+            self.radial_settings_section(ui, "sidebar");
+        }
         ui.separator();
         self.color_management_section(ui, "sidebar");
-        ui.separator();
-        self.tool_settings_section(ui);
         ui.separator();
         self.ai_settings_section(ui);
     }
@@ -2119,7 +2231,7 @@ impl super::app::EditorApp {
         match panel {
             crate::app::PanelKind::Tools => {
                 let (start, end, page) = crate::radial::page_bounds(Tool::COUNT, 8, current_page);
-                let mut items: Vec<RadialItem> = Tool::ALL[start..end]
+                let mut items: Vec<RadialItem> = ORDERED_TOOLS[start..end]
                     .iter()
                     .map(|tool| RadialItem {
                         selected: self.tool == *tool,
@@ -2138,11 +2250,14 @@ impl super::app::EditorApp {
                         RadialRing::Inner,
                     )
                 });
-                items.push(RadialItem::new(
-                    "Tool settings",
-                    RadialAction::SettingsDialog,
-                    RadialRing::Inner,
-                ));
+                items.push(RadialItem {
+                    selected: self.show_radial_tool_options,
+                    ..RadialItem::new(
+                        "Tool settings",
+                        RadialAction::ToolOptions,
+                        RadialRing::Inner,
+                    )
+                });
                 let pages = crate::radial::page_count(Tool::COUNT, 8);
                 let mut model = RadialPanelModel::new(format!("Tools\n{}/{}", page + 1, pages));
                 model.items = items;
@@ -2229,11 +2344,10 @@ impl super::app::EditorApp {
                         RadialRing::Inner,
                     )
                 });
-                items.push(RadialItem::new(
-                    "Edit colors",
-                    RadialAction::SettingsDialog,
-                    RadialRing::Inner,
-                ));
+                items.push(RadialItem {
+                    selected: self.show_radial_color_editor,
+                    ..RadialItem::new("Edit colors", RadialAction::ColorEditor, RadialRing::Inner)
+                });
                 let pages = crate::radial::page_count(palette.len(), 10);
                 let mut model = RadialPanelModel::new(format!(
                     "{}\n{}/{}",
@@ -2347,11 +2461,14 @@ impl super::app::EditorApp {
                         RadialRing::Outer,
                     ),
                     RadialItem::new("Settings…", RadialAction::SettingsDialog, RadialRing::Outer),
-                    RadialItem::new(
-                        "Tool settings",
-                        RadialAction::SettingsDialog,
-                        RadialRing::Inner,
-                    ),
+                    RadialItem {
+                        selected: self.show_radial_tool_options,
+                        ..RadialItem::new(
+                            "Tool settings",
+                            RadialAction::ToolOptions,
+                            RadialRing::Inner,
+                        )
+                    },
                     RadialItem::new(
                         "Custom colors",
                         RadialAction::SettingsDialog,
@@ -2387,7 +2504,9 @@ impl super::app::EditorApp {
                 let total = match panel {
                     crate::app::PanelKind::Tools => Tool::COUNT,
                     crate::app::PanelKind::Colors => self.effective_radial_palette().len(),
-                    crate::app::PanelKind::Layers => self.doc.total_layer_count(),
+                    crate::app::PanelKind::Layers => {
+                        crate::app::layer_tree_rows(&self.doc, &self.collapsed_groups).len()
+                    }
                     _ => 1,
                 };
                 let per_page = if panel == crate::app::PanelKind::Colors {
@@ -2395,8 +2514,10 @@ impl super::app::EditorApp {
                 } else {
                     8
                 };
-                self.radial_pages[panel as usize] = (self.radial_pages[panel as usize] + 1)
-                    % crate::radial::page_count(total, per_page);
+                let index = panel as usize;
+                self.radial_pages[index] =
+                    (self.radial_pages[index] + 1) % crate::radial::page_count(total, per_page);
+                self.radial_rotation_target[index] = -std::f32::consts::FRAC_PI_2;
             }
             RadialAction::Tool(tool) => self.select_tool(tool),
             RadialAction::Undo => self.undo(),
@@ -2440,6 +2561,12 @@ impl super::app::EditorApp {
             }
             RadialAction::FontDialog => self.open_dialog(FileDialog::ImportFont),
             RadialAction::SettingsDialog => self.show_settings_dialog = true,
+            RadialAction::ToolOptions => {
+                self.show_radial_tool_options = !self.show_radial_tool_options;
+            }
+            RadialAction::ColorEditor => {
+                self.show_radial_color_editor = !self.show_radial_color_editor;
+            }
             RadialAction::DesignNext => {
                 let index = crate::settings::WindowDesign::ALL
                     .iter()
@@ -2460,7 +2587,7 @@ impl super::app::EditorApp {
             PanelKind::Tools => {
                 if self.radial_synced_tool != self.tool {
                     self.radial_synced_tool = self.tool;
-                    let index = Tool::ALL
+                    let index = ORDERED_TOOLS
                         .iter()
                         .position(|tool| *tool == self.tool)
                         .unwrap_or(0);
@@ -2511,9 +2638,6 @@ impl super::app::EditorApp {
         let rotation = self.radial_rotation[panel_index];
         let pad = 16.0;
         let origin = egui::pos2(stored.x, stored.y);
-        let center = origin + egui::vec2(outer + pad, outer + pad);
-        let mut wheel = RadialWheel::with_outer_radius(center, model.items.len(), outer);
-        wheel.start_angle = rotation;
         let has_titles = !model.top_title.is_empty() || !model.bottom_title.is_empty();
         let title_band = if has_titles {
             (outer * 0.18).clamp(18.0, 28.0)
@@ -2521,9 +2645,6 @@ impl super::app::EditorApp {
             0.0
         };
         let content_outer = (outer - title_band).max(outer * 0.55);
-        let mut content_wheel =
-            RadialWheel::with_outer_radius(center, model.items.len(), content_outer);
-        content_wheel.start_angle = rotation;
         let activation = if self.radial_click_button == crate::settings::RadialClickButton::Right {
             egui::PointerButton::Secondary
         } else {
@@ -2531,9 +2652,9 @@ impl super::app::EditorApp {
         };
         let mut action = RadialAction::NoAction;
         egui::Area::new(egui::Id::new(format!("vpaint_radial_panel_{panel:?}")))
-            .order(egui::Order::Foreground)
+            .order(egui::Order::Middle)
             .current_pos(origin)
-            .constrain(false)
+            .constrain(true)
             .interactable(true)
             .show(ctx, |ui| {
                 let diameter = (outer + pad) * 2.0;
@@ -2541,6 +2662,12 @@ impl super::app::EditorApp {
                     egui::vec2(diameter, diameter),
                     egui::Sense::click_and_drag(),
                 );
+                let center = rect.center();
+                let mut wheel = RadialWheel::with_outer_radius(center, model.items.len(), outer);
+                wheel.start_angle = rotation;
+                let mut content_wheel =
+                    RadialWheel::with_outer_radius(center, model.items.len(), content_outer);
+                content_wheel.start_angle = rotation;
                 let painter = ui.painter_at(rect);
                 let accent = self.accent_color();
                 let base = crate::theme::toolbar_fill(self.theme);
@@ -2609,16 +2736,19 @@ impl super::app::EditorApp {
                         && let Some(layout) = crate::radial::tool_layout(item_wheel, ring_index)
                     {
                         let label_radius = layout.label.distance(center);
+                        let segment_arc = label_radius * item_wheel.segment_span();
                         let chord = 2.0
                             * label_radius
                             * (std::f32::consts::PI / ring_segments.max(1) as f32).sin();
+                        let usable_arc = (segment_arc * 0.84).min(chord * 0.86);
                         let font_size = (outer * 0.075).clamp(9.0, 11.5);
-                        let icon_size = layout.icon.width();
-                        let gap = (font_size * 0.5).max(3.0);
+                        let icon_size = layout.icon.width().min((usable_arc * 0.45).max(8.0));
+                        let gap = (font_size * 0.45).max(2.5);
+                        let max_text_width = (usable_arc - icon_size - gap).max(8.0);
                         let (label, _font) = crate::radial::fit_label(
                             &painter,
-                            &item.label,
-                            (chord * 0.80 - icon_size - gap).max(12.0),
+                            radial_tool_label(*tool),
+                            max_text_width,
                             font_size,
                             text,
                         );
@@ -2636,12 +2766,13 @@ impl super::app::EditorApp {
                             )
                             .size()
                             .x;
-                        let before_angle = center_angle
-                            - direction
-                                * (text_width / label_radius * 0.5
-                                    + (gap + icon_size * 0.5) / label_radius);
-                        let icon_center = center
-                            + egui::vec2(before_angle.cos(), before_angle.sin()) * label_radius;
+                        let total_arc = icon_size + gap + text_width;
+                        let icon_angle = center_angle
+                            - direction * (total_arc * 0.5 - icon_size * 0.5) / label_radius;
+                        let text_center_angle =
+                            center_angle + direction * (icon_size + gap) * 0.5 / label_radius;
+                        let icon_center =
+                            center + egui::vec2(icon_angle.cos(), icon_angle.sin()) * label_radius;
                         let icon_rect = egui::Rect::from_center_size(
                             icon_center,
                             egui::vec2(icon_size, icon_size),
@@ -2651,7 +2782,7 @@ impl super::app::EditorApp {
                             &painter,
                             center,
                             label_radius,
-                            center_angle,
+                            text_center_angle,
                             &label,
                             font_size,
                             text,
@@ -2663,14 +2794,17 @@ impl super::app::EditorApp {
                             + (item_wheel.outer_radius - item_wheel.inner_radius) * 0.55,
                     ) {
                         let label_radius = label_at.distance(center);
+                        let segment_arc = label_radius * item_wheel.segment_span();
                         let chord = 2.0
                             * label_radius
                             * (std::f32::consts::PI / ring_segments.max(1) as f32).sin();
+                        let usable_arc = (segment_arc * 0.84).min(chord * 0.86);
                         let font_size = (outer * 0.075).clamp(9.0, 11.5);
                         let swatch = (font_size * 0.42).clamp(3.0, 5.0);
-                        let gap = (font_size * 0.5).max(3.0);
+                        let gap = (font_size * 0.45).max(2.5);
+                        let swatch_diameter = swatch * 2.0;
                         let reserve = if item.color.is_some() {
-                            swatch * 2.0 + gap
+                            swatch_diameter + gap
                         } else {
                             0.0
                         };
@@ -2682,7 +2816,7 @@ impl super::app::EditorApp {
                         let (label, _font) = crate::radial::fit_label(
                             &painter,
                             &item.label,
-                            (chord * 0.80 - reserve).max(12.0),
+                            (usable_arc - reserve).max(8.0),
                             font_size,
                             label_color,
                         );
@@ -2700,13 +2834,12 @@ impl super::app::EditorApp {
                             )
                             .size()
                             .x;
-                        if let Some(color) = item.color {
-                            let before_angle = center_angle
-                                - direction
-                                    * (text_width / label_radius * 0.5
-                                        + (gap + swatch) / label_radius);
+                        let text_center_angle = if let Some(color) = item.color {
+                            let total_arc = swatch_diameter + gap + text_width;
+                            let swatch_angle = center_angle
+                                - direction * (total_arc * 0.5 - swatch) / label_radius;
                             let swatch_center = center
-                                + egui::vec2(before_angle.cos(), before_angle.sin()) * label_radius;
+                                + egui::vec2(swatch_angle.cos(), swatch_angle.sin()) * label_radius;
                             painter.circle_filled(
                                 swatch_center,
                                 swatch,
@@ -2714,12 +2847,15 @@ impl super::app::EditorApp {
                                     color.r, color.g, color.b, color.a,
                                 ),
                             );
-                        }
+                            center_angle + direction * (swatch_diameter + gap) * 0.5 / label_radius
+                        } else {
+                            center_angle
+                        };
                         crate::radial::paint_arc_text(
                             &painter,
                             center,
                             label_radius,
-                            center_angle,
+                            text_center_angle,
                             &label,
                             font_size,
                             label_color,
@@ -2735,19 +2871,7 @@ impl super::app::EditorApp {
                         .filter(|item| item.ring == ring)
                         .nth(ring_index)
                 });
-                let selected_hotkey = model
-                    .items
-                    .iter()
-                    .find(|item| item.selected)
-                    .and_then(|item| radial_action_hotkey(&item.action));
-                let (center_label, hotkey) = if let Some(item) = hovered_item {
-                    (
-                        item.label.clone(),
-                        radial_action_hotkey(&item.action).or(selected_hotkey),
-                    )
-                } else {
-                    (model.center_label.clone(), selected_hotkey)
-                };
+                let (center_label, hotkey) = radial_center_display(&model, hovered_item);
                 let center_font_size = (outer * 0.095).clamp(10.0, 14.0);
                 let hotkey_font_size = (center_font_size * 0.68).clamp(8.0, 10.0);
                 let max_center_width = (content_wheel.inner_radius - 4.0) * 2.0;
@@ -2836,6 +2960,8 @@ impl super::app::EditorApp {
                     egui::Stroke::new(1.0_f32, accent.gamma_multiply(0.75)),
                 );
                 painter.circle_stroke(center, content_outer, egui::Stroke::new(1.0_f32, surface));
+                let ring_pad = 6.0_f32;
+                let in_wheel = |point: egui::Pos2| (point - center).length() <= outer + ring_pad;
                 let edge_inner = if has_titles {
                     (content_outer - 2.0).max(0.0)
                 } else {
@@ -2843,7 +2969,7 @@ impl super::app::EditorApp {
                 };
                 let in_edge_zone = |point: egui::Pos2| {
                     let distance = (point - center).length();
-                    distance >= edge_inner && distance <= outer + 6.0
+                    distance >= edge_inner && distance <= outer + ring_pad
                 };
                 let near_edge = pointer.is_some_and(in_edge_zone);
                 if near_edge && response.hovered() {
@@ -2855,10 +2981,24 @@ impl super::app::EditorApp {
                         egui::CursorIcon::ResizeNeSw
                     });
                 }
-                // Resize intent must be captured on the mouse press: egui only
-                // reports drag_started after the pointer has already moved,
-                // often past a narrow edge tolerance.
+                // Resize and drag intent must be captured on the mouse press:
+                // empty corners of the square bounding box outside the circle
+                // must never initiate a wheel drag or resize.
                 let press_origin = ctx.input(|input| input.pointer.press_origin());
+                let drag_active_id = egui::Id::new(("vpaint_radial_drag_active", panel_index));
+                if ctx.input(|input| input.pointer.primary_pressed())
+                    && response.is_pointer_button_down_on()
+                {
+                    let started_inside = press_origin.is_some_and(in_wheel);
+                    ctx.data_mut(|data| data.insert_temp(drag_active_id, started_inside));
+                }
+                let drag_allowed = ctx
+                    .data(|data| data.get_temp::<bool>(drag_active_id))
+                    .unwrap_or_else(|| {
+                        press_origin
+                            .or_else(|| response.interact_pointer_pos())
+                            .is_some_and(in_wheel)
+                    });
                 if self.radial_resize_panel.is_none()
                     && response.hovered()
                     // Only the actual press frame: while moving, press_origin
@@ -2877,6 +3017,7 @@ impl super::app::EditorApp {
                     && !response.dragged_by(egui::PointerButton::Primary)
                     && !response.dragged_by(egui::PointerButton::Secondary)
                     && let Some(point) = response.interact_pointer_pos()
+                    && in_wheel(point)
                 {
                     if let Some((ring, ring_index)) = crate::radial::radial_ring_hit(
                         content_wheel,
@@ -2903,7 +3044,7 @@ impl super::app::EditorApp {
                         action = model.center_action.clone();
                     }
                 }
-                if response.dragged_by(egui::PointerButton::Primary) {
+                if response.dragged_by(egui::PointerButton::Primary) && drag_allowed {
                     if self.radial_resize_panel == Some(panel) {
                         if let Some(point) = response.interact_pointer_pos() {
                             let distance = point.distance(center);
@@ -2916,34 +3057,19 @@ impl super::app::EditorApp {
                             if (radius - outer).abs() > 0.01 {
                                 self.set_radial_panel_radius(panel, radius);
                                 let origin = center - egui::vec2(radius + pad, radius + pad);
-                                self.set_panel_rect(
-                                    panel,
-                                    crate::settings::PanelWindowRect::new(
-                                        origin.x,
-                                        origin.y,
-                                        (radius + pad) * 2.0,
-                                        (radius + pad) * 2.0,
-                                    ),
-                                );
+                                self.set_panel_pos(panel, origin.x, origin.y);
                             }
                         }
                     } else {
                         let moved = wheel.center + response.drag_delta();
-                        self.set_panel_rect(
-                            panel,
-                            crate::settings::PanelWindowRect::new(
-                                moved.x - outer - pad,
-                                moved.y - outer - pad,
-                                diameter,
-                                diameter,
-                            ),
-                        );
+                        self.set_panel_pos(panel, moved.x - outer - pad, moved.y - outer - pad);
                     }
                 }
-                if self.radial_resize_panel == Some(panel)
-                    && !ctx.input(|input| input.pointer.primary_down())
-                {
-                    self.radial_resize_panel = None;
+                if !ctx.input(|input| input.pointer.primary_down()) {
+                    if self.radial_resize_panel == Some(panel) {
+                        self.radial_resize_panel = None;
+                    }
+                    ctx.data_mut(|data| data.remove::<bool>(drag_active_id));
                 }
             });
         let secondary = ctx.input(|input| {
@@ -2964,6 +3090,47 @@ impl super::app::EditorApp {
             for panel in crate::app::PanelKind::ALL {
                 if self.panel_visible(panel) {
                     self.draw_radial_panel(ctx, panel);
+                }
+            }
+            if self.show_radial_tool_options {
+                let mut open = true;
+                egui::Window::new(format!("Tool Options — {}", self.tool.label()))
+                    .id(egui::Id::new("vpaint_radial_tool_options"))
+                    .collapsible(false)
+                    .movable(true)
+                    .resizable(true)
+                    .default_width(280.0)
+                    .open(&mut open)
+                    .show(ctx, |ui| {
+                        crate::theme::use_toolbar_fill(ui, self.theme);
+                        crate::theme::enlarge_panel_text(ui);
+                        egui::ScrollArea::vertical()
+                            .id_salt("vpaint_radial_tool_options_scroll")
+                            .max_height(520.0)
+                            .show(ui, |ui| {
+                                self.tool_settings_section(ui);
+                            });
+                    });
+                if !open {
+                    self.show_radial_tool_options = false;
+                }
+            }
+            if self.show_radial_color_editor {
+                let mut open = true;
+                egui::Window::new("Color Editor")
+                    .id(egui::Id::new("vpaint_radial_color_editor"))
+                    .collapsible(false)
+                    .movable(true)
+                    .resizable(true)
+                    .auto_sized()
+                    .open(&mut open)
+                    .show(ctx, |ui| {
+                        crate::theme::use_toolbar_fill(ui, self.theme);
+                        crate::theme::enlarge_panel_text(ui);
+                        self.color_section(ui);
+                    });
+                if !open {
+                    self.show_radial_color_editor = false;
                 }
             }
             return;
@@ -3035,6 +3202,11 @@ impl super::app::EditorApp {
                 2.0 * (title_left_pad + title_button_size + ctx.style().spacing.item_spacing.x);
             let compact_inner_width = compact_inner_width.max(close_chrome_inner_width);
             let compact_width = compact_inner_width + window_chrome.x;
+            let compact_viewport_cap = {
+                let top_y = stored.y.max(0.0);
+                let chrome_pad = (title_inner_height + window_chrome.y + 8.0).max(44.0);
+                (ctx.screen_rect().height() - top_y - chrome_pad).max(200.0)
+            };
             let compact_auto_height = if compact_tools {
                 let cell = 26.0 * tool_scale;
                 let gap = 6.0 * tool_scale;
@@ -3042,8 +3214,10 @@ impl super::app::EditorApp {
                 let grid = rows * cell + (rows - 1.0) * gap;
                 let zoom = ctx
                     .data(|data| data.get_temp::<f32>(egui::Id::new("vpaint_tools_zoom_height")))
-                    .unwrap_or(4.0 * 27.0);
-                grid + zoom + 2.0 * gap
+                    .unwrap_or(4.0 * 22.0 * tool_scale + 3.0 * gap);
+                let item_spacing_y = ctx.style().spacing.item_spacing.y;
+                let sep_height = 6.0_f32.max(item_spacing_y);
+                (grid + zoom + sep_height + 2.0 * item_spacing_y).min(compact_viewport_cap)
             } else {
                 stored.height
             };
@@ -3051,7 +3225,7 @@ impl super::app::EditorApp {
                 stored.height = ctx
                     .data(|data| data.get_temp::<f32>(egui::Id::new("vpaint_tools_natural_height")))
                     .map_or(compact_auto_height, |height| {
-                        height + title_inner_height + window_chrome.y
+                        height.min(compact_viewport_cap) + title_inner_height + window_chrome.y
                     });
             }
             let default_inner = if compact_tools {
@@ -3082,15 +3256,34 @@ impl super::app::EditorApp {
                     egui::Id::new("vpaint_panel_Tools_compact"),
                 ))
                 .with("edge_drag");
-                for (axis, edges) in [(0, ["left", "right"]), (1, ["top", "bottom"])] {
-                    if edges.iter().any(|edge| {
-                        ctx.read_response(edge_id.with(*edge))
-                            .is_some_and(|response| {
-                                response.dragged() || response.is_pointer_button_down_on()
-                            })
-                    }) {
-                        self.floating_tools_manual_size[axis] = true;
+                const RESIZE_EDGES: [&str; 8] = [
+                    "left",
+                    "right",
+                    "top",
+                    "bottom",
+                    "left_top",
+                    "right_top",
+                    "left_bottom",
+                    "right_bottom",
+                ];
+                let prev_manual = self.floating_tools_manual_size;
+                for edge in RESIZE_EDGES {
+                    let active = ctx
+                        .read_response(edge_id.with(edge))
+                        .is_some_and(|response| {
+                            response.dragged() || response.is_pointer_button_down_on()
+                        });
+                    if active {
+                        if edge.contains("left") || edge.contains("right") {
+                            self.floating_tools_manual_size[0] = true;
+                        }
+                        if edge.contains("top") || edge.contains("bottom") {
+                            self.floating_tools_manual_size[1] = true;
+                        }
                     }
+                }
+                if self.floating_tools_manual_size != prev_manual {
+                    self.settings_dirty = true;
                 }
             }
             let window_id = if panel == crate::app::PanelKind::Tools {
@@ -3271,7 +3464,10 @@ impl super::app::EditorApp {
     }
 
     fn tool_settings_section(&mut self, ui: &mut egui::Ui) {
-        ui.separator();
+        self.tool_settings_section_inner(ui, true);
+    }
+
+    fn tool_settings_section_inner(&mut self, ui: &mut egui::Ui, use_primary_path_id: bool) {
         crate::theme::heading(ui, self.tool.label());
         match self.tool {
             Tool::Brush
@@ -3628,6 +3824,11 @@ impl super::app::EditorApp {
                 // short sidebar/floating panel shows it without scrolling.
                 ui.label("Text on path (optional) — type in this box:");
                 let accent = ui.visuals().selection.stroke.color;
+                let path_text_id = if use_primary_path_id {
+                    egui::Id::new("vpaint_path_text")
+                } else {
+                    ui.id().with("vpaint_path_text")
+                };
                 let text_response = egui::Frame::NONE
                     .stroke(egui::Stroke::new(1.5_f32, accent))
                     .inner_margin(egui::Margin::same(4))
@@ -3635,7 +3836,7 @@ impl super::app::EditorApp {
                     .show(ui, |ui| {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.path_text)
-                                .id(egui::Id::new("vpaint_path_text"))
+                                .id(path_text_id)
                                 .hint_text("Type here — preview updates live")
                                 .desired_width(f32::INFINITY),
                         )
@@ -3699,18 +3900,23 @@ impl super::app::EditorApp {
                 if !can_commit {
                     ui.label("Commit needs at least 2 points.");
                 }
-                ui.ctx().data_mut(|data| {
-                    data.insert_temp(
-                        egui::Id::new("vpaint_path_text_top"),
-                        text_response.rect.min.y,
-                    );
-                    data.insert_temp(
-                        egui::Id::new("vpaint_path_slider_top"),
-                        stroke_slider.rect.min.y,
-                    );
-                    data.insert_temp(egui::Id::new("vpaint_path_text_rect"), text_response.rect);
-                    data.insert_temp(egui::Id::new("vpaint_path_commit_enabled"), can_commit);
-                });
+                if use_primary_path_id {
+                    ui.ctx().data_mut(|data| {
+                        data.insert_temp(
+                            egui::Id::new("vpaint_path_text_top"),
+                            text_response.rect.min.y,
+                        );
+                        data.insert_temp(
+                            egui::Id::new("vpaint_path_slider_top"),
+                            stroke_slider.rect.min.y,
+                        );
+                        data.insert_temp(
+                            egui::Id::new("vpaint_path_text_rect"),
+                            text_response.rect,
+                        );
+                        data.insert_temp(egui::Id::new("vpaint_path_commit_enabled"), can_commit);
+                    });
+                }
             }
             Tool::Crop => {
                 let old_aspect = self.crop_aspect;
@@ -6246,7 +6452,7 @@ impl super::app::EditorApp {
                         ui.separator();
                         self.color_management_section(ui, "dialog");
                         ui.separator();
-                        self.tool_settings_section(ui);
+                        self.tool_settings_section_inner(ui, false);
                         ui.separator();
                         self.ai_settings_section(ui);
                         ui.separator();
@@ -8277,7 +8483,7 @@ mod tests {
     }
 
     fn compact_tool_rects(ctx: &egui::Context) -> Vec<egui::Rect> {
-        Tool::ALL
+        ORDERED_TOOLS
             .iter()
             .filter_map(|tool| {
                 ctx.data(|data| data.get_temp(egui::Id::new(("vpaint_test_tool_rect", *tool))))
@@ -8356,7 +8562,10 @@ mod tests {
                 },
             ];
             let _ = ctx.run(click, |ctx| app.floating_panels(ctx));
-            assert_eq!(app.tool, Tool::ALL[2], "compact icon must remain clickable");
+            assert_eq!(
+                app.tool, ORDERED_TOOLS[2],
+                "compact icon must remain clickable"
+            );
         }
     }
 
@@ -9223,5 +9432,349 @@ mod tests {
         app.symmetry_mode = vpaint_core::SymmetryMode::Radial;
         app.symmetry_radial_segments = 6;
         render(&mut app);
+    }
+
+    #[test]
+    fn shortened_floating_tools_scrolls_and_keeps_zoom_controls_visible() {
+        let ctx = egui::Context::default();
+        let mut app = crate::app::EditorApp::test_new(vpaint_core::Document::new(8, 8));
+        app.window_design = crate::settings::WindowDesign::Floating;
+        app.set_all_panels_visible(false);
+        app.show_tools_panel = true;
+        app.apply_theme(&ctx);
+        app.set_panel_rect(
+            crate::app::PanelKind::Tools,
+            crate::settings::PanelWindowRect::new(16.0, 80.0, 160.0, 520.0),
+        );
+        let _ = floating_tool_passes(&ctx, &mut app, 4);
+        let initial = app.panel_rect(crate::app::PanelKind::Tools);
+
+        // Drag bottom edge up by 300 px so the 36-tool grid must scroll.
+        floating_tool_drag(
+            &ctx,
+            &mut app,
+            egui::pos2(initial.x + 12.0, initial.y + initial.height),
+            egui::pos2(initial.x + 12.0, initial.y + initial.height - 300.0),
+        );
+        let _ = floating_tool_passes(&ctx, &mut app, 4);
+        let outer = ctx
+            .memory(|memory| memory.area_rect(egui::Id::new("vpaint_panel_Tools_compact")))
+            .expect("shortened compact outer rect");
+        assert!(
+            outer.height() < initial.height - 250.0,
+            "toolbar did not shorten: {initial:?} -> {outer:?}"
+        );
+        let scroll_id = ctx
+            .data(|data| data.get_temp(egui::Id::new("vpaint_test_compact_scroll_id")))
+            .expect("compact scroll id");
+        assert!(
+            egui::scroll_area::State::load(&ctx, scroll_id).is_some(),
+            "inner scroll area must be active when shortened"
+        );
+        let zoom_rects = compact_zoom_rects(&ctx);
+        assert_eq!(zoom_rects.len(), 4, "all 4 zoom controls must render");
+        for (idx, rect) in zoom_rects.iter().enumerate() {
+            assert!(
+                rect.top() >= outer.top() && rect.bottom() <= outer.bottom() + 1.0,
+                "zoom button {idx} clipped outside shortened window: rect={rect:?}, outer={outer:?}"
+            );
+        }
+
+        // Also verify initial height cap on a short 960x600 viewport.
+        let small_ctx = egui::Context::default();
+        let mut small_app = crate::app::EditorApp::test_new(vpaint_core::Document::new(8, 8));
+        small_app.window_design = crate::settings::WindowDesign::Floating;
+        small_app.set_all_panels_visible(false);
+        small_app.show_tools_panel = true;
+        small_app.apply_theme(&small_ctx);
+        small_app.set_panel_rect(
+            crate::app::PanelKind::Tools,
+            crate::settings::PanelWindowRect::new(16.0, 80.0, 160.0, 520.0),
+        );
+        let small_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(960.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        for _ in 0..4 {
+            small_app.apply_theme(&small_ctx);
+            let _ = small_ctx.run(small_input.clone(), |ctx| small_app.floating_panels(ctx));
+        }
+        let small_outer = small_ctx
+            .memory(|memory| memory.area_rect(egui::Id::new("vpaint_panel_Tools_compact")))
+            .expect("small viewport outer rect");
+        assert!(
+            small_outer.bottom() <= 600.0 + 1.0,
+            "floating tools must fit inside 960x600 viewport: {small_outer:?}"
+        );
+        let small_zoom = compact_zoom_rects(&small_ctx);
+        assert_eq!(small_zoom.len(), 4);
+        assert!(
+            small_zoom
+                .iter()
+                .all(|rect| rect.bottom() <= small_outer.bottom() + 1.0),
+            "all zoom buttons must stay inside 960x600 capped window: zoom={small_zoom:?}, outer={small_outer:?}"
+        );
+    }
+
+    #[test]
+    fn floating_tools_corner_drag_marks_both_axes_manual_and_dirty() {
+        let ctx = egui::Context::default();
+        let mut app = crate::app::EditorApp::test_new(vpaint_core::Document::new(8, 8));
+        app.window_design = crate::settings::WindowDesign::Floating;
+        app.set_all_panels_visible(false);
+        app.show_tools_panel = true;
+        app.apply_theme(&ctx);
+        app.set_panel_rect(
+            crate::app::PanelKind::Tools,
+            crate::settings::PanelWindowRect::new(16.0, 80.0, 160.0, 520.0),
+        );
+        let _ = floating_tool_passes(&ctx, &mut app, 4);
+        assert_eq!(app.floating_tools_manual_size, [false, false]);
+        app.settings_dirty = false;
+
+        let outer = ctx
+            .memory(|memory| memory.area_rect(egui::Id::new("vpaint_panel_Tools_compact")))
+            .expect("outer rect");
+        let corner = outer.right_bottom();
+        floating_tool_drag(&ctx, &mut app, corner, corner + egui::vec2(50.0, -60.0));
+        let _ = floating_tool_passes(&ctx, &mut app, 2);
+
+        assert_eq!(
+            app.floating_tools_manual_size,
+            [true, true],
+            "corner drag must mark both axes manually resized"
+        );
+        assert!(
+            app.settings_dirty,
+            "manual size flag change must mark settings dirty"
+        );
+    }
+
+    #[test]
+    fn radial_hover_on_shortcutless_tool_never_falls_back_to_selected_hotkey() {
+        let mut app = crate::app::EditorApp::test_new(vpaint_core::Document::new(8, 8));
+        app.window_design = crate::settings::WindowDesign::Radial;
+        app.select_tool(Tool::Brush);
+        assert_eq!(Tool::Brush.shortcut(), Some('b'));
+
+        // Without hover, the center displays the selected tool's hotkey.
+        let page0 = app.radial_panel_model(crate::app::PanelKind::Tools);
+        let (_, no_hover_hotkey) = radial_center_display(&page0, None);
+        assert_eq!(no_hover_hotkey.as_deref(), Some("B"));
+
+        // Hovering shortcut-less tools must return None, never "B".
+        for tool in [Tool::Sponge, Tool::AiZone] {
+            assert_eq!(tool.shortcut(), None);
+            let index = ORDERED_TOOLS
+                .iter()
+                .position(|candidate| *candidate == tool)
+                .expect("tool in ORDERED_TOOLS");
+            app.radial_pages[crate::app::PanelKind::Tools as usize] = index / 8;
+            let model = app.radial_panel_model(crate::app::PanelKind::Tools);
+            let hovered = model
+                .items
+                .iter()
+                .find(|item| matches!(item.action, RadialAction::Tool(t) if t == tool))
+                .expect("tool item on its page");
+            let (label, hotkey) = radial_center_display(&model, Some(hovered));
+            assert_eq!(label, tool.label());
+            assert_eq!(
+                hotkey, None,
+                "hovering shortcut-less {tool:?} must not fall back to selected tool hotkey"
+            );
+        }
+
+        // Grouped shortcuts must display the group cycle indicator.
+        assert_eq!(
+            radial_action_hotkey(&RadialAction::Tool(Tool::RectSelect)).as_deref(),
+            Some("S ⇄")
+        );
+        assert_eq!(
+            radial_action_hotkey(&RadialAction::Tool(Tool::RectangleShape)).as_deref(),
+            Some("O ⇄")
+        );
+        assert_eq!(
+            radial_action_hotkey(&RadialAction::Tool(Tool::Move)).as_deref(),
+            Some("M ⇄")
+        );
+    }
+
+    #[test]
+    fn radial_tool_options_and_color_editor_open_non_modally_and_render() {
+        let mut app = crate::app::EditorApp::test_new(vpaint_core::Document::new(16, 16));
+        app.window_design = crate::settings::WindowDesign::Radial;
+
+        // Verify wheel wiring for ToolOptions and ColorEditor.
+        let tools_model = app.radial_panel_model(crate::app::PanelKind::Tools);
+        assert!(
+            tools_model
+                .items
+                .iter()
+                .any(|item| item.label == "Tool settings"
+                    && matches!(item.action, RadialAction::ToolOptions)),
+            "Tools wheel 'Tool settings' must dispatch RadialAction::ToolOptions"
+        );
+        let settings_model = app.radial_panel_model(crate::app::PanelKind::Settings);
+        assert!(
+            settings_model
+                .items
+                .iter()
+                .any(|item| item.label == "Tool settings"
+                    && matches!(item.action, RadialAction::ToolOptions)),
+            "Settings wheel 'Tool settings' must dispatch RadialAction::ToolOptions"
+        );
+        let colors_model = app.radial_panel_model(crate::app::PanelKind::Colors);
+        assert!(
+            colors_model
+                .items
+                .iter()
+                .any(|item| item.label == "Edit colors"
+                    && matches!(item.action, RadialAction::ColorEditor)),
+            "Colors wheel 'Edit colors' must dispatch RadialAction::ColorEditor"
+        );
+
+        app.apply_radial_action(
+            crate::app::PanelKind::Tools,
+            RadialAction::ToolOptions,
+            false,
+        );
+        assert!(app.show_radial_tool_options);
+        assert!(
+            !app.any_non_text_dialog_open(),
+            "radial Tool Options must be non-modal"
+        );
+
+        app.apply_radial_action(
+            crate::app::PanelKind::Colors,
+            RadialAction::ColorEditor,
+            false,
+        );
+        assert!(app.show_radial_color_editor);
+        assert!(
+            !app.any_non_text_dialog_open(),
+            "radial Color Editor must be non-modal"
+        );
+
+        let ctx = egui::Context::default();
+        app.apply_theme(&ctx);
+        let _ = ctx.run(floating_tool_input(), |ctx| {
+            app.floating_panels(ctx);
+        });
+        let tool_opt_rect = ctx
+            .memory(|m| m.area_rect(egui::Id::new("vpaint_radial_tool_options")))
+            .expect("radial tool options window rendered");
+        let color_ed_rect = ctx
+            .memory(|m| m.area_rect(egui::Id::new("vpaint_radial_color_editor")))
+            .expect("radial color editor window rendered");
+        assert!(tool_opt_rect.width() > 50.0 && tool_opt_rect.height() > 30.0);
+        assert!(color_ed_rect.width() > 50.0 && color_ed_rect.height() > 30.0);
+    }
+
+    #[test]
+    fn radial_tool_labels_are_unique_for_all_tools() {
+        let mut seen = std::collections::HashSet::new();
+        for tool in Tool::ALL {
+            let label = radial_tool_label(tool);
+            assert!(
+                !label.is_empty(),
+                "radial_tool_label({tool:?}) must not be empty"
+            );
+            assert!(
+                seen.insert(label),
+                "duplicate radial_tool_label {label:?} for {tool:?}"
+            );
+        }
+        assert_eq!(seen.len(), Tool::COUNT);
+        assert_ne!(
+            radial_tool_label(Tool::EllipseSelect),
+            radial_tool_label(Tool::EllipseShape),
+            "Ellipse Select and Ellipse Shape must have distinct radial labels"
+        );
+    }
+
+    #[test]
+    fn radial_layers_next_page_uses_visible_collapsed_row_count_and_resets_rotation() {
+        let mut app = crate::app::EditorApp::test_new(vpaint_core::Document::new(8, 8));
+        app.window_design = crate::settings::WindowDesign::Radial;
+        app.add_group();
+        let group_top_index = app.active_path()[0];
+        // Add 9 children inside the group so total_layer_count() > 8.
+        for _ in 0..9 {
+            app.set_active_path(&[group_top_index]);
+            app.add_layer_to_group();
+        }
+        assert!(app.doc.total_layer_count() > 8);
+        let layers_idx = crate::app::PanelKind::Layers as usize;
+
+        // Collapse the group: only top-level rows remain visible (<= 8 -> 1 page).
+        app.collapsed_groups.insert(group_top_index);
+        let collapsed_rows = crate::app::layer_tree_rows(&app.doc, &app.collapsed_groups).len();
+        assert!(
+            collapsed_rows <= 8,
+            "expected <= 8 visible rows, got {collapsed_rows}"
+        );
+        app.radial_pages[layers_idx] = 0;
+        app.radial_rotation_target[layers_idx] = 1.25;
+        app.apply_radial_action(crate::app::PanelKind::Layers, RadialAction::NextPage, false);
+        assert_eq!(
+            app.radial_pages[layers_idx], 0,
+            "collapsed group with <= 8 visible rows must stay on page 0"
+        );
+        assert_eq!(
+            app.radial_rotation_target[layers_idx],
+            -std::f32::consts::FRAC_PI_2,
+            "NextPage must reset radial rotation target"
+        );
+
+        // Expand the group: > 8 visible rows -> NextPage advances to page 1 and resets rotation.
+        app.collapsed_groups.clear();
+        let expanded_rows = crate::app::layer_tree_rows(&app.doc, &app.collapsed_groups).len();
+        assert!(
+            expanded_rows > 8,
+            "expected > 8 visible rows, got {expanded_rows}"
+        );
+        app.radial_rotation_target[layers_idx] = 0.75;
+        app.apply_radial_action(crate::app::PanelKind::Layers, RadialAction::NextPage, false);
+        assert_eq!(app.radial_pages[layers_idx], 1);
+        assert_eq!(
+            app.radial_rotation_target[layers_idx],
+            -std::f32::consts::FRAC_PI_2
+        );
+    }
+
+    #[test]
+    fn docked_sidebar_places_tool_settings_near_top_without_path_id_collision() {
+        let ctx = egui::Context::default();
+        let mut app = crate::app::EditorApp::test_new(vpaint_core::Document::new(32, 32));
+        app.window_design = crate::settings::WindowDesign::Docked;
+        app.tool = Tool::Path;
+        app.show_side_panel = true;
+        app.show_layers_panel = true;
+        app.show_colors_panel = true;
+        app.show_settings_dialog = true;
+        app.apply_theme(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        for _ in 0..3 {
+            let _ = ctx.run(input.clone(), |ctx| {
+                app.side_panel(ctx);
+                app.settings_dialog(ctx);
+            });
+        }
+        let path_top = ctx
+            .data(|data| data.get_temp::<f32>(egui::Id::new("vpaint_path_text_top")))
+            .expect("path text box rendered in docked side_panel");
+        assert!(
+            path_top < 160.0,
+            "Path tool settings must appear near the top of the docked sidebar without scrolling, got y={path_top}"
+        );
     }
 }

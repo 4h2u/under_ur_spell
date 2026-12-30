@@ -461,6 +461,8 @@ pub(crate) enum RadialAction {
     AccentReset,
     FontDialog,
     SettingsDialog,
+    ToolOptions,
+    ColorEditor,
     DesignNext,
 }
 

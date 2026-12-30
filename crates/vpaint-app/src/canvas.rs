@@ -1065,6 +1065,60 @@ mod tests {
             "Alt+dragging symmetry axis must not paint on the canvas"
         );
     }
+
+    #[test]
+    fn ai_zone_badge_stays_clear_of_rulers_when_enabled() {
+        let canvas_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(400.0, 300.0));
+        let zone_screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(120.0, 120.0));
+        let clip = canvas_rect;
+
+        let with_rulers = ai_zone_badge_origin(zone_screen, canvas_rect, clip, 80.0, 18.0, true);
+        assert!(
+            with_rulers.x >= canvas_rect.min.x + crate::app::RULER_THICKNESS,
+            "AI Zone badge x ({}) must stay clear of left ruler ({})",
+            with_rulers.x,
+            crate::app::RULER_THICKNESS
+        );
+        assert!(
+            with_rulers.y >= canvas_rect.min.y + crate::app::RULER_THICKNESS,
+            "AI Zone badge y ({}) must stay clear of top ruler ({})",
+            with_rulers.y,
+            crate::app::RULER_THICKNESS
+        );
+
+        let without_rulers =
+            ai_zone_badge_origin(zone_screen, canvas_rect, clip, 80.0, 18.0, false);
+        assert!(without_rulers.x < crate::app::RULER_THICKNESS);
+        assert!(without_rulers.y < crate::app::RULER_THICKNESS);
+    }
+}
+
+fn ai_zone_badge_origin(
+    zone_screen: egui::Rect,
+    canvas_rect: egui::Rect,
+    clip: egui::Rect,
+    total_w: f32,
+    close_size: f32,
+    show_rulers: bool,
+) -> egui::Pos2 {
+    let mut anchor = clip;
+    if show_rulers {
+        anchor.min.x = anchor
+            .min
+            .x
+            .max(canvas_rect.min.x + crate::app::RULER_THICKNESS);
+        anchor.min.y = anchor
+            .min
+            .y
+            .max(canvas_rect.min.y + crate::app::RULER_THICKNESS);
+    }
+    egui::pos2(
+        zone_screen.min.x.clamp(
+            anchor.min.x + 2.0,
+            (anchor.max.x - total_w - 4.0).max(anchor.min.x + 2.0),
+        ),
+        (zone_screen.min.y - close_size - 4.0).max(anchor.min.y + 4.0),
+    )
 }
 
 fn brush_cursor_screen_radius(radius: f32, zoom: f32) -> Option<f32> {
@@ -1381,7 +1435,6 @@ impl EditorApp {
                     self.fit_to(rect);
                     self.fit_pending = false;
                 }
-                let ai_zone_close_rect = self.draw_canvas(ctx, ui, &painter, rect);
                 let canvas_interaction_active = self.stroke.is_some()
                     || self.drag.is_some()
                     || self.clone_stroke.is_some()
@@ -1390,14 +1443,9 @@ impl EditorApp {
                     || self.paste_drag.is_some()
                     || !self.poly_lasso_points.is_empty()
                     || self.spacebar_pan_active(ctx);
-                if !canvas_interaction_active && let Some(close_rect) = ai_zone_close_rect {
-                    let close_resp = ui
-                        .interact(
-                            close_rect,
-                            ui.id().with("vpaint_ai_zone_close"),
-                            egui::Sense::click(),
-                        )
-                        .on_hover_text("Clear AI Work Zone");
+                let ai_zone_close_resp =
+                    self.draw_canvas(ctx, ui, &painter, &response, canvas_interaction_active);
+                if let Some(close_resp) = ai_zone_close_resp {
                     if close_resp.hovered() {
                         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
@@ -1563,11 +1611,13 @@ impl EditorApp {
     fn draw_canvas(
         &mut self,
         ctx: &egui::Context,
-        _ui: &egui::Ui,
+        ui: &egui::Ui,
         painter: &egui::Painter,
-        rect: egui::Rect,
-    ) -> Option<egui::Rect> {
-        let mut ai_zone_close_rect: Option<egui::Rect> = None;
+        response: &egui::Response,
+        canvas_interaction_active: bool,
+    ) -> Option<egui::Response> {
+        let rect = response.rect;
+        let mut ai_zone_close_resp: Option<egui::Response> = None;
         let plugin_texture = self.plugin_canvas_texture(ctx);
         let doc_size = egui::vec2(
             self.doc.width().max(1) as f32,
@@ -1948,12 +1998,13 @@ impl EditorApp {
                 let close_size = (galley.size().y + pill_pad.y * 2.0).max(18.0_f32);
                 let gap = 3.0_f32;
                 let total_w = galley.size().x + pill_pad.x * 2.0 + gap + close_size;
-                let pill_min = egui::pos2(
-                    zone_screen.min.x.clamp(
-                        clip.min.x + 2.0,
-                        (clip.max.x - total_w - 4.0).max(clip.min.x + 2.0),
-                    ),
-                    (zone_screen.min.y - close_size - 4.0).max(clip.min.y + 4.0),
+                let pill_min = ai_zone_badge_origin(
+                    zone_screen,
+                    rect,
+                    clip,
+                    total_w,
+                    close_size,
+                    self.show_rulers,
                 );
                 let pill_rect = egui::Rect::from_min_size(
                     pill_min,
@@ -1972,9 +2023,15 @@ impl EditorApp {
                     egui::pos2(pill_rect.max.x + gap, pill_rect.min.y),
                     egui::vec2(close_size, close_size),
                 );
-                let close_hovered = ctx
-                    .input(|i| i.pointer.hover_pos())
-                    .is_some_and(|p| close_rect.contains(p));
+                let close_resp = (!canvas_interaction_active).then(|| {
+                    ui.interact(
+                        close_rect,
+                        ui.id().with("vpaint_ai_zone_close"),
+                        egui::Sense::click(),
+                    )
+                    .on_hover_text("Clear AI Work Zone")
+                });
+                let close_hovered = close_resp.as_ref().is_some_and(egui::Response::hovered);
                 let close_bg = if close_hovered {
                     egui::Color32::from_rgb(245, 240, 244)
                 } else {
@@ -1999,7 +2056,7 @@ impl EditorApp {
                     ],
                     x_stroke,
                 );
-                ai_zone_close_rect = Some(close_rect);
+                ai_zone_close_resp = close_resp;
             }
         }
 
@@ -2431,7 +2488,7 @@ impl EditorApp {
         }
 
         // Symmetry guide lines + Alt+drag center handle (only when active for current tool).
-        self.draw_symmetry_overlay(ctx, painter, rect, image_rect);
+        self.draw_symmetry_overlay(painter, rect, image_rect, response.hover_pos());
 
         // Drag&Drop-Overlay.
         let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
@@ -2462,9 +2519,7 @@ impl EditorApp {
                 self.liquify_options.radius,
                 self.zoom,
             )
-            && let Some(pointer) = ctx
-                .input(|input| input.pointer.hover_pos())
-                .filter(|p| rect.contains(*p))
+            && let Some(pointer) = response.hover_pos().filter(|p| rect.contains(*p))
         {
             painter.circle_stroke(
                 pointer,
@@ -2472,7 +2527,7 @@ impl EditorApp {
                 egui::Stroke::new(1.5_f32, self.accent_color()),
             );
         }
-        ai_zone_close_rect
+        ai_zone_close_resp
     }
 
     fn plugin_canvas_texture(&mut self, ctx: &egui::Context) -> Option<egui::TextureId> {
@@ -2489,10 +2544,10 @@ impl EditorApp {
 
     fn draw_symmetry_overlay(
         &self,
-        ctx: &egui::Context,
         painter: &egui::Painter,
         canvas_rect: egui::Rect,
         image_rect: egui::Rect,
+        canvas_hover_pos: Option<egui::Pos2>,
     ) {
         if !self.symmetry_active_for_tool() {
             return;
@@ -2554,9 +2609,7 @@ impl EditorApp {
         // Crisp circular center handle at the axis (repositionable only via Alt+drag).
         if canvas_rect.contains(axis_screen) {
             let dragging_axis = matches!(self.drag, Some(DragState::SymmetryAxis));
-            let hover_near = ctx
-                .input(|i| i.pointer.hover_pos())
-                .is_some_and(|p| p.distance(axis_screen) <= 12.0);
+            let hover_near = canvas_hover_pos.is_some_and(|p| p.distance(axis_screen) <= 12.0);
             let marker_r = if dragging_axis || hover_near {
                 6.5
             } else {
