@@ -6818,7 +6818,7 @@ impl super::app::EditorApp {
                                     show_rulers,
                                     undo_memory_mb,
                                 ) = crate::app::reset_settings_values();
-                                self.theme = crate::settings::Theme::Sakura;
+                                self.theme = crate::settings::Theme::default();
                                 self.theme_accent = crate::settings::DEFAULT_THEME_ACCENT;
                                 self.set_vector_zoom(
                                     false,

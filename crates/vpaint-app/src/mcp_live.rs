@@ -297,6 +297,10 @@ impl EditorApp {
             ));
             return;
         }
+        // On Windows, `std::fs::rename` fails with ERROR_ALREADY_EXISTS if a stale
+        // endpoint file from a previous crash still exists; remove it after verifying
+        // above that no live instance is listening on the old port.
+        let _ = std::fs::remove_file(&socket_path);
         if let Err(err) = std::fs::rename(&tmp_path, &socket_path) {
             let _ = std::fs::remove_file(&tmp_path);
             self.error = Some(format!(

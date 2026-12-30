@@ -9342,14 +9342,17 @@ mod tests {
         let mut app = EditorApp::test_new(Document::new(4, 4));
         assert_eq!(
             app.theme,
-            crate::settings::Theme::Sakura,
-            "default is Sakura"
+            crate::settings::Theme::Dark,
+            "default is Dark"
         );
         assert_eq!(
             crate::settings::Theme::default(),
-            crate::settings::Theme::Sakura
+            crate::settings::Theme::Dark
         );
 
+        app.apply_theme(&ctx);
+        assert!(ctx.style().visuals.dark_mode, "Dark-Visuals");
+        app.theme = crate::settings::Theme::Sakura;
         app.apply_theme(&ctx);
         assert!(!ctx.style().visuals.dark_mode, "Sakura-Visuals");
         app.theme = crate::settings::Theme::Light;

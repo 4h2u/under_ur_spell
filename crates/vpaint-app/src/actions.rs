@@ -535,12 +535,14 @@ impl EditorApp {
         let source = Document::from_surface(self.doc.active_layer().surface.clone(), "G'MIC input");
         let result = (|| -> anyhow::Result<()> {
             vpaint_io::save_image(&source, &input)?;
-            let status = std::process::Command::new(&program)
-                .arg(&input)
-                .args(&arguments)
-                .arg("-o")
-                .arg(&output)
-                .status()?;
+            let mut cmd = std::process::Command::new(&program);
+            cmd.arg(&input).args(&arguments).arg("-o").arg(&output);
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            let status = cmd.status()?;
             if !status.success() {
                 return Err(anyhow::anyhow!("G'MIC exited with {status}"));
             }

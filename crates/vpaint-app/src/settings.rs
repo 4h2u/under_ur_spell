@@ -98,8 +98,8 @@ fn default_theme_accent() -> [u8; 3] {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Theme {
-    #[default]
     Sakura,
+    #[default]
     Dark,
     Light,
 }
@@ -1480,7 +1480,7 @@ mod tests {
         assert!(!settings.show_grid);
         assert_eq!(settings.grid_size, DEFAULT_GRID_SIZE);
         assert!(settings.show_rulers);
-        assert_eq!(settings.theme, Theme::Sakura);
+        assert_eq!(settings.theme, Theme::Dark);
         assert_eq!(settings.theme_accent, DEFAULT_THEME_ACCENT);
         assert!(!settings.vector_zoom);
         assert_eq!(settings.vector_zoom_mode, VectorZoomMode::Smooth);
