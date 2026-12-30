@@ -3450,6 +3450,27 @@ impl EditorApp {
         image_rect: egui::Rect,
         canvas_hover_pos: Option<egui::Pos2>,
     ) {
+        if self.stroke.is_some()
+            && let Some(((bx, by), (cx, cy))) = self.active_stabilizer.leash_segment()
+        {
+            let b_screen = self.doc_pos_to_screen(bx, by);
+            let c_screen = self.doc_pos_to_screen(cx, cy);
+            let accent = self.accent_color();
+            let leash_painter = painter.with_clip_rect(canvas_rect);
+            leash_painter.line_segment(
+                [b_screen, c_screen],
+                egui::Stroke::new(2.2_f32, egui::Color32::from_black_alpha(120)),
+            );
+            leash_painter.line_segment(
+                [b_screen, c_screen],
+                egui::Stroke::new(1.2_f32, accent),
+            );
+            leash_painter.circle_stroke(
+                b_screen,
+                3.5_f32,
+                egui::Stroke::new(1.5_f32, accent),
+            );
+        }
         if !self.symmetry_active_for_tool() {
             return;
         }

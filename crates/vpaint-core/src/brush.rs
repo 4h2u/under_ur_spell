@@ -1396,6 +1396,163 @@ fn paint_filter_line_impl(
     dirty
 }
 
+/// Stroke stabilization mode (Krita-style brush smoothing & pulled-string).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StabilizerMode {
+    #[default]
+    Off,
+    /// Exponential / distance-weighted smoothing of pointer samples.
+    Weighted,
+    /// Pulled-string ("Lazy Brush") mode: the brush trails behind the cursor
+    /// at a fixed leash distance for crisp, jitter-free line art.
+    LazyCord,
+}
+
+impl StabilizerMode {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Weighted, Self::LazyCord];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Weighted => "Weighted",
+            Self::LazyCord => "Lazy Cord",
+        }
+    }
+}
+
+/// Real-time stroke stabilizer operating in document-pixel coordinates.
+#[derive(Clone, Debug)]
+pub struct StrokeStabilizer {
+    mode: StabilizerMode,
+    /// Weighted smoothing strength in `[0.0, 0.95]` (higher = smoother).
+    strength: f32,
+    /// Lazy-cord leash radius in document pixels (`[1.0, 200.0]`).
+    distance: f32,
+    current: Option<(f32, f32)>,
+    cursor: Option<(f32, f32)>,
+}
+
+impl StrokeStabilizer {
+    pub fn new(mode: StabilizerMode, strength: f32, distance: f32) -> Self {
+        Self {
+            mode,
+            strength: if strength.is_finite() {
+                strength.clamp(0.0, 0.95)
+            } else {
+                0.5
+            },
+            distance: if distance.is_finite() {
+                distance.clamp(1.0, 200.0)
+            } else {
+                24.0
+            },
+            current: None,
+            cursor: None,
+        }
+    }
+
+    pub fn mode(&self) -> StabilizerMode {
+        self.mode
+    }
+
+    pub fn reset(&mut self, x: f32, y: f32) {
+        self.current = Some((x, y));
+        self.cursor = Some((x, y));
+    }
+
+    pub fn clear(&mut self) {
+        self.current = None;
+        self.cursor = None;
+    }
+
+    pub fn current(&self) -> Option<(f32, f32)> {
+        self.current
+    }
+
+    /// Returns `(brush_pos, cursor_pos)` when LazyCord is active and the leash
+    /// is visible.
+    pub fn leash_segment(&self) -> Option<((f32, f32), (f32, f32))> {
+        if self.mode != StabilizerMode::LazyCord {
+            return None;
+        }
+        Some((self.current?, self.cursor?))
+    }
+
+    /// Feed a new raw pointer position in document pixels and return the
+    /// stabilized target position (`None` in LazyCord mode while the cursor
+    /// remains inside the deadzone radius).
+    pub fn push(&mut self, x: f32, y: f32) -> Option<(f32, f32)> {
+        self.cursor = Some((x, y));
+        let Some((cx, cy)) = self.current else {
+            self.current = Some((x, y));
+            return Some((x, y));
+        };
+        match self.mode {
+            StabilizerMode::Off => {
+                self.current = Some((x, y));
+                Some((x, y))
+            }
+            StabilizerMode::Weighted => {
+                let alpha = (1.0 - self.strength).clamp(0.05, 1.0);
+                let nx = cx + (x - cx) * alpha;
+                let ny = cy + (y - cy) * alpha;
+                self.current = Some((nx, ny));
+                Some((nx, ny))
+            }
+            StabilizerMode::LazyCord => {
+                let dx = x - cx;
+                let dy = y - cy;
+                let dist = dx.hypot(dy);
+                if dist <= self.distance || dist <= 1e-4 {
+                    return None;
+                }
+                let pull = (dist - self.distance) / dist;
+                let nx = cx + dx * pull;
+                let ny = cy + dy * pull;
+                self.current = Some((nx, ny));
+                Some((nx, ny))
+            }
+        }
+    }
+}
+
+/// Enforce layer alpha-lock by restoring each pixel's alpha channel from
+/// `before` within `rect` (or the whole surface if `rect` is `None`).
+/// Pixels that had alpha `0` remain fully transparent (`Rgba8::TRANSPARENT`).
+pub fn preserve_alpha_from_snapshot(surface: &mut Surface, before: &Surface, rect: Option<Rect>) {
+    if surface.width() != before.width() || surface.height() != before.height() {
+        return;
+    }
+    let w = surface.width() as usize;
+    let h = surface.height() as usize;
+    if w == 0 || h == 0 {
+        return;
+    }
+    let bounds = rect.unwrap_or_else(|| Rect::new(0, 0, surface.width(), surface.height()));
+    let Some(clipped) = bounds.intersect(Rect::new(0, 0, surface.width(), surface.height())) else {
+        return;
+    };
+    let x0 = clipped.x as usize;
+    let y0 = clipped.y as usize;
+    let x1 = x0 + clipped.width as usize;
+    let y1 = y0 + clipped.height as usize;
+    let before_px = before.pixels();
+    let dst_px = surface.pixels_mut();
+    for y in y0..y1 {
+        let row = y * w;
+        for x in x0..x1 {
+            let idx = row + x;
+            let orig_a = before_px[idx].a;
+            if orig_a == 0 {
+                dst_px[idx] = Rgba8::TRANSPARENT;
+            } else {
+                dst_px[idx].a = orig_a;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2742,5 +2899,39 @@ mod tests {
         for px in chained.pixels() {
             assert!(px.a == 0 || px.a == 128, "unexpected pixel alpha: {px:?}");
         }
+    }
+
+    #[test]
+    fn stabilizer_weighted_and_lazy_cord_behave_as_expected() {
+        let mut w = StrokeStabilizer::new(StabilizerMode::Weighted, 0.5, 20.0);
+        w.reset(0.0, 0.0);
+        let p = w.push(10.0, 0.0).unwrap();
+        assert!((p.0 - 5.0).abs() < 1e-3 && p.1.abs() < 1e-3);
+
+        let mut lazy = StrokeStabilizer::new(StabilizerMode::LazyCord, 0.5, 10.0);
+        lazy.reset(0.0, 0.0);
+        // Inside deadzone -> None
+        assert!(lazy.push(5.0, 0.0).is_none());
+        assert!(lazy.leash_segment().is_some());
+        // Outside deadzone (dist=15, leash=10 -> moves 5)
+        let moved = lazy.push(15.0, 0.0).unwrap();
+        assert!((moved.0 - 5.0).abs() < 1e-3 && moved.1.abs() < 1e-3);
+    }
+
+    #[test]
+    fn preserve_alpha_from_snapshot_locks_transparent_and_opaque_pixels() {
+        let mut before = Surface::transparent(4, 4);
+        before.set(Point::new(1, 1), Rgba8::new(10, 20, 30, 128));
+        let mut after = before.clone();
+        // Paint opaque red over entire surface
+        for px in after.pixels_mut() {
+            *px = Rgba8::new(255, 0, 0, 255);
+        }
+        preserve_alpha_from_snapshot(&mut after, &before, None);
+        assert_eq!(after.get(Point::new(0, 0)), Some(Rgba8::TRANSPARENT));
+        assert_eq!(
+            after.get(Point::new(1, 1)),
+            Some(Rgba8::new(255, 0, 0, 128))
+        );
     }
 }

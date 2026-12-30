@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use vpaint_core::{
     ArrowheadStyle, DEFAULT_TONAL_EXPOSURE, GradientKind, LiquifyMode, LiquifyOptions,
-    PathAngleMode, PathLineMode, Rgba8, ShapeStyle, SpongeMode, SymmetryMode, TonalRange,
+    PathAngleMode, PathLineMode, Rgba8, ShapeStyle, SpongeMode, StabilizerMode, SymmetryMode,
+    TonalRange,
 };
 
 /// Current schema version of the settings file.
@@ -564,6 +565,12 @@ fn default_polygon_inner_ratio() -> f32 {
 fn default_symmetry_radial_segments() -> u8 {
     6
 }
+fn default_stabilizer_strength() -> f32 {
+    0.55
+}
+fn default_stabilizer_distance() -> f32 {
+    20.0
+}
 fn default_path_smoothness() -> f32 {
     0.5
 }
@@ -713,6 +720,12 @@ pub(crate) struct PersistedSettings {
     pub(crate) symmetry_mode: SymmetryMode,
     #[serde(default = "default_symmetry_radial_segments")]
     pub(crate) symmetry_radial_segments: u8,
+    #[serde(default)]
+    pub(crate) stabilizer_mode: StabilizerMode,
+    #[serde(default = "default_stabilizer_strength")]
+    pub(crate) stabilizer_strength: f32,
+    #[serde(default = "default_stabilizer_distance")]
+    pub(crate) stabilizer_distance: f32,
     #[serde(default)]
     pub(crate) freeform_line_mode: PathLineMode,
     #[serde(default = "default_freeform_smoothness")]
@@ -915,6 +928,9 @@ impl Default for PersistedSettings {
             polygon_inner_ratio: default_polygon_inner_ratio(),
             symmetry_mode: SymmetryMode::Off,
             symmetry_radial_segments: default_symmetry_radial_segments(),
+            stabilizer_mode: StabilizerMode::Off,
+            stabilizer_strength: default_stabilizer_strength(),
+            stabilizer_distance: default_stabilizer_distance(),
             freeform_line_mode: PathLineMode::Straight,
             freeform_smoothness: default_freeform_smoothness(),
             freeform_angle_mode: PathAngleMode::Free,
@@ -1042,6 +1058,18 @@ impl PersistedSettings {
             defaults.polygon_inner_ratio,
         );
         self.symmetry_radial_segments = self.symmetry_radial_segments.clamp(2, 16);
+        self.stabilizer_strength = clamp_or(
+            self.stabilizer_strength,
+            0.0,
+            0.95,
+            defaults.stabilizer_strength,
+        );
+        self.stabilizer_distance = clamp_or(
+            self.stabilizer_distance,
+            2.0,
+            160.0,
+            defaults.stabilizer_distance,
+        );
         self.freeform_smoothness = clamp_or(
             self.freeform_smoothness,
             0.0,

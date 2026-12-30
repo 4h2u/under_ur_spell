@@ -576,6 +576,70 @@ impl super::app::EditorApp {
                             self.open_selection_transform_dialog();
                             ui.close_menu();
                         }
+                        ui.menu_button("Modify Selection", |ui| {
+                            let has_sel = self.doc.selection().is_some();
+                            if ui.add_enabled(has_sel, crate::theme::CornerButton::new("Grow (+2 px)")).clicked() {
+                                self.grow_selection(2);
+                                ui.close_menu();
+                            }
+                            if ui.add_enabled(has_sel, crate::theme::CornerButton::new("Grow (+6 px)")).clicked() {
+                                self.grow_selection(6);
+                                ui.close_menu();
+                            }
+                            if ui.add_enabled(has_sel, crate::theme::CornerButton::new("Shrink (-2 px)")).clicked() {
+                                self.shrink_selection(2);
+                                ui.close_menu();
+                            }
+                            if ui.add_enabled(has_sel, crate::theme::CornerButton::new("Shrink (-6 px)")).clicked() {
+                                self.shrink_selection(6);
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.add_enabled(has_sel, crate::theme::CornerButton::new("Border (4 px)")).clicked() {
+                                self.border_selection(4);
+                                ui.close_menu();
+                            }
+                            if ui.add_enabled(has_sel, crate::theme::CornerButton::new("Smooth (2 px)")).clicked() {
+                                self.smooth_selection(2);
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if crate::theme::button(ui, "Select by Primary Color").clicked() {
+                                self.select_by_primary_color(self.magic_wand_tolerance);
+                                ui.close_menu();
+                            }
+                        });
+                        ui.menu_button("Saved Selections", |ui| {
+                            if ui
+                                .add_enabled(
+                                    self.doc.selection().is_some(),
+                                    crate::theme::CornerButton::new("Save Current Selection"),
+                                )
+                                .clicked()
+                            {
+                                self.save_current_selection(None);
+                                ui.close_menu();
+                            }
+                            if !self.saved_selections.is_empty() {
+                                ui.separator();
+                                let labels: Vec<String> = self
+                                    .saved_selections
+                                    .iter()
+                                    .map(|(name, _)| name.clone())
+                                    .collect();
+                                for (idx, name) in labels.iter().enumerate() {
+                                    ui.horizontal(|ui| {
+                                        if crate::theme::button(ui, name).clicked() {
+                                            self.load_saved_selection(idx);
+                                            ui.close_menu();
+                                        }
+                                        if crate::theme::small_button(ui, "✕").clicked() {
+                                            self.delete_saved_selection(idx);
+                                        }
+                                    });
+                                }
+                            }
+                        });
                         ui.separator();
                         let has_bitmap = !self.active_is_group();
                         if ui
@@ -4805,6 +4869,17 @@ impl super::app::EditorApp {
             self.record_before_labeled("Layer: blend mode");
             self.set_active_layer_blend(blend);
         }
+
+        if !self.doc.active_layer().is_group() {
+            let mut alpha_lock = self.doc.active_layer().alpha_lock;
+            if ui
+                .checkbox(&mut alpha_lock, "Alpha Lock (Preserve Alpha)")
+                .on_hover_text("Keep existing pixel transparency locked while painting")
+                .changed()
+            {
+                self.set_active_layer_alpha_lock(alpha_lock);
+            }
+        }
     }
 
     fn history_section(&mut self, ui: &mut egui::Ui) {
@@ -5247,6 +5322,42 @@ impl super::app::EditorApp {
                 &mut self.brush.dynamics_opacity,
                 "Dynamics: opacity by speed",
             );
+        }
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label("Stabilizer");
+            egui::ComboBox::from_id_salt("vpaint_stabilizer_mode")
+                .selected_text(self.stabilizer_mode.label())
+                .show_ui(ui, |ui| {
+                    for mode in vpaint_core::StabilizerMode::ALL {
+                        crate::theme::selectable_value(
+                            ui,
+                            &mut self.stabilizer_mode,
+                            mode,
+                            mode.label(),
+                        );
+                    }
+                });
+        });
+        match self.stabilizer_mode {
+            vpaint_core::StabilizerMode::Off => {}
+            vpaint_core::StabilizerMode::Weighted => {
+                crate::theme::note_slider(ui.ctx());
+                ui.add(
+                    egui::Slider::new(&mut self.stabilizer_strength, 0.05..=0.95)
+                        .text("Smoothing")
+                        .fixed_decimals(2),
+                );
+            }
+            vpaint_core::StabilizerMode::LazyCord => {
+                crate::theme::note_slider(ui.ctx());
+                ui.add(
+                    egui::Slider::new(&mut self.stabilizer_distance, 4.0..=160.0)
+                        .text("Cord length")
+                        .suffix(" px")
+                        .fixed_decimals(0),
+                );
+            }
         }
         if crate::theme::small_button(ui, "Reset").clicked() {
             self.apply_brush_preset(0);

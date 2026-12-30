@@ -768,6 +768,154 @@ impl Selection {
     pub fn clear(&mut self) {
         self.mask_for_mutation().fill(0);
     }
+
+    /// Expand (dilate) the selection outward by `radius` pixels using a circular kernel.
+    pub fn grow(&self, radius: u32) -> Selection {
+        let r = radius.min(256) as i32;
+        if r == 0 || self.width == 0 || self.height == 0 || self.is_empty() {
+            return self.clone();
+        }
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let src = self.mask();
+        let mut out = vec![0u8; w * h];
+        let offsets = circular_kernel_offsets(r);
+        for y in 0..h {
+            for x in 0..w {
+                let mut best = 0u8;
+                for &(dx, dy) in &offsets {
+                    let nx = x as i32 + dx;
+                    let ny = y as i32 + dy;
+                    if nx >= 0 && ny >= 0 && (nx as usize) < w && (ny as usize) < h {
+                        let v = src[ny as usize * w + nx as usize];
+                        if v > best {
+                            best = v;
+                            if best == 255 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                out[y * w + x] = best;
+            }
+        }
+        Selection::from_mask(self.width, self.height, out).expect("dimensions match")
+    }
+
+    /// Contract (erode) the selection inward by `radius` pixels using a circular kernel.
+    /// Pixels outside the canvas are treated as unselected (`0`).
+    pub fn shrink(&self, radius: u32) -> Selection {
+        let r = radius.min(256) as i32;
+        if r == 0 || self.width == 0 || self.height == 0 || self.is_empty() {
+            return self.clone();
+        }
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let src = self.mask();
+        let mut out = vec![0u8; w * h];
+        let offsets = circular_kernel_offsets(r);
+        for y in 0..h {
+            for x in 0..w {
+                let mut least = 255u8;
+                for &(dx, dy) in &offsets {
+                    let nx = x as i32 + dx;
+                    let ny = y as i32 + dy;
+                    let v = if nx >= 0 && ny >= 0 && (nx as usize) < w && (ny as usize) < h {
+                        src[ny as usize * w + nx as usize]
+                    } else {
+                        0
+                    };
+                    if v < least {
+                        least = v;
+                        if least == 0 {
+                            break;
+                        }
+                    }
+                }
+                out[y * w + x] = least;
+            }
+        }
+        Selection::from_mask(self.width, self.height, out).expect("dimensions match")
+    }
+
+    /// Turn the selection into a border ring of `width` pixels centered on its boundary.
+    pub fn border(&self, width: u32) -> Selection {
+        let w_px = width.min(256);
+        if w_px == 0 || self.width == 0 || self.height == 0 || self.is_empty() {
+            return Selection::empty(self.width, self.height);
+        }
+        let outer_r = w_px.div_ceil(2);
+        let inner_r = w_px / 2;
+        let outer = self.grow(outer_r);
+        let inner = if inner_r > 0 {
+            self.shrink(inner_r)
+        } else {
+            self.clone()
+        };
+        let out: Vec<u8> = outer
+            .mask()
+            .iter()
+            .zip(inner.mask())
+            .map(|(&o, &i)| o.saturating_sub(i))
+            .collect();
+        Selection::from_mask(self.width, self.height, out).expect("dimensions match")
+    }
+
+    /// Smooth jagged selection edges by feathering with `radius` and re-contrasting
+    /// around the 50% contour while preserving anti-aliasing.
+    pub fn smooth(&self, radius: u32) -> Selection {
+        let r = radius.min(64);
+        if r == 0 || self.width == 0 || self.height == 0 || self.is_empty() {
+            return self.clone();
+        }
+        let blurred = self.feather(r as f32);
+        let out: Vec<u8> = blurred
+            .mask()
+            .iter()
+            .map(|&v| {
+                let f = f32::from(v) / 255.0;
+                // Smooth S-curve tightening around 0.5
+                let s = ((f - 0.5) * 4.0 + 0.5).clamp(0.0, 1.0);
+                (s * 255.0).round() as u8
+            })
+            .collect();
+        Selection::from_mask(self.width, self.height, out).expect("dimensions match")
+    }
+}
+
+fn circular_kernel_offsets(r: i32) -> Vec<(i32, i32)> {
+    let r2 = r * r;
+    let mut offsets = Vec::with_capacity(((2 * r + 1) * (2 * r + 1)) as usize);
+    for dy in -r..=r {
+        for dx in -r..=r {
+            if dx * dx + dy * dy <= r2 {
+                offsets.push((dx, dy));
+            }
+        }
+    }
+    offsets
+}
+
+/// Select all pixels across `surface` whose maximum per-channel distance
+/// (including alpha) to `target` is `<= tolerance`.
+pub fn select_by_color(surface: &Surface, target: Rgba8, tolerance: u8) -> Selection {
+    let w = surface.width() as usize;
+    let h = surface.height() as usize;
+    if w == 0 || h == 0 {
+        return Selection::empty(surface.width(), surface.height());
+    }
+    let mask: Vec<u8> = surface
+        .pixels()
+        .iter()
+        .map(|&c| {
+            if channel_distance(c, target) <= tolerance {
+                255
+            } else {
+                0
+            }
+        })
+        .collect();
+    Selection::from_mask(surface.width(), surface.height(), mask).expect("dimensions match")
 }
 
 /// Clamp an out-of-range sample index to the border (edge-repeat).
@@ -2003,5 +2151,33 @@ mod tests {
             Selection::full(16, 12).merged_boundary_segments(128).len(),
             4
         );
+    }
+
+    #[test]
+    fn selection_grow_shrink_border_smooth_and_select_by_color() {
+        let base = Selection::rectangle(20, 20, Rect::new(6, 6, 8, 8));
+        let grown = base.grow(2);
+        assert!(grown.pixel_count() > base.pixel_count());
+        assert_eq!(grown.coverage(Point::new(4, 10)), 255);
+
+        let shrunk = base.shrink(2);
+        assert!(shrunk.pixel_count() < base.pixel_count());
+        assert_eq!(shrunk.coverage(Point::new(6, 6)), 0);
+        assert_eq!(shrunk.coverage(Point::new(10, 10)), 255);
+
+        let ring = base.border(4);
+        assert_eq!(ring.coverage(Point::new(10, 10)), 0);
+        assert_eq!(ring.coverage(Point::new(6, 10)), 255);
+
+        let smoothed = base.smooth(2);
+        assert!(!smoothed.is_empty());
+
+        let mut surface = Surface::new(4, 4, Rgba8::new(10, 20, 30, 255));
+        surface.set(Point::new(1, 1), Rgba8::new(200, 10, 10, 255));
+        surface.set(Point::new(3, 3), Rgba8::new(205, 12, 10, 255));
+        let by_color = select_by_color(&surface, Rgba8::new(200, 10, 10, 255), 8);
+        assert_eq!(by_color.pixel_count(), 2);
+        assert_eq!(by_color.coverage(Point::new(1, 1)), 255);
+        assert_eq!(by_color.coverage(Point::new(3, 3)), 255);
     }
 }

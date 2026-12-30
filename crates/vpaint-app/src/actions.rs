@@ -897,6 +897,18 @@ impl EditorApp {
             return;
         }
         self.record_before_labeled(crate::app::brush_history_label(kind));
+        self.active_stabilizer = vpaint_core::StrokeStabilizer::new(
+            self.stabilizer_mode,
+            self.stabilizer_strength,
+            self.stabilizer_distance,
+        );
+        self.active_stabilizer.reset(p.x as f32, p.y as f32);
+        self.stroke_alpha_snapshot =
+            if self.doc.active_layer().alpha_lock && !self.edit_layer_mask {
+                Some(self.doc.active_layer().surface.clone())
+            } else {
+                None
+            };
         self.stroke = Some(crate::app::Stroke {
             last: p,
             kind,
@@ -917,6 +929,12 @@ impl EditorApp {
     pub(crate) fn paint_segment(&mut self, from: Point, to: Point, is_continuation: bool) {
         if self.doc.active_layer().is_group() {
             return;
+        }
+        if self.doc.active_layer().alpha_lock
+            && !self.edit_layer_mask
+            && self.stroke_alpha_snapshot.is_none()
+        {
+            self.stroke_alpha_snapshot = Some(self.doc.active_layer().surface.clone());
         }
         let Some(stroke) = self.stroke.as_ref() else {
             return;
@@ -1201,12 +1219,26 @@ impl EditorApp {
                 paint_line_dirty(surface, selection, color, &settings, kind, from, to)
             }
         };
+        if let Some(snapshot) = self.stroke_alpha_snapshot.as_ref()
+            && !self.edit_layer_mask
+        {
+            let surface = &mut self.doc.active_layer_mut().surface;
+            vpaint_core::preserve_alpha_from_snapshot(surface, snapshot, dirty_rect);
+        }
         self.dirty = true;
         self.gpu_dirty = true;
         self.accumulate_partial_upload(dirty_rect);
     }
 
     pub(crate) fn continue_paint(&mut self, p: Point) {
+        let p = if self.stabilizer_mode != vpaint_core::StabilizerMode::Off {
+            let Some((sx, sy)) = self.active_stabilizer.push(p.x as f32, p.y as f32) else {
+                return;
+            };
+            Point::new(sx.round() as i32, sy.round() as i32)
+        } else {
+            p
+        };
         let Some(last) = self.stroke.as_ref().map(|s| s.last) else {
             return;
         };
@@ -1352,6 +1384,8 @@ impl EditorApp {
     }
 
     pub(crate) fn end_stroke(&mut self) {
+        self.active_stabilizer.clear();
+        self.stroke_alpha_snapshot = None;
         if let Some(stroke) = self.stroke.take() {
             if matches!(stroke.kind, BrushKind::Paint)
                 && !stroke.healing
@@ -3978,6 +4012,179 @@ impl EditorApp {
         }
     }
 
+    pub(crate) fn grow_selection(&mut self, radius: u32) {
+        let Some(sel) = self.doc.selection().cloned() else {
+            self.status = "Grow selection: no active selection.".to_owned();
+            return;
+        };
+        let grown = sel.grow(radius);
+        if apply_selection_change_with_history(
+            &mut self.doc,
+            &mut self.history,
+            &format!("Selection: grow ({radius} px)"),
+            |doc| {
+                if doc.selection() == Some(&grown) {
+                    return false;
+                }
+                doc.set_selection(Some(grown));
+                true
+            },
+        ) {
+            self.dirty = true;
+            self.gpu_dirty = true;
+            self.status = format!("Selection grown by {radius} px");
+        }
+    }
+
+    pub(crate) fn shrink_selection(&mut self, radius: u32) {
+        let Some(sel) = self.doc.selection().cloned() else {
+            self.status = "Shrink selection: no active selection.".to_owned();
+            return;
+        };
+        let shrunk = sel.shrink(radius);
+        let next = (!shrunk.is_empty()).then_some(shrunk);
+        if apply_selection_change_with_history(
+            &mut self.doc,
+            &mut self.history,
+            &format!("Selection: shrink ({radius} px)"),
+            |doc| {
+                if doc.selection() == next.as_ref() {
+                    return false;
+                }
+                doc.set_selection(next);
+                true
+            },
+        ) {
+            self.dirty = true;
+            self.gpu_dirty = true;
+            self.status = format!("Selection shrunk by {radius} px");
+        }
+    }
+
+    pub(crate) fn border_selection(&mut self, width: u32) {
+        let Some(sel) = self.doc.selection().cloned() else {
+            self.status = "Border selection: no active selection.".to_owned();
+            return;
+        };
+        let ring = sel.border(width);
+        let next = (!ring.is_empty()).then_some(ring);
+        if apply_selection_change_with_history(
+            &mut self.doc,
+            &mut self.history,
+            &format!("Selection: border ({width} px)"),
+            |doc| {
+                if doc.selection() == next.as_ref() {
+                    return false;
+                }
+                doc.set_selection(next);
+                true
+            },
+        ) {
+            self.dirty = true;
+            self.gpu_dirty = true;
+            self.status = format!("Selection converted to {width} px border");
+        }
+    }
+
+    pub(crate) fn smooth_selection(&mut self, radius: u32) {
+        let Some(sel) = self.doc.selection().cloned() else {
+            self.status = "Smooth selection: no active selection.".to_owned();
+            return;
+        };
+        let smoothed = sel.smooth(radius);
+        let next = (!smoothed.is_empty()).then_some(smoothed);
+        if apply_selection_change_with_history(
+            &mut self.doc,
+            &mut self.history,
+            &format!("Selection: smooth ({radius} px)"),
+            |doc| {
+                if doc.selection() == next.as_ref() {
+                    return false;
+                }
+                doc.set_selection(next);
+                true
+            },
+        ) {
+            self.dirty = true;
+            self.gpu_dirty = true;
+            self.status = format!("Selection smoothed ({radius} px)");
+        }
+    }
+
+    pub(crate) fn select_by_primary_color(&mut self, tolerance: u8) {
+        let surface = if self.magic_wand_sample_all_layers {
+            self.doc.composite()
+        } else {
+            self.doc.active_layer().surface.clone()
+        };
+        let sel = vpaint_core::select_by_color(&surface, self.color, tolerance);
+        let next = (!sel.is_empty()).then_some(sel);
+        if apply_selection_change_with_history(
+            &mut self.doc,
+            &mut self.history,
+            "Selection: select by color",
+            |doc| {
+                if doc.selection() == next.as_ref() {
+                    return false;
+                }
+                doc.set_selection(next);
+                true
+            },
+        ) {
+            self.dirty = true;
+            self.gpu_dirty = true;
+            self.status = format!("Selected by primary color (tolerance {tolerance})");
+        } else {
+            self.status = "Select by color: no matching pixels.".to_owned();
+        }
+    }
+
+    pub(crate) fn save_current_selection(&mut self, name: Option<String>) {
+        let Some(sel) = self.doc.selection().cloned() else {
+            self.status = "Save selection: no active selection.".to_owned();
+            return;
+        };
+        let label = name
+            .map(|n| n.trim().to_owned())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| format!("Selection {}", self.saved_selections.len() + 1));
+        self.saved_selections.push((label.clone(), sel));
+        self.status = format!("Saved selection '{label}'");
+    }
+
+    pub(crate) fn load_saved_selection(&mut self, index: usize) {
+        let Some((label, sel)) = self.saved_selections.get(index).cloned() else {
+            return;
+        };
+        if sel.width() != self.doc.width() || sel.height() != self.doc.height() {
+            self.status = "Saved selection size does not match current canvas.".to_owned();
+            return;
+        }
+        if apply_selection_change_with_history(
+            &mut self.doc,
+            &mut self.history,
+            &format!("Selection: load {label}"),
+            |doc| {
+                if doc.selection() == Some(&sel) {
+                    return false;
+                }
+                doc.set_selection(Some(sel));
+                true
+            },
+        ) {
+            self.dirty = true;
+            self.gpu_dirty = true;
+            self.status = format!("Loaded selection '{label}'");
+        }
+    }
+
+    pub(crate) fn delete_saved_selection(&mut self, index: usize) {
+        if index < self.saved_selections.len() {
+            let (label, _) = self.saved_selections.remove(index);
+            self.status = format!("Deleted saved selection '{label}'");
+        }
+    }
+
     pub(crate) fn delete_selection(&mut self) {
         if self.active_bitmap_layer_mut("Delete").is_none() {
             return;
@@ -4416,6 +4623,30 @@ impl EditorApp {
             layer.set_blend_mode(mode);
             self.dirty = true;
             self.gpu_dirty = true;
+        }
+    }
+
+    /// Toggle Alpha Lock (Preserve Alpha) on the active layer.
+    pub(crate) fn set_active_layer_alpha_lock(&mut self, locked: bool) {
+        let path = self.active_path();
+        if let Some(layer) = crate::app::layer_at_path_mut(&mut self.doc, &path) {
+            if layer.alpha_lock == locked {
+                return;
+            }
+            self.record_before_labeled(if locked {
+                "Layer: Alpha Lock on"
+            } else {
+                "Layer: Alpha Lock off"
+            });
+            if let Some(layer) = crate::app::layer_at_path_mut(&mut self.doc, &path) {
+                layer.set_alpha_lock(locked);
+            }
+            self.dirty = true;
+            self.status = if locked {
+                "Alpha Lock enabled".to_owned()
+            } else {
+                "Alpha Lock disabled".to_owned()
+            };
         }
     }
 

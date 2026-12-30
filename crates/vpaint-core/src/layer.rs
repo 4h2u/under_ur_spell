@@ -138,6 +138,9 @@ pub struct Layer {
     pub visible: bool,
     pub opacity: f32,
     pub blend_mode: BlendMode,
+    /// When true, painting tools preserve each pixel's existing alpha channel
+    /// (Krita / Photoshop "Alpha Lock" / "Preserve Alpha").
+    pub alpha_lock: bool,
     pub surface: Surface,
     pub mask: Option<LayerMask>,
     pub adjustment: Option<EffectSpec>,
@@ -184,6 +187,7 @@ impl Layer {
             visible: true,
             opacity: 1.0,
             blend_mode: BlendMode::Normal,
+            alpha_lock: false,
             surface,
             mask: None,
             adjustment: None,
@@ -213,6 +217,7 @@ impl Layer {
             visible: true,
             opacity: 1.0,
             blend_mode: BlendMode::Normal,
+            alpha_lock: false,
             surface: Surface::transparent(width, height),
             mask: None,
             adjustment: None,
@@ -257,6 +262,10 @@ impl Layer {
 
     pub fn set_blend_mode(&mut self, mode: BlendMode) {
         self.blend_mode = mode;
+    }
+
+    pub fn set_alpha_lock(&mut self, locked: bool) {
+        self.alpha_lock = locked;
     }
 
     /// A layer contributes to the composite only if it is visible and has

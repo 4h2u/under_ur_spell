@@ -642,6 +642,53 @@ impl EditorApp {
                                 }
                             });
                     }
+
+                    // Krita-style quick Brush Presets strip for brush/drawing tools.
+                    if matches!(
+                        self.tool,
+                        Tool::Brush
+                            | Tool::Eraser
+                            | Tool::Pencil
+                            | Tool::Smudge
+                            | Tool::BlurBrush
+                            | Tool::SharpenBrush
+                            | Tool::Dodge
+                            | Tool::Burn
+                            | Tool::Sponge
+                            | Tool::CloneStamp
+                            | Tool::Healing
+                            | Tool::Recolor
+                            | Tool::Liquify
+                    ) && !self.brush_presets.is_empty()
+                    {
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.add_space(2.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                            let mut pick_preset: Option<usize> = None;
+                            for (idx, preset) in self.brush_presets.iter().take(6).enumerate() {
+                                let selected = self.brush_preset_name == preset.name;
+                                let btn = egui::Button::new(
+                                    egui::RichText::new(&preset.name).size(10.5),
+                                )
+                                .stroke(if selected {
+                                    egui::Stroke::new(1.5_f32, accent)
+                                } else {
+                                    egui::Stroke::new(
+                                        1.0_f32,
+                                        ui.visuals().widgets.noninteractive.bg_stroke.color,
+                                    )
+                                });
+                                if ui.add(btn).clicked() {
+                                    pick_preset = Some(idx);
+                                }
+                            }
+                            if let Some(idx) = pick_preset {
+                                self.apply_brush_preset(idx);
+                            }
+                        });
+                    }
                 });
             });
 

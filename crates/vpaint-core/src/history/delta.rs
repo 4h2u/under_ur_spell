@@ -85,6 +85,7 @@ fn direct_content_equal(before: &Layer, after: &Layer) -> bool {
         && before.visible == after.visible
         && before.opacity.to_bits() == after.opacity.to_bits()
         && before.blend_mode == after.blend_mode
+        && before.alpha_lock == after.alpha_lock
         && before.surface.revision() == after.surface.revision()
         && mask_revision(before) == mask_revision(after)
         && before.adjustment == after.adjustment

@@ -54,11 +54,11 @@ pub use ai_upscale::{
 pub use blend::{BlendMode, blend_channel, blend_over, blend_over_f32};
 pub use brush::{
     BrushKind, BrushSettings, DEFAULT_FILTER_STRENGTH, DEFAULT_TONAL_EXPOSURE, FilterBrush,
-    FilterBrushOptions, MAX_BRUSH_RADIUS, SmudgeCarry, SpongeMode, SymmetryMode, TonalRange,
-    paint_filter_line, paint_filter_line_continue, paint_filter_line_with_options, paint_line,
-    paint_line_dirty, paint_line_dirty_continue, paint_pencil_line, paint_pencil_line_sized,
-    paint_smudge_line, paint_smudge_line_ex, stamp, stamp_dirty, symmetry_points,
-    symmetry_segment_pairs,
+    FilterBrushOptions, MAX_BRUSH_RADIUS, SmudgeCarry, SpongeMode, StabilizerMode,
+    StrokeStabilizer, SymmetryMode, TonalRange, paint_filter_line, paint_filter_line_continue,
+    paint_filter_line_with_options, paint_line, paint_line_dirty, paint_line_dirty_continue,
+    paint_pencil_line, paint_pencil_line_sized, paint_smudge_line, paint_smudge_line_ex,
+    preserve_alpha_from_snapshot, stamp, stamp_dirty, symmetry_points, symmetry_segment_pairs,
 };
 pub use clone_stamp::{clone_line, clone_stamp, clone_stamp_line_continue};
 pub use color::Rgba8;
@@ -163,7 +163,7 @@ pub use recolor_effects::{
 pub use selection::{
     MagicWandOptions, SELECTION_TRANSFORM_DEFAULT_SCALE, SELECTION_TRANSFORM_MAX_SCALE,
     SELECTION_TRANSFORM_MIN_SCALE, Selection, SelectionCombineMode, SelectionRevision, magic_wand,
-    sanitize_selection_transform_scale,
+    sanitize_selection_transform_scale, select_by_color,
 };
 pub use shapes::{
     ArrowheadStyle, CURVE_BEND_MAX, CURVE_MAX_SEGMENTS, CURVE_MIN_SEGMENTS, MAX_STROKE_WIDTH,
