@@ -1074,6 +1074,11 @@ impl super::app::EditorApp {
                             },
                         );
                         ui.separator();
+                        if crate::theme::button(ui, "System Settings…    Alt+X").clicked() {
+                            self.show_settings_dialog = true;
+                            ui.close_menu();
+                        }
+                        ui.separator();
                         if crate::theme::button(ui, "Show All Panels").clicked() {
                             self.set_all_panels_visible(true);
                             ui.close_menu();
@@ -1854,7 +1859,7 @@ impl super::app::EditorApp {
                 ui.add_space(crate::app::RULER_THICKNESS);
             }
             if width >= 120.0 {
-                crate::theme::jp_heading(ui, "SETTINGS", "設定");
+                crate::theme::jp_heading(ui, "TOOL SETTINGS", "設定");
             }
             if width < 120.0 {
                 return;
@@ -1863,6 +1868,14 @@ impl super::app::EditorApp {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 let mut need_sep = false;
                 if self.show_side_panel {
+                    if crate::theme::small_button(ui, "System Settings…    Alt+X")
+                        .on_hover_text(
+                            "Open System Settings (Window design, Theme, Font, Color management, AI Effects, Undo, Grid/Rulers).",
+                        )
+                        .clicked()
+                    {
+                        self.show_settings_dialog = true;
+                    }
                     self.tool_settings_section(ui);
                     need_sep = true;
                 }
@@ -1880,13 +1893,6 @@ impl super::app::EditorApp {
                         ui.separator();
                     }
                     self.color_section(ui);
-                    need_sep = true;
-                }
-                if self.show_side_panel {
-                    if need_sep {
-                        ui.separator();
-                    }
-                    self.theme_and_font_content(ui);
                     need_sep = true;
                 }
                 if self.show_history_panel {
@@ -1944,10 +1950,10 @@ impl super::app::EditorApp {
     }
 
     fn theme_and_font_content(&mut self, ui: &mut egui::Ui) {
-        self.window_design_selector(ui, "vpaint_window_design_sidebar");
+        self.window_design_selector(ui, "vpaint_window_design_dialog");
         ui.horizontal(|ui| {
             ui.label("Theme:");
-            egui::ComboBox::from_id_salt("vpaint_theme_sidebar")
+            egui::ComboBox::from_id_salt("vpaint_theme")
                 .selected_text(self.theme.label())
                 .show_ui(ui, |ui| {
                     for theme in crate::settings::Theme::ALL {
@@ -1970,8 +1976,8 @@ impl super::app::EditorApp {
                 self.status = "Theme color reset to Sakura".to_owned();
             }
         });
-        self.font_selector(ui, "vpaint_font_sidebar");
-        self.vector_zoom_content(ui, "sidebar");
+        self.font_selector(ui, "vpaint_font");
+        self.vector_zoom_content(ui, "dialog");
         self.selection_fill_transparency_slider(ui);
     }
 
@@ -2000,24 +2006,15 @@ impl super::app::EditorApp {
     }
 
     fn settings_content(&mut self, ui: &mut egui::Ui) {
-        self.tool_settings_section(ui);
-        ui.separator();
-        if crate::theme::button(ui, "Audio Visualizer…")
-            .on_hover_text("Open the visualizer settings. Enabled by default.")
+        if crate::theme::small_button(ui, "System Settings…    Alt+X")
+            .on_hover_text(
+                "Open System Settings (Window design, Theme, Font, Color management, AI Effects, Undo, Grid/Rulers).",
+            )
             .clicked()
         {
-            self.show_visualizer_dialog = true;
+            self.show_settings_dialog = true;
         }
-        ui.separator();
-        self.theme_and_font_content(ui);
-        if self.window_design == crate::settings::WindowDesign::Radial {
-            ui.separator();
-            self.radial_settings_section(ui, "sidebar");
-        }
-        ui.separator();
-        self.color_management_section(ui, "sidebar");
-        ui.separator();
-        self.ai_settings_section(ui);
+        self.tool_settings_section(ui);
     }
 
     fn ai_settings_section(&mut self, ui: &mut egui::Ui) {
@@ -2460,7 +2457,11 @@ impl super::app::EditorApp {
                         RadialAction::DesignNext,
                         RadialRing::Outer,
                     ),
-                    RadialItem::new("Settings…", RadialAction::SettingsDialog, RadialRing::Outer),
+                    RadialItem::new(
+                        "System settings…",
+                        RadialAction::SettingsDialog,
+                        RadialRing::Outer,
+                    ),
                     RadialItem {
                         selected: self.show_radial_tool_options,
                         ..RadialItem::new(
@@ -6712,7 +6713,7 @@ impl super::app::EditorApp {
         let mut window_open = true;
         let mut ok = false;
         let mut cancel = false;
-        egui::Window::new("Settings")
+        egui::Window::new("System Settings")
             .id(egui::Id::new("vpaint_settings_dialog"))
             .collapsible(false)
             .resizable(true)
@@ -6722,11 +6723,21 @@ impl super::app::EditorApp {
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
                 ui.set_min_width(220.0);
+                crate::theme::jp_heading(ui, "SYSTEM SETTINGS", "システム");
+                ui.separator();
                 egui::ScrollArea::both()
                     .id_salt("vpaint_settings_dialog_scroll")
                     .auto_shrink([false, false])
                     .max_height((ctx.screen_rect().height() * 0.7).max(300.0))
                     .show(ui, |ui| {
+                        self.theme_and_font_content(ui);
+                        if crate::theme::button(ui, "Audio Visualizer…")
+                            .on_hover_text("CAVA-style output monitor, above the status bar.")
+                            .clicked()
+                        {
+                            self.show_visualizer_dialog = true;
+                        }
+                        ui.separator();
                         let mut limit = self.undo_limit.clamp(1, 256) as u32;
                         ui.horizontal(|ui| {
                             ui.label("Undo-Limit:");
@@ -6753,50 +6764,9 @@ impl super::app::EditorApp {
                             }
                         });
                         ui.separator();
-                        self.window_design_selector(ui, "vpaint_window_design_dialog");
-                        if crate::theme::button(ui, "Audio Visualizer…")
-                            .on_hover_text("CAVA-style output monitor, above the status bar.")
-                            .clicked()
-                        {
-                            self.show_visualizer_dialog = true;
-                        }
-                        ui.horizontal(|ui| {
-                            ui.label("Theme:");
-                            egui::ComboBox::from_id_salt("vpaint_theme")
-                                .selected_text(self.theme.label())
-                                .show_ui(ui, |ui| {
-                                    for theme in crate::settings::Theme::ALL {
-                                        crate::theme::selectable_value(
-                                            ui,
-                                            &mut self.theme,
-                                            theme,
-                                            theme.label(),
-                                        );
-                                    }
-                                });
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Theme color:");
-                            let mut rgb = self.theme_accent;
-                            if ui.color_edit_button_srgb(&mut rgb).changed() {
-                                self.theme_accent = rgb;
-                            }
-                            if crate::theme::button(ui, "Sakura")
-                                .on_hover_text("Reset theme color to Sakura rose")
-                                .clicked()
-                            {
-                                self.theme_accent = crate::settings::DEFAULT_THEME_ACCENT;
-                            }
-                        });
-                        self.font_selector(ui, "vpaint_font");
-                        self.vector_zoom_content(ui, "dialog");
-                        self.selection_fill_transparency_slider(ui);
-                        ui.separator();
                         self.radial_settings_section(ui, "dialog");
                         ui.separator();
                         self.color_management_section(ui, "dialog");
-                        ui.separator();
-                        self.tool_settings_section_inner(ui, false);
                         ui.separator();
                         self.ai_settings_section(ui);
                         ui.separator();
