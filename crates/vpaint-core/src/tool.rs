@@ -65,10 +65,14 @@ pub enum Tool {
     Liquify,
     /// AI Work Zone selector — defines the sandbox region Live MCP may edit.
     AiZone,
+    /// Saturation / desaturation sponge brush.
+    Sponge,
+    /// Regular polygon or star shape in the shape group (`O`).
+    PolygonShape,
 }
 
 impl Tool {
-    pub const ALL: [Self; 34] = [
+    pub const ALL: [Self; 36] = [
         Self::Brush,
         Self::Eraser,
         Self::RectSelect,
@@ -103,6 +107,8 @@ impl Tool {
         Self::Path,
         Self::Liquify,
         Self::AiZone,
+        Self::Sponge,
+        Self::PolygonShape,
     ];
 
     pub const COUNT: usize = Self::ALL.len();
@@ -143,6 +149,8 @@ impl Tool {
             Self::Path => "Path / Text on path",
             Self::Liquify => "Liquify",
             Self::AiZone => "AI Work Zone",
+            Self::Sponge => "Sponge",
+            Self::PolygonShape => "Polygon / Star",
         }
     }
 
@@ -170,6 +178,7 @@ impl Tool {
                 | Self::Burn
                 | Self::Healing
                 | Self::Liquify
+                | Self::Sponge
         )
     }
 
@@ -183,6 +192,7 @@ impl Tool {
                 | Self::CurveShape
                 | Self::FreeformShape
                 | Self::RoundedRect
+                | Self::PolygonShape
         )
     }
 
@@ -199,13 +209,14 @@ impl Tool {
     ];
 
     /// Paint.NET shape group (`O` cycles through it).
-    pub const SHAPE_SHORTCUT_GROUP: [Self; 6] = [
+    pub const SHAPE_SHORTCUT_GROUP: [Self; 7] = [
         Self::LineShape,
         Self::CurveShape,
         Self::RectangleShape,
         Self::EllipseShape,
         Self::FreeformShape,
         Self::RoundedRect,
+        Self::PolygonShape,
     ];
 
     /// Paint.NET move group (`M` cycles through it).
@@ -240,7 +251,8 @@ impl Tool {
             | Self::RectangleShape
             | Self::EllipseShape
             | Self::FreeformShape
-            | Self::RoundedRect => Some('o'),
+            | Self::RoundedRect
+            | Self::PolygonShape => Some('o'),
             Self::Move | Self::MoveSelection => Some('m'),
             Self::Crop => Some('c'),
             Self::Smudge => Some('n'),
@@ -253,6 +265,7 @@ impl Tool {
             Self::Path => None,
             Self::Liquify => None,
             Self::AiZone => None,
+            Self::Sponge => None,
         }
     }
 
@@ -268,7 +281,8 @@ impl Tool {
             | Self::RectangleShape
             | Self::EllipseShape
             | Self::FreeformShape
-            | Self::RoundedRect => Some(&Self::SHAPE_SHORTCUT_GROUP),
+            | Self::RoundedRect
+            | Self::PolygonShape => Some(&Self::SHAPE_SHORTCUT_GROUP),
             Self::Move | Self::MoveSelection => Some(&Self::MOVE_SHORTCUT_GROUP),
             _ => None,
         }
@@ -401,6 +415,18 @@ mod tests {
         assert_eq!(Tool::Zoom.label(), "Zoom");
         assert_eq!(Tool::Pan.label(), "Pan");
         assert_eq!(Tool::MoveSelection.label(), "Move Selection");
+        assert!(Tool::Sponge.is_paint());
+        assert!(!Tool::Sponge.is_selection());
+        assert!(!Tool::Sponge.is_shape());
+        assert!(!Tool::Sponge.is_text());
+        assert_eq!(Tool::Sponge.label(), "Sponge");
+        assert_eq!(Tool::Sponge.shortcut(), None);
+        assert!(Tool::PolygonShape.is_shape());
+        assert!(!Tool::PolygonShape.is_paint());
+        assert!(!Tool::PolygonShape.is_selection());
+        assert!(!Tool::PolygonShape.is_text());
+        assert_eq!(Tool::PolygonShape.label(), "Polygon / Star");
+        assert_eq!(Tool::PolygonShape.shortcut(), Some('o'));
     }
 
     #[test]
@@ -440,7 +466,8 @@ mod tests {
                 Tool::RectangleShape,
                 Tool::EllipseShape,
                 Tool::FreeformShape,
-                Tool::RoundedRect
+                Tool::RoundedRect,
+                Tool::PolygonShape,
             ]
         );
         assert_eq!(Tool::MOVE_SHORTCUT_GROUP, [Tool::Move, Tool::MoveSelection]);
@@ -499,11 +526,15 @@ mod tests {
         );
         assert_eq!(
             Tool::RoundedRect.shortcut_cycle(false),
+            Some(Tool::PolygonShape)
+        );
+        assert_eq!(
+            Tool::PolygonShape.shortcut_cycle(false),
             Some(Tool::LineShape)
         );
         assert_eq!(
             Tool::LineShape.shortcut_cycle(true),
-            Some(Tool::RoundedRect)
+            Some(Tool::PolygonShape)
         );
         assert_eq!(Tool::Move.shortcut_cycle(false), Some(Tool::MoveSelection));
         assert_eq!(Tool::MoveSelection.shortcut_cycle(false), Some(Tool::Move));
@@ -558,7 +589,16 @@ mod tests {
             serde_json::to_string(&Tool::CurveShape).unwrap(),
             "\"curve_shape\""
         );
+        assert_eq!(serde_json::to_string(&Tool::Sponge).unwrap(), "\"sponge\"");
+        assert_eq!(
+            serde_json::to_string(&Tool::PolygonShape).unwrap(),
+            "\"polygon_shape\""
+        );
         let back: Tool = serde_json::from_str("\"rect_select\"").unwrap();
         assert_eq!(back, Tool::RectSelect);
+        let back_sponge: Tool = serde_json::from_str("\"sponge\"").unwrap();
+        assert_eq!(back_sponge, Tool::Sponge);
+        let back_poly: Tool = serde_json::from_str("\"polygon_shape\"").unwrap();
+        assert_eq!(back_poly, Tool::PolygonShape);
     }
 }

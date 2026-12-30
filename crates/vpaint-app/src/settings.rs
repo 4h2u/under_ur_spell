@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use vpaint_core::{
-    DEFAULT_TONAL_EXPOSURE, GradientKind, LiquifyMode, LiquifyOptions, Rgba8, ShapeStyle,
-    TonalRange,
+    ArrowheadStyle, DEFAULT_TONAL_EXPOSURE, GradientKind, LiquifyMode, LiquifyOptions, Rgba8,
+    ShapeStyle, SpongeMode, SymmetryMode, TonalRange,
 };
 
 /// Current schema version of the settings file.
@@ -320,6 +320,66 @@ impl CropAspect {
     }
 }
 
+/// Lasso selection mode (freehand drag vs. click-by-click polygonal).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum LassoMode {
+    #[default]
+    Freehand,
+    Polygonal,
+}
+
+impl LassoMode {
+    pub(crate) const ALL: [Self; 2] = [Self::Freehand, Self::Polygonal];
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Freehand => "Freehand",
+            Self::Polygonal => "Polygonal",
+        }
+    }
+}
+
+/// Healing brush mode (manual Alt+Click source vs. automatic spot healing).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum HealingMode {
+    #[default]
+    Manual,
+    Spot,
+}
+
+impl HealingMode {
+    pub(crate) const ALL: [Self; 2] = [Self::Manual, Self::Spot];
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Manual => "Manual (Alt+Click)",
+            Self::Spot => "Spot (Auto)",
+        }
+    }
+}
+
+/// Eraser tool mode (standard brush vs. Magic Eraser flood erase).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum EraserMode {
+    #[default]
+    Brush,
+    MagicFlood,
+}
+
+impl EraserMode {
+    pub(crate) const ALL: [Self; 2] = [Self::Brush, Self::MagicFlood];
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Brush => "Brush",
+            Self::MagicFlood => "Magic Eraser",
+        }
+    }
+}
+
 pub(crate) const DEFAULT_GUIDE_COLOR: [u8; 3] = [0xe7, 0xa3, 0xb4];
 pub(crate) const DEFAULT_ANGLE_SNAP: f32 = 15.0;
 
@@ -484,6 +544,24 @@ fn default_dodge_burn_exposure() -> f32 {
 fn default_shape_corner_radius() -> f32 {
     12.0
 }
+fn default_magic_eraser_tolerance() -> u8 {
+    24
+}
+fn default_sponge_strength() -> f32 {
+    0.5
+}
+fn default_line_arrowhead_size() -> f32 {
+    1.0
+}
+fn default_polygon_sides() -> u8 {
+    5
+}
+fn default_polygon_inner_ratio() -> f32 {
+    1.0
+}
+fn default_symmetry_radial_segments() -> u8 {
+    6
+}
 
 /// Automatically update installed AI runtime/model packs in the background.
 pub(crate) const DEFAULT_AI_AUTO_UPDATE: bool = true;
@@ -554,6 +632,34 @@ pub(crate) struct PersistedSettings {
     pub(crate) crop_aspect: CropAspect,
     #[serde(default = "default_true")]
     pub(crate) path_draw_stroke: bool,
+    #[serde(default)]
+    pub(crate) lasso_mode: LassoMode,
+    #[serde(default)]
+    pub(crate) healing_mode: HealingMode,
+    #[serde(default)]
+    pub(crate) eraser_mode: EraserMode,
+    #[serde(default = "default_magic_eraser_tolerance")]
+    pub(crate) magic_eraser_tolerance: u8,
+    #[serde(default = "default_true")]
+    pub(crate) magic_eraser_contiguous: bool,
+    #[serde(default)]
+    pub(crate) magic_eraser_sample_all_layers: bool,
+    #[serde(default)]
+    pub(crate) sponge_mode: SpongeMode,
+    #[serde(default = "default_sponge_strength")]
+    pub(crate) sponge_strength: f32,
+    #[serde(default)]
+    pub(crate) line_arrowhead: ArrowheadStyle,
+    #[serde(default = "default_line_arrowhead_size")]
+    pub(crate) line_arrowhead_size: f32,
+    #[serde(default = "default_polygon_sides")]
+    pub(crate) polygon_sides: u8,
+    #[serde(default = "default_polygon_inner_ratio")]
+    pub(crate) polygon_inner_ratio: f32,
+    #[serde(default)]
+    pub(crate) symmetry_mode: SymmetryMode,
+    #[serde(default = "default_symmetry_radial_segments")]
+    pub(crate) symmetry_radial_segments: u8,
     /// Undo-Limit (1..=256).
     pub(crate) undo_limit: usize,
     /// Show the transparency checkerboard on the canvas.
@@ -694,6 +800,20 @@ impl Default for PersistedSettings {
             gradient_transparency_mode: false,
             crop_aspect: CropAspect::Free,
             path_draw_stroke: true,
+            lasso_mode: LassoMode::Freehand,
+            healing_mode: HealingMode::Manual,
+            eraser_mode: EraserMode::Brush,
+            magic_eraser_tolerance: default_magic_eraser_tolerance(),
+            magic_eraser_contiguous: true,
+            magic_eraser_sample_all_layers: false,
+            sponge_mode: SpongeMode::Desaturate,
+            sponge_strength: default_sponge_strength(),
+            line_arrowhead: ArrowheadStyle::None,
+            line_arrowhead_size: default_line_arrowhead_size(),
+            polygon_sides: default_polygon_sides(),
+            polygon_inner_ratio: default_polygon_inner_ratio(),
+            symmetry_mode: SymmetryMode::Off,
+            symmetry_radial_segments: default_symmetry_radial_segments(),
             undo_limit: DEFAULT_UNDO_LIMIT,
             checkerboard: DEFAULT_CHECKERBOARD,
             checker_size: DEFAULT_CHECKER_SIZE,
@@ -787,6 +907,21 @@ impl PersistedSettings {
             1.0,
             defaults.dodge_burn_exposure,
         );
+        self.sponge_strength = clamp_or(self.sponge_strength, 0.05, 1.0, defaults.sponge_strength);
+        self.line_arrowhead_size = clamp_or(
+            self.line_arrowhead_size,
+            0.5,
+            3.0,
+            defaults.line_arrowhead_size,
+        );
+        self.polygon_sides = self.polygon_sides.clamp(3, 16);
+        self.polygon_inner_ratio = clamp_or(
+            self.polygon_inner_ratio,
+            0.15,
+            1.0,
+            defaults.polygon_inner_ratio,
+        );
+        self.symmetry_radial_segments = self.symmetry_radial_segments.clamp(2, 16);
         self.liquify_options.radius = clamp_or(
             self.liquify_options.radius,
             1.0,
@@ -1973,6 +2108,153 @@ mod tests {
         );
         assert_eq!(clamped.shape_corner_radius, 256.0);
         assert_eq!(clamped.curve_bend, -2.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_tool_modes_roundtrip_legacy_fallback_and_clamping() {
+        // Metadata and serde for new mode enums.
+        assert_eq!(LassoMode::ALL.len(), 2);
+        assert_eq!(LassoMode::Freehand.label(), "Freehand");
+        assert_eq!(LassoMode::Polygonal.label(), "Polygonal");
+        for mode in LassoMode::ALL {
+            let json = serde_json::to_string(&mode).unwrap();
+            assert_eq!(serde_json::from_str::<LassoMode>(&json).unwrap(), mode);
+        }
+
+        assert_eq!(HealingMode::ALL.len(), 2);
+        assert_eq!(HealingMode::Manual.label(), "Manual (Alt+Click)");
+        assert_eq!(HealingMode::Spot.label(), "Spot (Auto)");
+        for mode in HealingMode::ALL {
+            let json = serde_json::to_string(&mode).unwrap();
+            assert_eq!(serde_json::from_str::<HealingMode>(&json).unwrap(), mode);
+        }
+
+        assert_eq!(EraserMode::ALL.len(), 2);
+        assert_eq!(EraserMode::Brush.label(), "Brush");
+        assert_eq!(EraserMode::MagicFlood.label(), "Magic Eraser");
+        for mode in EraserMode::ALL {
+            let json = serde_json::to_string(&mode).unwrap();
+            assert_eq!(serde_json::from_str::<EraserMode>(&json).unwrap(), mode);
+        }
+
+        // Roundtrip custom values through save_to / load_from.
+        let dir = temp_dir("wave2-tools");
+        let path = dir.join("settings.json");
+        let custom = PersistedSettings {
+            lasso_mode: LassoMode::Polygonal,
+            healing_mode: HealingMode::Spot,
+            eraser_mode: EraserMode::MagicFlood,
+            magic_eraser_tolerance: 48,
+            magic_eraser_contiguous: false,
+            magic_eraser_sample_all_layers: true,
+            sponge_mode: SpongeMode::Saturate,
+            sponge_strength: 0.85,
+            line_arrowhead: ArrowheadStyle::Both,
+            line_arrowhead_size: 2.25,
+            polygon_sides: 8,
+            polygon_inner_ratio: 0.45,
+            symmetry_mode: SymmetryMode::Radial,
+            symmetry_radial_segments: 12,
+            ..PersistedSettings::default()
+        };
+        save_to(&path, &custom).expect("save custom wave2 settings");
+        let loaded = load_from(&path);
+        assert_eq!(loaded.lasso_mode, LassoMode::Polygonal);
+        assert_eq!(loaded.healing_mode, HealingMode::Spot);
+        assert_eq!(loaded.eraser_mode, EraserMode::MagicFlood);
+        assert_eq!(loaded.magic_eraser_tolerance, 48);
+        assert!(!loaded.magic_eraser_contiguous);
+        assert!(loaded.magic_eraser_sample_all_layers);
+        assert_eq!(loaded.sponge_mode, SpongeMode::Saturate);
+        assert_eq!(loaded.sponge_strength, 0.85);
+        assert_eq!(loaded.line_arrowhead, ArrowheadStyle::Both);
+        assert_eq!(loaded.line_arrowhead_size, 2.25);
+        assert_eq!(loaded.polygon_sides, 8);
+        assert_eq!(loaded.polygon_inner_ratio, 0.45);
+        assert_eq!(loaded.symmetry_mode, SymmetryMode::Radial);
+        assert_eq!(loaded.symmetry_radial_segments, 12);
+
+        // Legacy settings.json missing all 14 fields must deserialize to defaults.
+        let mut legacy_json = serde_json::to_value(PersistedSettings::default()).unwrap();
+        let obj = legacy_json.as_object_mut().unwrap();
+        for key in [
+            "lasso_mode",
+            "healing_mode",
+            "eraser_mode",
+            "magic_eraser_tolerance",
+            "magic_eraser_contiguous",
+            "magic_eraser_sample_all_layers",
+            "sponge_mode",
+            "sponge_strength",
+            "line_arrowhead",
+            "line_arrowhead_size",
+            "polygon_sides",
+            "polygon_inner_ratio",
+            "symmetry_mode",
+            "symmetry_radial_segments",
+        ] {
+            obj.remove(key);
+        }
+        let legacy: PersistedSettings = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(legacy, PersistedSettings::default());
+        assert_eq!(legacy.lasso_mode, LassoMode::Freehand);
+        assert_eq!(legacy.healing_mode, HealingMode::Manual);
+        assert_eq!(legacy.eraser_mode, EraserMode::Brush);
+        assert_eq!(legacy.magic_eraser_tolerance, 24);
+        assert!(legacy.magic_eraser_contiguous);
+        assert!(!legacy.magic_eraser_sample_all_layers);
+        assert_eq!(legacy.sponge_mode, SpongeMode::Desaturate);
+        assert_eq!(legacy.sponge_strength, 0.5);
+        assert_eq!(legacy.line_arrowhead, ArrowheadStyle::None);
+        assert_eq!(legacy.line_arrowhead_size, 1.0);
+        assert_eq!(legacy.polygon_sides, 5);
+        assert_eq!(legacy.polygon_inner_ratio, 1.0);
+        assert_eq!(legacy.symmetry_mode, SymmetryMode::Off);
+        assert_eq!(legacy.symmetry_radial_segments, 6);
+
+        // Clamping & NaN fallback.
+        let low = PersistedSettings {
+            sponge_strength: 0.0,
+            line_arrowhead_size: -2.0,
+            polygon_sides: 1,
+            polygon_inner_ratio: 0.01,
+            symmetry_radial_segments: 0,
+            ..PersistedSettings::default()
+        }
+        .sanitized();
+        assert_eq!(low.sponge_strength, 0.05);
+        assert_eq!(low.line_arrowhead_size, 0.5);
+        assert_eq!(low.polygon_sides, 3);
+        assert_eq!(low.polygon_inner_ratio, 0.15);
+        assert_eq!(low.symmetry_radial_segments, 2);
+
+        let high = PersistedSettings {
+            sponge_strength: 9.0,
+            line_arrowhead_size: 99.0,
+            polygon_sides: 99,
+            polygon_inner_ratio: 5.0,
+            symmetry_radial_segments: 99,
+            ..PersistedSettings::default()
+        }
+        .sanitized();
+        assert_eq!(high.sponge_strength, 1.0);
+        assert_eq!(high.line_arrowhead_size, 3.0);
+        assert_eq!(high.polygon_sides, 16);
+        assert_eq!(high.polygon_inner_ratio, 1.0);
+        assert_eq!(high.symmetry_radial_segments, 16);
+
+        let nan = PersistedSettings {
+            sponge_strength: f32::NAN,
+            line_arrowhead_size: f32::INFINITY,
+            polygon_inner_ratio: f32::NEG_INFINITY,
+            ..PersistedSettings::default()
+        }
+        .sanitized();
+        assert_eq!(nan.sponge_strength, 0.5);
+        assert_eq!(nan.line_arrowhead_size, 1.0);
+        assert_eq!(nan.polygon_inner_ratio, 1.0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

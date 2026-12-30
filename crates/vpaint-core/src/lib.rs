@@ -54,8 +54,9 @@ pub use ai_upscale::{
 pub use blend::{BlendMode, blend_channel, blend_over, blend_over_f32};
 pub use brush::{
     BrushKind, BrushSettings, DEFAULT_TONAL_EXPOSURE, FilterBrush, FilterBrushOptions,
-    MAX_BRUSH_RADIUS, TonalRange, paint_filter_line, paint_filter_line_with_options, paint_line,
-    paint_line_dirty, paint_pencil_line, stamp, stamp_dirty,
+    MAX_BRUSH_RADIUS, SpongeMode, SymmetryMode, TonalRange, paint_filter_line,
+    paint_filter_line_with_options, paint_line, paint_line_dirty, paint_pencil_line, stamp,
+    stamp_dirty, symmetry_points,
 };
 pub use clone_stamp::{clone_line, clone_stamp};
 pub use color::Rgba8;
@@ -143,7 +144,7 @@ pub use effects::{
 };
 pub use geom::{Point, Rect, Size};
 pub use gradient::{GradientKind, GradientOptions, paint_gradient};
-pub use healing::{healing_line, healing_stamp};
+pub use healing::{healing_line, healing_stamp, spot_healing_line, spot_healing_stamp};
 pub use history::{DEFAULT_HISTORY_LABEL, History};
 pub use layer::{
     AdjustmentRevision, Layer, LayerId, LayerMask, LayerMaskRevision, LayerMeta, LayerRevision,
@@ -160,12 +161,13 @@ pub use selection::{
     sanitize_selection_transform_scale,
 };
 pub use shapes::{
-    CURVE_BEND_MAX, CURVE_MAX_SEGMENTS, CURVE_MIN_SEGMENTS, MAX_STROKE_WIDTH, ShapeOptions,
-    ShapeStyle, paint_curve_shape, paint_curve_shape_with_outline, paint_ellipse,
-    paint_ellipse_with_outline, paint_line_shape, paint_line_shape_dirty, paint_line_shape_styled,
+    ArrowheadStyle, CURVE_BEND_MAX, CURVE_MAX_SEGMENTS, CURVE_MIN_SEGMENTS, MAX_STROKE_WIDTH,
+    ShapeOptions, ShapeStyle, arrowhead_triangle, paint_curve_shape,
+    paint_curve_shape_with_outline, paint_ellipse, paint_ellipse_with_outline,
+    paint_line_arrowheads, paint_line_shape, paint_line_shape_dirty, paint_line_shape_styled,
     paint_line_shape_with_outline, paint_polygon_shape, paint_polygon_shape_with_outline,
     paint_rect, paint_rect_with_outline, paint_rounded_rect, paint_rounded_rect_with_outline,
-    sanitize_corner_radius, sanitize_curve_bend, sanitize_stroke_width,
+    regular_polygon_points, sanitize_corner_radius, sanitize_curve_bend, sanitize_stroke_width,
 };
 pub use surface::{ResampleFilter, Surface, SurfaceRevision};
 pub use tool::Tool;
@@ -1234,7 +1236,25 @@ mod api_contract {
         assert!(Tool::ALL.contains(&Tool::EllipseShape));
         assert!(Tool::ALL.contains(&Tool::LineShape));
         assert!(Tool::ALL.contains(&Tool::Text));
-        assert_eq!(Tool::COUNT, 34);
+        assert_eq!(Tool::COUNT, 36);
+        assert!(Tool::ALL.contains(&Tool::Sponge));
+        assert!(Tool::ALL.contains(&Tool::PolygonShape));
+        assert_eq!(SpongeMode::ALL.len(), SpongeMode::COUNT);
+        assert_eq!(SymmetryMode::ALL.len(), SymmetryMode::COUNT);
+        assert_eq!(ArrowheadStyle::ALL.len(), ArrowheadStyle::COUNT);
+        let _: fn(Point, Point, SymmetryMode, u8) -> Vec<Point> = crate::symmetry_points;
+        let _: fn(&mut Surface, Option<&Selection>, Point, &BrushSettings, f32) -> Option<Rect> =
+            crate::spot_healing_stamp;
+        let _: fn(
+            &mut Surface,
+            Option<&Selection>,
+            Point,
+            Point,
+            &BrushSettings,
+            f32,
+        ) -> Option<Rect> = crate::spot_healing_line;
+        let _: fn(Point, Point, f32, f32) -> Option<[Point; 3]> = crate::arrowhead_triangle;
+        let _: fn(Rect, u8, f32) -> Vec<Point> = crate::regular_polygon_points;
         assert!(Tool::ALL.contains(&Tool::RoundedRect));
         assert!(Tool::ALL.contains(&Tool::Crop));
         assert!(Tool::ALL.contains(&Tool::Smudge));

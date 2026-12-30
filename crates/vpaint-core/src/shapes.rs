@@ -1084,6 +1084,183 @@ pub fn paint_curve_shape_with_outline(
     dirty
 }
 
+/// Arrowhead placement style for line shapes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArrowheadStyle {
+    #[default]
+    None,
+    End,
+    Both,
+}
+
+impl ArrowheadStyle {
+    pub const ALL: [Self; 3] = [Self::None, Self::End, Self::Both];
+
+    pub const COUNT: usize = Self::ALL.len();
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::End => "End",
+            Self::Both => "Both",
+        }
+    }
+}
+
+impl std::fmt::Display for ArrowheadStyle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// Compute a triangular arrowhead with its apex at `tip`, pointing from `tail`
+/// toward `tip`.
+///
+/// Returns `None` if `tip == tail`. Length is
+/// `(stroke_width * 3.2 + 8.0) * size_scale.clamp(0.5, 3.0)` and half-width is
+/// `0.48 * length`.
+pub fn arrowhead_triangle(
+    tip: Point,
+    tail: Point,
+    stroke_width: f32,
+    size_scale: f32,
+) -> Option<[Point; 3]> {
+    if tip == tail {
+        return None;
+    }
+    let dx = f64::from(tip.x) - f64::from(tail.x);
+    let dy = f64::from(tip.y) - f64::from(tail.y);
+    let dist = dx.hypot(dy);
+    if !dist.is_finite() || dist <= 0.0 {
+        return None;
+    }
+    let width = f64::from(sanitize_stroke_width(stroke_width));
+    let scale = if size_scale.is_finite() {
+        f64::from(size_scale.clamp(0.5, 3.0))
+    } else {
+        1.0
+    };
+    let length = (width * 3.2 + 8.0) * scale;
+    let half_width = length * 0.48;
+    let ux = dx / dist;
+    let uy = dy / dist;
+    let px = -uy;
+    let py = ux;
+    let base_x = f64::from(tip.x) - ux * length;
+    let base_y = f64::from(tip.y) - uy * length;
+    let wing_a = Point::new(
+        (base_x + px * half_width).round() as i32,
+        (base_y + py * half_width).round() as i32,
+    );
+    let wing_b = Point::new(
+        (base_x - px * half_width).round() as i32,
+        (base_y - py * half_width).round() as i32,
+    );
+    Some([tip, wing_a, wing_b])
+}
+
+/// Paint line arrowheads at `to` (for [`ArrowheadStyle::End`] and
+/// [`ArrowheadStyle::Both`]) and at `from` (for [`ArrowheadStyle::Both`]),
+/// honoring `style`.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_line_arrowheads(
+    surface: &mut Surface,
+    selection: Option<&Selection>,
+    from: Point,
+    to: Point,
+    fill_color: Rgba8,
+    outline_color: Option<Rgba8>,
+    style: ShapeStyle,
+    stroke_width: f32,
+    arrowhead: ArrowheadStyle,
+    size_scale: f32,
+) -> Option<Rect> {
+    if arrowhead == ArrowheadStyle::None || surface.is_empty() || from == to {
+        return None;
+    }
+    let outline = outline_color.unwrap_or(fill_color);
+    let mut paint_head = |tip: Point, tail: Point| -> Option<Rect> {
+        let tri = arrowhead_triangle(tip, tail, stroke_width, size_scale)?;
+        match style {
+            ShapeStyle::Filled => {
+                paint_polygon_shape(surface, selection, &tri, fill_color, true, stroke_width)
+            }
+            ShapeStyle::Outline => {
+                paint_polygon_shape(surface, selection, &tri, outline, false, stroke_width)
+            }
+            ShapeStyle::FilledAndOutline => paint_polygon_shape_with_outline(
+                surface,
+                selection,
+                &tri,
+                fill_color,
+                outline,
+                stroke_width,
+            ),
+        }
+    };
+    match arrowhead {
+        ArrowheadStyle::None => None,
+        ArrowheadStyle::End => paint_head(to, from),
+        ArrowheadStyle::Both => {
+            let end_dirty = paint_head(to, from);
+            let start_dirty = paint_head(from, to);
+            union_dirty(end_dirty, start_dirty)
+        }
+    }
+}
+
+/// Generate vertices for a regular polygon or star inscribed in the ellipse of
+/// `rect`.
+///
+/// `sides` is clamped to `3..=16` and `inner_ratio` to `0.15..=1.0` (NaN falls
+/// back to `1.0`). The first vertex is always at the top (`-PI / 2`). When
+/// `inner_ratio >= 0.999`, emits `sides` polygon vertices; otherwise emits
+/// `2 * sides` alternating outer and inner star vertices.
+pub fn regular_polygon_points(rect: Rect, sides: u8, inner_ratio: f32) -> Vec<Point> {
+    if rect.is_empty() {
+        return Vec::new();
+    }
+    let sides = sides.clamp(3, 16) as usize;
+    let ratio = if inner_ratio.is_nan() {
+        1.0
+    } else {
+        inner_ratio.clamp(0.15, 1.0)
+    };
+    let cx = f64::from(rect.x) + f64::from(rect.width) * 0.5;
+    let cy = f64::from(rect.y) + f64::from(rect.height) * 0.5;
+    let rx = f64::from(rect.width) * 0.5;
+    let ry = f64::from(rect.height) * 0.5;
+    let start = -std::f64::consts::FRAC_PI_2;
+
+    if ratio >= 0.999 {
+        let mut points = Vec::with_capacity(sides);
+        for index in 0..sides {
+            let angle = start + (index as f64) * std::f64::consts::TAU / (sides as f64);
+            let (sin, cos) = angle.sin_cos();
+            points.push(Point::new(
+                (cx + rx * cos).round() as i32,
+                (cy + ry * sin).round() as i32,
+            ));
+        }
+        points
+    } else {
+        let count = sides * 2;
+        let inner = f64::from(ratio);
+        let mut points = Vec::with_capacity(count);
+        for index in 0..count {
+            let angle = start + (index as f64) * std::f64::consts::TAU / (count as f64);
+            let scale = if index % 2 == 0 { 1.0 } else { inner };
+            let (sin, cos) = angle.sin_cos();
+            points.push(Point::new(
+                (cx + rx * scale * cos).round() as i32,
+                (cy + ry * scale * sin).round() as i32,
+            ));
+        }
+        points
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2171,5 +2348,187 @@ mod tests {
             mid_col.contains(&outline),
             "curve border should contain outline color"
         );
+    }
+
+    #[test]
+    fn arrowhead_style_serde_and_triangle_geometry() {
+        assert_eq!(ArrowheadStyle::ALL.len(), ArrowheadStyle::COUNT);
+        assert_eq!(ArrowheadStyle::COUNT, 3);
+        assert_eq!(ArrowheadStyle::default(), ArrowheadStyle::None);
+        assert_eq!(ArrowheadStyle::None.label(), "None");
+        assert_eq!(ArrowheadStyle::End.label(), "End");
+        assert_eq!(ArrowheadStyle::Both.label(), "Both");
+        assert_eq!(format!("{}", ArrowheadStyle::Both), "Both");
+        for style in ArrowheadStyle::ALL {
+            let json = serde_json::to_string(&style).unwrap();
+            assert_eq!(
+                serde_json::from_str::<ArrowheadStyle>(&json).unwrap(),
+                style
+            );
+        }
+
+        // Coincident tip and tail produce None.
+        assert_eq!(
+            arrowhead_triangle(Point::new(10, 10), Point::new(10, 10), 2.0, 1.0),
+            None
+        );
+
+        // Horizontal arrow pointing right: tip at (50, 20), tail at (10, 20).
+        // stroke_width = 2.0, scale = 1.0 -> L = 2*3.2 + 8 = 14.4, W = 14.4 * 0.48 = 6.912.
+        let tri = arrowhead_triangle(Point::new(50, 20), Point::new(10, 20), 2.0, 1.0).unwrap();
+        assert_eq!(tri[0], Point::new(50, 20));
+        assert!(tri[1].x < 50 && tri[2].x < 50, "wings must be behind tip");
+        assert_eq!(tri[1].x, tri[2].x, "wings symmetric along x");
+        assert!(tri[1].y > 20 && tri[2].y < 20, "wings straddle axis");
+        assert_eq!(tri[1].y - 20, 20 - tri[2].y, "wings symmetric around y");
+
+        // Size scale clamps to 0.5..=3.0.
+        let clamped_lo =
+            arrowhead_triangle(Point::new(50, 20), Point::new(10, 20), 2.0, 0.1).unwrap();
+        let exact_lo =
+            arrowhead_triangle(Point::new(50, 20), Point::new(10, 20), 2.0, 0.5).unwrap();
+        assert_eq!(clamped_lo, exact_lo);
+        let clamped_hi =
+            arrowhead_triangle(Point::new(50, 20), Point::new(10, 20), 2.0, 10.0).unwrap();
+        let exact_hi =
+            arrowhead_triangle(Point::new(50, 20), Point::new(10, 20), 2.0, 3.0).unwrap();
+        assert_eq!(clamped_hi, exact_hi);
+    }
+
+    #[test]
+    fn paint_line_arrowheads_honors_style_and_placement() {
+        let from = Point::new(10, 32);
+        let to = Point::new(54, 32);
+        let fill = Rgba8::RED;
+        let outline = Rgba8::BLUE;
+
+        // None paints nothing.
+        let mut none_s = Surface::transparent(64, 64);
+        assert_eq!(
+            paint_line_arrowheads(
+                &mut none_s,
+                None,
+                from,
+                to,
+                fill,
+                Some(outline),
+                ShapeStyle::Filled,
+                2.0,
+                ArrowheadStyle::None,
+                1.0,
+            ),
+            None
+        );
+
+        // End paints only near `to`, not near `from`.
+        let mut end_s = Surface::transparent(64, 64);
+        let end_dirty = paint_line_arrowheads(
+            &mut end_s,
+            None,
+            from,
+            to,
+            fill,
+            None,
+            ShapeStyle::Filled,
+            2.0,
+            ArrowheadStyle::End,
+            1.0,
+        )
+        .expect("End arrowhead should paint pixels");
+        assert!(end_dirty.x > 30, "End arrowhead should be near `to`");
+        assert_eq!(end_s.get(Point::new(14, 32)), Some(Rgba8::TRANSPARENT));
+        assert_eq!(end_s.get(Point::new(45, 32)), Some(fill));
+
+        // Both paints at both ends with FilledAndOutline.
+        let mut both_s = Surface::transparent(64, 64);
+        let both_dirty = paint_line_arrowheads(
+            &mut both_s,
+            None,
+            from,
+            to,
+            fill,
+            Some(outline),
+            ShapeStyle::FilledAndOutline,
+            2.0,
+            ArrowheadStyle::Both,
+            1.0,
+        )
+        .expect("Both arrowheads should paint pixels");
+        assert!(both_dirty.x <= 15 && both_dirty.right() >= 50);
+        let mut saw_fill = false;
+        let mut saw_outline = false;
+        for px in both_s.pixels() {
+            if *px == fill {
+                saw_fill = true;
+            }
+            if *px == outline {
+                saw_outline = true;
+            }
+        }
+        assert!(saw_fill && saw_outline);
+
+        // Outline style uses outline_color when provided.
+        let mut out_s = Surface::transparent(64, 64);
+        let out_dirty = paint_line_arrowheads(
+            &mut out_s,
+            None,
+            from,
+            to,
+            fill,
+            Some(outline),
+            ShapeStyle::Outline,
+            2.0,
+            ArrowheadStyle::End,
+            1.0,
+        );
+        assert!(out_dirty.is_some());
+        assert!(out_s.pixels().contains(&outline));
+        assert!(!out_s.pixels().contains(&fill));
+    }
+
+    #[test]
+    fn regular_polygon_points_polygon_and_star_counts_and_bounds() {
+        let rect = Rect::new(10, 20, 40, 30);
+
+        // Empty rect produces empty vec.
+        assert!(regular_polygon_points(Rect::new(0, 0, 0, 10), 5, 1.0).is_empty());
+
+        // Polygon mode (inner_ratio >= 0.999).
+        let hex = regular_polygon_points(rect, 6, 1.0);
+        assert_eq!(hex.len(), 6);
+        // Top vertex is at (-PI/2) -> (cx, rect.y) = (30, 20).
+        assert_eq!(hex[0], Point::new(30, 20));
+        for p in &hex {
+            assert!(
+                p.x >= rect.x && p.x <= rect.right() && p.y >= rect.y && p.y <= rect.bottom(),
+                "vertex {p:?} outside {rect:?}"
+            );
+        }
+
+        // Star mode (inner_ratio < 0.999) emits 2 * sides alternating outer and inner vertices.
+        let star = regular_polygon_points(rect, 5, 0.45);
+        assert_eq!(star.len(), 10);
+        assert_eq!(star[0], Point::new(30, 20));
+        let cx = 30.0_f64;
+        let cy = 35.0_f64;
+        let outer_dist =
+            ((f64::from(star[0].x) - cx) / 20.0).hypot((f64::from(star[0].y) - cy) / 15.0);
+        let inner_dist =
+            ((f64::from(star[1].x) - cx) / 20.0).hypot((f64::from(star[1].y) - cy) / 15.0);
+        assert!(
+            outer_dist > 0.95 && inner_dist < 0.55,
+            "star should alternate outer ({outer_dist}) and inner ({inner_dist}) radii"
+        );
+        for p in &star {
+            assert!(
+                p.x >= rect.x && p.x <= rect.right() && p.y >= rect.y && p.y <= rect.bottom(),
+                "star vertex {p:?} outside {rect:?}"
+            );
+        }
+
+        // Sides clamped to 3..=16.
+        assert_eq!(regular_polygon_points(rect, 1, 1.0).len(), 3);
+        assert_eq!(regular_polygon_points(rect, 50, 1.0).len(), 16);
+        assert_eq!(regular_polygon_points(rect, 50, 0.5).len(), 32);
     }
 }

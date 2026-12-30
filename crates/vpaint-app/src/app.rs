@@ -298,6 +298,10 @@ pub(crate) struct FloatingShapeKey {
     pub(crate) color2: [u8; 4],
     pub(crate) corner_radius: u32,
     pub(crate) curve_bend: u32,
+    pub(crate) line_arrowhead: vpaint_core::ArrowheadStyle,
+    pub(crate) line_arrowhead_size: u32,
+    pub(crate) polygon_sides: u8,
+    pub(crate) polygon_inner_ratio: u32,
 }
 #[derive(Clone)]
 pub(crate) struct FloatingShape {
@@ -655,6 +659,7 @@ pub(crate) struct Stroke {
     pub(crate) smudge: Option<vpaint_core::brush::SmudgeCarry>,
     pub(crate) filter: Option<vpaint_core::brush::FilterBrush>,
     pub(crate) healing: bool,
+    pub(crate) spot_healing: bool,
     pub(crate) liquify: bool,
 }
 
@@ -779,6 +784,8 @@ pub(crate) enum DragState {
     Measure {
         start: Point,
     },
+    /// Repositioning the symmetry axis center handle via Alt+drag.
+    SymmetryAxis,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2526,6 +2533,23 @@ pub(crate) struct EditorApp {
     pub(crate) measure_unit: crate::settings::MeasureUnit,
     pub(crate) angle_snap: f32,
     pub(crate) healing_strength: f32,
+    pub(crate) lasso_mode: crate::settings::LassoMode,
+    pub(crate) healing_mode: crate::settings::HealingMode,
+    pub(crate) eraser_mode: crate::settings::EraserMode,
+    pub(crate) magic_eraser_tolerance: u8,
+    pub(crate) magic_eraser_contiguous: bool,
+    pub(crate) magic_eraser_sample_all_layers: bool,
+    pub(crate) sponge_mode: vpaint_core::SpongeMode,
+    pub(crate) sponge_strength: f32,
+    pub(crate) line_arrowhead: vpaint_core::ArrowheadStyle,
+    pub(crate) line_arrowhead_size: f32,
+    pub(crate) polygon_sides: u8,
+    pub(crate) polygon_inner_ratio: f32,
+    pub(crate) symmetry_mode: vpaint_core::SymmetryMode,
+    pub(crate) symmetry_radial_segments: u8,
+    pub(crate) poly_lasso_points: Vec<Point>,
+    pub(crate) poly_lasso_cursor: Option<Point>,
+    pub(crate) symmetry_axis: Option<Point>,
     pub(crate) dodge_burn_range: TonalRange,
     pub(crate) dodge_burn_exposure: f32,
     pub(crate) eyedropper_sample_size: crate::settings::EyedropperSampleSize,
@@ -3268,6 +3292,23 @@ impl EditorApp {
             adjustment_choice: 0,
             adjustment_edit: false,
             healing_strength: settings.healing_strength,
+            lasso_mode: settings.lasso_mode,
+            healing_mode: settings.healing_mode,
+            eraser_mode: settings.eraser_mode,
+            magic_eraser_tolerance: settings.magic_eraser_tolerance,
+            magic_eraser_contiguous: settings.magic_eraser_contiguous,
+            magic_eraser_sample_all_layers: settings.magic_eraser_sample_all_layers,
+            sponge_mode: settings.sponge_mode,
+            sponge_strength: settings.sponge_strength,
+            line_arrowhead: settings.line_arrowhead,
+            line_arrowhead_size: settings.line_arrowhead_size,
+            polygon_sides: settings.polygon_sides,
+            polygon_inner_ratio: settings.polygon_inner_ratio,
+            symmetry_mode: settings.symmetry_mode,
+            symmetry_radial_segments: settings.symmetry_radial_segments,
+            poly_lasso_points: Vec::new(),
+            poly_lasso_cursor: None,
+            symmetry_axis: None,
             dodge_burn_range: settings.dodge_burn_range,
             dodge_burn_exposure: settings.dodge_burn_exposure,
             eyedropper_sample_size: settings.eyedropper_sample_size,
@@ -3970,6 +4011,20 @@ impl EditorApp {
             gradient_transparency_mode: self.gradient_transparency_mode,
             crop_aspect: self.crop_aspect,
             path_draw_stroke: self.path_draw_stroke,
+            lasso_mode: self.lasso_mode,
+            healing_mode: self.healing_mode,
+            eraser_mode: self.eraser_mode,
+            magic_eraser_tolerance: self.magic_eraser_tolerance,
+            magic_eraser_contiguous: self.magic_eraser_contiguous,
+            magic_eraser_sample_all_layers: self.magic_eraser_sample_all_layers,
+            sponge_mode: self.sponge_mode,
+            sponge_strength: self.sponge_strength,
+            line_arrowhead: self.line_arrowhead,
+            line_arrowhead_size: self.line_arrowhead_size,
+            polygon_sides: self.polygon_sides,
+            polygon_inner_ratio: self.polygon_inner_ratio,
+            symmetry_mode: self.symmetry_mode,
+            symmetry_radial_segments: self.symmetry_radial_segments,
             undo_limit: self.undo_limit,
             checkerboard: self.checkerboard,
             checker_size: self.checker_size,
@@ -5164,6 +5219,9 @@ impl EditorApp {
         // path text box is focused (that focus would otherwise swallow Enter).
         let path_open =
             self.tool == Tool::Path && !self.show_text_dialog && !self.path_points.is_empty();
+        let poly_lasso_open = self.tool == Tool::LassoSelect
+            && !self.show_text_dialog
+            && !self.poly_lasso_points.is_empty();
         let (path_enter, path_backspace, path_undo_key) = ctx.input(|input| {
             let plain = !input.modifiers.ctrl
                 && !input.modifiers.command
@@ -5184,6 +5242,8 @@ impl EditorApp {
             self.undo_last_path_point();
         } else if path_open && path_backspace && !text_focused {
             self.undo_last_path_point();
+        } else if poly_lasso_open && path_backspace && !text_focused {
+            self.undo_last_poly_lasso_point();
         }
         if self.tool == Tool::Path
             && !self.show_text_dialog
@@ -5373,6 +5433,12 @@ impl EditorApp {
             && ctx.input(|i| i.key_pressed(egui::Key::Enter))
         {
             self.close_freeform_shape();
+        } else if self.tool == Tool::LassoSelect
+            && !self.poly_lasso_points.is_empty()
+            && ctx.input(|i| i.key_pressed(egui::Key::Enter))
+        {
+            let mode = self.selection_mode;
+            self.close_poly_lasso(mode);
         } else if !path_open
             && self.paste_transform.is_some()
             && !self.any_non_text_dialog_open()
@@ -5436,7 +5502,10 @@ impl EditorApp {
         if shortcut.delete {
             self.delete_selection();
         }
-        if shortcut.fill_selection_primary && !(path_open && path_backspace) {
+        if shortcut.fill_selection_primary
+            && !(path_open && path_backspace)
+            && !(poly_lasso_open && path_backspace)
+        {
             self.fill_selection_with_primary();
         }
         if shortcut.delete_layer {
@@ -7127,7 +7196,7 @@ mod tests {
         );
         assert_eq!(Tool::RectSelect.shortcut_cycle(true), Some(Tool::MagicWand));
 
-        // Group O: Line → Curve → Rectangle → Ellipse → Freeform Shape.
+        // Group O: Line → Curve → Rectangle → Ellipse → Freeform Shape → Rounded Rect → Polygon.
         assert_eq!(
             Tool::LineShape.shortcut_cycle(false),
             Some(Tool::CurveShape)
@@ -7149,8 +7218,16 @@ mod tests {
             Some(Tool::RoundedRect)
         );
         assert_eq!(
+            Tool::RoundedRect.shortcut_cycle(false),
+            Some(Tool::PolygonShape)
+        );
+        assert_eq!(
+            Tool::PolygonShape.shortcut_cycle(false),
+            Some(Tool::LineShape)
+        );
+        assert_eq!(
             Tool::LineShape.shortcut_cycle(true),
-            Some(Tool::RoundedRect)
+            Some(Tool::PolygonShape)
         );
 
         // Group M: Move → Move Selection.
@@ -8819,7 +8896,7 @@ mod tests {
         assert!(!Tool::CurveShape.is_paint());
         assert_eq!(Tool::CurveShape.shortcut(), Some('o'));
         assert_eq!(Tool::CurveShape.label(), "Curve");
-        assert_eq!(Tool::COUNT, 34);
+        assert_eq!(Tool::COUNT, 36);
         assert_eq!(Tool::from_shortcut('c'), Some(Tool::Crop));
         assert_eq!(Tool::from_shortcut('n'), Some(Tool::Smudge));
         assert_eq!(tool_key_char(egui::Key::C), Some('c'));
@@ -9290,5 +9367,121 @@ mod tests {
         app.drag = None;
         app.finish_live_effect_preview();
         assert!(app.live_effect_preview.is_none());
+    }
+
+    #[test]
+    fn persisted_wave2_tool_settings_roundtrip_through_editor_app() {
+        let ctx = egui::Context::default();
+        let custom = PersistedSettings {
+            lasso_mode: crate::settings::LassoMode::Polygonal,
+            healing_mode: crate::settings::HealingMode::Spot,
+            eraser_mode: crate::settings::EraserMode::MagicFlood,
+            magic_eraser_tolerance: 50,
+            magic_eraser_contiguous: false,
+            magic_eraser_sample_all_layers: true,
+            sponge_mode: vpaint_core::SpongeMode::Saturate,
+            sponge_strength: 0.8,
+            line_arrowhead: vpaint_core::ArrowheadStyle::Both,
+            line_arrowhead_size: 2.0,
+            polygon_sides: 7,
+            polygon_inner_ratio: 0.4,
+            symmetry_mode: vpaint_core::SymmetryMode::Radial,
+            symmetry_radial_segments: 8,
+            ..PersistedSettings::default()
+        };
+        let mut app = EditorApp::from_loaded(
+            Document::new(32, 32),
+            GpuBridge::test_stub(),
+            None,
+            None,
+            String::new(),
+            None,
+            custom.clone(),
+            &ctx,
+        );
+        assert_eq!(app.current_settings(), custom.sanitized());
+        assert!(app.poly_lasso_points.is_empty());
+        assert!(app.poly_lasso_cursor.is_none());
+        assert!(app.symmetry_axis.is_none());
+
+        app.symmetry_radial_segments = 10;
+        assert_ne!(app.current_settings(), app.saved_settings);
+    }
+
+    #[test]
+    fn poly_lasso_shortcuts_enter_escape_backspace_and_tool_switch() {
+        let ctx = egui::Context::default();
+        let key_input = |key: egui::Key| egui::RawInput {
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+
+        let mut app = EditorApp::test_new(Document::new(40, 40));
+        app.color = Rgba8::RED;
+        app.doc.active_layer_mut().surface.fill(Rgba8::WHITE);
+        let existing_sel = Selection::rectangle(40, 40, Rect::new(0, 0, 10, 10));
+        app.doc.set_selection(Some(existing_sel.clone()));
+
+        app.select_tool(Tool::LassoSelect);
+        app.lasso_mode = crate::settings::LassoMode::Polygonal;
+        app.add_poly_lasso_point(Point::new(15, 15));
+        app.add_poly_lasso_point(Point::new(35, 15));
+        app.poly_lasso_cursor = Some(Point::new(25, 35));
+
+        // Backspace removes last poly-lasso point AND must NOT fire fill_selection_primary!
+        let _ = ctx.run(key_input(egui::Key::Backspace), |ctx| {
+            app.handle_shortcuts(ctx)
+        });
+        assert_eq!(app.poly_lasso_points, vec![Point::new(15, 15)]);
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(2, 2)),
+            Some(Rgba8::WHITE),
+            "Backspace with open poly-lasso must not fill existing selection"
+        );
+
+        // Even popping the very last poly-lasso point via Backspace must NOT fill existing selection.
+        let _ = ctx.run(key_input(egui::Key::Backspace), |ctx| {
+            app.handle_shortcuts(ctx)
+        });
+        assert!(app.poly_lasso_points.is_empty());
+        assert!(app.poly_lasso_cursor.is_none());
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(2, 2)),
+            Some(Rgba8::WHITE),
+            "Backspace popping final poly-lasso point must not fill existing selection"
+        );
+
+        // Escape discards poly_lasso_points without deselecting the existing selection.
+        app.add_poly_lasso_point(Point::new(15, 15));
+        app.add_poly_lasso_point(Point::new(35, 15));
+        let _ = ctx.run(key_input(egui::Key::Escape), |ctx| {
+            app.handle_shortcuts(ctx)
+        });
+        assert!(app.poly_lasso_points.is_empty());
+        assert_eq!(app.doc.selection(), Some(&existing_sel));
+
+        // Enter closes poly_lasso_points with self.selection_mode (before pending_crop).
+        app.selection_mode = SelectionCombineMode::Replace;
+        app.add_poly_lasso_point(Point::new(15, 15));
+        app.add_poly_lasso_point(Point::new(35, 15));
+        app.add_poly_lasso_point(Point::new(25, 35));
+        let _ = ctx.run(key_input(egui::Key::Enter), |ctx| app.handle_shortcuts(ctx));
+        assert!(app.poly_lasso_points.is_empty());
+        let new_sel = app.doc.selection().expect("selection from Enter");
+        assert!(new_sel.coverage(Point::new(25, 22)) > 0);
+        assert_eq!(new_sel.coverage(Point::new(2, 2)), 0);
+
+        // Switching tools clears open poly_lasso_points and cursor.
+        app.add_poly_lasso_point(Point::new(5, 5));
+        app.poly_lasso_cursor = Some(Point::new(12, 12));
+        app.select_tool(Tool::Brush);
+        assert!(app.poly_lasso_points.is_empty());
+        assert!(app.poly_lasso_cursor.is_none());
     }
 }

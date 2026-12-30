@@ -290,6 +290,29 @@ pub(crate) fn paint(painter: &egui::Painter, rect: egui::Rect, tool: Tool, color
             line(painter, rect, (8.0, 11.5), (4.5, 8.0), color);
             line(painter, rect, (4.5, 8.0), (8.0, 4.5), color);
         }
+        Tool::Sponge => {
+            let body = egui::Rect::from_min_max(at(rect, 2.5, 4.0), at(rect, 13.5, 12.0));
+            box_stroke(painter, body, color, 2.8);
+            for pore in [(5.5, 6.7), (8.4, 6.2), (11.0, 7.4), (6.5, 9.6), (9.7, 9.5)] {
+                painter.circle_filled(at(rect, pore.0, pore.1), 0.95, color);
+            }
+        }
+        Tool::PolygonShape => {
+            let cx = 8.0_f32;
+            let cy = 8.4_f32;
+            let outer_r = 5.9_f32;
+            let inner_r = 2.5_f32;
+            let points: Vec<egui::Pos2> = (0..10)
+                .map(|i| {
+                    let angle =
+                        -std::f32::consts::FRAC_PI_2 + (i as f32) * std::f32::consts::TAU / 10.0;
+                    let r = if i % 2 == 0 { outer_r } else { inner_r };
+                    let (sin, cos) = angle.sin_cos();
+                    at(rect, cx + r * cos, cy + r * sin)
+                })
+                .collect();
+            painter.add(egui::Shape::closed_line(points, ink(color)));
+        }
     }
 }
 

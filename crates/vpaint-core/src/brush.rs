@@ -546,6 +546,122 @@ impl FilterBrushOptions {
     }
 }
 
+/// Operating mode for the sponge filter brush (saturate or desaturate).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpongeMode {
+    Saturate,
+    #[default]
+    Desaturate,
+}
+
+impl SpongeMode {
+    pub const ALL: [Self; 2] = [Self::Saturate, Self::Desaturate];
+
+    pub const COUNT: usize = Self::ALL.len();
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Saturate => "Saturate",
+            Self::Desaturate => "Desaturate",
+        }
+    }
+}
+
+impl std::fmt::Display for SpongeMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// Brush symmetry / mirror-painting mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SymmetryMode {
+    #[default]
+    Off,
+    Vertical,
+    Horizontal,
+    Both,
+    Radial,
+}
+
+impl SymmetryMode {
+    pub const ALL: [Self; 5] = [
+        Self::Off,
+        Self::Vertical,
+        Self::Horizontal,
+        Self::Both,
+        Self::Radial,
+    ];
+
+    pub const COUNT: usize = Self::ALL.len();
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Vertical => "Vertical",
+            Self::Horizontal => "Horizontal",
+            Self::Both => "Both",
+            Self::Radial => "Radial",
+        }
+    }
+}
+
+impl std::fmt::Display for SymmetryMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// Expand a stroke point into symmetric copies around `axis` according to `mode`.
+///
+/// For [`SymmetryMode::Radial`], `radial_segments` is clamped to `2..=16` and
+/// `point` is rotated around `axis` in `k * TAU / n` increments (`k = 0..n`).
+pub fn symmetry_points(
+    point: Point,
+    axis: Point,
+    mode: SymmetryMode,
+    radial_segments: u8,
+) -> Vec<Point> {
+    let mirror = |coord: i32, axis_coord: i32| -> i32 {
+        (2 * i64::from(axis_coord) - i64::from(coord))
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+    };
+    match mode {
+        SymmetryMode::Off => vec![point],
+        SymmetryMode::Vertical => vec![point, Point::new(mirror(point.x, axis.x), point.y)],
+        SymmetryMode::Horizontal => vec![point, Point::new(point.x, mirror(point.y, axis.y))],
+        SymmetryMode::Both => {
+            let mx = mirror(point.x, axis.x);
+            let my = mirror(point.y, axis.y);
+            vec![
+                point,
+                Point::new(mx, point.y),
+                Point::new(point.x, my),
+                Point::new(mx, my),
+            ]
+        }
+        SymmetryMode::Radial => {
+            let n = radial_segments.clamp(2, 16) as usize;
+            let dx = (i64::from(point.x) - i64::from(axis.x)) as f64;
+            let dy = (i64::from(point.y) - i64::from(axis.y)) as f64;
+            let ax = f64::from(axis.x);
+            let ay = f64::from(axis.y);
+            let mut out = Vec::with_capacity(n);
+            out.push(point);
+            for k in 1..n {
+                let angle = (k as f64) * std::f64::consts::TAU / (n as f64);
+                let (sin, cos) = angle.sin_cos();
+                let rx = (ax + dx * cos - dy * sin).round() as i32;
+                let ry = (ay + dx * sin + dy * cos).round() as i32;
+                out.push(Point::new(rx, ry));
+            }
+            out
+        }
+    }
+}
+
 /// Local filter applied by a brush stamp.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FilterBrush {
@@ -553,6 +669,7 @@ pub enum FilterBrush {
     Sharpen,
     Dodge,
     Burn,
+    Sponge(SpongeMode),
 }
 
 /// Colour carried from one smudge stamp to the next.
@@ -716,6 +833,21 @@ fn filter_target(
                 mix_u8(source.b, 0, t),
                 source.a,
             )
+        }
+        FilterBrush::Sponge(mode) => {
+            let r = f32::from(source.r);
+            let g = f32::from(source.g);
+            let b = f32::from(source.b);
+            let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+            let s = options.exposure.clamp(0.0, 1.0);
+            let adjust = |c: f32| -> u8 {
+                let value = match mode {
+                    SpongeMode::Desaturate => c + (lum - c) * s,
+                    SpongeMode::Saturate => lum + (c - lum) * (1.0 + s),
+                };
+                value.round().clamp(0.0, 255.0) as u8
+            };
+            Rgba8::new(adjust(r), adjust(g), adjust(b), source.a)
         }
     }
 }
@@ -1754,5 +1886,154 @@ mod tests {
             burn_zero > burn_low && burn_low > burn_mid && burn_mid > burn_high,
             "expected burn to decrease with exposure: {burn_zero}, {burn_low}, {burn_mid}, {burn_high}"
         );
+    }
+
+    #[test]
+    fn sponge_mode_desaturates_saturates_and_preserves_alpha() {
+        assert_eq!(SpongeMode::ALL.len(), SpongeMode::COUNT);
+        assert_eq!(SpongeMode::COUNT, 2);
+        assert_eq!(SpongeMode::default(), SpongeMode::Desaturate);
+        assert_eq!(SpongeMode::Saturate.label(), "Saturate");
+        assert_eq!(SpongeMode::Desaturate.label(), "Desaturate");
+        assert_eq!(format!("{}", SpongeMode::Saturate), "Saturate");
+        for mode in SpongeMode::ALL {
+            let json = serde_json::to_string(&mode).unwrap();
+            assert_eq!(serde_json::from_str::<SpongeMode>(&json).unwrap(), mode);
+        }
+
+        let chroma_spread = |c: Rgba8| -> u8 { c.r.max(c.g).max(c.b) - c.r.min(c.g).min(c.b) };
+        let settings = hard_brush();
+        let center = Point::new(4, 4);
+        let muted = Rgba8::new(180, 120, 100, 180);
+        let initial_spread = chroma_spread(muted);
+
+        // Desaturate lowers chroma spread toward gray and preserves alpha.
+        let mut desat = Surface::new(10, 10, muted);
+        paint_filter_line_with_options(
+            &mut desat,
+            None,
+            &settings,
+            FilterBrush::Sponge(SpongeMode::Desaturate),
+            FilterBrushOptions {
+                tonal_range: TonalRange::Midtones,
+                exposure: 0.5,
+            },
+            center,
+            center,
+        );
+        let desat_px = desat.get(center).unwrap();
+        assert_eq!(desat_px.a, muted.a, "alpha must be preserved");
+        assert!(
+            chroma_spread(desat_px) < initial_spread,
+            "desaturate must lower chroma spread: {} -> {}",
+            initial_spread,
+            chroma_spread(desat_px)
+        );
+
+        // Full desaturation yields a neutral gray pixel with original alpha.
+        let mut full_desat = Surface::new(10, 10, muted);
+        paint_filter_line_with_options(
+            &mut full_desat,
+            None,
+            &settings,
+            FilterBrush::Sponge(SpongeMode::Desaturate),
+            FilterBrushOptions {
+                tonal_range: TonalRange::Midtones,
+                exposure: 1.0,
+            },
+            center,
+            center,
+        );
+        let gray_px = full_desat.get(center).unwrap();
+        assert_eq!(gray_px.r, gray_px.g);
+        assert_eq!(gray_px.g, gray_px.b);
+        assert_eq!(gray_px.a, muted.a);
+
+        // Saturate increases chroma spread and preserves alpha.
+        let mut sat = Surface::new(10, 10, muted);
+        paint_filter_line_with_options(
+            &mut sat,
+            None,
+            &settings,
+            FilterBrush::Sponge(SpongeMode::Saturate),
+            FilterBrushOptions {
+                tonal_range: TonalRange::Midtones,
+                exposure: 0.5,
+            },
+            center,
+            center,
+        );
+        let sat_px = sat.get(center).unwrap();
+        assert_eq!(sat_px.a, muted.a, "alpha must be preserved");
+        assert!(
+            chroma_spread(sat_px) > initial_spread,
+            "saturate must increase chroma spread: {} -> {}",
+            initial_spread,
+            chroma_spread(sat_px)
+        );
+    }
+
+    #[test]
+    fn symmetry_mode_points_and_serde_roundtrip() {
+        assert_eq!(SymmetryMode::ALL.len(), SymmetryMode::COUNT);
+        assert_eq!(SymmetryMode::COUNT, 5);
+        assert_eq!(SymmetryMode::default(), SymmetryMode::Off);
+        assert_eq!(SymmetryMode::Off.label(), "Off");
+        assert_eq!(SymmetryMode::Vertical.label(), "Vertical");
+        assert_eq!(SymmetryMode::Horizontal.label(), "Horizontal");
+        assert_eq!(SymmetryMode::Both.label(), "Both");
+        assert_eq!(SymmetryMode::Radial.label(), "Radial");
+        assert_eq!(format!("{}", SymmetryMode::Radial), "Radial");
+        for mode in SymmetryMode::ALL {
+            let json = serde_json::to_string(&mode).unwrap();
+            assert_eq!(serde_json::from_str::<SymmetryMode>(&json).unwrap(), mode);
+        }
+
+        let axis = Point::new(50, 40);
+        let p = Point::new(60, 30);
+
+        assert_eq!(symmetry_points(p, axis, SymmetryMode::Off, 4), vec![p]);
+        assert_eq!(
+            symmetry_points(p, axis, SymmetryMode::Vertical, 4),
+            vec![p, Point::new(40, 30)]
+        );
+        assert_eq!(
+            symmetry_points(p, axis, SymmetryMode::Horizontal, 4),
+            vec![p, Point::new(60, 50)]
+        );
+        assert_eq!(
+            symmetry_points(p, axis, SymmetryMode::Both, 4),
+            vec![
+                p,
+                Point::new(40, 30),
+                Point::new(60, 50),
+                Point::new(40, 50),
+            ]
+        );
+
+        // 4-way radial rotation around (50, 40) from (60, 40) -> +x, +y, -x, -y.
+        let radial4 = symmetry_points(Point::new(60, 40), axis, SymmetryMode::Radial, 4);
+        assert_eq!(
+            radial4,
+            vec![
+                Point::new(60, 40),
+                Point::new(50, 50),
+                Point::new(40, 40),
+                Point::new(50, 30),
+            ]
+        );
+
+        // Radial segment count clamps to 2..=16.
+        assert_eq!(symmetry_points(p, axis, SymmetryMode::Radial, 0).len(), 2);
+        assert_eq!(symmetry_points(p, axis, SymmetryMode::Radial, 99).len(), 16);
+
+        // Extreme coordinates must not overflow.
+        let extreme = symmetry_points(
+            Point::new(i32::MIN, i32::MAX),
+            Point::new(i32::MAX, i32::MIN),
+            SymmetryMode::Both,
+            4,
+        );
+        assert_eq!(extreme.len(), 4);
     }
 }

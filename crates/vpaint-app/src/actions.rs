@@ -149,10 +149,10 @@ pub(crate) fn shape_line(start: Point, current: Point) -> Option<(Point, Point)>
 }
 
 /// Constrains a shape drag end-point when Shift is held:
-/// square for Rectangle/RoundedRect, circle for Ellipse, 45° angle snap for Line/Curve.
+/// square for Rectangle/RoundedRect/Polygon, circle for Ellipse, 45° angle snap for Line/Curve.
 pub(crate) fn constrain_shape_drag(tool: Tool, start: Point, end: Point) -> Point {
     match tool {
-        Tool::RectangleShape | Tool::RoundedRect | Tool::EllipseShape => {
+        Tool::RectangleShape | Tool::RoundedRect | Tool::EllipseShape | Tool::PolygonShape => {
             let dx = end.x - start.x;
             let dy = end.y - start.y;
             let side = dx.abs().max(dy.abs());
@@ -165,6 +165,15 @@ pub(crate) fn constrain_shape_drag(tool: Tool, start: Point, end: Point) -> Poin
         }
         Tool::LineShape | Tool::CurveShape => ops::snap_measurement_angle(start, end, 45.0),
         _ => end,
+    }
+}
+
+fn union_dirty_rect(a: Option<Rect>, b: Option<Rect>) -> Option<Rect> {
+    match (a, b) {
+        (Some(ra), Some(rb)) => ra.union(rb).or(Some(ra)),
+        (Some(ra), None) => Some(ra),
+        (None, Some(rb)) => Some(rb),
+        (None, None) => None,
     }
 }
 
@@ -689,6 +698,33 @@ impl EditorApp {
 
     // -------------------------------------------------------- Brush/tools
 
+    pub(crate) fn effective_symmetry_axis(&self) -> Point {
+        let w = self.doc.width();
+        let h = self.doc.height();
+        match self.symmetry_axis {
+            Some(p) => ops::clamp_point_to_document(p, w, h),
+            None => Point::new((w / 2) as i32, (h / 2) as i32),
+        }
+    }
+
+    pub(crate) fn set_symmetry_axis(&mut self, p: Point) {
+        let clamped = ops::clamp_point_to_document(p, self.doc.width(), self.doc.height());
+        self.symmetry_axis = Some(clamped);
+        self.status = format!("Symmetry axis set to ({}, {})", clamped.x, clamped.y);
+    }
+
+    pub(crate) fn center_symmetry_axis(&mut self) {
+        self.symmetry_axis = None;
+        self.status = "Symmetry axis reset to document center".to_owned();
+    }
+
+    pub(crate) fn symmetry_active_for_tool(&self) -> bool {
+        self.symmetry_mode != vpaint_core::SymmetryMode::Off
+            && matches!(self.tool, Tool::Brush | Tool::Pencil | Tool::Eraser)
+            && !(self.tool == Tool::Eraser
+                && self.eraser_mode == crate::settings::EraserMode::MagicFlood)
+    }
+
     pub(crate) fn begin_paint(&mut self, p: Point, kind: BrushKind, color: Rgba8) {
         if self.active_bitmap_layer_mut("Malen").is_none() {
             return;
@@ -701,6 +737,7 @@ impl EditorApp {
             smudge: None,
             filter: None,
             healing: false,
+            spot_healing: false,
             liquify: false,
         });
         self.paint_segment(p, p);
@@ -721,6 +758,7 @@ impl EditorApp {
         let color = stroke.color;
         let filter = stroke.filter;
         let healing = stroke.healing;
+        let spot_healing = stroke.spot_healing;
         let liquify = stroke.liquify;
         let smudging = stroke.smudge.is_some();
         let settings = crate::ops::dynamic_brush_settings(&self.brush, from, to);
@@ -737,6 +775,7 @@ impl EditorApp {
         } else if self.edit_layer_mask
             && self.doc.active_layer().mask.is_some()
             && !healing
+            && !spot_healing
             && !smudging
             && filter.is_none()
         {
@@ -745,18 +784,49 @@ impl EditorApp {
             } else {
                 Rgba8::WHITE
             };
+            let sym_mode = self.symmetry_mode;
+            let sym_segs = self.symmetry_radial_segments;
+            let axis = self.effective_symmetry_axis();
             let layer = self.doc.active_layer_mut();
             let Some(mask) = layer.mask.as_mut() else {
                 return;
             };
-            paint_line_dirty(
-                &mut mask.surface,
+            if sym_mode != vpaint_core::SymmetryMode::Off {
+                let from_pts = vpaint_core::symmetry_points(from, axis, sym_mode, sym_segs);
+                let to_pts = vpaint_core::symmetry_points(to, axis, sym_mode, sym_segs);
+                let mut dirty = None;
+                for (&f, &t) in from_pts.iter().zip(to_pts.iter()) {
+                    let rect = paint_line_dirty(
+                        &mut mask.surface,
+                        selection.as_ref(),
+                        mask_color,
+                        &settings,
+                        kind,
+                        f,
+                        t,
+                    );
+                    dirty = union_dirty_rect(dirty, rect);
+                }
+                dirty
+            } else {
+                paint_line_dirty(
+                    &mut mask.surface,
+                    selection.as_ref(),
+                    mask_color,
+                    &settings,
+                    kind,
+                    from,
+                    to,
+                )
+            }
+        } else if spot_healing {
+            vpaint_core::spot_healing_line(
+                &mut self.doc.active_layer_mut().surface,
                 selection.as_ref(),
-                mask_color,
-                &settings,
-                kind,
                 from,
                 to,
+                &settings,
+                self.healing_strength,
             )
         } else if healing {
             let Some(clone) = self.clone_stroke.as_ref() else {
@@ -797,18 +867,47 @@ impl EditorApp {
             }
             dirty
         } else if let Some(filter) = filter {
+            let options = match filter {
+                FilterBrush::Sponge(_) => FilterBrushOptions {
+                    tonal_range: vpaint_core::TonalRange::Midtones,
+                    exposure: self.sponge_strength,
+                },
+                _ => FilterBrushOptions {
+                    tonal_range: self.dodge_burn_range,
+                    exposure: self.dodge_burn_exposure,
+                },
+            };
             paint_filter_line_with_options(
                 &mut self.doc.active_layer_mut().surface,
                 selection.as_ref(),
                 &settings,
                 filter,
-                FilterBrushOptions {
-                    tonal_range: self.dodge_burn_range,
-                    exposure: self.dodge_burn_exposure,
-                },
+                options,
                 from,
                 to,
             )
+        } else if self.symmetry_mode != vpaint_core::SymmetryMode::Off {
+            let axis = self.effective_symmetry_axis();
+            let from_pts = vpaint_core::symmetry_points(
+                from,
+                axis,
+                self.symmetry_mode,
+                self.symmetry_radial_segments,
+            );
+            let to_pts = vpaint_core::symmetry_points(
+                to,
+                axis,
+                self.symmetry_mode,
+                self.symmetry_radial_segments,
+            );
+            let surface = &mut self.doc.active_layer_mut().surface;
+            let mut dirty = None;
+            for (&f, &t) in from_pts.iter().zip(to_pts.iter()) {
+                let rect =
+                    paint_line_dirty(surface, selection.as_ref(), color, &settings, kind, f, t);
+                dirty = union_dirty_rect(dirty, rect);
+            }
+            dirty
         } else {
             paint_line_dirty(
                 &mut self.doc.active_layer_mut().surface,
@@ -847,6 +946,7 @@ impl EditorApp {
             smudge: Some(SmudgeCarry::default()),
             filter: None,
             healing: false,
+            spot_healing: false,
             liquify: false,
         });
         self.paint_segment(p, p);
@@ -859,6 +959,7 @@ impl EditorApp {
             FilterBrush::Sharpen => "Sharpen",
             FilterBrush::Dodge => "Dodge",
             FilterBrush::Burn => "Burn",
+            FilterBrush::Sponge(_) => "Sponge",
         };
         if self.active_bitmap_layer_mut(label).is_none() {
             return;
@@ -871,6 +972,7 @@ impl EditorApp {
             smudge: None,
             filter: Some(filter),
             healing: false,
+            spot_healing: false,
             liquify: false,
         });
         self.paint_segment(p, p);
@@ -879,6 +981,23 @@ impl EditorApp {
 
     pub(crate) fn begin_healing(&mut self, p: Point) {
         if self.active_bitmap_layer_mut("Healing").is_none() {
+            return;
+        }
+        if self.healing_mode == crate::settings::HealingMode::Spot {
+            self.record_before_labeled("Spot Healing");
+            self.stroke = Some(crate::app::Stroke {
+                last: p,
+                kind: BrushKind::Paint,
+                color: self.color,
+                smudge: None,
+                filter: None,
+                healing: true,
+                spot_healing: true,
+                liquify: false,
+            });
+            self.clone_stroke = None;
+            self.paint_segment(p, p);
+            self.status = "Spot healing stroke".to_owned();
             return;
         }
         let Some(source_point) = self.clone_source_anchor else {
@@ -893,6 +1012,7 @@ impl EditorApp {
             smudge: None,
             filter: None,
             healing: true,
+            spot_healing: false,
             liquify: false,
         });
         self.clone_stroke = Some(crate::app::CloneStroke {
@@ -921,6 +1041,7 @@ impl EditorApp {
             smudge: None,
             filter: None,
             healing: false,
+            spot_healing: false,
             liquify: true,
         });
         if matches!(
@@ -988,6 +1109,45 @@ impl EditorApp {
             self.status = format!("Filled at ({}, {})", p.x, p.y);
         } else {
             self.status = "Fill: no change.".to_owned();
+        }
+    }
+
+    pub(crate) fn magic_erase_at(&mut self, p: Point) {
+        if self.active_bitmap_layer_mut("Magic Eraser").is_none() {
+            return;
+        }
+        if self.edit_layer_mask && self.doc.active_layer().mask.is_some() {
+            self.status =
+                "Magic Eraser applies to bitmap layers; uncheck 'Edit mask' first.".to_owned();
+            return;
+        }
+        if self.doc.active_layer().surface.get(p).is_none() {
+            return;
+        }
+        if self.doc.selection().is_some_and(|s| s.coverage(p) == 0) {
+            self.status = "Magic Eraser: start point is outside the selection.".to_owned();
+            return;
+        }
+        let sample_surface = self
+            .magic_eraser_sample_all_layers
+            .then(|| self.doc.composite());
+        let selection = self.doc.selection().cloned();
+        let mut trial = self.doc.active_layer().surface.clone();
+        let changed = ops::flood_fill_ex(
+            &mut trial,
+            sample_surface.as_ref(),
+            selection.as_ref(),
+            p,
+            Rgba8::TRANSPARENT,
+            self.magic_eraser_tolerance,
+            self.magic_eraser_contiguous,
+        );
+        if changed {
+            self.record_before_labeled("Magic Eraser");
+            self.doc.active_layer_mut().surface = trial;
+            self.status = format!("Magic Erased at ({}, {})", p.x, p.y);
+        } else {
+            self.status = "Magic Eraser: no change.".to_owned();
         }
     }
 
@@ -1135,6 +1295,70 @@ impl EditorApp {
         }
         let selection = Selection::from_polygon(self.doc.width(), self.doc.height(), &polygon);
         self.apply_selection_shape(selection, "Lasso", mode);
+    }
+
+    pub(crate) fn add_poly_lasso_point(&mut self, p: Point) {
+        if self.doc.width() == 0 || self.doc.height() == 0 {
+            return;
+        }
+        let clamped = ops::clamp_point_to_document(p, self.doc.width(), self.doc.height());
+        if self
+            .poly_lasso_points
+            .last()
+            .is_none_or(|last| *last != clamped)
+        {
+            self.poly_lasso_points.push(clamped);
+        }
+        self.status = format!(
+            "Polygonal Lasso: {} point(s) — Enter or double-click closes, Backspace undoes, Esc cancels.",
+            self.poly_lasso_points.len()
+        );
+    }
+
+    pub(crate) fn undo_last_poly_lasso_point(&mut self) {
+        if let Some(removed) = self.poly_lasso_points.pop() {
+            if self.poly_lasso_points.is_empty() {
+                self.poly_lasso_cursor = None;
+            }
+            self.status = format!(
+                "Polygonal Lasso: removed ({}, {}). {} point(s) left.",
+                removed.x,
+                removed.y,
+                self.poly_lasso_points.len()
+            );
+        }
+    }
+
+    pub(crate) fn close_poly_lasso(&mut self, mode: SelectionCombineMode) -> bool {
+        let mut points = std::mem::take(&mut self.poly_lasso_points);
+        self.poly_lasso_cursor = None;
+        while points.len() >= 2 {
+            let last = points[points.len() - 1];
+            let prev = points[points.len() - 2];
+            let dx = i64::from(last.x) - i64::from(prev.x);
+            let dy = i64::from(last.y) - i64::from(prev.y);
+            if dx * dx + dy * dy <= 4 {
+                points.pop();
+            } else {
+                break;
+            }
+        }
+        if points.len() < 3 {
+            self.status = "Polygonal Lasso: at least 3 points needed.".to_owned();
+            return false;
+        }
+        let selection = Selection::from_polygon(self.doc.width(), self.doc.height(), &points);
+        self.apply_selection_shape(selection, "Polygonal Lasso", mode);
+        true
+    }
+
+    pub(crate) fn discard_poly_lasso(&mut self) {
+        let had = !self.poly_lasso_points.is_empty() || self.poly_lasso_cursor.is_some();
+        self.poly_lasso_points.clear();
+        self.poly_lasso_cursor = None;
+        if had {
+            self.status = "Polygonal Lasso cancelled.".to_owned();
+        }
     }
 
     /// Preview without history, always from the dialog's starting state.
@@ -1345,6 +1569,10 @@ impl EditorApp {
             },
             corner_radius: self.shape_corner_radius.to_bits(),
             curve_bend: self.curve_bend.to_bits(),
+            line_arrowhead: self.line_arrowhead,
+            line_arrowhead_size: self.line_arrowhead_size.to_bits(),
+            polygon_sides: self.polygon_sides,
+            polygon_inner_ratio: self.polygon_inner_ratio.to_bits(),
         }
     }
 
@@ -1403,6 +1631,22 @@ impl EditorApp {
                     );
                 } else {
                     paint_line_shape_styled(&mut full, selection, from, to, self.color, options);
+                }
+                if self.line_arrowhead != vpaint_core::ArrowheadStyle::None {
+                    let outline =
+                        (options.style == ShapeStyle::FilledAndOutline).then_some(self.color2);
+                    vpaint_core::paint_line_arrowheads(
+                        &mut full,
+                        selection,
+                        from,
+                        to,
+                        self.color,
+                        outline,
+                        options.style,
+                        options.stroke_width,
+                        self.line_arrowhead,
+                        self.line_arrowhead_size,
+                    );
                 }
             }
             Tool::RoundedRect => {
@@ -1478,6 +1722,36 @@ impl EditorApp {
                         self.color,
                         crate::app::freeform_fill_enabled(options.style),
                         stroke_width,
+                    );
+                }
+            }
+            Tool::PolygonShape => {
+                let rect = shape_rect(shape.start, shape.current)?;
+                let points = vpaint_core::regular_polygon_points(
+                    rect,
+                    self.polygon_sides,
+                    self.polygon_inner_ratio,
+                );
+                if points.len() < 3 {
+                    return None;
+                }
+                if options.style == ShapeStyle::FilledAndOutline {
+                    paint_polygon_shape_with_outline(
+                        &mut full,
+                        selection,
+                        &points,
+                        self.color,
+                        self.color2,
+                        options.stroke_width,
+                    );
+                } else {
+                    paint_polygon_shape(
+                        &mut full,
+                        selection,
+                        &points,
+                        self.color,
+                        crate::app::freeform_fill_enabled(options.style),
+                        options.stroke_width,
                     );
                 }
             }
@@ -1713,7 +1987,22 @@ impl EditorApp {
         }
         let selection = self.doc.selection().cloned();
         self.record_before_labeled("Pencil");
-        let rect = {
+        let rect = if self.symmetry_mode != vpaint_core::SymmetryMode::Off {
+            let axis = self.effective_symmetry_axis();
+            let pts = vpaint_core::symmetry_points(
+                point,
+                axis,
+                self.symmetry_mode,
+                self.symmetry_radial_segments,
+            );
+            let surface = &mut self.doc.active_layer_mut().surface;
+            let mut dirty = None;
+            for &pt in &pts {
+                let r = paint_pencil_line(surface, selection.as_ref(), color, pt, pt);
+                dirty = union_dirty_rect(dirty, r);
+            }
+            dirty
+        } else {
             let surface = &mut self.doc.active_layer_mut().surface;
             paint_pencil_line(surface, selection.as_ref(), color, point, point)
         };
@@ -1721,6 +2010,7 @@ impl EditorApp {
         if rect.is_some() {
             self.dirty = true;
             self.gpu_dirty = true;
+            self.accumulate_partial_upload(rect);
         }
         self.status = "Pencil: 1-px line".to_owned();
     }
@@ -1735,7 +2025,28 @@ impl EditorApp {
         }
         let color = self.color;
         let selection = self.doc.selection().cloned();
-        let rect = {
+        let rect = if self.symmetry_mode != vpaint_core::SymmetryMode::Off {
+            let axis = self.effective_symmetry_axis();
+            let from_pts = vpaint_core::symmetry_points(
+                last,
+                axis,
+                self.symmetry_mode,
+                self.symmetry_radial_segments,
+            );
+            let to_pts = vpaint_core::symmetry_points(
+                point,
+                axis,
+                self.symmetry_mode,
+                self.symmetry_radial_segments,
+            );
+            let surface = &mut self.doc.active_layer_mut().surface;
+            let mut dirty = None;
+            for (&f, &t) in from_pts.iter().zip(to_pts.iter()) {
+                let r = paint_pencil_line(surface, selection.as_ref(), color, f, t);
+                dirty = union_dirty_rect(dirty, r);
+            }
+            dirty
+        } else {
             let surface = &mut self.doc.active_layer_mut().surface;
             paint_pencil_line(surface, selection.as_ref(), color, last, point)
         };
@@ -1743,6 +2054,7 @@ impl EditorApp {
         if rect.is_some() {
             self.dirty = true;
             self.gpu_dirty = true;
+            self.accumulate_partial_upload(rect);
         }
     }
 
@@ -3562,6 +3874,8 @@ impl EditorApp {
         let had_transient = !self.path_points.is_empty()
             || !self.freeform_points.is_empty()
             || self.freeform_cursor.is_some()
+            || !self.poly_lasso_points.is_empty()
+            || self.poly_lasso_cursor.is_some()
             || self.measurement.is_some()
             || self.drag.is_some()
             || self.stroke.is_some()
@@ -3575,6 +3889,8 @@ impl EditorApp {
         self.path_points.clear();
         self.freeform_points.clear();
         self.freeform_cursor = None;
+        self.poly_lasso_points.clear();
+        self.poly_lasso_cursor = None;
         self.measurement = None;
         self.drag = None;
         self.stroke = None;
@@ -11172,6 +11488,414 @@ mod tests {
         assert_eq!(brush_app.brush.radius, 400.0);
         brush_app.adjust_brush_radius(10.0);
         assert_eq!(brush_app.brush.radius, 512.0);
+    }
+
+    #[test]
+    fn magic_eraser_erases_full_and_feathered_selection_and_rejects_groups_and_mask() {
+        // Group rejection: no undo step recorded.
+        let mut group_app = crate::app::EditorApp::test_new(Document::new(8, 8));
+        group_app.add_group();
+        let undo_before = group_app.history.undo_len();
+        group_app.magic_erase_at(Point::new(2, 2));
+        assert_eq!(group_app.history.undo_len(), undo_before);
+        assert!(group_app.status.contains("group"));
+
+        // Edit-mask refusal: preserves mask and records no undo.
+        let mut app = crate::app::EditorApp::test_new(Document::new(8, 4));
+        let red = Rgba8::new(220, 40, 40, 255);
+        app.doc.active_layer_mut().surface.fill(red);
+        app.doc.active_layer_mut().mask = Some(vpaint_core::LayerMask::from_selection(
+            &Selection::rectangle(8, 4, Rect::new(0, 0, 8, 4)),
+        ));
+        app.edit_layer_mask = true;
+        let undo_before = app.history.undo_len();
+        app.magic_erase_at(Point::new(1, 1));
+        assert_eq!(app.history.undo_len(), undo_before);
+        assert!(app.status.contains("Edit mask"));
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(1, 1)),
+            Some(red)
+        );
+        app.edit_layer_mask = false;
+
+        // Feathered selection reduces alpha proportionally and records 1 undo step.
+        let mut mask = vec![0u8; 8 * 4];
+        mask[0] = 255;
+        mask[1] = 128;
+        mask[2] = 0;
+        let sel = Selection::from_mask(8, 4, mask).unwrap();
+        app.doc.set_selection(Some(sel));
+        app.magic_eraser_tolerance = 0;
+        app.magic_eraser_contiguous = true;
+        app.magic_erase_at(Point::new(0, 0));
+        assert_eq!(app.history.undo_len(), undo_before + 1);
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(0, 0)),
+            Some(Rgba8::TRANSPARENT)
+        );
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(1, 0)),
+            Some(red.with_alpha(127))
+        );
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(2, 0)),
+            Some(red)
+        );
+
+        // Clicking an already transparent pixel is a no-op (no extra undo).
+        let undo_after = app.history.undo_len();
+        app.magic_erase_at(Point::new(0, 0));
+        assert_eq!(app.history.undo_len(), undo_after);
+    }
+
+    #[test]
+    fn spot_healing_works_without_anchor_and_preserves_manual_mode() {
+        let mut app = crate::app::EditorApp::test_new(Document::new(32, 32));
+        let bg = Rgba8::new(200, 180, 160, 255);
+        app.doc.active_layer_mut().surface.fill(bg);
+        // Dark blemish at the center.
+        app.doc
+            .active_layer_mut()
+            .surface
+            .set(Point::new(16, 16), Rgba8::new(20, 20, 20, 255));
+        app.brush.radius = 3.0;
+        app.brush.hardness = 1.0;
+        app.brush.opacity = 1.0;
+        app.healing_strength = 1.0;
+
+        // Manual mode without anchor refuses cleanly.
+        app.healing_mode = crate::settings::HealingMode::Manual;
+        app.clone_source_anchor = None;
+        app.begin_healing(Point::new(16, 16));
+        assert_eq!(app.history.undo_len(), 0);
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(16, 16)),
+            Some(Rgba8::new(20, 20, 20, 255))
+        );
+
+        // Spot mode heals the blemish without any manual anchor and ignores edit_layer_mask.
+        app.doc.active_layer_mut().mask = Some(vpaint_core::LayerMask::from_selection(
+            &Selection::rectangle(32, 32, Rect::new(0, 0, 32, 32)),
+        ));
+        app.edit_layer_mask = true;
+        app.healing_mode = crate::settings::HealingMode::Spot;
+        app.begin_healing(Point::new(16, 16));
+        app.end_stroke();
+        assert_eq!(app.history.undo_len(), 1);
+        let healed = app
+            .doc
+            .active_layer()
+            .surface
+            .get(Point::new(16, 16))
+            .unwrap();
+        assert!(
+            healed.r > 150 && healed.g > 140 && healed.b > 120,
+            "spot healing should blend blemish toward surrounding color: {healed:?}"
+        );
+        assert_eq!(healed.a, 255);
+    }
+
+    #[test]
+    fn sponge_saturate_and_desaturate_respect_sponge_strength_and_skip_mask() {
+        let chroma_spread = |c: Rgba8| -> u8 { c.r.max(c.g).max(c.b) - c.r.min(c.g).min(c.b) };
+        let muted = Rgba8::new(180, 120, 100, 200);
+        let initial_spread = chroma_spread(muted);
+
+        let mut app = crate::app::EditorApp::test_new(Document::new(20, 20));
+        app.doc.active_layer_mut().surface.fill(muted);
+        app.doc.active_layer_mut().mask = Some(vpaint_core::LayerMask::from_selection(
+            &Selection::rectangle(20, 20, Rect::new(0, 0, 20, 20)),
+        ));
+        app.edit_layer_mask = true;
+        app.brush.radius = 4.0;
+        app.brush.hardness = 1.0;
+        app.brush.opacity = 1.0;
+        // Set dodge_burn_exposure very low so we prove sponge uses sponge_strength, not dodge_burn_exposure.
+        app.dodge_burn_exposure = 0.05;
+        app.sponge_strength = 1.0;
+
+        app.begin_filter(
+            Point::new(10, 10),
+            FilterBrush::Sponge(vpaint_core::SpongeMode::Desaturate),
+        );
+        app.end_stroke();
+        let desat_px = app
+            .doc
+            .active_layer()
+            .surface
+            .get(Point::new(10, 10))
+            .unwrap();
+        assert_eq!(desat_px.r, desat_px.g);
+        assert_eq!(desat_px.g, desat_px.b);
+        assert_eq!(desat_px.a, muted.a);
+        // Mask must remain completely untouched.
+        assert_eq!(
+            app.doc
+                .active_layer()
+                .mask
+                .as_ref()
+                .unwrap()
+                .surface
+                .get(Point::new(10, 10)),
+            Some(Rgba8::WHITE)
+        );
+
+        // Saturate increases chroma spread.
+        let mut sat_app = crate::app::EditorApp::test_new(Document::new(20, 20));
+        sat_app.doc.active_layer_mut().surface.fill(muted);
+        sat_app.brush.radius = 4.0;
+        sat_app.brush.hardness = 1.0;
+        sat_app.brush.opacity = 1.0;
+        sat_app.sponge_strength = 0.75;
+        sat_app.begin_filter(
+            Point::new(10, 10),
+            FilterBrush::Sponge(vpaint_core::SpongeMode::Saturate),
+        );
+        sat_app.end_stroke();
+        let sat_px = sat_app
+            .doc
+            .active_layer()
+            .surface
+            .get(Point::new(10, 10))
+            .unwrap();
+        assert!(
+            chroma_spread(sat_px) > initial_spread,
+            "sponge saturate must increase chroma spread: {initial_spread} -> {}",
+            chroma_spread(sat_px)
+        );
+    }
+
+    #[test]
+    fn line_arrowheads_and_polygon_shape_floating_unclipped_and_live_refresh() {
+        // Horizontal line with large End arrowhead: floating content must expand vertically without clipping wings.
+        let mut line_app = crate::app::EditorApp::test_new(Document::new(120, 100));
+        line_app.tool = Tool::LineShape;
+        line_app.color = Rgba8::RED;
+        line_app.color2 = Rgba8::BLUE;
+        line_app.shape_style = ShapeStyle::Filled;
+        line_app.shape_stroke_width = 3.0;
+        line_app.line_arrowhead = vpaint_core::ArrowheadStyle::None;
+        line_app.line_arrowhead_size = 2.0;
+        line_app.drag = Some(DragState::Shape {
+            start: Point::new(20, 50),
+            current: Point::new(90, 50),
+        });
+        line_app.commit_shape();
+        let plain_height = line_app.paste_transform.as_ref().unwrap().content.height();
+        assert!(
+            plain_height <= 8,
+            "plain line should be thin: {plain_height}"
+        );
+
+        // Live refresh to End arrowhead expands floating surface height to cover wings cleanly.
+        line_app.line_arrowhead = vpaint_core::ArrowheadStyle::End;
+        line_app.refresh_floating_shape();
+        let arrow_height = line_app.paste_transform.as_ref().unwrap().content.height();
+        assert!(
+            arrow_height >= 24,
+            "arrowhead floating surface must expand to avoid clipping wings: {arrow_height}"
+        );
+
+        // Outline style uses primary color (not color2) for arrowhead edges.
+        line_app.shape_style = ShapeStyle::Outline;
+        line_app.refresh_floating_shape();
+        let outline_content = &line_app.paste_transform.as_ref().unwrap().content;
+        assert!(
+            outline_content
+                .pixels()
+                .iter()
+                .any(|p| p.a > 0 && p.r > p.b),
+            "outline arrowhead should be drawn in primary color (red), not secondary (blue)"
+        );
+
+        // PolygonShape: Shift constraint + floating commit + live refresh on sides/inner_ratio.
+        assert_eq!(
+            constrain_shape_drag(Tool::PolygonShape, Point::new(10, 10), Point::new(50, 25)),
+            Point::new(50, 50)
+        );
+        let mut poly_app = crate::app::EditorApp::test_new(Document::new(80, 80));
+        poly_app.tool = Tool::PolygonShape;
+        poly_app.color = Rgba8::GREEN;
+        poly_app.shape_style = ShapeStyle::Filled;
+        poly_app.polygon_sides = 5;
+        poly_app.polygon_inner_ratio = 1.0;
+        poly_app.drag = Some(DragState::Shape {
+            start: Point::new(10, 10),
+            current: Point::new(70, 70),
+        });
+        poly_app.commit_shape();
+        let pentagon_pixels = poly_app
+            .paste_transform
+            .as_ref()
+            .unwrap()
+            .content
+            .pixels()
+            .to_vec();
+        assert!(pentagon_pixels.iter().any(|p| *p == Rgba8::GREEN));
+
+        // Changing polygon_inner_ratio refreshes the floating shape into a star.
+        poly_app.polygon_inner_ratio = 0.4;
+        poly_app.refresh_floating_shape();
+        let star_pixels = poly_app
+            .paste_transform
+            .as_ref()
+            .unwrap()
+            .content
+            .pixels()
+            .to_vec();
+        assert_ne!(
+            pentagon_pixels, star_pixels,
+            "changing polygon_inner_ratio must live-refresh floating PolygonShape"
+        );
+
+        // Changing polygon_sides also live-refreshes.
+        poly_app.polygon_sides = 8;
+        poly_app.refresh_floating_shape();
+        let star8_pixels = poly_app
+            .paste_transform
+            .as_ref()
+            .unwrap()
+            .content
+            .pixels()
+            .to_vec();
+        assert_ne!(
+            star_pixels, star8_pixels,
+            "changing polygon_sides must live-refresh floating PolygonShape"
+        );
+    }
+
+    #[test]
+    fn poly_lasso_points_dedup_undo_discard_and_close() {
+        let mut app = crate::app::EditorApp::test_new(Document::new(40, 40));
+        app.select_tool(Tool::LassoSelect);
+        app.add_poly_lasso_point(Point::new(-5, -5)); // clamps to (0, 0)
+        app.add_poly_lasso_point(Point::new(0, 0)); // exact duplicate ignored
+        assert_eq!(app.poly_lasso_points, vec![Point::new(0, 0)]);
+
+        app.poly_lasso_cursor = Some(Point::new(10, 10));
+        app.undo_last_poly_lasso_point();
+        assert!(app.poly_lasso_points.is_empty());
+        assert!(app.poly_lasso_cursor.is_none());
+
+        // Fewer than 3 points (even after double-click trailing dedup) returns false & discards.
+        app.add_poly_lasso_point(Point::new(5, 5));
+        app.add_poly_lasso_point(Point::new(25, 5));
+        app.add_poly_lasso_point(Point::new(26, 5)); // within 2px of previous -> deduped!
+        assert!(!app.close_poly_lasso(SelectionCombineMode::Replace));
+        assert!(app.poly_lasso_points.is_empty());
+        assert!(app.doc.selection().is_none());
+
+        // Discard clears points & cursor.
+        app.add_poly_lasso_point(Point::new(2, 2));
+        app.poly_lasso_cursor = Some(Point::new(8, 8));
+        app.discard_poly_lasso();
+        assert!(app.poly_lasso_points.is_empty());
+        assert!(app.poly_lasso_cursor.is_none());
+
+        // Valid 3+ vertex polygon (with trailing double-click within 2px) closes in 1 undo step.
+        app.add_poly_lasso_point(Point::new(5, 5));
+        app.add_poly_lasso_point(Point::new(35, 5));
+        app.add_poly_lasso_point(Point::new(20, 35));
+        app.add_poly_lasso_point(Point::new(21, 34)); // within 2px -> deduped
+        assert!(app.close_poly_lasso(SelectionCombineMode::Replace));
+        assert!(app.poly_lasso_points.is_empty());
+        assert_eq!(app.history.undo_len(), 1);
+        let sel = app.doc.selection().expect("selection created");
+        assert!(sel.coverage(Point::new(20, 15)) > 0);
+        assert_eq!(sel.coverage(Point::new(1, 38)), 0);
+    }
+
+    #[test]
+    fn symmetry_mirrors_brush_pencil_and_mask_with_full_union_dirty_rect() {
+        let mut app = crate::app::EditorApp::test_new(Document::new(60, 60));
+        // Default axis is document center (30, 30).
+        assert_eq!(app.effective_symmetry_axis(), Point::new(30, 30));
+        app.set_symmetry_axis(Point::new(200, -10));
+        assert_eq!(app.effective_symmetry_axis(), Point::new(59, 0));
+        app.center_symmetry_axis();
+        assert_eq!(app.effective_symmetry_axis(), Point::new(30, 30));
+
+        // symmetry_active_for_tool checks tool and EraserMode.
+        app.symmetry_mode = vpaint_core::SymmetryMode::Vertical;
+        app.tool = Tool::Brush;
+        assert!(app.symmetry_active_for_tool());
+        app.tool = Tool::Pencil;
+        assert!(app.symmetry_active_for_tool());
+        app.tool = Tool::Eraser;
+        app.eraser_mode = crate::settings::EraserMode::Brush;
+        assert!(app.symmetry_active_for_tool());
+        app.eraser_mode = crate::settings::EraserMode::MagicFlood;
+        assert!(!app.symmetry_active_for_tool());
+        app.tool = Tool::Fill;
+        assert!(!app.symmetry_active_for_tool());
+
+        // Brush vertical symmetry paints both (10, 30) and mirrored (50, 30) with union dirty rect.
+        app.tool = Tool::Brush;
+        app.brush.radius = 2.0;
+        app.brush.hardness = 1.0;
+        app.brush.opacity = 1.0;
+        app.begin_paint(Point::new(10, 30), BrushKind::Paint, Rgba8::RED);
+        app.end_stroke();
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(10, 30)),
+            Some(Rgba8::RED)
+        );
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(50, 30)),
+            Some(Rgba8::RED)
+        );
+        let dirty = app.gpu_partial_upload.expect("partial upload rect").1;
+        assert!(
+            dirty.x <= 10 && dirty.right() > 50,
+            "dirty rect must cover both mirrored arms: {dirty:?}"
+        );
+
+        // Pencil Both symmetry paints all 4 quadrants in 1 undo step with union dirty rect.
+        let mut p_app = crate::app::EditorApp::test_new(Document::new(60, 60));
+        p_app.symmetry_mode = vpaint_core::SymmetryMode::Both;
+        p_app.color = Rgba8::BLUE;
+        p_app.begin_pencil(Point::new(10, 12));
+        p_app.continue_pencil(Point::new(12, 12));
+        p_app.end_pencil();
+        assert_eq!(p_app.history.undo_len(), 1);
+        for pt in [
+            Point::new(10, 12),
+            Point::new(50, 12),
+            Point::new(10, 48),
+            Point::new(50, 48),
+        ] {
+            assert_eq!(
+                p_app.doc.active_layer().surface.get(pt),
+                Some(Rgba8::BLUE),
+                "missing mirrored pencil pixel at {pt:?}"
+            );
+        }
+        let p_dirty = p_app.gpu_partial_upload.expect("pencil partial upload").1;
+        assert!(
+            p_dirty.x <= 10 && p_dirty.right() > 50 && p_dirty.y <= 12 && p_dirty.bottom() > 48,
+            "pencil dirty rect must span all 4 mirrored quadrants: {p_dirty:?}"
+        );
+
+        // Mask painting with Vertical symmetry mirrors mask edits and unions dirty rect.
+        let mut m_app = crate::app::EditorApp::test_new(Document::new(60, 60));
+        m_app.doc.active_layer_mut().mask = Some(vpaint_core::LayerMask::from_selection(
+            &Selection::rectangle(60, 60, Rect::new(0, 0, 60, 60)),
+        ));
+        m_app.edit_layer_mask = true;
+        m_app.symmetry_mode = vpaint_core::SymmetryMode::Vertical;
+        m_app.brush.radius = 2.0;
+        m_app.brush.hardness = 1.0;
+        m_app.brush.opacity = 1.0;
+        m_app.begin_paint(Point::new(12, 25), BrushKind::Erase, Rgba8::BLACK);
+        m_app.end_stroke();
+        let mask_surf = &m_app.doc.active_layer().mask.as_ref().unwrap().surface;
+        assert_eq!(mask_surf.get(Point::new(12, 25)).unwrap().a, 0);
+        assert_eq!(mask_surf.get(Point::new(48, 25)).unwrap().a, 0);
+        let m_dirty = m_app.gpu_partial_upload.expect("mask partial upload").1;
+        assert!(
+            m_dirty.x <= 12 && m_dirty.right() > 48,
+            "mask dirty rect must span both mirrored arms: {m_dirty:?}"
+        );
     }
 }
 

@@ -127,6 +127,29 @@ pub(crate) fn flood_fill(
     flood_fill_ex(surface, None, selection, start, color, tolerance, true)
 }
 
+fn flood_fill_pixel(base: Rgba8, replacement: Rgba8, cov: u8) -> Rgba8 {
+    if replacement.a == 0 {
+        if base.a == 0 {
+            base
+        } else if cov == 255 {
+            Rgba8::TRANSPARENT
+        } else {
+            let new_a = (f32::from(base.a) * (1.0 - f32::from(cov) / 255.0))
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            if new_a == 0 {
+                Rgba8::TRANSPARENT
+            } else {
+                base.with_alpha(new_a)
+            }
+        }
+    } else if cov == 255 {
+        replacement
+    } else {
+        blend_over(base, replacement, BlendMode::Normal, cov as f32 / 255.0)
+    }
+}
+
 /// Extended flood fill supporting an optional external `sample_surface` (e.g.
 /// `doc.composite()` for sample-all-layers line-art fills) and non-contiguous
 /// (`contiguous == false`) global color replacement.
@@ -179,11 +202,7 @@ pub(crate) fn flood_fill_ex(
                     continue;
                 }
                 let base = surface.get(pt).unwrap_or(Rgba8::TRANSPARENT);
-                let out = if cov == 255 {
-                    replacement
-                } else {
-                    blend_over(base, replacement, BlendMode::Normal, cov as f32 / 255.0)
-                };
+                let out = flood_fill_pixel(base, replacement, cov);
                 if out != base && surface.set(pt, out) {
                     filled = true;
                 }
@@ -232,11 +251,7 @@ pub(crate) fn flood_fill_ex(
             let pt = Point::new(x, p.y);
             let cov = selection.map_or(255u8, |s| s.coverage(pt));
             let base = surface.get(pt).unwrap_or(Rgba8::TRANSPARENT);
-            let out = if cov == 255 {
-                replacement
-            } else {
-                blend_over(base, replacement, BlendMode::Normal, cov as f32 / 255.0)
-            };
+            let out = flood_fill_pixel(base, replacement, cov);
             if out != base && surface.set(pt, out) {
                 filled = true;
             }
@@ -1364,5 +1379,79 @@ mod tests {
             0,
             true
         ));
+    }
+
+    #[test]
+    fn flood_fill_ex_magic_eraser_erases_full_and_feathered_selection() {
+        let color = Rgba8::new(200, 100, 50, 255);
+        // Contiguous full erase + barrier.
+        let mut s = Surface::new(5, 1, color);
+        s.set(Point::new(2, 0), Rgba8::BLACK);
+        assert!(flood_fill_ex(
+            &mut s,
+            None,
+            None,
+            Point::new(0, 0),
+            Rgba8::TRANSPARENT,
+            0,
+            true
+        ));
+        assert_eq!(s.get(Point::new(0, 0)), Some(Rgba8::TRANSPARENT));
+        assert_eq!(s.get(Point::new(1, 0)), Some(Rgba8::TRANSPARENT));
+        assert_eq!(s.get(Point::new(2, 0)), Some(Rgba8::BLACK));
+        assert_eq!(s.get(Point::new(3, 0)), Some(color));
+
+        // Clicking an already transparent pixel is a no-op.
+        assert!(!flood_fill_ex(
+            &mut s,
+            None,
+            None,
+            Point::new(0, 0),
+            Rgba8::TRANSPARENT,
+            0,
+            true
+        ));
+
+        // Feathered/soft selection (contiguous): partial coverage reduces alpha proportionally,
+        // full coverage erases to TRANSPARENT, zero coverage stays untouched.
+        let mut feathered = Surface::new(4, 1, color);
+        let sel = Selection::from_mask(4, 1, vec![255, 128, 64, 0]).unwrap();
+        assert!(flood_fill_ex(
+            &mut feathered,
+            None,
+            Some(&sel),
+            Point::new(0, 0),
+            Rgba8::TRANSPARENT,
+            0,
+            true
+        ));
+        assert_eq!(feathered.get(Point::new(0, 0)), Some(Rgba8::TRANSPARENT));
+        assert_eq!(feathered.get(Point::new(1, 0)), Some(color.with_alpha(127)));
+        assert_eq!(feathered.get(Point::new(2, 0)), Some(color.with_alpha(191)));
+        assert_eq!(feathered.get(Point::new(3, 0)), Some(color));
+
+        // Feathered/soft selection (non-contiguous): reduces alpha across barriers too.
+        let mut non_contig = Surface::new(4, 1, color);
+        non_contig.set(Point::new(1, 0), Rgba8::BLACK);
+        let sel_nc = Selection::from_mask(4, 1, vec![128, 255, 128, 0]).unwrap();
+        assert!(flood_fill_ex(
+            &mut non_contig,
+            None,
+            Some(&sel_nc),
+            Point::new(0, 0),
+            Rgba8::TRANSPARENT,
+            0,
+            false
+        ));
+        assert_eq!(
+            non_contig.get(Point::new(0, 0)),
+            Some(color.with_alpha(127))
+        );
+        assert_eq!(non_contig.get(Point::new(1, 0)), Some(Rgba8::BLACK));
+        assert_eq!(
+            non_contig.get(Point::new(2, 0)),
+            Some(color.with_alpha(127))
+        );
+        assert_eq!(non_contig.get(Point::new(3, 0)), Some(color));
     }
 }

@@ -13,6 +13,29 @@ fn midpoint(a: egui::Pos2, b: egui::Pos2) -> egui::Pos2 {
     egui::pos2((a.x + b.x) / 2.0, (a.y + b.y) / 2.0)
 }
 
+fn draw_dashed_segment(
+    painter: &egui::Painter,
+    p0: egui::Pos2,
+    p1: egui::Pos2,
+    dash: f32,
+    gap: f32,
+    stroke: egui::Stroke,
+) {
+    let delta = p1 - p0;
+    let len = delta.length();
+    if !len.is_finite() || len <= 0.5 || dash <= 0.0 {
+        return;
+    }
+    let dir = delta / len;
+    let step = dash + gap.max(0.0);
+    let mut t = 0.0_f32;
+    while t < len {
+        let end = (t + dash).min(len);
+        painter.line_segment([p0 + dir * t, p0 + dir * end], stroke);
+        t += step;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -76,32 +99,43 @@ mod tests {
 
     #[test]
     fn brush_cursor_geometry_is_scaled_and_tool_scoped() {
+        use crate::settings::EraserMode;
         assert_eq!(brush_cursor_screen_radius(8.0, 2.0), Some(16.0));
         assert_eq!(brush_cursor_screen_radius(0.01, 1.0), Some(0.5));
         assert_eq!(brush_cursor_screen_radius(0.0, 1.0), None);
         assert_eq!(brush_cursor_screen_radius(f32::NAN, 1.0), None);
         assert_eq!(
-            tool_brush_cursor_radius(Tool::Brush, 8.0, 24.0, 1.0),
+            tool_brush_cursor_radius(Tool::Brush, EraserMode::Brush, 8.0, 24.0, 1.0),
             Some(8.0)
         );
         assert_eq!(
-            tool_brush_cursor_radius(Tool::Eraser, 8.0, 24.0, 2.0),
+            tool_brush_cursor_radius(Tool::Eraser, EraserMode::Brush, 8.0, 24.0, 2.0),
             Some(16.0)
         );
+        assert!(
+            tool_brush_cursor_radius(Tool::Eraser, EraserMode::MagicFlood, 8.0, 24.0, 2.0)
+                .is_none()
+        );
         assert_eq!(
-            tool_brush_cursor_radius(Tool::BlurBrush, 8.0, 24.0, 1.0),
+            tool_brush_cursor_radius(Tool::Sponge, EraserMode::Brush, 8.0, 24.0, 1.5),
+            Some(12.0)
+        );
+        assert_eq!(
+            tool_brush_cursor_radius(Tool::BlurBrush, EraserMode::Brush, 8.0, 24.0, 1.0),
             Some(8.0)
         );
         assert_eq!(
-            tool_brush_cursor_radius(Tool::Liquify, 8.0, 24.0, 1.0),
+            tool_brush_cursor_radius(Tool::Liquify, EraserMode::Brush, 8.0, 24.0, 1.0),
             Some(24.0)
         );
         assert_eq!(
-            tool_brush_cursor_radius(Tool::Liquify, 8.0, 24.0, 2.0),
+            tool_brush_cursor_radius(Tool::Liquify, EraserMode::Brush, 8.0, 24.0, 2.0),
             Some(48.0)
         );
-        assert!(tool_brush_cursor_radius(Tool::RectSelect, 8.0, 24.0, 1.0).is_none());
-        assert!(tool_brush_cursor_radius(Tool::Fill, 8.0, 24.0, 1.0).is_none());
+        assert!(
+            tool_brush_cursor_radius(Tool::RectSelect, EraserMode::Brush, 8.0, 24.0, 1.0).is_none()
+        );
+        assert!(tool_brush_cursor_radius(Tool::Fill, EraserMode::Brush, 8.0, 24.0, 1.0).is_none());
     }
 
     #[test]
@@ -683,6 +717,354 @@ mod tests {
         app.undo();
         assert_eq!(app.doc.active_layer().surface.as_bytes(), before.as_slice());
     }
+
+    #[test]
+    fn polygonal_lasso_click_add_right_click_undo_without_eyedropper_and_click_first_closes() {
+        let mut doc = Document::new(64, 64);
+        doc.active_layer_mut()
+            .surface
+            .fill(Rgba8::opaque(10, 220, 40));
+        let initial_color = Rgba8::opaque(255, 0, 0);
+
+        let mut app = EditorApp::test_new(doc);
+        app.fit_pending = false;
+        app.fit_retry_frames = 0;
+        app.show_rulers = false;
+        app.zoom = 4.0;
+        app.offset = egui::vec2(20.0, 20.0);
+        app.tool = Tool::LassoSelect;
+        app.lasso_mode = crate::settings::LassoMode::Polygonal;
+        app.color = initial_color;
+        let ctx = egui::Context::default();
+
+        // Click 3 points to start polygon.
+        run_canvas_click(
+            &mut app,
+            &ctx,
+            Point::new(10, 10),
+            egui::PointerButton::Primary,
+            egui::Modifiers::NONE,
+        );
+        run_canvas_click(
+            &mut app,
+            &ctx,
+            Point::new(50, 10),
+            egui::PointerButton::Primary,
+            egui::Modifiers::NONE,
+        );
+        run_canvas_click(
+            &mut app,
+            &ctx,
+            Point::new(50, 50),
+            egui::PointerButton::Primary,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(app.poly_lasso_points.len(), 3);
+
+        // Right-click removes last vertex and does NOT trigger eyedropper.
+        run_canvas_click(
+            &mut app,
+            &ctx,
+            Point::new(30, 30),
+            egui::PointerButton::Secondary,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(app.poly_lasso_points.len(), 2);
+        assert_eq!(
+            app.color, initial_color,
+            "right-click in polygonal lasso must not pick canvas color"
+        );
+
+        // Re-add third vertex, then click on vertex 0 (within 8 screen px) to close.
+        run_canvas_click(
+            &mut app,
+            &ctx,
+            Point::new(30, 50),
+            egui::PointerButton::Primary,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(app.poly_lasso_points.len(), 3);
+        run_canvas_click(
+            &mut app,
+            &ctx,
+            Point::new(10, 10),
+            egui::PointerButton::Primary,
+            egui::Modifiers::NONE,
+        );
+        assert!(app.poly_lasso_points.is_empty());
+        let sel = app
+            .doc
+            .selection()
+            .expect("clicking first vertex with >= 3 points must close selection");
+        assert!(
+            sel.coverage(Point::new(30, 25)) > 0,
+            "triangle interior should be selected"
+        );
+    }
+
+    #[test]
+    fn magic_eraser_click_erases_pixels_and_hides_brush_cursor() {
+        let mut doc = Document::new(32, 32);
+        doc.active_layer_mut()
+            .surface
+            .fill(Rgba8::opaque(200, 100, 50));
+        let mut app = EditorApp::test_new(doc);
+        app.fit_pending = false;
+        app.fit_retry_frames = 0;
+        app.show_rulers = false;
+        app.zoom = 4.0;
+        app.offset = egui::vec2(20.0, 20.0);
+        app.tool = Tool::Eraser;
+        app.eraser_mode = crate::settings::EraserMode::MagicFlood;
+        app.magic_eraser_tolerance = 10;
+
+        assert!(
+            tool_brush_cursor_radius(app.tool, app.eraser_mode, app.brush.radius, 24.0, app.zoom)
+                .is_none(),
+            "Magic Eraser must not show brush cursor circle"
+        );
+
+        let ctx = egui::Context::default();
+        run_canvas_click(
+            &mut app,
+            &ctx,
+            Point::new(12, 12),
+            egui::PointerButton::Primary,
+            egui::Modifiers::NONE,
+        );
+        assert!(app.stroke.is_none());
+        assert_eq!(
+            app.doc
+                .active_layer()
+                .surface
+                .get(Point::new(12, 12))
+                .unwrap()
+                .a,
+            0,
+            "Magic Eraser click must erase matching pixels to transparent"
+        );
+        assert_eq!(
+            app.doc
+                .active_layer()
+                .surface
+                .get(Point::new(28, 28))
+                .unwrap()
+                .a,
+            0,
+            "contiguous uniform fill should be fully erased"
+        );
+    }
+
+    #[test]
+    fn sponge_single_click_and_drag_desaturate_and_saturate() {
+        let mut doc = Document::new(48, 48);
+        doc.active_layer_mut()
+            .surface
+            .fill(Rgba8::opaque(220, 80, 80));
+
+        // Desaturate via single click reduces chroma (r - g).
+        let mut app = EditorApp::test_new(doc.clone());
+        app.fit_pending = false;
+        app.fit_retry_frames = 0;
+        app.show_rulers = false;
+        app.zoom = 4.0;
+        app.offset = egui::vec2(20.0, 20.0);
+        app.tool = Tool::Sponge;
+        app.sponge_mode = vpaint_core::SpongeMode::Desaturate;
+        app.sponge_strength = 0.8;
+        app.brush.radius = 8.0;
+        app.brush.opacity = 1.0;
+        app.brush.flow = 1.0;
+        let ctx = egui::Context::default();
+        run_canvas_click(
+            &mut app,
+            &ctx,
+            Point::new(24, 24),
+            egui::PointerButton::Primary,
+            egui::Modifiers::NONE,
+        );
+        let p = app
+            .doc
+            .active_layer()
+            .surface
+            .get(Point::new(24, 24))
+            .unwrap();
+        let orig_spread = 220i32 - 80;
+        let after_spread = i32::from(p.r) - i32::from(p.g);
+        assert!(
+            after_spread < orig_spread,
+            "Sponge desaturate single-click must reduce saturation: {p:?}"
+        );
+
+        // Saturate via drag increases chroma (r - g).
+        let mut doc2 = Document::new(48, 48);
+        doc2.active_layer_mut()
+            .surface
+            .fill(Rgba8::opaque(160, 110, 110));
+        let mut app2 = EditorApp::test_new(doc2);
+        app2.fit_pending = false;
+        app2.fit_retry_frames = 0;
+        app2.show_rulers = false;
+        app2.zoom = 4.0;
+        app2.offset = egui::vec2(20.0, 20.0);
+        app2.tool = Tool::Sponge;
+        app2.sponge_mode = vpaint_core::SpongeMode::Saturate;
+        app2.sponge_strength = 0.8;
+        app2.brush.radius = 8.0;
+        app2.brush.opacity = 1.0;
+        app2.brush.flow = 1.0;
+        let ctx2 = egui::Context::default();
+        run_canvas_drag(
+            &mut app2,
+            &ctx2,
+            Point::new(16, 24),
+            Point::new(32, 24),
+            egui::PointerButton::Primary,
+            egui::Modifiers::NONE,
+            false,
+        );
+        let p2 = app2
+            .doc
+            .active_layer()
+            .surface
+            .get(Point::new(24, 24))
+            .unwrap();
+        assert!(
+            i32::from(p2.r) - i32::from(p2.g) > 50,
+            "Sponge saturate drag must increase saturation: {p2:?}"
+        );
+    }
+
+    #[test]
+    fn polygon_shape_drag_creates_floating_shape() {
+        let mut app = EditorApp::test_new(Document::new(100, 100));
+        app.fit_pending = false;
+        app.fit_retry_frames = 0;
+        app.show_rulers = false;
+        app.zoom = 2.0;
+        app.offset = egui::vec2(20.0, 20.0);
+        app.tool = Tool::PolygonShape;
+        app.polygon_sides = 5;
+        app.polygon_inner_ratio = 0.45;
+        app.shape_style = ShapeStyle::FilledAndOutline;
+        app.color = Rgba8::opaque(240, 180, 40);
+        app.color2 = Rgba8::opaque(40, 40, 40);
+
+        let ctx = egui::Context::default();
+        run_canvas_drag(
+            &mut app,
+            &ctx,
+            Point::new(15, 15),
+            Point::new(75, 45),
+            egui::PointerButton::Primary,
+            egui::Modifiers::SHIFT,
+            false,
+        );
+
+        let floating = app
+            .floating_shape
+            .as_ref()
+            .expect("PolygonShape drag should create a floating shape");
+        assert_eq!(floating.tool, Tool::PolygonShape);
+        let rect = Rect::from_points(floating.start, floating.current);
+        assert_eq!(
+            rect.width, rect.height,
+            "Shift-constrained PolygonShape must have square bounding box: {rect:?}"
+        );
+    }
+
+    #[test]
+    fn spot_healing_click_heals_without_alt_source_and_symmetry_axis_only_moves_with_alt_drag() {
+        // Spot healing heals immediately on click without Alt+click source.
+        let mut doc = Document::new(48, 48);
+        doc.active_layer_mut()
+            .surface
+            .fill(Rgba8::opaque(180, 180, 180));
+        doc.active_layer_mut()
+            .surface
+            .set(Point::new(24, 24), Rgba8::opaque(0, 0, 0));
+        let mut app = EditorApp::test_new(doc);
+        app.fit_pending = false;
+        app.fit_retry_frames = 0;
+        app.show_rulers = false;
+        app.zoom = 4.0;
+        app.offset = egui::vec2(20.0, 20.0);
+        app.tool = Tool::Healing;
+        app.healing_mode = crate::settings::HealingMode::Spot;
+        app.clone_source_anchor = None;
+        app.brush.radius = 5.0;
+        app.brush.opacity = 1.0;
+        app.brush.flow = 1.0;
+        let ctx = egui::Context::default();
+        run_canvas_click(
+            &mut app,
+            &ctx,
+            Point::new(24, 24),
+            egui::PointerButton::Primary,
+            egui::Modifiers::NONE,
+        );
+        let healed = app
+            .doc
+            .active_layer()
+            .surface
+            .get(Point::new(24, 24))
+            .unwrap();
+        assert!(
+            healed.r > 20,
+            "Spot Healing single-click must repair blemish without Alt+click source: {healed:?}"
+        );
+
+        // Symmetry axis: normal drag across center paints without moving axis;
+        // Alt+drag from center handle moves axis without painting.
+        let mut sym_app = EditorApp::test_new(Document::new(60, 60));
+        sym_app.fit_pending = false;
+        sym_app.fit_retry_frames = 0;
+        sym_app.show_rulers = false;
+        sym_app.zoom = 4.0;
+        sym_app.offset = egui::vec2(20.0, 20.0);
+        sym_app.tool = Tool::Brush;
+        sym_app.symmetry_mode = vpaint_core::SymmetryMode::Vertical;
+        sym_app.color = Rgba8::opaque(255, 0, 0);
+        assert_eq!(sym_app.effective_symmetry_axis(), Point::new(30, 30));
+
+        let ctx_sym = egui::Context::default();
+        // Normal drag right across the center marker paints and leaves symmetry_axis untouched.
+        run_canvas_drag(
+            &mut sym_app,
+            &ctx_sym,
+            Point::new(30, 30),
+            Point::new(45, 30),
+            egui::PointerButton::Primary,
+            egui::Modifiers::NONE,
+            false,
+        );
+        assert!(
+            sym_app.symmetry_axis.is_none(),
+            "normal painting drag across center must never grab/move symmetry axis"
+        );
+        let before_alt_drag = sym_app.doc.active_layer().surface.as_bytes().to_vec();
+
+        // Alt+drag starting at the axis center handle moves the axis without painting.
+        run_canvas_drag(
+            &mut sym_app,
+            &ctx_sym,
+            Point::new(30, 30),
+            Point::new(15, 20),
+            egui::PointerButton::Primary,
+            egui::Modifiers::ALT,
+            false,
+        );
+        assert_eq!(
+            sym_app.effective_symmetry_axis(),
+            Point::new(15, 20),
+            "Alt+drag from center handle must move symmetry axis"
+        );
+        assert_eq!(
+            sym_app.doc.active_layer().surface.as_bytes(),
+            before_alt_drag.as_slice(),
+            "Alt+dragging symmetry axis must not paint on the canvas"
+        );
+    }
 }
 
 fn brush_cursor_screen_radius(radius: f32, zoom: f32) -> Option<f32> {
@@ -695,11 +1077,13 @@ fn brush_cursor_screen_radius(radius: f32, zoom: f32) -> Option<f32> {
 
 fn tool_brush_cursor_radius(
     tool: Tool,
+    eraser_mode: crate::settings::EraserMode,
     brush_radius: f32,
     liquify_radius: f32,
     zoom: f32,
 ) -> Option<f32> {
     match tool {
+        Tool::Eraser if eraser_mode == crate::settings::EraserMode::MagicFlood => None,
         Tool::Brush
         | Tool::Eraser
         | Tool::Smudge
@@ -707,6 +1091,7 @@ fn tool_brush_cursor_radius(
         | Tool::SharpenBrush
         | Tool::Dodge
         | Tool::Burn
+        | Tool::Sponge
         | Tool::Healing
         | Tool::CloneStamp
         | Tool::Recolor => brush_cursor_screen_radius(brush_radius, zoom),
@@ -1003,6 +1388,7 @@ impl EditorApp {
                     || self.recolor_stroke.is_some()
                     || self.pencil_last.is_some()
                     || self.paste_drag.is_some()
+                    || !self.poly_lasso_points.is_empty()
                     || self.spacebar_pan_active(ctx);
                 if !canvas_interaction_active && let Some(close_rect) = ai_zone_close_rect {
                     let close_resp = ui
@@ -1394,6 +1780,62 @@ impl EditorApp {
             }
         }
 
+        // Preview of the polygonal lasso selection (edges, rubber-band segment,
+        // vertex markers, and close-to-first-vertex highlight ring).
+        if self.tool == Tool::LassoSelect
+            && self.lasso_mode == crate::settings::LassoMode::Polygonal
+            && !self.poly_lasso_points.is_empty()
+        {
+            let accent = self.accent_color();
+            let screen_pts: Vec<egui::Pos2> = self
+                .poly_lasso_points
+                .iter()
+                .map(|p| self.doc_to_screen(*p))
+                .collect();
+            let backing = egui::Stroke::new(2.5_f32, egui::Color32::from_black_alpha(130));
+            let edge_stroke = egui::Stroke::new(1.5_f32, accent);
+            for seg in screen_pts.windows(2) {
+                painter.line_segment([seg[0], seg[1]], backing);
+                painter.line_segment([seg[0], seg[1]], edge_stroke);
+            }
+            let hover_pos = ctx.input(|i| i.pointer.hover_pos());
+            let cursor_screen = self
+                .poly_lasso_cursor
+                .map(|p| self.doc_to_screen(p))
+                .or(hover_pos);
+            let close_snap = screen_pts.len() >= 3
+                && hover_pos
+                    .or(cursor_screen)
+                    .is_some_and(|p| p.distance(screen_pts[0]) <= 8.0);
+            if let Some(last) = screen_pts.last().copied() {
+                let target = if close_snap {
+                    Some(screen_pts[0])
+                } else {
+                    cursor_screen
+                };
+                if let Some(to) = target {
+                    draw_dashed_segment(
+                        painter,
+                        last,
+                        to,
+                        5.0,
+                        4.0,
+                        egui::Stroke::new(1.25_f32, accent.gamma_multiply(0.9)),
+                    );
+                }
+            }
+            for (index, &pos) in screen_pts.iter().enumerate() {
+                if index == 0 && close_snap {
+                    painter.circle_stroke(pos, 8.0, egui::Stroke::new(2.0_f32, accent));
+                    painter.circle_filled(pos, 4.5, egui::Color32::WHITE);
+                    painter.circle_stroke(pos, 4.5, egui::Stroke::new(1.5_f32, accent));
+                } else {
+                    painter.circle_filled(pos, 3.0, egui::Color32::WHITE);
+                    painter.circle_stroke(pos, 3.0, egui::Stroke::new(1.25_f32, accent));
+                }
+            }
+        }
+
         // Active AI Work Zone overlay (completely independent of `doc.selection()`).
         // Leaves the rest of the canvas completely untouched so the user can keep
         // working normally outside the zone. Renders in the active theme accent
@@ -1713,39 +2155,86 @@ impl EditorApp {
                         }
                     }
                 }
-                Tool::LineShape => match self.shape_style {
-                    ShapeStyle::Filled => {
-                        painter.line_segment([from, to], stroke);
-                    }
-                    ShapeStyle::Outline => {
-                        let delta = to - from;
-                        let length = delta.length();
-                        if length > 0.0 {
-                            let normal = egui::vec2(-delta.y, delta.x) / length
-                                * (self.shape_stroke_width * self.zoom / 2.0).max(1.0);
-                            let thin = egui::Stroke::new(1.0_f32, stroke.color);
-                            painter.line_segment([from + normal, to + normal], thin);
-                            painter.line_segment([from - normal, to - normal], thin);
+                Tool::LineShape => {
+                    match self.shape_style {
+                        ShapeStyle::Filled => {
+                            painter.line_segment([from, to], stroke);
+                        }
+                        ShapeStyle::Outline => {
+                            let delta = to - from;
+                            let length = delta.length();
+                            if length > 0.0 {
+                                let normal = egui::vec2(-delta.y, delta.x) / length
+                                    * (self.shape_stroke_width * self.zoom / 2.0).max(1.0);
+                                let thin = egui::Stroke::new(1.0_f32, stroke.color);
+                                painter.line_segment([from + normal, to + normal], thin);
+                                painter.line_segment([from - normal, to - normal], thin);
+                            }
+                        }
+                        ShapeStyle::FilledAndOutline => {
+                            let fill_stroke = egui::Stroke::new(
+                                (self.shape_stroke_width * self.zoom).max(1.0),
+                                egui::Color32::from_rgba_unmultiplied(
+                                    color.r, color.g, color.b, 140,
+                                ),
+                            );
+                            painter.line_segment([from, to], fill_stroke);
+                            let delta = to - from;
+                            let length = delta.length();
+                            if length > 0.0 {
+                                let normal = egui::vec2(-delta.y, delta.x) / length
+                                    * (self.shape_stroke_width * self.zoom / 2.0).max(1.0);
+                                let border =
+                                    egui::Stroke::new((1.5_f32 * self.zoom).max(1.0), stroke.color);
+                                painter.line_segment([from + normal, to + normal], border);
+                                painter.line_segment([from - normal, to - normal], border);
+                            }
                         }
                     }
-                    ShapeStyle::FilledAndOutline => {
-                        let fill_stroke = egui::Stroke::new(
-                            (self.shape_stroke_width * self.zoom).max(1.0),
-                            egui::Color32::from_rgba_unmultiplied(color.r, color.g, color.b, 140),
-                        );
-                        painter.line_segment([from, to], fill_stroke);
-                        let delta = to - from;
-                        let length = delta.length();
-                        if length > 0.0 {
-                            let normal = egui::vec2(-delta.y, delta.x) / length
-                                * (self.shape_stroke_width * self.zoom / 2.0).max(1.0);
-                            let border =
-                                egui::Stroke::new((1.5_f32 * self.zoom).max(1.0), stroke.color);
-                            painter.line_segment([from + normal, to + normal], border);
-                            painter.line_segment([from - normal, to - normal], border);
+                    if self.line_arrowhead != vpaint_core::ArrowheadStyle::None {
+                        let draw_head = |tip: Point, tail: Point| {
+                            if let Some(tri) = vpaint_core::arrowhead_triangle(
+                                tip,
+                                tail,
+                                self.shape_stroke_width,
+                                self.line_arrowhead_size,
+                            ) {
+                                let pts: Vec<egui::Pos2> =
+                                    tri.into_iter().map(|p| self.doc_to_screen(p)).collect();
+                                match self.shape_style {
+                                    ShapeStyle::Filled => {
+                                        painter.add(egui::Shape::convex_polygon(
+                                            pts,
+                                            egui::Color32::from_rgba_unmultiplied(
+                                                color.r, color.g, color.b, 200,
+                                            ),
+                                            egui::Stroke::NONE,
+                                        ));
+                                    }
+                                    ShapeStyle::Outline => {
+                                        painter.add(egui::Shape::closed_line(pts, stroke));
+                                    }
+                                    ShapeStyle::FilledAndOutline => {
+                                        painter.add(egui::Shape::convex_polygon(
+                                            pts.clone(),
+                                            tint,
+                                            egui::Stroke::NONE,
+                                        ));
+                                        painter.add(egui::Shape::closed_line(pts, stroke));
+                                    }
+                                }
+                            }
+                        };
+                        match self.line_arrowhead {
+                            vpaint_core::ArrowheadStyle::None => {}
+                            vpaint_core::ArrowheadStyle::End => draw_head(*current, *start),
+                            vpaint_core::ArrowheadStyle::Both => {
+                                draw_head(*current, *start);
+                                draw_head(*start, *current);
+                            }
                         }
                     }
-                },
+                }
                 Tool::RoundedRect => {
                     let radius = self.shape_corner_radius.max(0.0) * self.zoom;
                     match self.shape_style {
@@ -1768,6 +2257,41 @@ impl EditorApp {
                                 stroke,
                                 egui::StrokeKind::Middle,
                             );
+                        }
+                    }
+                }
+                Tool::PolygonShape => {
+                    let doc_rect = Rect::from_points(*start, *current);
+                    let poly = vpaint_core::regular_polygon_points(
+                        doc_rect,
+                        self.polygon_sides,
+                        self.polygon_inner_ratio,
+                    );
+                    let screen_pts: Vec<egui::Pos2> =
+                        poly.into_iter().map(|p| self.doc_to_screen(p)).collect();
+                    if screen_pts.len() >= 3 {
+                        let fill_poly = |painter: &egui::Painter| {
+                            let center = preview_rect.center();
+                            let n = screen_pts.len();
+                            for i in 0..n {
+                                painter.add(egui::Shape::convex_polygon(
+                                    vec![center, screen_pts[i], screen_pts[(i + 1) % n]],
+                                    tint,
+                                    egui::Stroke::NONE,
+                                ));
+                            }
+                        };
+                        match self.shape_style {
+                            ShapeStyle::Filled => {
+                                fill_poly(painter);
+                            }
+                            ShapeStyle::Outline => {
+                                painter.add(egui::Shape::closed_line(screen_pts, stroke));
+                            }
+                            ShapeStyle::FilledAndOutline => {
+                                fill_poly(painter);
+                                painter.add(egui::Shape::closed_line(screen_pts, stroke));
+                            }
                         }
                     }
                 }
@@ -1865,8 +2389,11 @@ impl EditorApp {
             );
         }
 
-        // Clone stamp / healing: anchor marker + source crosshair (source of the stroke).
-        if matches!(self.tool, Tool::CloneStamp | Tool::Healing) {
+        // Clone stamp / manual healing: anchor marker + source crosshair (source of the stroke).
+        if self.tool == Tool::CloneStamp
+            || (self.tool == Tool::Healing
+                && self.healing_mode == crate::settings::HealingMode::Manual)
+        {
             if let Some(anchor) = self.clone_source_anchor {
                 let anchor_screen = self.doc_to_screen(anchor);
                 painter.circle_stroke(
@@ -1903,6 +2430,9 @@ impl EditorApp {
             }
         }
 
+        // Symmetry guide lines + Alt+drag center handle (only when active for current tool).
+        self.draw_symmetry_overlay(ctx, painter, rect, image_rect);
+
         // Drag&Drop-Overlay.
         let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
         if hovering_files {
@@ -1927,6 +2457,7 @@ impl EditorApp {
         if !self.spacebar_pan_active(ctx)
             && let Some(radius) = tool_brush_cursor_radius(
                 self.tool,
+                self.eraser_mode,
                 self.brush.radius,
                 self.liquify_options.radius,
                 self.zoom,
@@ -1954,6 +2485,115 @@ impl EditorApp {
         self.plugin_preview
             .texture_document(ctx, &self.doc, &effect, &params)
             .map(|(texture, _)| texture)
+    }
+
+    fn draw_symmetry_overlay(
+        &self,
+        ctx: &egui::Context,
+        painter: &egui::Painter,
+        canvas_rect: egui::Rect,
+        image_rect: egui::Rect,
+    ) {
+        if !self.symmetry_active_for_tool() {
+            return;
+        }
+        let clip = image_rect.intersect(canvas_rect);
+        if clip.width() <= 0.0 || clip.height() <= 0.0 {
+            return;
+        }
+        let axis = self.effective_symmetry_axis();
+        let axis_screen = self.doc_to_screen(axis);
+        let accent = self.accent_color();
+        let sym_painter = painter.with_clip_rect(clip);
+        let backing = egui::Stroke::new(2.0_f32, egui::Color32::from_black_alpha(70));
+        let guide_stroke = egui::Stroke::new(
+            1.25_f32,
+            egui::Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 185),
+        );
+        let draw_guide = |a: egui::Pos2, b: egui::Pos2| {
+            draw_dashed_segment(&sym_painter, a, b, 6.0, 5.0, backing);
+            draw_dashed_segment(&sym_painter, a, b, 6.0, 5.0, guide_stroke);
+        };
+        match self.symmetry_mode {
+            vpaint_core::SymmetryMode::Off => return,
+            vpaint_core::SymmetryMode::Vertical => {
+                draw_guide(
+                    egui::pos2(axis_screen.x, image_rect.top()),
+                    egui::pos2(axis_screen.x, image_rect.bottom()),
+                );
+            }
+            vpaint_core::SymmetryMode::Horizontal => {
+                draw_guide(
+                    egui::pos2(image_rect.left(), axis_screen.y),
+                    egui::pos2(image_rect.right(), axis_screen.y),
+                );
+            }
+            vpaint_core::SymmetryMode::Both => {
+                draw_guide(
+                    egui::pos2(axis_screen.x, image_rect.top()),
+                    egui::pos2(axis_screen.x, image_rect.bottom()),
+                );
+                draw_guide(
+                    egui::pos2(image_rect.left(), axis_screen.y),
+                    egui::pos2(image_rect.right(), axis_screen.y),
+                );
+            }
+            vpaint_core::SymmetryMode::Radial => {
+                let segments = self.symmetry_radial_segments.clamp(2, 16) as usize;
+                let max_len = image_rect.width().hypot(image_rect.height()) + 2.0;
+                for i in 0..segments {
+                    let angle = -std::f32::consts::FRAC_PI_2
+                        + (i as f32) * std::f32::consts::TAU / (segments as f32);
+                    let (sin, cos) = angle.sin_cos();
+                    let end = axis_screen + egui::vec2(cos * max_len, sin * max_len);
+                    draw_guide(axis_screen, end);
+                }
+            }
+        }
+
+        // Crisp circular center handle at the axis (repositionable only via Alt+drag).
+        if canvas_rect.contains(axis_screen) {
+            let dragging_axis = matches!(self.drag, Some(DragState::SymmetryAxis));
+            let hover_near = ctx
+                .input(|i| i.pointer.hover_pos())
+                .is_some_and(|p| p.distance(axis_screen) <= 12.0);
+            let marker_r = if dragging_axis || hover_near {
+                6.5
+            } else {
+                5.0
+            };
+            painter.circle_filled(
+                axis_screen,
+                marker_r,
+                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 200),
+            );
+            painter.circle_stroke(axis_screen, marker_r, egui::Stroke::new(1.5_f32, accent));
+            painter.circle_filled(axis_screen, 1.8, accent);
+
+            if (hover_near || dragging_axis) && self.stroke.is_none() && self.pencil_last.is_none()
+            {
+                let hint = if dragging_axis {
+                    format!("Axis ({}, {})", axis.x, axis.y)
+                } else {
+                    "Alt+drag to move axis".to_owned()
+                };
+                let font = egui::FontId::proportional(crate::theme::scaled_font_size(
+                    10.5,
+                    self.ui_font_size,
+                ));
+                let fg = egui::Color32::WHITE;
+                let galley = painter.layout_no_wrap(hint, font, fg);
+                let pad = egui::vec2(5.0, 2.0);
+                let pill_min = axis_screen + egui::vec2(10.0, -galley.size().y - 8.0);
+                let pill_rect = egui::Rect::from_min_size(pill_min, galley.size() + pad * 2.0);
+                painter.rect_filled(
+                    pill_rect,
+                    3.0,
+                    egui::Color32::from_rgba_unmultiplied(20, 18, 24, 200),
+                );
+                painter.galley(pill_min + pad, galley, fg);
+            }
+        }
     }
 
     fn draw_guides_measure(&self, painter: &egui::Painter, image_rect: egui::Rect) {
@@ -2340,6 +2980,24 @@ impl EditorApp {
         // Remember the cursor position in document coordinates.
         self.cursor_doc = response.hover_pos().map(|pos| self.screen_to_doc(pos));
 
+        // Update Polygonal Lasso rubber-band cursor while points are being placed.
+        if self.tool == Tool::LassoSelect
+            && self.lasso_mode == crate::settings::LassoMode::Polygonal
+            && !self.poly_lasso_points.is_empty()
+        {
+            self.poly_lasso_cursor = response.hover_pos().map(|pos| {
+                let raw = self.screen_to_doc(pos);
+                let snapped = if self.snap_to_guides {
+                    crate::ops::snap_point_to_guides(raw, &self.guides, self.zoom)
+                } else {
+                    raw
+                };
+                crate::ops::clamp_point_to_document(snapped, self.doc.width(), self.doc.height())
+            });
+        } else {
+            self.poly_lasso_cursor = None;
+        }
+
         // Spacebar-hold panning (global across all tools).
         if self.spacebar_pan_active(ctx) {
             if response.hovered() || response.dragged_by(egui::PointerButton::Primary) {
@@ -2366,8 +3024,16 @@ impl EditorApp {
         // Cursor-Icon.
         if response.hovered() {
             let moved = response.dragged_by(egui::PointerButton::Middle);
-            let icon = if moved {
+            let dragging_sym_axis = matches!(self.drag, Some(DragState::SymmetryAxis));
+            let hover_sym_axis_with_alt = self.symmetry_active_for_tool()
+                && ctx.input(|i| i.modifiers.alt)
+                && response.hover_pos().is_some_and(|p| {
+                    p.distance(self.doc_to_screen(self.effective_symmetry_axis())) <= 12.0
+                });
+            let icon = if moved || dragging_sym_axis {
                 egui::CursorIcon::Grabbing
+            } else if hover_sym_axis_with_alt {
+                egui::CursorIcon::Move
             } else {
                 match self.tool {
                     Tool::Brush
@@ -2420,7 +3086,9 @@ impl EditorApp {
                     | Tool::Healing
                     | Tool::Path
                     | Tool::Liquify
-                    | Tool::AiZone => egui::CursorIcon::Crosshair,
+                    | Tool::AiZone
+                    | Tool::Sponge
+                    | Tool::PolygonShape => egui::CursorIcon::Crosshair,
                 }
             };
             ctx.set_cursor_icon(icon);
@@ -2496,10 +3164,39 @@ impl EditorApp {
             return;
         }
 
+        // Safe Alt+drag repositioning of the symmetry axis handle: normal painting
+        // without Alt never grabs or moves the symmetry axis.
+        if matches!(self.drag, Some(DragState::SymmetryAxis)) {
+            if response.dragged_by(primary) {
+                self.set_symmetry_axis(doc_point);
+            }
+            if response.drag_stopped_by(primary) {
+                self.set_symmetry_axis(doc_point);
+                self.drag = None;
+            }
+            self.finish_released(ctx);
+            return;
+        }
+        if self.symmetry_active_for_tool() && ctx.input(|i| i.modifiers.alt) {
+            let axis_screen = self.doc_to_screen(self.effective_symmetry_axis());
+            if response.drag_started_by(primary) {
+                let press_origin = ctx.input(|i| i.pointer.press_origin()).unwrap_or(pointer);
+                if press_origin.distance(axis_screen) <= 12.0 {
+                    self.drag = Some(DragState::SymmetryAxis);
+                    self.set_symmetry_axis(doc_point);
+                    return;
+                }
+            } else if response.clicked_by(primary) && pointer.distance(axis_screen) <= 12.0 {
+                return;
+            }
+        }
+
         // Brush/eraser: left = primary color, right (brush only) = secondary color.
         let brush_kind = match self.tool {
             Tool::Brush => Some(BrushKind::Paint),
-            Tool::Eraser => Some(BrushKind::Erase),
+            Tool::Eraser if self.eraser_mode == crate::settings::EraserMode::Brush => {
+                Some(BrushKind::Erase)
+            }
             _ => None,
         };
         if let Some(kind) = brush_kind {
@@ -2558,31 +3255,60 @@ impl EditorApp {
                     self.deselect();
                 }
             }
-            Tool::LassoSelect => {
-                if response.drag_started_by(primary) {
-                    self.drag = Some(DragState::Lasso {
-                        points: vec![doc_point],
-                        current: doc_point,
-                    });
-                } else if response.dragged_by(primary)
-                    && let Some(DragState::Lasso { points, current }) = self.drag.as_mut()
-                {
-                    *current = doc_point;
-                    if points.last().is_none_or(|last| *last != doc_point) {
-                        points.push(doc_point);
+            Tool::LassoSelect => match self.lasso_mode {
+                crate::settings::LassoMode::Freehand => {
+                    if response.drag_started_by(primary) {
+                        self.drag = Some(DragState::Lasso {
+                            points: vec![doc_point],
+                            current: doc_point,
+                        });
+                    } else if response.dragged_by(primary)
+                        && let Some(DragState::Lasso { points, current }) = self.drag.as_mut()
+                    {
+                        *current = doc_point;
+                        if points.last().is_none_or(|last| *last != doc_point) {
+                            points.push(doc_point);
+                        }
+                    }
+                    if response.drag_stopped_by(primary) {
+                        self.commit_lasso(selection_mode);
+                    } else if response.clicked_by(primary)
+                        && selection_mode == SelectionCombineMode::Replace
+                    {
+                        self.deselect();
+                    }
+                    if response.clicked_by(secondary) {
+                        self.deselect();
                     }
                 }
-                if response.drag_stopped_by(primary) {
-                    self.commit_lasso(selection_mode);
-                } else if response.clicked_by(primary)
-                    && selection_mode == SelectionCombineMode::Replace
-                {
-                    self.deselect();
+                crate::settings::LassoMode::Polygonal => {
+                    let close_to_first = self.poly_lasso_points.len() >= 3
+                        && self
+                            .doc_to_screen(self.poly_lasso_points[0])
+                            .distance(pointer)
+                            <= 8.0;
+                    let close_to_last = self
+                        .poly_lasso_points
+                        .last()
+                        .is_some_and(|last| self.doc_to_screen(*last).distance(pointer) <= 8.0);
+                    if response.double_clicked_by(primary) && (close_to_last || close_to_first) {
+                        self.close_poly_lasso(selection_mode);
+                    } else if response.clicked_by(primary) {
+                        if close_to_first {
+                            self.close_poly_lasso(selection_mode);
+                        } else {
+                            self.add_poly_lasso_point(doc_point);
+                        }
+                    }
+                    if response.clicked_by(secondary) {
+                        if !self.poly_lasso_points.is_empty() {
+                            self.undo_last_poly_lasso_point();
+                        } else {
+                            self.deselect();
+                        }
+                    }
                 }
-                if response.clicked_by(secondary) {
-                    self.deselect();
-                }
-            }
+            },
             Tool::MagicWand => {
                 if point_inside && response.clicked_by(primary) {
                     self.apply_magic_wand(doc_point, selection_mode);
@@ -2595,7 +3321,8 @@ impl EditorApp {
             | Tool::EllipseShape
             | Tool::LineShape
             | Tool::CurveShape
-            | Tool::RoundedRect => {
+            | Tool::RoundedRect
+            | Tool::PolygonShape => {
                 let shift = ctx.input(|i| i.modifiers.shift);
                 let tool = self.tool;
                 if point_inside && response.drag_started_by(primary) {
@@ -2857,11 +3584,12 @@ impl EditorApp {
                     self.end_stroke();
                 }
             }
-            Tool::BlurBrush | Tool::SharpenBrush | Tool::Dodge | Tool::Burn => {
+            Tool::BlurBrush | Tool::SharpenBrush | Tool::Dodge | Tool::Burn | Tool::Sponge => {
                 let filter = match self.tool {
                     Tool::SharpenBrush => vpaint_core::brush::FilterBrush::Sharpen,
                     Tool::Dodge => vpaint_core::brush::FilterBrush::Dodge,
                     Tool::Burn => vpaint_core::brush::FilterBrush::Burn,
+                    Tool::Sponge => vpaint_core::brush::FilterBrush::Sponge(self.sponge_mode),
                     _ => vpaint_core::brush::FilterBrush::Blur,
                 };
                 if point_inside && response.drag_started_by(primary) {
@@ -2893,7 +3621,9 @@ impl EditorApp {
             }
             Tool::Healing => {
                 let alt = ctx.input(|input| input.modifiers.alt);
-                if point_inside
+                let manual_mode = self.healing_mode == crate::settings::HealingMode::Manual;
+                if manual_mode
+                    && point_inside
                     && alt
                     && (response.drag_started_by(primary) || response.clicked_by(primary))
                 {
@@ -2907,7 +3637,7 @@ impl EditorApp {
                     self.end_stroke();
                 } else if point_inside
                     && response.clicked_by(primary)
-                    && !alt
+                    && !(manual_mode && alt)
                     && self.stroke.is_none()
                 {
                     self.begin_healing(doc_point);
@@ -3072,6 +3802,11 @@ impl EditorApp {
                     } else if matches!(self.drag, Some(DragState::CropEdit { .. })) {
                         self.drag = None;
                     }
+                }
+            }
+            Tool::Eraser if self.eraser_mode == crate::settings::EraserMode::MagicFlood => {
+                if point_inside && response.clicked_by(primary) {
+                    self.magic_erase_at(doc_point);
                 }
             }
             Tool::Brush | Tool::Eraser => {}
@@ -3375,6 +4110,7 @@ impl EditorApp {
             Some(DragState::Guide { .. })
                 | Some(DragState::Measure { .. })
                 | Some(DragState::CropEdit { .. })
+                | Some(DragState::SymmetryAxis)
         ) {
             self.drag = None;
         }

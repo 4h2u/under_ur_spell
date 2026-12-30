@@ -139,6 +139,227 @@ pub fn healing_line(
     dirty
 }
 
+const SPOT_RING_DIRS: [(f32, f32); 8] = [
+    (1.0, 0.0),
+    (
+        std::f32::consts::FRAC_1_SQRT_2,
+        std::f32::consts::FRAC_1_SQRT_2,
+    ),
+    (0.0, 1.0),
+    (
+        -std::f32::consts::FRAC_1_SQRT_2,
+        std::f32::consts::FRAC_1_SQRT_2,
+    ),
+    (-1.0, 0.0),
+    (
+        -std::f32::consts::FRAC_1_SQRT_2,
+        -std::f32::consts::FRAC_1_SQRT_2,
+    ),
+    (0.0, -1.0),
+    (
+        std::f32::consts::FRAC_1_SQRT_2,
+        -std::f32::consts::FRAC_1_SQRT_2,
+    ),
+];
+
+/// Untouched cropped snapshot of `surface` used for spot-healing ring sampling.
+struct SpotSnapshot {
+    x0: i64,
+    y0: i64,
+    width: i64,
+    height: i64,
+    pixels: Vec<Rgba8>,
+}
+
+impl SpotSnapshot {
+    fn capture(surface: &Surface, target: Point, pad: i64) -> Option<Self> {
+        let max_x = i64::from(surface.width()) - 1;
+        let max_y = i64::from(surface.height()) - 1;
+        let x0 = (i64::from(target.x) - pad).max(0);
+        let x1 = (i64::from(target.x) + pad).min(max_x);
+        let y0 = (i64::from(target.y) - pad).max(0);
+        let y1 = (i64::from(target.y) + pad).min(max_y);
+        if x1 < x0 || y1 < y0 {
+            return None;
+        }
+        let width = x1 - x0 + 1;
+        let height = y1 - y0 + 1;
+        let surf_w = surface.width() as usize;
+        let src = surface.pixels();
+        let mut pixels = Vec::with_capacity((width as usize).saturating_mul(height as usize));
+        for y in y0..=y1 {
+            let row = y as usize * surf_w;
+            pixels.extend_from_slice(&src[row + x0 as usize..=row + x1 as usize]);
+        }
+        Some(Self {
+            x0,
+            y0,
+            width,
+            height,
+            pixels,
+        })
+    }
+
+    #[inline]
+    fn get(&self, x: i64, y: i64) -> Option<Rgba8> {
+        let lx = x - self.x0;
+        let ly = y - self.y0;
+        if lx < 0 || ly < 0 || lx >= self.width || ly >= self.height {
+            return None;
+        }
+        let idx = (ly * self.width + lx) as usize;
+        self.pixels.get(idx).copied()
+    }
+}
+
+/// Apply one automatic spot-healing dab without a manual source anchor.
+///
+/// Samples 8 evenly spaced ring points just outside the brush radius from an
+/// untouched snapshot of the surrounding area (preserving local color and
+/// gentle texture while removing blemishes inside `target`) and blends RGB
+/// by `coverage * strength * selection_coverage`, preserving destination alpha.
+pub fn spot_healing_stamp(
+    surface: &mut Surface,
+    selection: Option<&Selection>,
+    target: Point,
+    settings: &BrushSettings,
+    strength: f32,
+) -> Option<Rect> {
+    if surface.is_empty() {
+        return None;
+    }
+    let geometry = DabGeometry::new(settings);
+    let strength = if strength.is_finite() {
+        strength.clamp(0.0, 1.0)
+    } else {
+        0.8
+    };
+    if strength <= 0.0 || geometry.opacity() <= 0.0 {
+        return None;
+    }
+    let clip = geometry.bounds(target).intersect(surface.bounds())?;
+    let radius = geometry.radius();
+    let ring_r = radius + 2.0;
+    let pad = (f64::from(ring_r) + f64::from(radius) * 0.35 + 2.0).ceil() as i64;
+    let snapshot = SpotSnapshot::capture(surface, target, pad)?;
+
+    let width = surface.width() as usize;
+    let pixels = surface.pixels_mut();
+    let mut dirty: Option<Rect> = None;
+
+    for y in clip.y..clip.bottom() {
+        for x in clip.x..clip.right() {
+            let point = Point::new(x, y);
+            let Some(coverage) = geometry.coverage(target, point) else {
+                continue;
+            };
+            let selection_cov = match selection {
+                Some(mask) => {
+                    let cov = mask.coverage(point);
+                    if cov == 0 {
+                        continue;
+                    }
+                    f32::from(cov) / 255.0
+                }
+                None => 1.0,
+            };
+            let lx = (i64::from(x) - i64::from(target.x)) as f32;
+            let ly = (i64::from(y) - i64::from(target.y)) as f32;
+
+            let mut sum_r = 0.0_f32;
+            let mut sum_g = 0.0_f32;
+            let mut sum_b = 0.0_f32;
+            let mut sum_w = 0.0_f32;
+
+            for &(dx, dy) in &SPOT_RING_DIRS {
+                let rx = dx * ring_r;
+                let ry = dy * ring_r;
+                let sx = (f64::from(target.x) + f64::from(rx + lx * 0.35)).round() as i64;
+                let sy = (f64::from(target.y) + f64::from(ry + ly * 0.35)).round() as i64;
+                let Some(sample) = snapshot.get(sx, sy) else {
+                    continue;
+                };
+                if sample.a == 0 {
+                    continue;
+                }
+                let dist = (rx - lx).hypot(ry - ly).max(1.0);
+                let w = 1.0 / dist;
+                sum_r += f32::from(sample.r) * w;
+                sum_g += f32::from(sample.g) * w;
+                sum_b += f32::from(sample.b) * w;
+                sum_w += w;
+            }
+            if sum_w <= 0.0 {
+                continue;
+            }
+
+            let sample_r = (sum_r / sum_w).clamp(0.0, 255.0);
+            let sample_g = (sum_g / sum_w).clamp(0.0, 255.0);
+            let sample_b = (sum_b / sum_w).clamp(0.0, 255.0);
+            let original = pixels[y as usize * width + x as usize];
+            let amount = (coverage * strength * selection_cov).clamp(0.0, 1.0);
+            let mix = |a: u8, b: f32| {
+                (f32::from(a) + (b - f32::from(a)) * amount)
+                    .round()
+                    .clamp(0.0, 255.0) as u8
+            };
+            let updated = Rgba8::new(
+                mix(original.r, sample_r),
+                mix(original.g, sample_g),
+                mix(original.b, sample_b),
+                original.a,
+            );
+            if updated != original {
+                pixels[y as usize * width + x as usize] = updated;
+                let rect = Rect::new(x, y, 1, 1);
+                dirty = Some(match dirty {
+                    Some(current) => current.union(rect).unwrap_or(current),
+                    None => rect,
+                });
+            }
+        }
+    }
+    dirty
+}
+
+/// Apply automatic spot healing along the stroke segment from `from` to `to`.
+pub fn spot_healing_line(
+    surface: &mut Surface,
+    selection: Option<&Selection>,
+    from: Point,
+    to: Point,
+    settings: &BrushSettings,
+    strength: f32,
+) -> Option<Rect> {
+    if surface.is_empty() {
+        return None;
+    }
+    if from == to {
+        return spot_healing_stamp(surface, selection, from, settings, strength);
+    }
+    let dx = i64::from(to.x) - i64::from(from.x);
+    let dy = i64::from(to.y) - i64::from(from.y);
+    let distance = (dx as f64).hypot(dy as f64);
+    let sanitized = settings.sanitized();
+    let step = f64::from((sanitized.radius * sanitized.spacing).max(1.0));
+    let steps = (distance / step).ceil().clamp(1.0, 100_000.0) as usize;
+    let mut dirty: Option<Rect> = None;
+    for index in 0..=steps {
+        let t = index as f64 / steps as f64;
+        let point = Point::new(
+            (f64::from(from.x) + dx as f64 * t).round() as i32,
+            (f64::from(from.y) + dy as f64 * t).round() as i32,
+        );
+        if let Some(rect) = spot_healing_stamp(surface, selection, point, settings, strength) {
+            dirty = Some(match dirty {
+                Some(current) => current.union(rect).unwrap_or(current),
+                None => rect,
+            });
+        }
+    }
+    dirty
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,6 +497,96 @@ mod tests {
                 target.get(Point::new(x, 0)),
                 source.get(Point::new(x + 4, 0)),
                 "pixel at x={x} should sample constant offset x+4"
+            );
+        }
+    }
+
+    #[test]
+    fn spot_healing_removes_red_dot_on_blue_surface_and_preserves_alpha() {
+        let blue = Rgba8::new(0, 0, 255, 255);
+        let mut surface = Surface::new(25, 25, blue);
+        let center = Point::new(12, 12);
+        // Place a bright red blemish with custom alpha at the center.
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                surface.set(
+                    Point::new(center.x + dx, center.y + dy),
+                    Rgba8::new(255, 0, 0, 200),
+                );
+            }
+        }
+        let settings = BrushSettings {
+            radius: 3.0,
+            hardness: 1.0,
+            opacity: 1.0,
+            ..BrushSettings::default()
+        };
+        let dirty = spot_healing_stamp(&mut surface, None, center, &settings, 1.0);
+        assert!(dirty.is_some());
+        let healed = surface.get(center).unwrap();
+        assert_eq!(
+            healed,
+            Rgba8::new(0, 0, 255, 200),
+            "spot should heal to surrounding blue while preserving alpha"
+        );
+        // Distant background pixel stays untouched.
+        assert_eq!(surface.get(Point::new(0, 0)), Some(blue));
+    }
+
+    #[test]
+    fn spot_healing_respects_selection_mask_and_line() {
+        let blue = Rgba8::new(0, 0, 255, 255);
+        let red = Rgba8::new(255, 0, 0, 255);
+        let mut surface = Surface::new(24, 24, blue);
+        surface.set(Point::new(11, 12), red);
+        surface.set(Point::new(12, 12), red);
+        let mut selection = Selection::empty(24, 24);
+        assert!(selection.set_coverage(Point::new(12, 12), 255));
+        let settings = BrushSettings {
+            radius: 3.0,
+            hardness: 1.0,
+            opacity: 1.0,
+            spacing: 0.5,
+            ..BrushSettings::default()
+        };
+        let dirty = spot_healing_stamp(
+            &mut surface,
+            Some(&selection),
+            Point::new(12, 12),
+            &settings,
+            1.0,
+        );
+        assert!(dirty.is_some());
+        assert_eq!(
+            surface.get(Point::new(12, 12)),
+            Some(blue),
+            "selected blemish pixel must be healed"
+        );
+        assert_eq!(
+            surface.get(Point::new(11, 12)),
+            Some(red),
+            "unselected pixel must stay untouched"
+        );
+
+        // Test spot_healing_line across a short horizontal red blemish.
+        let mut line_surface = Surface::new(32, 24, blue);
+        for x in 10..=16 {
+            line_surface.set(Point::new(x, 12), red);
+        }
+        let line_dirty = spot_healing_line(
+            &mut line_surface,
+            None,
+            Point::new(10, 12),
+            Point::new(16, 12),
+            &settings,
+            1.0,
+        );
+        assert!(line_dirty.is_some());
+        for x in 10..=16 {
+            let p = line_surface.get(Point::new(x, 12)).unwrap();
+            assert!(
+                p.b > 200 && p.r < 50,
+                "pixel ({x}, 12) should be healed toward blue, got {p:?}"
             );
         }
     }

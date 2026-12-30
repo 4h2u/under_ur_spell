@@ -45,6 +45,7 @@ const TOOL_GROUPS: &[(&str, &str, &[Tool])] = &[
             Tool::RectangleShape,
             Tool::RoundedRect,
             Tool::EllipseShape,
+            Tool::PolygonShape,
             Tool::FreeformShape,
             Tool::Text,
             Tool::Path,
@@ -59,6 +60,7 @@ const TOOL_GROUPS: &[(&str, &str, &[Tool])] = &[
             Tool::SharpenBrush,
             Tool::Dodge,
             Tool::Burn,
+            Tool::Sponge,
             Tool::Healing,
             Tool::Liquify,
         ],
@@ -3273,24 +3275,17 @@ impl super::app::EditorApp {
         crate::theme::heading(ui, self.tool.label());
         match self.tool {
             Tool::Brush
-            | Tool::Eraser
             | Tool::Smudge
             | Tool::BlurBrush
             | Tool::SharpenBrush
             | Tool::Dodge
             | Tool::Burn
             | Tool::CloneStamp
-            | Tool::Recolor
-            | Tool::Healing => {
+            | Tool::Recolor => {
                 let supports_dynamics = !matches!(self.tool, Tool::CloneStamp | Tool::Recolor);
                 self.brush_section(ui, supports_dynamics);
-                if self.tool == Tool::Healing {
-                    crate::theme::note_slider(ui.ctx());
-                    ui.add(
-                        egui::Slider::new(&mut self.healing_strength, 0.0..=1.0)
-                            .text("Healing strength"),
-                    );
-                    ui.label("Alt+click sets the source, dragging repairs matching areas.");
+                if self.tool == Tool::Brush {
+                    self.symmetry_section(ui);
                 }
                 if self.tool == Tool::Recolor {
                     ui.separator();
@@ -3328,15 +3323,106 @@ impl super::app::EditorApp {
                     ui.label("Alt+click sets the source, dragging stamps.");
                 }
             }
+            Tool::Eraser => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Mode:");
+                    for mode in crate::settings::EraserMode::ALL {
+                        crate::theme::selectable_value(
+                            ui,
+                            &mut self.eraser_mode,
+                            mode,
+                            mode.label(),
+                        );
+                    }
+                });
+                ui.separator();
+                match self.eraser_mode {
+                    crate::settings::EraserMode::Brush => {
+                        self.brush_section(ui, true);
+                        self.symmetry_section(ui);
+                    }
+                    crate::settings::EraserMode::MagicFlood => {
+                        crate::theme::note_slider(ui.ctx());
+                        ui.add(
+                            egui::Slider::new(&mut self.magic_eraser_tolerance, 0..=255)
+                                .text("Tolerance")
+                                .integer(),
+                        );
+                        ui.checkbox(&mut self.magic_eraser_contiguous, "Contiguous")
+                            .on_hover_text(
+                                "Erase only pixels connected to the clicked seed pixel. Uncheck to erase all matching pixels globally.",
+                            );
+                        ui.checkbox(
+                            &mut self.magic_eraser_sample_all_layers,
+                            "Sample all layers",
+                        )
+                        .on_hover_text(
+                            "Detect color boundaries across the composited image instead of only the active layer.",
+                        );
+                        ui.label("Click erases matching pixels to transparent (alpha = 0).");
+                    }
+                }
+            }
+            Tool::Healing => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Mode:");
+                    for mode in crate::settings::HealingMode::ALL {
+                        crate::theme::selectable_value(
+                            ui,
+                            &mut self.healing_mode,
+                            mode,
+                            mode.label(),
+                        );
+                    }
+                });
+                ui.separator();
+                self.brush_section(ui, true);
+                crate::theme::note_slider(ui.ctx());
+                ui.add(
+                    egui::Slider::new(&mut self.healing_strength, 0.0..=1.0)
+                        .text("Healing strength"),
+                );
+                match self.healing_mode {
+                    crate::settings::HealingMode::Manual => {
+                        ui.label("Alt+click sets the source, dragging repairs matching areas.");
+                    }
+                    crate::settings::HealingMode::Spot => {
+                        ui.label("Click or drag over blemishes to heal automatically from surrounding pixels.");
+                    }
+                }
+            }
+            Tool::Sponge => {
+                self.brush_section(ui, true);
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Mode:");
+                    for mode in vpaint_core::SpongeMode::ALL {
+                        crate::theme::selectable_value(
+                            ui,
+                            &mut self.sponge_mode,
+                            mode,
+                            mode.label(),
+                        );
+                    }
+                });
+                crate::theme::note_slider(ui.ctx());
+                ui.add(
+                    egui::Slider::new(&mut self.sponge_strength, 0.05..=1.0)
+                        .text("Strength")
+                        .fixed_decimals(2),
+                );
+            }
             Tool::Gradient => self.gradient_section(ui),
             Tool::RectangleShape
             | Tool::EllipseShape
+            | Tool::PolygonShape
             | Tool::LineShape
             | Tool::CurveShape
             | Tool::FreeformShape
             | Tool::RoundedRect => self.shape_section(ui),
             Tool::Pencil => {
                 ui.label("1-px line in the primary color.");
+                self.symmetry_section(ui);
             }
             Tool::RectSelect | Tool::EllipseSelect | Tool::LassoSelect | Tool::MagicWand => {
                 self.selection_section(ui);
@@ -3723,6 +3809,39 @@ impl super::app::EditorApp {
                 }
                 ui.label("Drag from a ruler to create a guide. Drag on the image to measure distance and angle.");
             }
+        }
+    }
+
+    fn symmetry_section(&mut self, ui: &mut egui::Ui) {
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label("Symmetry:");
+            egui::ComboBox::from_id_salt("vpaint_symmetry_mode")
+                .selected_text(self.symmetry_mode.label())
+                .show_ui(ui, |ui| {
+                    for mode in vpaint_core::SymmetryMode::ALL {
+                        crate::theme::selectable_value(
+                            ui,
+                            &mut self.symmetry_mode,
+                            mode,
+                            mode.label(),
+                        );
+                    }
+                });
+        });
+        if self.symmetry_mode == vpaint_core::SymmetryMode::Radial {
+            crate::theme::note_slider(ui.ctx());
+            ui.add(
+                egui::Slider::new(&mut self.symmetry_radial_segments, 2..=16)
+                    .text("Segments")
+                    .integer(),
+            );
+        }
+        if self.symmetry_mode != vpaint_core::SymmetryMode::Off {
+            if crate::theme::button(ui, "Center axis").clicked() {
+                self.center_symmetry_axis();
+            }
+            ui.label("Alt+drag the center marker on canvas to move the axis.");
         }
     }
 
@@ -4701,6 +4820,53 @@ impl super::app::EditorApp {
             );
         }
 
+        if self.tool == Tool::LineShape {
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Arrowhead:");
+                for style in vpaint_core::ArrowheadStyle::ALL {
+                    crate::theme::selectable_value(
+                        ui,
+                        &mut self.line_arrowhead,
+                        style,
+                        style.label(),
+                    );
+                }
+            });
+            if self.line_arrowhead != vpaint_core::ArrowheadStyle::None {
+                crate::theme::note_slider(ui.ctx());
+                ui.add(
+                    egui::Slider::new(&mut self.line_arrowhead_size, 0.5..=3.0)
+                        .text("Arrow size")
+                        .fixed_decimals(2),
+                );
+            }
+        }
+
+        if self.tool == Tool::PolygonShape {
+            ui.separator();
+            crate::theme::note_slider(ui.ctx());
+            ui.add(
+                egui::Slider::new(&mut self.polygon_sides, 3..=16)
+                    .text("Sides")
+                    .integer(),
+            );
+            crate::theme::note_slider(ui.ctx());
+            ui.add(
+                egui::Slider::new(&mut self.polygon_inner_ratio, 0.15..=1.0)
+                    .text("Inner radius")
+                    .fixed_decimals(2),
+            );
+            ui.horizontal(|ui| {
+                if crate::theme::small_button(ui, "Polygon (1.0)").clicked() {
+                    self.polygon_inner_ratio = 1.0;
+                }
+                if crate::theme::small_button(ui, "Star (0.45)").clicked() {
+                    self.polygon_inner_ratio = 0.45;
+                }
+            });
+        }
+
         if self.tool == Tool::FreeformShape {
             ui.separator();
             ui.label(format!(
@@ -4731,6 +4897,61 @@ impl super::app::EditorApp {
     }
 
     fn selection_section(&mut self, ui: &mut egui::Ui) {
+        if self.tool == Tool::LassoSelect {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Mode:");
+                let old_mode = self.lasso_mode;
+                for candidate in crate::settings::LassoMode::ALL {
+                    crate::theme::selectable_value(
+                        ui,
+                        &mut self.lasso_mode,
+                        candidate,
+                        candidate.label(),
+                    );
+                }
+                if old_mode == crate::settings::LassoMode::Polygonal
+                    && self.lasso_mode != crate::settings::LassoMode::Polygonal
+                {
+                    self.discard_poly_lasso();
+                }
+            });
+            if self.lasso_mode == crate::settings::LassoMode::Polygonal {
+                ui.label(format!("Points: {}", self.poly_lasso_points.len()));
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(
+                            self.poly_lasso_points.len() >= 3,
+                            crate::theme::CornerButton::new("Close (Enter)"),
+                        )
+                        .clicked()
+                    {
+                        self.close_poly_lasso(self.selection_mode);
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.poly_lasso_points.is_empty(),
+                            crate::theme::CornerButton::new("Undo point"),
+                        )
+                        .clicked()
+                    {
+                        self.undo_last_poly_lasso_point();
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.poly_lasso_points.is_empty(),
+                            crate::theme::CornerButton::new("Discard (Esc)"),
+                        )
+                        .clicked()
+                    {
+                        self.discard_poly_lasso();
+                    }
+                });
+                ui.label(
+                    "Click adds points · click first point or double-click/Enter closes · right-click/Backspace removes last.",
+                );
+            }
+            ui.separator();
+        }
         ui.label("Selection mode:");
         let mut mode = self.selection_mode;
         ui.horizontal_wrapped(|ui| {
@@ -8221,7 +8442,10 @@ mod tests {
                 .iter()
                 .filter(|rect| (rect.left() - columns[1]).abs() < 0.01)
                 .count();
-            assert_eq!((left_count, right_count), (17, 17));
+            assert_eq!(
+                (left_count, right_count),
+                (Tool::COUNT.div_ceil(2), Tool::COUNT / 2)
+            );
             assert!((columns[1] - columns[0] - 32.0 * scale).abs() <= 1.0);
             assert!(
                 widths.iter().all(|width| (*width - expected).abs() <= 1.0),
@@ -8353,8 +8577,9 @@ mod tests {
         let initial_outer = ctx
             .memory(|memory| memory.area_rect(egui::Id::new("vpaint_panel_Tools_compact")))
             .expect("initial auto rect");
+        // 36 tools = 18 rows × 2 cols + title bar + zoom controls (~734 px at 1x scale).
         assert!(
-            initial_outer.height() <= 710.0,
+            initial_outer.height() <= 750.0,
             "initial auto height must contain grid/zoom, not stored 520px feedback: {initial_outer:?}"
         );
         let edge_id = egui::Id::new(egui::LayerId::new(
@@ -8938,22 +9163,7 @@ mod tests {
         let mut app = crate::app::EditorApp::test_new(vpaint_core::Document::new(64, 64));
         let ctx = egui::Context::default();
         let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 900.0));
-        for tool in Tool::ALL {
-            app.tool = tool;
-            if tool == Tool::Crop {
-                app.set_pending_crop(vpaint_core::geom::Rect::new(4, 4, 32, 24));
-            }
-            if matches!(
-                tool,
-                Tool::RectangleShape
-                    | Tool::EllipseShape
-                    | Tool::LineShape
-                    | Tool::CurveShape
-                    | Tool::FreeformShape
-                    | Tool::RoundedRect
-            ) {
-                app.shape_style = ShapeStyle::FilledAndOutline;
-            }
+        let render = |app: &mut crate::app::EditorApp| {
             let input = egui::RawInput {
                 screen_rect: Some(screen_rect),
                 ..Default::default()
@@ -8963,6 +9173,55 @@ mod tests {
                     app.tool_settings_section(ui);
                 });
             });
+        };
+        for tool in Tool::ALL {
+            app.tool = tool;
+            if tool == Tool::Crop {
+                app.set_pending_crop(vpaint_core::geom::Rect::new(4, 4, 32, 24));
+            }
+            if matches!(
+                tool,
+                Tool::RectangleShape
+                    | Tool::EllipseShape
+                    | Tool::PolygonShape
+                    | Tool::LineShape
+                    | Tool::CurveShape
+                    | Tool::FreeformShape
+                    | Tool::RoundedRect
+            ) {
+                app.shape_style = ShapeStyle::FilledAndOutline;
+            }
+            render(&mut app);
         }
+
+        // Exercise alternate tool modes & symmetry variants.
+        app.tool = Tool::LassoSelect;
+        app.lasso_mode = crate::settings::LassoMode::Polygonal;
+        app.add_poly_lasso_point(vpaint_core::geom::Point::new(4, 4));
+        app.add_poly_lasso_point(vpaint_core::geom::Point::new(20, 4));
+        app.add_poly_lasso_point(vpaint_core::geom::Point::new(12, 20));
+        render(&mut app);
+
+        app.tool = Tool::Eraser;
+        app.eraser_mode = crate::settings::EraserMode::MagicFlood;
+        render(&mut app);
+
+        app.tool = Tool::Healing;
+        app.healing_mode = crate::settings::HealingMode::Spot;
+        render(&mut app);
+
+        app.tool = Tool::LineShape;
+        app.line_arrowhead = vpaint_core::ArrowheadStyle::Both;
+        render(&mut app);
+
+        app.tool = Tool::PolygonShape;
+        app.polygon_sides = 7;
+        app.polygon_inner_ratio = 0.45;
+        render(&mut app);
+
+        app.tool = Tool::Brush;
+        app.symmetry_mode = vpaint_core::SymmetryMode::Radial;
+        app.symmetry_radial_segments = 6;
+        render(&mut app);
     }
 }
