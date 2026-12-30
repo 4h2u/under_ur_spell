@@ -5654,26 +5654,94 @@ impl super::app::EditorApp {
 
     // ----------------------------------------------------------- Statusbar
 
+    fn refresh_animation_thumbnails(&mut self, ctx: &egui::Context) {
+        fn hash_layer(hasher: &mut std::collections::hash_map::DefaultHasher, layer: &vpaint_core::Layer) {
+            use std::hash::Hash;
+            layer.id.hash(hasher);
+            layer.visible.hash(hasher);
+            layer.opacity.to_bits().hash(hasher);
+            (layer.blend_mode as u8).hash(hasher);
+            let rev = layer.surface.revision();
+            rev.identity.hash(hasher);
+            rev.generation.hash(hasher);
+            layer.children().len().hash(hasher);
+            for child in layer.children() {
+                hash_layer(hasher, child);
+            }
+        }
+        fn doc_stamp(doc: &vpaint_core::Document) -> u64 {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            doc.width().hash(&mut hasher);
+            doc.height().hash(&mut hasher);
+            doc.layers().len().hash(&mut hasher);
+            for layer in doc.layers() {
+                hash_layer(&mut hasher, layer);
+            }
+            hasher.finish()
+        }
+
+        let count = self.animation_frames.len();
+        if self.animation_thumbs.len() > count {
+            self.animation_thumbs.truncate(count);
+        }
+        while self.animation_thumbs.len() < count {
+            self.animation_thumbs.push(None);
+        }
+
+        for index in 0..count {
+            let doc = if index == self.animation_index {
+                &self.doc
+            } else {
+                &self.animation_frames[index].document
+            };
+            let stamp = doc_stamp(doc);
+            if self.animation_thumbs[index]
+                .as_ref()
+                .is_some_and(|(cached, _)| *cached == stamp)
+            {
+                continue;
+            }
+            let surface = doc.composite();
+            let Some(image) = crate::thumbs::thumbnail_image(&surface) else {
+                continue;
+            };
+            let size = [image.size[0], image.size[1]];
+            match &mut self.animation_thumbs[index] {
+                Some((cached, handle)) if handle.size() == size => {
+                    handle.set(image, egui::TextureOptions::LINEAR);
+                    *cached = stamp;
+                }
+                slot => {
+                    let handle = ctx.load_texture(
+                        format!("vpaint_anim_thumb_{index}"),
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    *slot = Some((stamp, handle));
+                }
+            }
+        }
+    }
+
     pub(crate) fn timeline(&mut self, ctx: &egui::Context) {
         if !self.show_timeline {
             return;
         }
+        self.refresh_animation_thumbnails(ctx);
+        let accent = self.accent_color();
+        let checker_id = self.checker_texture.id();
+        let checker_size = self.checker_texture.size();
+        let checker_w = (checker_size[0] as f32).max(1.0);
+        let checker_h = (checker_size[1] as f32).max(1.0);
+
         egui::TopBottomPanel::bottom("vpaint_timeline")
             .resizable(true)
-            .default_height(100.0)
+            .default_height(156.0)
             .show(ctx, |ui| {
+                // Row 1: Frame editing & reordering actions
+                let frame_count = self.animation_frames.len();
                 ui.horizontal_wrapped(|ui| {
-                    for index in 0..self.animation_frames.len() {
-                        if crate::theme::selectable(
-                            ui,
-                            index == self.animation_index,
-                            format!("Frame {}", index + 1),
-                        )
-                        .clicked()
-                        {
-                            self.switch_animation_frame(index);
-                        }
-                    }
                     if crate::theme::small_button(ui, "+ Add").clicked() {
                         self.add_animation_frame();
                     }
@@ -5682,16 +5750,58 @@ impl super::app::EditorApp {
                     }
                     if ui
                         .add_enabled(
-                            self.animation_frames.len() > 1,
+                            frame_count > 1,
                             crate::theme::CornerButton::new("Delete").small(),
                         )
                         .clicked()
                     {
                         self.delete_animation_frame();
                     }
+                    ui.separator();
                     if ui
                         .add_enabled(
-                            self.animation_frames.len() >= 2,
+                            self.animation_index > 0 && frame_count > 1,
+                            crate::theme::CornerButton::new("←").small(),
+                        )
+                        .on_hover_text("Move frame left")
+                        .clicked()
+                    {
+                        self.move_animation_frame_left();
+                    }
+                    if ui
+                        .add_enabled(
+                            self.animation_index + 1 < frame_count,
+                            crate::theme::CornerButton::new("→").small(),
+                        )
+                        .on_hover_text("Move frame right")
+                        .clicked()
+                    {
+                        self.move_animation_frame_right();
+                    }
+                    if ui
+                        .add_enabled(
+                            frame_count > 1,
+                            crate::theme::CornerButton::new("Reverse").small(),
+                        )
+                        .on_hover_text("Reverse frame order")
+                        .clicked()
+                    {
+                        self.reverse_animation_frames();
+                    }
+                    if ui
+                        .add_enabled(
+                            frame_count >= 3,
+                            crate::theme::CornerButton::new("Ping-Pong").small(),
+                        )
+                        .on_hover_text("Append reversed intermediate frames for a smooth bounce loop")
+                        .clicked()
+                    {
+                        self.ping_pong_animation_frames();
+                    }
+                    ui.separator();
+                    if ui
+                        .add_enabled(
+                            frame_count >= 2,
                             crate::theme::CornerButton::new("AI Interpolate (RIFE)…").small(),
                         )
                         .clicked()
@@ -5699,9 +5809,119 @@ impl super::app::EditorApp {
                         self.show_ai_interpolate_dialog = true;
                     }
                 });
-                ui.horizontal(|ui| {
+
+                // Row 2: Horizontal scrollable filmstrip of visual frame cards
+                let mut switch_to: Option<usize> = None;
+                egui::ScrollArea::horizontal()
+                    .id_salt("vpaint_timeline_strip")
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            const THUMB_W: f32 = 56.0;
+                            const THUMB_H: f32 = 44.0;
+                            for index in 0..self.animation_frames.len() {
+                                let is_active = index == self.animation_index;
+                                let delay_ms = self.animation_frames[index].delay_ms;
+                                let border = if is_active {
+                                    egui::Stroke::new(2.0_f32, accent)
+                                } else {
+                                    ui.visuals().widgets.noninteractive.bg_stroke
+                                };
+                                let fill = if is_active {
+                                    ui.visuals().selection.bg_fill.gamma_multiply(0.35)
+                                } else {
+                                    ui.visuals().faint_bg_color
+                                };
+                                let resp = egui::Frame::new()
+                                    .fill(fill)
+                                    .stroke(border)
+                                    .corner_radius(3.0)
+                                    .inner_margin(egui::Margin::same(3))
+                                    .show(ui, |ui| {
+                                        ui.vertical(|ui| {
+                                            let (preview_rect, img_resp) = ui.allocate_exact_size(
+                                                egui::vec2(THUMB_W, THUMB_H),
+                                                egui::Sense::click(),
+                                            );
+                                            let uv = egui::Rect::from_min_max(
+                                                egui::pos2(0.0, 0.0),
+                                                egui::pos2(
+                                                    preview_rect.width() / checker_w,
+                                                    preview_rect.height() / checker_h,
+                                                ),
+                                            );
+                                            ui.painter().image(
+                                                checker_id,
+                                                preview_rect,
+                                                uv,
+                                                egui::Color32::WHITE,
+                                            );
+                                            if let Some((_, texture)) = self
+                                                .animation_thumbs
+                                                .get(index)
+                                                .and_then(|slot| slot.as_ref())
+                                            {
+                                                let sz = texture.size();
+                                                let tw = (sz[0] as f32).max(1.0);
+                                                let th = (sz[1] as f32).max(1.0);
+                                                let scale = (THUMB_W / tw).min(THUMB_H / th);
+                                                let fit = egui::vec2(tw * scale, th * scale);
+                                                let dest = egui::Rect::from_center_size(
+                                                    preview_rect.center(),
+                                                    fit,
+                                                );
+                                                ui.painter().image(
+                                                    texture.id(),
+                                                    dest,
+                                                    egui::Rect::from_min_max(
+                                                        egui::pos2(0.0, 0.0),
+                                                        egui::pos2(1.0, 1.0),
+                                                    ),
+                                                    egui::Color32::WHITE,
+                                                );
+                                            }
+                                            ui.painter().rect_stroke(
+                                                preview_rect,
+                                                1.0,
+                                                egui::Stroke::new(
+                                                    1.0_f32,
+                                                    egui::Color32::from_black_alpha(70),
+                                                ),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                            let label_text =
+                                                format!("#{} · {}ms", index + 1, delay_ms);
+                                            let lbl_resp = ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(label_text).small(),
+                                                )
+                                                .sense(egui::Sense::click()),
+                                            );
+                                            if img_resp.clicked() || lbl_resp.clicked() {
+                                                switch_to = Some(index);
+                                            }
+                                        });
+                                    });
+                                if resp.response.interact(egui::Sense::click()).clicked() {
+                                    switch_to = Some(index);
+                                }
+                            }
+                        });
+                    });
+                if let Some(index) = switch_to {
+                    self.switch_animation_frame(index);
+                }
+
+                // Row 3: Timing & playback
+                ui.horizontal_wrapped(|ui| {
                     crate::theme::note_slider(ui.ctx());
                     ui.add(egui::Slider::new(&mut self.animation_fps, 1..=60).text("FPS"));
+                    if crate::theme::small_button(ui, "Apply to all")
+                        .on_hover_text("Set every frame's delay from the FPS slider")
+                        .clicked()
+                    {
+                        self.apply_fps_to_all_frames();
+                    }
                     let delay = &mut self.animation_frames[self.animation_index].delay_ms;
                     ui.add(
                         egui::DragValue::new(delay)
@@ -5732,13 +5952,124 @@ impl super::app::EditorApp {
                         self.animation_last_tick = std::time::Instant::now();
                     }
                 });
-                ui.horizontal(|ui| {
+
+                // Row 4: Export path, Browse…, GIF quality / repeat / dedupe options & size badge
+                ui.horizontal_wrapped(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.animation_export_path)
+                            .desired_width(180.0)
                             .hint_text("animation.gif / animation.webp"),
                     );
+                    if crate::theme::small_button(ui, "Browse…").clicked() {
+                        self.open_dialog(FileDialog::ExportAnimation);
+                    }
+                    let quality_label = match self.animation_gif_speed {
+                        ..=4 => "Best",
+                        5..=14 => "Balanced",
+                        _ => "Fast",
+                    };
+                    egui::ComboBox::from_id_salt("vpaint_gif_quality")
+                        .width(86.0)
+                        .selected_text(format!("Quality: {quality_label}"))
+                        .show_ui(ui, |ui| {
+                            if crate::theme::selectable(
+                                ui,
+                                self.animation_gif_speed <= 4,
+                                "Best (slow)",
+                            )
+                            .clicked()
+                            {
+                                self.animation_gif_speed = 1;
+                            }
+                            if crate::theme::selectable(
+                                ui,
+                                (5..=14).contains(&self.animation_gif_speed),
+                                "Balanced",
+                            )
+                            .clicked()
+                            {
+                                self.animation_gif_speed = 10;
+                            }
+                            if crate::theme::selectable(
+                                ui,
+                                self.animation_gif_speed >= 15,
+                                "Fast",
+                            )
+                            .clicked()
+                            {
+                                self.animation_gif_speed = 20;
+                            }
+                        });
+                    let repeat_label = match self.animation_repeat_mode {
+                        vpaint_io::GifRepeatMode::Infinite => "Loop ∞",
+                        vpaint_io::GifRepeatMode::Once => "Once",
+                        vpaint_io::GifRepeatMode::Count(_) => "Count",
+                    };
+                    egui::ComboBox::from_id_salt("vpaint_gif_repeat")
+                        .width(78.0)
+                        .selected_text(repeat_label)
+                        .show_ui(ui, |ui| {
+                            if crate::theme::selectable(
+                                ui,
+                                matches!(
+                                    self.animation_repeat_mode,
+                                    vpaint_io::GifRepeatMode::Infinite
+                                ),
+                                "Loop ∞",
+                            )
+                            .clicked()
+                            {
+                                self.animation_repeat_mode = vpaint_io::GifRepeatMode::Infinite;
+                            }
+                            if crate::theme::selectable(
+                                ui,
+                                matches!(
+                                    self.animation_repeat_mode,
+                                    vpaint_io::GifRepeatMode::Once
+                                ),
+                                "Once",
+                            )
+                            .clicked()
+                            {
+                                self.animation_repeat_mode = vpaint_io::GifRepeatMode::Once;
+                            }
+                            if crate::theme::selectable(
+                                ui,
+                                matches!(
+                                    self.animation_repeat_mode,
+                                    vpaint_io::GifRepeatMode::Count(_)
+                                ),
+                                "Count",
+                            )
+                            .clicked()
+                            {
+                                self.animation_repeat_mode =
+                                    vpaint_io::GifRepeatMode::Count(self.animation_repeat_count.max(1));
+                            }
+                        });
+                    if matches!(
+                        self.animation_repeat_mode,
+                        vpaint_io::GifRepeatMode::Count(_)
+                    ) && ui
+                        .add(
+                            egui::DragValue::new(&mut self.animation_repeat_count)
+                                .range(1..=1000)
+                                .suffix("×"),
+                        )
+                        .changed()
+                    {
+                        self.animation_repeat_mode =
+                            vpaint_io::GifRepeatMode::Count(self.animation_repeat_count.max(1));
+                    }
+                    ui.checkbox(&mut self.animation_dedupe_frames, "Optimize duplicates");
                     if crate::theme::button(ui, "Export animation").clicked() {
                         self.export_animation();
+                    }
+                    if let Some(bytes) = self.animation_last_export_bytes {
+                        ui.weak(format!(
+                            "({})",
+                            crate::actions::format_byte_size(bytes)
+                        ));
                     }
                 });
             });

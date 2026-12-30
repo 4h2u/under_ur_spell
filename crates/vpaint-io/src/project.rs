@@ -82,6 +82,47 @@ fn default_dpi() -> f32 {
 // Reading
 // ---------------------------------------------------------------------------
 
+/// One animation frame stored inside a `.vpaint` project file.
+#[derive(Clone, Debug)]
+pub struct ProjectAnimationFrame {
+    pub document: Document,
+    pub delay_ms: u32,
+}
+
+/// Optional timeline animation metadata stored inside a `.vpaint` v2 project file.
+#[derive(Clone, Debug)]
+pub struct ProjectAnimation {
+    pub frames: Vec<ProjectAnimationFrame>,
+    pub active_index: usize,
+    pub fps: u32,
+    pub looped: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnimationFrameIn {
+    delay_ms: u32,
+    layers: Vec<EntryIn>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnimationIn {
+    #[serde(default = "default_anim_fps")]
+    fps: u32,
+    #[serde(default = "default_anim_looped")]
+    looped: bool,
+    #[serde(default)]
+    active_index: usize,
+    frames: Vec<AnimationFrameIn>,
+}
+
+fn default_anim_fps() -> u32 {
+    10
+}
+
+fn default_anim_looped() -> bool {
+    true
+}
+
 /// Version-agnostic header; `layers` is decoded once the version is known.
 ///
 /// `dpi_x`/`dpi_y` are optional in schema v2 and default to 96; schema-v1 files
@@ -97,6 +138,8 @@ struct ProjectHeader {
     #[serde(default = "default_dpi")]
     dpi_y: f32,
     layers: serde_json::Value,
+    #[serde(default)]
+    animation: Option<AnimationIn>,
 }
 
 /// A bitmap layer entry (v1 top-level entry or v2 layer/child entry).
@@ -179,6 +222,20 @@ struct ProjectFileV1 {
 }
 
 #[derive(Debug, Serialize)]
+struct AnimationFrameOut {
+    delay_ms: u32,
+    layers: Vec<EntryOut>,
+}
+
+#[derive(Debug, Serialize)]
+struct AnimationOut {
+    fps: u32,
+    looped: bool,
+    active_index: usize,
+    frames: Vec<AnimationFrameOut>,
+}
+
+#[derive(Debug, Serialize)]
 struct ProjectFileV2 {
     version: u32,
     width: u32,
@@ -189,6 +246,8 @@ struct ProjectFileV2 {
     /// Resolution in dots per inch (schema v2, optional on read, default 96).
     dpi_y: f32,
     layers: Vec<EntryOut>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    animation: Option<AnimationOut>,
 }
 
 #[derive(Debug, Serialize)]
@@ -243,25 +302,78 @@ struct GroupOut {
 /// budget. Groups own a transparent placeholder surface, so they count towards
 /// the budget as well.
 pub fn load_project(path: &Path) -> anyhow::Result<Document> {
+    let (doc, _) = load_project_with_animation(path)?;
+    Ok(doc)
+}
+
+/// Load a `.vpaint` project along with any embedded timeline animation frames.
+///
+/// Legacy single-frame `.vpaint` files and `.pdn` files return `(doc, None)`.
+pub fn load_project_with_animation(
+    path: &Path,
+) -> anyhow::Result<(Document, Option<ProjectAnimation>)> {
     // `.pdn` files are project documents as well (MS-NRBF based, not JSON).
     if crate::pdn::is_pdn_path(path) {
-        return crate::pdn::load_pdn(path);
+        return Ok((crate::pdn::load_pdn(path)?, None));
     }
     let data = read_project_bytes(path)?;
-    let header: ProjectHeader =
+    let mut header: ProjectHeader =
         serde_json::from_slice(&data).map_err(|source| IoError::ProjectJson {
             path: path.to_path_buf(),
             source,
         })?;
-    match header.version {
-        PROJECT_FILE_VERSION_V1 => load_v1(header, path),
-        PROJECT_FILE_VERSION => load_v2(header, path),
-        found => Err(IoError::UnsupportedProjectVersion {
-            found,
-            supported: PROJECT_FILE_VERSION,
+    let anim_in = header.animation.take();
+    let width = header.width;
+    let height = header.height;
+    let name = header.name.clone();
+    let dpi = (header.dpi_x, header.dpi_y);
+    let doc = match header.version {
+        PROJECT_FILE_VERSION_V1 => load_v1(header, path)?,
+        PROJECT_FILE_VERSION => load_v2(header, path)?,
+        found => {
+            return Err(IoError::UnsupportedProjectVersion {
+                found,
+                supported: PROJECT_FILE_VERSION,
+            }
+            .into());
         }
-        .into()),
-    }
+    };
+    let animation = if let Some(anim) = anim_in {
+        if anim.frames.len() >= 2 {
+            let mut frames = Vec::with_capacity(anim.frames.len());
+            for (frame_idx, frame_in) in anim.frames.into_iter().enumerate() {
+                if frame_in.layers.is_empty() {
+                    return Err(IoError::EmptyProject.into());
+                }
+                let mut built = Vec::with_capacity(frame_in.layers.len());
+                for (layer_idx, entry) in frame_in.layers.into_iter().enumerate() {
+                    built.push(decode_entry(
+                        entry,
+                        &format!("animation.frames[{frame_idx}].layers[{layer_idx}]"),
+                        width,
+                        height,
+                    )?);
+                }
+                let frame_doc = build_document(width, height, name.clone(), built, dpi)?;
+                frames.push(ProjectAnimationFrame {
+                    document: frame_doc,
+                    delay_ms: frame_in.delay_ms.clamp(10, 10_000),
+                });
+            }
+            let active_index = anim.active_index.min(frames.len().saturating_sub(1));
+            Some(ProjectAnimation {
+                frames,
+                active_index,
+                fps: anim.fps.clamp(1, 60),
+                looped: anim.looped,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    Ok((doc, animation))
 }
 
 /// Save a project atomically (`.vpaint` JSON, or Paint.NET `.pdn`).
@@ -272,6 +384,18 @@ pub fn load_project(path: &Path) -> anyhow::Result<Document> {
 /// layer metadata is preserved and opacities outside `0.0..=1.0` are clamped so
 /// the file always satisfies the schema.
 pub fn save_project(doc: &Document, path: &Path) -> anyhow::Result<()> {
+    save_project_with_animation(doc, None, path)
+}
+
+/// Save a `.vpaint` project along with optional multi-frame timeline animation data.
+///
+/// When `animation` is `None` or has fewer than 2 frames, writes the exact same
+/// single-frame v1/v2 layout as [`save_project`].
+pub fn save_project_with_animation(
+    doc: &Document,
+    animation: Option<&ProjectAnimation>,
+    path: &Path,
+) -> anyhow::Result<()> {
     if crate::pdn::is_pdn_path(path) {
         return crate::pdn::save_pdn(doc, path);
     }
@@ -282,12 +406,34 @@ pub fn save_project(doc: &Document, path: &Path) -> anyhow::Result<()> {
         .any(|layer| layer.is_group() || !layer.children().is_empty());
     let (dpi_x, dpi_y) = doc.dpi();
     let has_custom_dpi = dpi_x != DPI_DEFAULT || dpi_y != DPI_DEFAULT;
+    let has_animation = animation.is_some_and(|a| a.frames.len() >= 2);
 
-    let json = if contains_groups || has_custom_dpi {
+    let json = if contains_groups || has_custom_dpi || has_animation {
         let mut entries = Vec::with_capacity(doc.layers().len());
         for (index, layer) in doc.layers().iter().enumerate() {
             entries.push(encode_entry(layer, index, path)?);
         }
+        let animation_out = if let Some(anim) = animation.filter(|a| a.frames.len() >= 2) {
+            let mut frames_out = Vec::with_capacity(anim.frames.len());
+            for frame in &anim.frames {
+                let mut frame_entries = Vec::with_capacity(frame.document.layers().len());
+                for (index, layer) in frame.document.layers().iter().enumerate() {
+                    frame_entries.push(encode_entry(layer, index, path)?);
+                }
+                frames_out.push(AnimationFrameOut {
+                    delay_ms: frame.delay_ms.clamp(10, 10_000),
+                    layers: frame_entries,
+                });
+            }
+            Some(AnimationOut {
+                fps: anim.fps.clamp(1, 60),
+                looped: anim.looped,
+                active_index: anim.active_index.min(frames_out.len().saturating_sub(1)),
+                frames: frames_out,
+            })
+        } else {
+            None
+        };
         serialize(
             &ProjectFileV2 {
                 version: PROJECT_FILE_VERSION,
@@ -297,6 +443,7 @@ pub fn save_project(doc: &Document, path: &Path) -> anyhow::Result<()> {
                 dpi_x,
                 dpi_y,
                 layers: entries,
+                animation: animation_out,
             },
             path,
         )?

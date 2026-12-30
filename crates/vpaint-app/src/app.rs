@@ -133,6 +133,7 @@ pub(crate) enum FileDialog {
     SavePdn,
     ImportFont,
     ReferenceImage,
+    ExportAnimation,
 }
 
 impl FileDialog {
@@ -146,6 +147,7 @@ impl FileDialog {
             Self::SavePdn => "Save as Paint.NET (.pdn)",
             Self::ImportFont => "Add custom font",
             Self::ReferenceImage => "Choose reference image",
+            Self::ExportAnimation => "Export Animation",
         }
     }
 
@@ -169,6 +171,9 @@ impl FileDialog {
             Self::ReferenceImage => {
                 "Path to a colored reference image (.png/.jpg/.jpeg/.webp) for DACoN (Enter = use)"
             }
+            Self::ExportAnimation => {
+                "Target path for an animated GIF or WebP, default extension .gif (Enter = export)"
+            }
         }
     }
 
@@ -185,6 +190,7 @@ impl FileDialog {
             Self::SavePdn => &["pdn"],
             Self::ImportFont => &["ttf", "otf"],
             Self::ReferenceImage => &["png", "jpg", "jpeg", "webp", "bmp", "gif"],
+            Self::ExportAnimation => &["gif", "webp"],
         }
     }
 
@@ -203,6 +209,7 @@ impl FileDialog {
             Self::SavePdn => "Save",
             Self::ImportFont => "Add",
             Self::ReferenceImage => "Use reference",
+            Self::ExportAnimation => "Export",
         }
     }
 }
@@ -2778,6 +2785,8 @@ pub(crate) struct EditorApp {
     pub(crate) show_batch_dialog: bool,
     pub(crate) show_timeline: bool,
     pub(crate) animation_frames: Vec<AnimationFrame>,
+    pub(crate) animation_frame_histories: Vec<History>,
+    pub(crate) animation_thumbs: Vec<Option<(u64, egui::TextureHandle)>>,
     pub(crate) animation_index: usize,
     pub(crate) animation_history:
         std::collections::HashMap<u64, crate::ai_sidecar_job::AnimationHistoryTransition>,
@@ -2789,6 +2798,11 @@ pub(crate) struct EditorApp {
     pub(crate) animation_playing: bool,
     pub(crate) animation_last_tick: Instant,
     pub(crate) animation_export_path: String,
+    pub(crate) animation_gif_speed: i32,
+    pub(crate) animation_repeat_mode: vpaint_io::GifRepeatMode,
+    pub(crate) animation_repeat_count: u16,
+    pub(crate) animation_dedupe_frames: bool,
+    pub(crate) animation_last_export_bytes: Option<usize>,
     pub(crate) batch_input: String,
     pub(crate) batch_output: String,
     pub(crate) batch_format: String,
@@ -3513,6 +3527,12 @@ impl EditorApp {
             show_batch_dialog: false,
             show_timeline: false,
             animation_frames,
+            animation_frame_histories: {
+                let mut h = History::new(settings.undo_limit.max(1));
+                h.set_memory_limit(undo_memory_limit_bytes(settings.undo_memory_mb));
+                vec![h]
+            },
+            animation_thumbs: Vec::new(),
             animation_index: 0,
             animation_history: std::collections::HashMap::new(),
             next_animation_history_tag: 1,
@@ -3523,6 +3543,11 @@ impl EditorApp {
             animation_playing: false,
             animation_last_tick: Instant::now(),
             animation_export_path: "animation.gif".to_owned(),
+            animation_gif_speed: 10,
+            animation_repeat_mode: vpaint_io::GifRepeatMode::Infinite,
+            animation_repeat_count: 2,
+            animation_dedupe_frames: true,
+            animation_last_export_bytes: None,
             batch_input: String::new(),
             batch_output: String::new(),
             batch_format: "png".to_owned(),

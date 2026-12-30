@@ -79,14 +79,20 @@ mod psd;
 #[cfg(test)]
 mod testutil;
 
-pub use animation::{save_gif_animation, save_webp_animation};
+pub use animation::{
+    GifExportOptions, GifRepeatMode, load_gif_animation, optimize_consecutive_frames,
+    save_gif_animation, save_gif_animation_with_options, save_webp_animation,
+};
 pub use error::IoError;
 pub use image_io::{load_image, save_image, save_image_with_icc};
 pub use limits::{MAX_DECODED_BYTES, MAX_IMAGE_DIMENSION, MAX_PROJECT_FILE_BYTES};
 pub use ora::load_ora;
 pub use pdf::{MAX_PDF_PAGE_POINTS, PdfOptions, PdfPageSize, save_pdf};
 pub use pdn::{MAX_PDN_LAYERS, load_pdn, save_pdn};
-pub use project::{PROJECT_FILE_VERSION, PROJECT_FILE_VERSION_V1, load_project, save_project};
+pub use project::{
+    PROJECT_FILE_VERSION, PROJECT_FILE_VERSION_V1, ProjectAnimation, ProjectAnimationFrame,
+    load_project, load_project_with_animation, save_project, save_project_with_animation,
+};
 pub use psd::load_psd;
 
 // `jflib-plat` (pulled in by `jflib-img-pdn` for Paint.NET `.pdn` support)

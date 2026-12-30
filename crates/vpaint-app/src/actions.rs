@@ -30,6 +30,15 @@ use vpaint_core::{
 use crate::app::{DragState, EditorApp, FileDialog, PendingAction};
 use crate::{ops, selection_ui};
 
+/// Optional multi-frame animation loaded alongside a `.gif` or `.vpaint` file.
+pub(crate) struct LoadedAnimation {
+    pub(crate) frames: Vec<crate::app::AnimationFrame>,
+    pub(crate) active_index: usize,
+    pub(crate) fps: Option<u32>,
+    pub(crate) looped: Option<bool>,
+    pub(crate) from_gif: bool,
+}
+
 /// Loads a project (`.vpaint`) or an image depending on the extension.
 pub(crate) fn load_document(path: &Path) -> anyhow::Result<Document> {
     let mut doc = if is_project_path(path) {
@@ -50,10 +59,96 @@ pub(crate) fn load_document(path: &Path) -> anyhow::Result<Document> {
     Ok(doc)
 }
 
+/// Loads a document and, when opening an animated `.gif` or a `.vpaint`
+/// project containing `>= 2` frames, returns its animation timeline as well.
+pub(crate) fn load_document_with_animation(
+    path: &Path,
+) -> anyhow::Result<(Document, Option<LoadedAnimation>)> {
+    let stem = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned());
+    if is_project_path(path) {
+        let (mut doc, anim) = vpaint_io::load_project_with_animation(path)?;
+        if let Some(anim) = anim
+            && anim.frames.len() >= 2
+        {
+            let active_index = anim.active_index.min(anim.frames.len() - 1);
+            let mut frames: Vec<crate::app::AnimationFrame> = anim
+                .frames
+                .into_iter()
+                .map(|frame| crate::app::AnimationFrame {
+                    document: frame.document,
+                    delay_ms: frame.delay_ms.clamp(10, 10_000),
+                })
+                .collect();
+            if let Some(name) = &stem {
+                frames[active_index].document.name = name.clone();
+            }
+            let active_doc = frames[active_index].document.clone();
+            return Ok((
+                active_doc,
+                Some(LoadedAnimation {
+                    frames,
+                    active_index,
+                    fps: Some(anim.fps.clamp(1, 60)),
+                    looped: Some(anim.looped),
+                    from_gif: false,
+                }),
+            ));
+        }
+        if let Some(name) = stem {
+            doc.name = name;
+        }
+        return Ok((doc, None));
+    }
+    if is_gif_path(path)
+        && let Ok(gif_frames) = vpaint_io::load_gif_animation(path)
+        && gif_frames.len() >= 2
+    {
+        let doc_name = stem.unwrap_or_else(|| "Animation".to_owned());
+        let frames: Vec<crate::app::AnimationFrame> = gif_frames
+            .into_iter()
+            .map(|(surface, delay_ms)| crate::app::AnimationFrame {
+                document: Document::from_surface(surface, doc_name.clone()),
+                delay_ms: delay_ms.clamp(10, 10_000),
+            })
+            .collect();
+        let active_doc = frames[0].document.clone();
+        return Ok((
+            active_doc,
+            Some(LoadedAnimation {
+                frames,
+                active_index: 0,
+                fps: None,
+                looped: None,
+                from_gif: true,
+            }),
+        ));
+    }
+    Ok((load_document(path)?, None))
+}
+
 pub(crate) fn is_project_path(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("vpaint"))
+}
+
+pub(crate) fn is_gif_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gif"))
+}
+
+/// Formats a byte count as a compact human-readable string (`B`, `KB`, `MB`).
+pub(crate) fn format_byte_size(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
 }
 
 /// Writes a document as a project/PDN/image depending on the extension (atomic in vpaint-io).
@@ -5133,10 +5228,11 @@ impl EditorApp {
 
     /// Opens a file as a **new tab** (File menu/MRU).
     pub(crate) fn load_path(&mut self, path: PathBuf) {
-        match load_document(&path) {
-            Ok(doc) => {
+        match load_document_with_animation(&path) {
+            Ok((doc, anim)) => {
                 let status = format!("Opened: {}", path.display());
                 self.open_document_in_tab(doc, Some(path.clone()), status);
+                self.apply_loaded_animation(anim, &path);
                 self.remember_recent(&path);
             }
             Err(err) => {
@@ -5148,8 +5244,8 @@ impl EditorApp {
 
     /// Opens a file in the **active tab** (drag and drop/CLI).
     pub(crate) fn load_path_into_active_tab(&mut self, path: PathBuf) {
-        match load_document(&path) {
-            Ok(doc) => {
+        match load_document_with_animation(&path) {
+            Ok((doc, anim)) => {
                 self.discard_live_effect_preview();
                 self.close_transient_dialogs();
                 self.doc = doc;
@@ -5168,6 +5264,7 @@ impl EditorApp {
                 self.sync_active_session_metadata();
                 self.error = None;
                 self.status = format!("Opened: {}", path.display());
+                self.apply_loaded_animation(anim, &path);
                 self.remember_recent(&path);
             }
             Err(err) => {
@@ -5236,17 +5333,64 @@ impl EditorApp {
     }
 
     pub(crate) fn save_to(&mut self, path: &Path) {
-        let result = write_document_to_with_icc(&self.doc, path, self.export_icc);
+        let mut saved_gif_bytes = None;
+        let result = if is_project_path(path) && self.animation_frames.len() >= 2 {
+            self.sync_animation_frame();
+            let anim = vpaint_io::ProjectAnimation {
+                frames: self
+                    .animation_frames
+                    .iter()
+                    .map(|frame| vpaint_io::ProjectAnimationFrame {
+                        document: frame.document.clone(),
+                        delay_ms: frame.delay_ms,
+                    })
+                    .collect(),
+                active_index: self.animation_index,
+                fps: self.animation_fps,
+                looped: self.animation_looped,
+            };
+            vpaint_io::save_project_with_animation(&self.doc, Some(&anim), path)
+        } else if is_gif_path(path) && self.animation_frames.len() >= 2 {
+            self.sync_animation_frame();
+            let frames: Vec<Surface> = self
+                .animation_frames
+                .iter()
+                .map(|frame| frame.document.composite())
+                .collect();
+            let delays: Vec<u32> = self
+                .animation_frames
+                .iter()
+                .map(|frame| frame.delay_ms)
+                .collect();
+            let options = self.gif_export_options();
+            vpaint_io::save_gif_animation_with_options(&frames, &delays, path, &options).map(
+                |bytes| {
+                    saved_gif_bytes = Some(bytes);
+                },
+            )
+        } else {
+            write_document_to_with_icc(&self.doc, path, self.export_icc)
+        };
         match result {
             Ok(()) => {
                 self.path = Some(path.to_path_buf());
                 self.dirty = false;
                 self.error = None;
+                if let Some(bytes) = saved_gif_bytes {
+                    self.animation_last_export_bytes = Some(bytes);
+                }
                 if let Some(stem) = path.file_stem() {
                     self.doc.name = stem.to_string_lossy().into_owned();
                 }
                 self.sync_active_session_metadata();
-                self.status = format!("Saved: {}", path.display());
+                self.status = match saved_gif_bytes {
+                    Some(bytes) => format!(
+                        "Saved animated GIF ({}): {}",
+                        format_byte_size(bytes),
+                        path.display()
+                    ),
+                    None => format!("Saved: {}", path.display()),
+                };
                 self.remember_recent(path);
             }
             Err(err) => {
@@ -5339,6 +5483,7 @@ impl EditorApp {
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
+            FileDialog::ExportAnimation => self.default_animation_export_path(),
         };
         self.dialog = Some(kind);
         self.open_browser_for(kind);
@@ -5367,6 +5512,7 @@ impl EditorApp {
                 FileDialog::ExportPdf => format!("{}.pdf", sanitize_stem(&self.doc.name)),
                 FileDialog::SavePdn => format!("{}.pdn", sanitize_stem(&self.doc.name)),
                 FileDialog::ImportFont | FileDialog::ReferenceImage => String::new(),
+                FileDialog::ExportAnimation => format!("{}.gif", sanitize_stem(&self.doc.name)),
             };
         }
         self.browser_query.clear();
@@ -6466,6 +6612,13 @@ impl EditorApp {
                 self.reference_image = Some(path);
                 self.ai_colorize_status = "Reference image selected.".to_owned();
             }
+            FileDialog::ExportAnimation => {
+                if path.extension().is_none() {
+                    path.set_extension("gif");
+                }
+                self.animation_export_path = path.display().to_string();
+                self.export_animation();
+            }
         }
     }
 
@@ -6626,6 +6779,86 @@ impl EditorApp {
         }
     }
 
+    /// Ensures `animation_frame_histories` has the same length as `animation_frames`.
+    pub(crate) fn ensure_animation_frame_histories(&mut self) {
+        let target = self.animation_frames.len();
+        if self.animation_frame_histories.len() > target {
+            self.animation_frame_histories.truncate(target);
+        }
+        while self.animation_frame_histories.len() < target {
+            self.animation_frame_histories.push(self.fresh_history());
+        }
+    }
+
+    pub(crate) fn gif_export_options(&self) -> vpaint_io::GifExportOptions {
+        let repeat = match self.animation_repeat_mode {
+            vpaint_io::GifRepeatMode::Infinite => vpaint_io::GifRepeatMode::Infinite,
+            vpaint_io::GifRepeatMode::Once => vpaint_io::GifRepeatMode::Once,
+            vpaint_io::GifRepeatMode::Count(_) => {
+                vpaint_io::GifRepeatMode::Count(self.animation_repeat_count.max(1))
+            }
+        };
+        vpaint_io::GifExportOptions {
+            repeat,
+            speed: self.animation_gif_speed.clamp(1, 30),
+            dedupe_consecutive: self.animation_dedupe_frames,
+        }
+    }
+
+    fn default_animation_export_path(&self) -> String {
+        let current = self.animation_export_path.trim();
+        if !current.is_empty() {
+            return current.to_owned();
+        }
+        let stem = sanitize_stem(&self.doc.name);
+        match self.path.as_ref().and_then(|p| p.parent()) {
+            Some(dir) if dir.is_dir() => dir.join(format!("{stem}.gif")).display().to_string(),
+            _ => format!("{stem}.gif"),
+        }
+    }
+
+    fn apply_loaded_animation(&mut self, anim: Option<LoadedAnimation>, path: &Path) {
+        self.animation_playing = false;
+        self.animation_thumbs.clear();
+        self.animation_history.clear();
+        self.animation_last_export_bytes = None;
+        if let Some(anim) = anim
+            && anim.frames.len() >= 2
+        {
+            let count = anim.frames.len();
+            self.animation_frames = anim.frames;
+            self.animation_index = anim.active_index.min(count - 1);
+            self.doc = self.animation_frames[self.animation_index].document.clone();
+            if let Some(stem) = path.file_stem() {
+                self.doc.name = stem.to_string_lossy().into_owned();
+            }
+            self.animation_frame_histories = (0..count).map(|_| self.fresh_history()).collect();
+            self.history = self.fresh_history();
+            if let Some(fps) = anim.fps {
+                self.animation_fps = fps;
+            }
+            if let Some(looped) = anim.looped {
+                self.animation_looped = looped;
+            }
+            self.show_timeline = true;
+            self.gpu_dirty = true;
+            self.sync_active_session_metadata();
+            self.status = if anim.from_gif {
+                format!("Opened animated GIF ({count} frames): {}", path.display())
+            } else {
+                format!("Opened project ({count} frames): {}", path.display())
+            };
+        } else {
+            let delay_ms = (1000 / self.animation_fps.max(1)).max(10);
+            self.animation_frames = vec![crate::app::AnimationFrame {
+                document: self.doc.clone(),
+                delay_ms,
+            }];
+            self.animation_index = 0;
+            self.animation_frame_histories = vec![self.fresh_history()];
+        }
+    }
+
     pub(crate) fn switch_animation_frame(&mut self, index: usize) {
         if index >= self.animation_frames.len() || index == self.animation_index {
             return;
@@ -6638,13 +6871,13 @@ impl EditorApp {
         }
         self.commit_paste_transform();
         self.cancel_canvas_transients();
+        self.ensure_animation_frame_histories();
+        let old = self.animation_index;
         self.sync_animation_frame();
+        std::mem::swap(&mut self.history, &mut self.animation_frame_histories[old]);
+        std::mem::swap(&mut self.history, &mut self.animation_frame_histories[index]);
         self.animation_index = index;
         self.doc = self.animation_frames[index].document.clone();
-        self.history = History::new(self.undo_limit.max(1));
-        self.history
-            .set_memory_limit(crate::app::undo_memory_limit_bytes(self.undo_memory_mb));
-        self.animation_history.clear();
         self.gpu_dirty = true;
         self.status = format!("Frame {}/{}", index + 1, self.animation_frames.len());
     }
@@ -6656,16 +6889,22 @@ impl EditorApp {
             );
             return;
         }
+        self.ensure_animation_frame_histories();
         self.sync_animation_frame();
+        let next = self.animation_index + 1;
         let document = Document::new(self.doc.width(), self.doc.height());
         self.animation_frames.insert(
-            self.animation_index + 1,
+            next,
             crate::app::AnimationFrame {
                 document,
-                delay_ms: (1000 / self.animation_fps.max(1)) as u32,
+                delay_ms: (1000 / self.animation_fps.max(1)).max(10),
             },
         );
-        let next = self.animation_index + 1;
+        let fresh = self.fresh_history();
+        self.animation_frame_histories.insert(next, fresh);
+        if next <= self.animation_thumbs.len() {
+            self.animation_thumbs.insert(next, None);
+        }
         self.switch_animation_frame(next);
     }
 
@@ -6676,11 +6915,16 @@ impl EditorApp {
             );
             return;
         }
+        self.ensure_animation_frame_histories();
         self.sync_animation_frame();
-        let frame = self.animation_frames[self.animation_index].clone();
-        self.animation_frames
-            .insert(self.animation_index + 1, frame);
         let next = self.animation_index + 1;
+        let frame = self.animation_frames[self.animation_index].clone();
+        self.animation_frames.insert(next, frame);
+        let fresh = self.fresh_history();
+        self.animation_frame_histories.insert(next, fresh);
+        if next <= self.animation_thumbs.len() {
+            self.animation_thumbs.insert(next, None);
+        }
         self.switch_animation_frame(next);
     }
 
@@ -6696,12 +6940,142 @@ impl EditorApp {
         }
         self.commit_paste_transform();
         self.cancel_canvas_transients();
-        self.animation_frames.remove(self.animation_index);
-        self.animation_index = self.animation_index.min(self.animation_frames.len() - 1);
+        self.ensure_animation_frame_histories();
+        let removed = self.animation_index;
+        self.animation_frames.remove(removed);
+        self.animation_frame_histories.remove(removed);
+        if removed < self.animation_thumbs.len() {
+            self.animation_thumbs.remove(removed);
+        }
+        self.animation_index = removed.min(self.animation_frames.len() - 1);
         self.doc = self.animation_frames[self.animation_index].document.clone();
-        self.history = History::new(self.undo_limit.max(1));
-        self.animation_history.clear();
+        self.history = self.fresh_history();
+        std::mem::swap(
+            &mut self.history,
+            &mut self.animation_frame_histories[self.animation_index],
+        );
         self.gpu_dirty = true;
+    }
+
+    pub(crate) fn move_animation_frame_left(&mut self) {
+        if self.animation_index == 0 || self.animation_frames.len() <= 1 {
+            return;
+        }
+        if let Some(lock_label) = self.active_ai_lock_on_current_session() {
+            self.status = format!(
+                "AI job running ({lock_label}) — cancel in the top bar before reordering frames."
+            );
+            return;
+        }
+        self.ensure_animation_frame_histories();
+        self.sync_animation_frame();
+        let index = self.animation_index;
+        self.animation_frames.swap(index - 1, index);
+        self.animation_frame_histories.swap(index - 1, index);
+        if index < self.animation_thumbs.len() {
+            self.animation_thumbs.swap(index - 1, index);
+        }
+        self.animation_index = index - 1;
+        self.gpu_dirty = true;
+        self.status = format!(
+            "Moved frame to {}/{}",
+            self.animation_index + 1,
+            self.animation_frames.len()
+        );
+    }
+
+    pub(crate) fn move_animation_frame_right(&mut self) {
+        if self.animation_index + 1 >= self.animation_frames.len() {
+            return;
+        }
+        if let Some(lock_label) = self.active_ai_lock_on_current_session() {
+            self.status = format!(
+                "AI job running ({lock_label}) — cancel in the top bar before reordering frames."
+            );
+            return;
+        }
+        self.ensure_animation_frame_histories();
+        self.sync_animation_frame();
+        let index = self.animation_index;
+        self.animation_frames.swap(index, index + 1);
+        self.animation_frame_histories.swap(index, index + 1);
+        if index + 1 < self.animation_thumbs.len() {
+            self.animation_thumbs.swap(index, index + 1);
+        }
+        self.animation_index = index + 1;
+        self.gpu_dirty = true;
+        self.status = format!(
+            "Moved frame to {}/{}",
+            self.animation_index + 1,
+            self.animation_frames.len()
+        );
+    }
+
+    pub(crate) fn reverse_animation_frames(&mut self) {
+        let len = self.animation_frames.len();
+        if len <= 1 {
+            return;
+        }
+        if let Some(lock_label) = self.active_ai_lock_on_current_session() {
+            self.status = format!(
+                "AI job running ({lock_label}) — cancel in the top bar before reversing frames."
+            );
+            return;
+        }
+        self.ensure_animation_frame_histories();
+        self.sync_animation_frame();
+        self.animation_frames.reverse();
+        self.animation_frame_histories.reverse();
+        if self.animation_thumbs.len() == len {
+            self.animation_thumbs.reverse();
+        } else {
+            self.animation_thumbs.clear();
+        }
+        self.animation_index = len - 1 - self.animation_index;
+        self.gpu_dirty = true;
+        self.status = format!("Reversed {len} frames");
+    }
+
+    pub(crate) fn ping_pong_animation_frames(&mut self) {
+        let len = self.animation_frames.len();
+        if len < 3 {
+            return;
+        }
+        if let Some(lock_label) = self.active_ai_lock_on_current_session() {
+            self.status = format!(
+                "AI job running ({lock_label}) — cancel in the top bar before editing frames."
+            );
+            return;
+        }
+        self.ensure_animation_frame_histories();
+        self.sync_animation_frame();
+        let mirror: Vec<crate::app::AnimationFrame> = (1..len - 1)
+            .rev()
+            .map(|idx| self.animation_frames[idx].clone())
+            .collect();
+        let added = mirror.len();
+        self.animation_frames.extend(mirror);
+        for _ in 0..added {
+            self.animation_frame_histories.push(self.fresh_history());
+        }
+        if self.animation_thumbs.len() == len {
+            self.animation_thumbs.resize_with(len + added, || None);
+        }
+        self.gpu_dirty = true;
+        self.status = format!("Ping-pong: {} frames", self.animation_frames.len());
+    }
+
+    pub(crate) fn apply_fps_to_all_frames(&mut self) {
+        let delay_ms = (1000 / self.animation_fps.max(1)).max(10);
+        for frame in &mut self.animation_frames {
+            frame.delay_ms = delay_ms;
+        }
+        self.status = format!(
+            "Applied {} ms ({} FPS) to all {} frames",
+            delay_ms,
+            self.animation_fps,
+            self.animation_frames.len()
+        );
     }
 
     pub(crate) fn tick_animation(&mut self) {
@@ -6740,17 +7114,32 @@ impl EditorApp {
             .iter()
             .map(|frame| frame.delay_ms)
             .collect();
-        let result = if path
+        let result: anyhow::Result<usize> = if path
             .extension()
             .and_then(|ext| ext.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("webp"))
         {
-            vpaint_io::save_webp_animation(&frames, &delays, &path, self.animation_looped)
+            vpaint_io::save_webp_animation(&frames, &delays, &path, self.animation_looped).map(
+                |()| {
+                    std::fs::metadata(&path)
+                        .map(|meta| meta.len() as usize)
+                        .unwrap_or(0)
+                },
+            )
         } else {
-            vpaint_io::save_gif_animation(&frames, &delays, &path, self.animation_looped)
+            let options = self.gif_export_options();
+            vpaint_io::save_gif_animation_with_options(&frames, &delays, &path, &options)
         };
         match result {
-            Ok(()) => self.status = format!("Animation exported: {}", path.display()),
+            Ok(bytes) => {
+                self.animation_last_export_bytes = Some(bytes);
+                self.error = None;
+                self.status = format!(
+                    "Animation exported ({}): {}",
+                    format_byte_size(bytes),
+                    path.display()
+                );
+            }
             Err(error) => self.error = Some(format!("Animation export: {error:#}")),
         }
     }
@@ -13842,6 +14231,235 @@ mod tests {
             app.color2, expected_avg,
             "3×3 local-patch eyedropper must match doc.composite() byte-exactly"
         );
+    }
+
+    #[test]
+    fn animation_undo_preserved_across_frame_switch_and_playback() {
+        let mut app = crate::app::EditorApp::test_new(Document::new(8, 8));
+        let orig0 = app.doc.active_layer().surface.clone();
+
+        // Edit frame 0
+        app.record_before_labeled("Paint F0");
+        app.doc
+            .active_layer_mut()
+            .surface
+            .set(Point::new(1, 1), Rgba8::RED);
+
+        // Add frame 1 and edit it
+        app.add_animation_frame();
+        assert_eq!(app.animation_index, 1);
+        let orig1 = app.doc.active_layer().surface.clone();
+        app.record_before_labeled("Paint F1");
+        app.doc
+            .active_layer_mut()
+            .surface
+            .set(Point::new(2, 2), Rgba8::BLUE);
+
+        // Switch back to frame 0: undo history must still be intact
+        app.switch_animation_frame(0);
+        assert_eq!(app.animation_index, 0);
+        assert!(app.history.can_undo());
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(1, 1)),
+            Some(Rgba8::RED)
+        );
+        app.undo();
+        assert_eq!(app.doc.active_layer().surface, orig0);
+        app.redo();
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(1, 1)),
+            Some(Rgba8::RED)
+        );
+
+        // Advance via tick_animation playback to frame 1: undo history must still be intact
+        app.animation_playing = true;
+        app.animation_looped = true;
+        app.animation_last_tick = Instant::now() - Duration::from_secs(1);
+        app.tick_animation();
+        assert_eq!(app.animation_index, 1);
+        assert!(app.history.can_undo());
+        app.undo();
+        assert_eq!(app.doc.active_layer().surface, orig1);
+
+        // Playback wrap back to frame 0: frame 0 undo still intact
+        app.animation_last_tick = Instant::now() - Duration::from_secs(1);
+        app.tick_animation();
+        assert_eq!(app.animation_index, 0);
+        assert!(app.history.can_undo());
+    }
+
+    #[test]
+    fn animation_reorder_reverse_ping_pong_and_apply_fps() {
+        let mut app = crate::app::EditorApp::test_new(Document::new(4, 4));
+        // Frame 0: RED (delay 50)
+        app.doc.active_layer_mut().surface = Surface::new(4, 4, Rgba8::RED);
+        app.animation_frames[0].delay_ms = 50;
+
+        // Frame 1: GREEN (delay 100) with an undo entry
+        app.add_animation_frame();
+        app.record_before_labeled("Green");
+        app.doc.active_layer_mut().surface = Surface::new(4, 4, Rgba8::GREEN);
+        app.animation_frames[1].delay_ms = 100;
+
+        // Frame 2: BLUE (delay 150)
+        app.add_animation_frame();
+        app.doc.active_layer_mut().surface = Surface::new(4, 4, Rgba8::BLUE);
+        app.animation_frames[2].delay_ms = 150;
+
+        // Move frame 2 (BLUE) left to index 1
+        app.move_animation_frame_left();
+        assert_eq!(app.animation_index, 1);
+        assert_eq!(
+            app.animation_frames[1].document.composite().get(Point::new(0, 0)),
+            Some(Rgba8::BLUE)
+        );
+        assert_eq!(
+            app.animation_frames[2].document.composite().get(Point::new(0, 0)),
+            Some(Rgba8::GREEN)
+        );
+
+        // Move it back right to index 2
+        app.move_animation_frame_right();
+        assert_eq!(app.animation_index, 2);
+        assert_eq!(
+            app.animation_frames[2].document.composite().get(Point::new(0, 0)),
+            Some(Rgba8::BLUE)
+        );
+
+        // Reverse: [RED, GREEN, BLUE] -> [BLUE, GREEN, RED], active index 2 -> 0
+        app.reverse_animation_frames();
+        assert_eq!(app.animation_index, 0);
+        assert_eq!(
+            app.animation_frames[0].document.composite().get(Point::new(0, 0)),
+            Some(Rgba8::BLUE)
+        );
+        assert_eq!(
+            app.animation_frames[1].document.composite().get(Point::new(0, 0)),
+            Some(Rgba8::GREEN)
+        );
+        assert_eq!(
+            app.animation_frames[2].document.composite().get(Point::new(0, 0)),
+            Some(Rgba8::RED)
+        );
+        // Frame 1 (GREEN) still has its undo history after swaps + reverse
+        app.switch_animation_frame(1);
+        assert!(app.history.can_undo());
+
+        // Ping-pong on 3 frames: [BLUE, GREEN, RED] -> [BLUE, GREEN, RED, GREEN]
+        app.ping_pong_animation_frames();
+        assert_eq!(app.animation_frames.len(), 4);
+        assert_eq!(
+            app.animation_frames[3].document.composite().get(Point::new(0, 0)),
+            Some(Rgba8::GREEN)
+        );
+
+        // Apply FPS to all frames (20 FPS -> 50 ms)
+        app.animation_fps = 20;
+        app.apply_fps_to_all_frames();
+        assert!(app.animation_frames.iter().all(|f| f.delay_ms == 50));
+    }
+
+    #[test]
+    fn animation_gif_import_and_vpaint_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "vpaint_anim_phase1_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut app = crate::app::EditorApp::test_new(Document::new(6, 6));
+        app.doc.active_layer_mut().surface = Surface::new(6, 6, Rgba8::RED);
+        app.animation_frames[0].delay_ms = 80;
+        app.add_animation_frame();
+        app.doc.active_layer_mut().surface = Surface::new(6, 6, Rgba8::GREEN);
+        app.animation_frames[1].delay_ms = 120;
+        app.add_animation_frame();
+        app.doc.active_layer_mut().surface = Surface::new(6, 6, Rgba8::BLUE);
+        app.animation_frames[2].delay_ms = 160;
+
+        // Export animated GIF via FileDialog::ExportAnimation
+        assert_eq!(FileDialog::ExportAnimation.title(), "Export Animation");
+        assert_eq!(FileDialog::ExportAnimation.extensions(), &["gif", "webp"]);
+        assert_eq!(FileDialog::ExportAnimation.confirm_label(), "Export");
+        let gif_path = dir.join("anim.gif");
+        app.animation_dedupe_frames = false;
+        app.path_input = gif_path.display().to_string();
+        app.perform_dialog(FileDialog::ExportAnimation);
+        assert!(gif_path.is_file());
+        assert!(app.animation_last_export_bytes.is_some_and(|b| b > 0));
+        assert!(app.error.is_none(), "export error: {:?}", app.error);
+
+        // Load animated GIF via load_path
+        let mut loaded_app = crate::app::EditorApp::test_new(Document::new(4, 4));
+        loaded_app.load_path(gif_path.clone());
+        assert_eq!(loaded_app.animation_frames.len(), 3);
+        assert_eq!(loaded_app.animation_index, 0);
+        assert!(loaded_app.show_timeline);
+        assert!(
+            loaded_app.status.starts_with("Opened animated GIF (3 frames):"),
+            "status={}",
+            loaded_app.status
+        );
+        assert_eq!(loaded_app.animation_frames[0].delay_ms, 80);
+        assert_eq!(loaded_app.animation_frames[1].delay_ms, 120);
+        assert_eq!(loaded_app.animation_frames[2].delay_ms, 160);
+
+        // Load animated GIF into active tab
+        let mut active_tab_app = crate::app::EditorApp::test_new(Document::new(4, 4));
+        active_tab_app.load_path_into_active_tab(gif_path.clone());
+        assert_eq!(active_tab_app.animation_frames.len(), 3);
+        assert!(active_tab_app.show_timeline);
+
+        // Save multi-frame animation as .vpaint and roundtrip
+        let vpaint_path = dir.join("anim.vpaint");
+        loaded_app.switch_animation_frame(1);
+        loaded_app.animation_fps = 24;
+        loaded_app.animation_looped = false;
+        loaded_app.save_to(&vpaint_path);
+        assert!(vpaint_path.is_file());
+        assert!(loaded_app.error.is_none(), "save error: {:?}", loaded_app.error);
+
+        let mut roundtrip_app = crate::app::EditorApp::test_new(Document::new(4, 4));
+        roundtrip_app.load_path(vpaint_path);
+        assert_eq!(roundtrip_app.animation_frames.len(), 3);
+        assert_eq!(roundtrip_app.animation_index, 1);
+        assert_eq!(roundtrip_app.animation_fps, 24);
+        assert!(!roundtrip_app.animation_looped);
+        assert!(roundtrip_app.show_timeline);
+        assert_eq!(
+            roundtrip_app.doc.composite().get(Point::new(0, 0)),
+            roundtrip_app.animation_frames[1]
+                .document
+                .composite()
+                .get(Point::new(0, 0))
+        );
+
+        // Save multi-frame animation via save_to on a .gif path
+        let saved_gif_path = dir.join("saved_multi.gif");
+        roundtrip_app.save_to(&saved_gif_path);
+        assert!(saved_gif_path.is_file());
+        let decoded = vpaint_io::load_gif_animation(&saved_gif_path).unwrap();
+        assert_eq!(decoded.len(), 3);
+
+        // Single-frame GIF opens as static image without opening timeline
+        let static_gif_path = dir.join("static.gif");
+        vpaint_io::save_gif_animation(
+            &[Surface::new(4, 4, Rgba8::RED)],
+            &[100],
+            &static_gif_path,
+            true,
+        )
+        .unwrap();
+        let mut static_app = crate::app::EditorApp::test_new(Document::new(4, 4));
+        static_app.load_path(static_gif_path);
+        assert_eq!(static_app.animation_frames.len(), 1);
+        assert!(!static_app.show_timeline);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
