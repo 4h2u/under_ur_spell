@@ -48,6 +48,19 @@
   </categories>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.5.1" date="2026-12-30">
+      <description>
+        <p>Patch release: separate the Tool Settings panel from System
+        Settings, align Tool Settings titles across window designs, add theme
+        color/selection-marker transparency settings, use unique Japanese
+        category icons with theme fill and hover reveal for Favorites, optimize
+        tool math and GPU partial uploads, and download Windows AI runtimes
+        from the central models release. Also speeds up local updates with a
+        release-fast profile, linker/sccache auto-detection and cache pruning,
+        hardens updater cleanup and Windows file-lock handling, fixes linker
+        probes, and improves Radial parity and icon cutouts.</p>
+      </description>
+    </release>
     <release version="0.5.0" date="2026-12-30">
       <description>
         <p>Expanded 36-tool painting and selection suite with shape presets,

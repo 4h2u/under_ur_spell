@@ -433,10 +433,12 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             platform: "windows",
             arch: "x86_64",
             license: PackLicense::Gpl2OrLater,
-            size: 0,
-            sha256: None,
+            size: 22017024,
+            sha256: Some(verified_sha256(
+                "1695860a30eb6ee5611e0ec79be4a0f74753df1ad0e5b21fbf5fb5f44c7476ad",
+            )),
             https_url: Some(
-                "https://github.com/4h2u/vulkan-paint/releases/latest/download/vpaint-ai-sidecar-windows-x86_64.exe"
+                "https://github.com/4h2u/vulkan-paint/releases/download/models/vpaint-ai-sidecar-windows-x86_64.exe"
                     .to_owned(),
             ),
             runtime_id: None,
@@ -481,10 +483,12 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             platform: "windows",
             arch: "x86_64",
             license: PackLicense::Gpl2OrLater,
-            size: 0,
-            sha256: None,
+            size: 22017024,
+            sha256: Some(verified_sha256(
+                "1695860a30eb6ee5611e0ec79be4a0f74753df1ad0e5b21fbf5fb5f44c7476ad",
+            )),
             https_url: Some(
-                "https://github.com/4h2u/vulkan-paint/releases/latest/download/vpaint-ai-sidecar-windows-x86_64.exe"
+                "https://github.com/4h2u/vulkan-paint/releases/download/models/vpaint-ai-sidecar-windows-x86_64.exe"
                     .to_owned(),
             ),
             runtime_id: None,
@@ -529,10 +533,12 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             platform: "windows",
             arch: "x86_64",
             license: PackLicense::Gpl2OrLater,
-            size: 0,
-            sha256: None,
+            size: 40700416,
+            sha256: Some(verified_sha256(
+                "ce2ce3a0235592a6c04cc478f26aef3b79b5730d886f2e947432f5172cc50174",
+            )),
             https_url: Some(
-                "https://github.com/4h2u/vulkan-paint/releases/latest/download/vpaint-ai-gpu-runtime-windows-x86_64.exe"
+                "https://github.com/4h2u/vulkan-paint/releases/download/models/vpaint-ai-gpu-runtime-windows-x86_64.exe"
                     .to_owned(),
             ),
             runtime_id: None,
@@ -865,10 +871,12 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             platform: "windows",
             arch: "x86_64",
             license: PackLicense::Gpl2OrLater,
-            size: 0,
-            sha256: None,
+            size: 22017024,
+            sha256: Some(verified_sha256(
+                "1695860a30eb6ee5611e0ec79be4a0f74753df1ad0e5b21fbf5fb5f44c7476ad",
+            )),
             https_url: Some(
-                "https://github.com/4h2u/vulkan-paint/releases/latest/download/vpaint-ai-sidecar-windows-x86_64.exe"
+                "https://github.com/4h2u/vulkan-paint/releases/download/models/vpaint-ai-sidecar-windows-x86_64.exe"
                     .to_owned(),
             ),
             runtime_id: None,
