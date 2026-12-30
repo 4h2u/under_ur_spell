@@ -172,7 +172,7 @@ impl FileDialog {
                 "Path to a colored reference image (.png/.jpg/.jpeg/.webp) for DACoN (Enter = use)"
             }
             Self::ExportAnimation => {
-                "Target path for an animated GIF or WebP, default extension .gif (Enter = export)"
+                "Target path for an animated GIF, APNG, WebP, or PNG sequence (.png), default .gif (Enter = export)"
             }
         }
     }
@@ -190,7 +190,7 @@ impl FileDialog {
             Self::SavePdn => &["pdn"],
             Self::ImportFont => &["ttf", "otf"],
             Self::ReferenceImage => &["png", "jpg", "jpeg", "webp", "bmp", "gif"],
-            Self::ExportAnimation => &["gif", "webp"],
+            Self::ExportAnimation => &["gif", "webp", "apng", "png"],
         }
     }
 
@@ -2810,6 +2810,10 @@ pub(crate) struct EditorApp {
     pub(crate) animation_tags: Vec<vpaint_io::ProjectAnimationTag>,
     pub(crate) animation_active_tag: Option<usize>,
     pub(crate) animation_export_active_tag_only: bool,
+    pub(crate) animation_selected_frames: std::collections::BTreeSet<usize>,
+    pub(crate) show_tween_dialog: bool,
+    pub(crate) tween_frame_count: usize,
+    pub(crate) tween_delay_ms: u32,
     pub(crate) show_sprite_sheet_dialog: bool,
     pub(crate) sprite_sheet_columns: u32,
     pub(crate) sprite_sheet_rows: u32,
@@ -3568,6 +3572,10 @@ impl EditorApp {
             animation_tags: Vec::new(),
             animation_active_tag: None,
             animation_export_active_tag_only: false,
+            animation_selected_frames: std::collections::BTreeSet::new(),
+            show_tween_dialog: false,
+            tween_frame_count: 3,
+            tween_delay_ms: 0,
             show_sprite_sheet_dialog: false,
             sprite_sheet_columns: 4,
             sprite_sheet_rows: 1,
@@ -5248,9 +5256,11 @@ impl EditorApp {
             || self.show_layer_properties_dialog
             || self.show_image_info_dialog
             || self.show_mcp_workchains_dialog
-            || self.show_sprite_sheet_dialog;
+            || self.show_sprite_sheet_dialog
+            || self.show_tween_dialog;
         if any {
             self.show_sprite_sheet_dialog = false;
+            self.show_tween_dialog = false;
             self.show_brightness_contrast = false;
             self.show_blur_dialog = false;
             self.show_resize_dialog = false;
@@ -5462,6 +5472,7 @@ impl EditorApp {
             || self.show_ai_models_dialog
             || self.show_reference_colorize_dialog
             || self.show_sprite_sheet_dialog
+            || self.show_tween_dialog
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {

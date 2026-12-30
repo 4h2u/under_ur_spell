@@ -4397,6 +4397,14 @@ impl EditorApp {
         let old_size = (self.doc.width(), self.doc.height());
         self.record_before_labeled("Crop");
         if self.doc.crop(rect) {
+            if self.animation_frames.len() >= 2 {
+                for (idx, frame) in self.animation_frames.iter_mut().enumerate() {
+                    if idx != self.animation_index {
+                        frame.document.crop(rect);
+                    }
+                }
+                self.animation_thumbs.clear();
+            }
             self.dirty = true;
             self.gpu_dirty = true;
             self.clear_partial_upload();
@@ -4458,13 +4466,21 @@ impl EditorApp {
 
     /// Crop every layer to the bounds of the current selection.
     pub(crate) fn crop_to_selection(&mut self) {
-        if self.doc.selection().is_none() {
+        let Some(sel_bounds) = self.doc.selection().and_then(|s| s.bounds()) else {
             self.status = "Crop: no selection.".to_owned();
             return;
-        }
+        };
         self.record_before_labeled("Image: crop");
         let old_size = (self.doc.width(), self.doc.height());
         if self.doc.crop_to_selection() {
+            if self.animation_frames.len() >= 2 {
+                for (idx, frame) in self.animation_frames.iter_mut().enumerate() {
+                    if idx != self.animation_index {
+                        frame.document.crop(sel_bounds);
+                    }
+                }
+                self.animation_thumbs.clear();
+            }
             let new_size = (self.doc.width(), self.doc.height());
             self.fit_pending = old_size != new_size;
             self.status = format!(
@@ -4556,6 +4572,19 @@ impl EditorApp {
             self.rescale_ai_zone_to(width, height);
         }
         self.doc.set_dpi(dpi_x, dpi_y);
+        if self.animation_frames.len() >= 2 {
+            for (idx, frame) in self.animation_frames.iter_mut().enumerate() {
+                if idx != self.animation_index {
+                    if !size_same {
+                        frame.document.resize_image(width, height, filter);
+                    }
+                    frame.document.set_dpi(dpi_x, dpi_y);
+                }
+            }
+            if !size_same {
+                self.animation_thumbs.clear();
+            }
+        }
         self.history
             .begin_transition_labeled(before, "Image: resize");
         self.fit_pending = !size_same;
@@ -4594,6 +4623,16 @@ impl EditorApp {
             .doc
             .resize_canvas_anchored_with_fill(width, height, anchor, fill)
         {
+            if self.animation_frames.len() >= 2 {
+                for (idx, frame) in self.animation_frames.iter_mut().enumerate() {
+                    if idx != self.animation_index {
+                        frame
+                            .document
+                            .resize_canvas_anchored_with_fill(width, height, anchor, fill);
+                    }
+                }
+                self.animation_thumbs.clear();
+            }
             self.history
                 .begin_transition_labeled(before, "Image: canvas size");
             self.dirty = true;
@@ -6827,6 +6866,7 @@ impl EditorApp {
         self.animation_history.clear();
         self.animation_last_export_bytes = None;
         self.animation_active_tag = None;
+        self.animation_selected_frames.clear();
         if let Some(anim) = anim
             && anim.frames.len() >= 2
         {
@@ -6867,6 +6907,11 @@ impl EditorApp {
         }
     }
 
+    pub(crate) fn clamp_animation_selection(&mut self) {
+        let len = self.animation_frames.len();
+        self.animation_selected_frames.retain(|&idx| idx < len);
+    }
+
     pub(crate) fn clamp_animation_tags(&mut self) {
         let last = self.animation_frames.len().saturating_sub(1);
         for tag in &mut self.animation_tags {
@@ -6879,6 +6924,7 @@ impl EditorApp {
         {
             self.animation_active_tag = None;
         }
+        self.clamp_animation_selection();
     }
 
     pub(crate) fn active_animation_tag_range(&self) -> Option<(usize, usize)> {
@@ -7183,6 +7229,245 @@ impl EditorApp {
         self.status = format!("Ping-pong: {} frames", self.animation_frames.len());
     }
 
+    /// Inserts `steps` premultiplied-alpha interpolated frames between the current
+    /// frame and the next frame (wrapping to frame 0 when looped on the last frame).
+    pub(crate) fn tween_animation_frames(&mut self, steps: usize) {
+        if let Some(lock_label) = self.active_ai_lock_on_current_session() {
+            self.status = format!(
+                "AI job running ({lock_label}) — cancel in the top bar before tweening frames."
+            );
+            return;
+        }
+        let steps = steps.clamp(1, 20);
+        let len = self.animation_frames.len();
+        if len < 2 {
+            self.status = "Tween: add at least 2 frames first.".to_owned();
+            return;
+        }
+        let next_idx = if self.animation_index + 1 < len {
+            self.animation_index + 1
+        } else if self.animation_looped {
+            0
+        } else {
+            self.status = "Tween: no next frame (enable Loop to tween last → first).".to_owned();
+            return;
+        };
+
+        self.ensure_animation_frame_histories();
+        self.sync_animation_frame();
+
+        let frame_a = self.animation_frames[self.animation_index].document.composite();
+        let frame_b = self.animation_frames[next_idx].document.composite();
+        if (frame_a.width(), frame_a.height()) != (frame_b.width(), frame_b.height()) {
+            self.error = Some("Tween: endpoint frames have mismatched dimensions.".to_owned());
+            return;
+        }
+        let width = frame_a.width();
+        let height = frame_a.height();
+        let delay_ms = if self.tween_delay_ms > 0 {
+            self.tween_delay_ms.clamp(10, 10_000)
+        } else {
+            let da = self.animation_frames[self.animation_index].delay_ms;
+            let db = self.animation_frames[next_idx].delay_ms;
+            ((u64::from(da) + u64::from(db)) / 2).clamp(10, 10_000) as u32
+        };
+
+        let mut inserted_frames = Vec::with_capacity(steps);
+        let base_name = self.doc.name.clone();
+        for k in 1..=steps {
+            let t = k as f32 / (steps + 1) as f32;
+            let inv = 1.0 - t;
+            let mut pixels = Vec::with_capacity(frame_a.pixels().len());
+            for (pa, pb) in frame_a.pixels().iter().zip(frame_b.pixels().iter()) {
+                let aa = pa.a as f32 / 255.0;
+                let ab = pb.a as f32 / 255.0;
+                let a = aa * inv + ab * t;
+                let px = if a <= 1e-6 {
+                    Rgba8::TRANSPARENT
+                } else {
+                    let r = ((pa.r as f32 * aa) * inv + (pb.r as f32 * ab) * t) / a;
+                    let g = ((pa.g as f32 * aa) * inv + (pb.g as f32 * ab) * t) / a;
+                    let b = ((pa.b as f32 * aa) * inv + (pb.b as f32 * ab) * t) / a;
+                    Rgba8::new(
+                        r.round().clamp(0.0, 255.0) as u8,
+                        g.round().clamp(0.0, 255.0) as u8,
+                        b.round().clamp(0.0, 255.0) as u8,
+                        (a * 255.0).round().clamp(0.0, 255.0) as u8,
+                    )
+                };
+                pixels.push(px);
+            }
+            let surface = Surface::from_pixels(width, height, pixels)
+                .unwrap_or_else(|| Surface::transparent(width, height));
+            inserted_frames.push(crate::app::AnimationFrame {
+                document: Document::from_surface(surface, base_name.clone()),
+                delay_ms,
+            });
+        }
+
+        let insert_at = self.animation_index + 1;
+        for (offset, frame) in inserted_frames.into_iter().enumerate() {
+            let pos = insert_at + offset;
+            self.animation_frames.insert(pos, frame);
+            let fresh = self.fresh_history();
+            self.animation_frame_histories.insert(pos, fresh);
+            if pos <= self.animation_thumbs.len() {
+                self.animation_thumbs.insert(pos, None);
+            }
+        }
+        for tag in &mut self.animation_tags {
+            if tag.start >= insert_at {
+                tag.start += steps;
+            }
+            if tag.end >= insert_at {
+                tag.end += steps;
+            }
+        }
+        self.clamp_animation_tags();
+        self.dirty = true;
+        self.gpu_dirty = true;
+        self.status = format!(
+            "Inserted {steps} tween frame(s) after frame #{}",
+            self.animation_index + 1
+        );
+    }
+
+    pub(crate) fn select_all_animation_frames(&mut self) {
+        self.animation_selected_frames = (0..self.animation_frames.len()).collect();
+    }
+
+    pub(crate) fn apply_delay_to_selected_frames(&mut self, delay_ms: u32) {
+        self.clamp_animation_selection();
+        let delay_ms = delay_ms.clamp(10, 10_000);
+        if self.animation_selected_frames.is_empty() {
+            self.animation_frames[self.animation_index].delay_ms = delay_ms;
+            self.status = format!("Set frame #{} delay to {} ms", self.animation_index + 1, delay_ms);
+            return;
+        }
+        let count = self.animation_selected_frames.len();
+        for &idx in &self.animation_selected_frames {
+            if let Some(frame) = self.animation_frames.get_mut(idx) {
+                frame.delay_ms = delay_ms;
+            }
+        }
+        self.status = format!("Applied {} ms delay to {} selected frame(s)", delay_ms, count);
+    }
+
+    pub(crate) fn delete_selected_animation_frames(&mut self) {
+        if let Some(lock_label) = self.active_ai_lock_on_current_session() {
+            self.status = format!(
+                "AI job running ({lock_label}) — cancel in the top bar before editing frames."
+            );
+            return;
+        }
+        self.clamp_animation_selection();
+        let total = self.animation_frames.len();
+        if total <= 1 || self.animation_selected_frames.is_empty() {
+            return;
+        }
+        // Sort descending so indices stay valid as we remove; always keep at least 1 frame.
+        let mut to_remove: Vec<usize> = self
+            .animation_selected_frames
+            .iter()
+            .copied()
+            .rev()
+            .collect();
+        if to_remove.len() >= total {
+            // Preserve frame 0 (the last element in descending order).
+            to_remove.pop();
+        }
+        if to_remove.is_empty() {
+            return;
+        }
+
+        self.commit_paste_transform();
+        self.cancel_canvas_transients();
+        self.ensure_animation_frame_histories();
+        self.sync_animation_frame();
+        std::mem::swap(
+            &mut self.history,
+            &mut self.animation_frame_histories[self.animation_index],
+        );
+
+        let removed_count = to_remove.len();
+        for removed in to_remove {
+            self.animation_frames.remove(removed);
+            self.animation_frame_histories.remove(removed);
+            if removed < self.animation_thumbs.len() {
+                self.animation_thumbs.remove(removed);
+            }
+            for tag in &mut self.animation_tags {
+                if tag.start > removed {
+                    tag.start -= 1;
+                }
+                if tag.end > removed {
+                    tag.end -= 1;
+                }
+            }
+            if self.animation_index > removed {
+                self.animation_index -= 1;
+            }
+        }
+        self.animation_index = self.animation_index.min(self.animation_frames.len() - 1);
+        self.doc = self.animation_frames[self.animation_index].document.clone();
+        self.history = self.fresh_history();
+        std::mem::swap(
+            &mut self.history,
+            &mut self.animation_frame_histories[self.animation_index],
+        );
+        self.animation_selected_frames.clear();
+        self.clamp_animation_tags();
+        self.dirty = true;
+        self.gpu_dirty = true;
+        self.status = format!(
+            "Deleted {removed_count} frame(s) ({} remaining)",
+            self.animation_frames.len()
+        );
+    }
+
+    /// Copies the active layer of the current frame onto every other frame in
+    /// the timeline — on top of the stack when `as_overlay` is `true`, or at
+    /// the bottom of the stack when `false`.
+    pub(crate) fn stamp_active_layer_to_all_frames(&mut self, as_overlay: bool) {
+        if let Some(lock_label) = self.active_ai_lock_on_current_session() {
+            self.status = format!(
+                "AI job running ({lock_label}) — cancel in the top bar before editing frames."
+            );
+            return;
+        }
+        if self.animation_frames.len() < 2 {
+            self.status = "Stamp Layer: add at least 2 frames first.".to_owned();
+            return;
+        }
+        self.sync_animation_frame();
+        let src_layer = self.doc.active_layer().clone();
+        let layer_name = src_layer.name.clone();
+        let mut stamped_count = 0usize;
+        for (idx, frame) in self.animation_frames.iter_mut().enumerate() {
+            if idx == self.animation_index {
+                continue;
+            }
+            let new_idx = frame.document.add_layer(layer_name.clone());
+            let new_id = frame.document.layers()[new_idx].id;
+            let mut copy = src_layer.clone();
+            copy.id = new_id;
+            frame.document.layers_mut()[new_idx] = copy;
+            if !as_overlay {
+                frame.document.move_layer(new_idx, 0);
+            }
+            stamped_count += 1;
+        }
+        self.animation_thumbs.clear();
+        self.dirty = true;
+        self.gpu_dirty = true;
+        self.status = format!(
+            "Stamped layer '{}' onto {} frame(s) ({})",
+            layer_name,
+            stamped_count,
+            if as_overlay { "Overlay" } else { "Background" }
+        );
+    }
+
     pub(crate) fn apply_fps_to_all_frames(&mut self) {
         let delay_ms = (1000 / self.animation_fps.max(1)).max(10);
         for frame in &mut self.animation_frames {
@@ -7239,21 +7524,52 @@ impl EditorApp {
             .map(|frame| frame.document.composite())
             .collect();
         let delays: Vec<u32> = slice.iter().map(|frame| frame.delay_ms).collect();
-        let result: anyhow::Result<usize> = if path
+        let ext_lower = path
             .extension()
             .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("webp"))
-        {
-            vpaint_io::save_webp_animation(&frames, &delays, &path, self.animation_looped).map(
-                |()| {
-                    std::fs::metadata(&path)
-                        .map(|meta| meta.len() as usize)
-                        .unwrap_or(0)
-                },
-            )
-        } else {
-            let options = self.gif_export_options();
-            vpaint_io::save_gif_animation_with_options(&frames, &delays, &path, &options)
+            .map(|ext| ext.to_ascii_lowercase());
+
+        if ext_lower.as_deref() == Some("png") {
+            let dir = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let prefix = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("frame");
+            match vpaint_io::save_png_sequence(&frames, dir, prefix) {
+                Ok(count) => {
+                    self.animation_last_export_bytes = None;
+                    self.error = None;
+                    self.status = format!(
+                        "PNG sequence exported ({count} frames): {}",
+                        dir.join(format!("{prefix}_0001.png")).display()
+                    );
+                }
+                Err(error) => self.error = Some(format!("Animation export: {error:#}")),
+            }
+            return;
+        }
+
+        let result: anyhow::Result<usize> = match ext_lower.as_deref() {
+            Some("apng") => {
+                vpaint_io::save_apng_animation(&frames, &delays, &path, self.animation_looped)
+            }
+            Some("webp") => {
+                vpaint_io::save_webp_animation(&frames, &delays, &path, self.animation_looped).map(
+                    |()| {
+                        std::fs::metadata(&path)
+                            .map(|meta| meta.len() as usize)
+                            .unwrap_or(0)
+                    },
+                )
+            }
+            _ => {
+                let options = self.gif_export_options();
+                vpaint_io::save_gif_animation_with_options(&frames, &delays, &path, &options)
+            }
         };
         match result {
             Ok(bytes) => {
@@ -7331,6 +7647,7 @@ impl EditorApp {
                 self.animation_history.clear();
                 self.animation_tags.clear();
                 self.animation_active_tag = None;
+                self.animation_selected_frames.clear();
                 self.animation_last_export_bytes = None;
                 self.animation_frames = surfaces
                     .into_iter()
@@ -14597,7 +14914,10 @@ mod tests {
 
         // Export animated GIF via FileDialog::ExportAnimation
         assert_eq!(FileDialog::ExportAnimation.title(), "Export Animation");
-        assert_eq!(FileDialog::ExportAnimation.extensions(), &["gif", "webp"]);
+        assert_eq!(
+            FileDialog::ExportAnimation.extensions(),
+            &["gif", "webp", "apng", "png"]
+        );
         assert_eq!(FileDialog::ExportAnimation.confirm_label(), "Export");
         let gif_path = dir.join("anim.gif");
         app.animation_dedupe_frames = false;
@@ -14908,6 +15228,172 @@ mod tests {
                     .get(Point::new(0, 0)),
                 Some(expected)
             );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn animation_tween_interpolates_premultiplied_alpha_and_syncs_tags() {
+        let mut app = crate::app::EditorApp::test_new(Document::new(2, 2));
+        // Frame 0: opaque red, 100ms
+        app.doc.active_layer_mut().surface = Surface::new(2, 2, Rgba8::new(255, 0, 0, 255));
+        app.animation_frames[0].delay_ms = 100;
+        // Frame 1: transparent black, 200ms
+        app.add_animation_frame();
+        app.doc.active_layer_mut().surface = Surface::new(2, 2, Rgba8::TRANSPARENT);
+        app.animation_frames[1].delay_ms = 200;
+        app.add_animation_tag("fade", 0, 1);
+
+        // Tween 1 frame between frame 0 and frame 1
+        app.switch_animation_frame(0);
+        app.tween_delay_ms = 0; // auto average = 150ms
+        app.tween_animation_frames(1);
+
+        assert_eq!(app.animation_frames.len(), 3);
+        assert_eq!(app.animation_frame_histories.len(), 3);
+        assert_eq!(app.animation_frames[1].delay_ms, 150);
+        // Tag end shifted to include inserted tween frame
+        assert_eq!((app.animation_tags[0].start, app.animation_tags[0].end), (0, 2));
+
+        // Midpoint pixel should be (255, 0, 0, 128) — NO dark fringe!
+        let mid = app.animation_frames[1]
+            .document
+            .composite()
+            .get(Point::new(0, 0))
+            .expect("mid pixel");
+        assert_eq!(mid.r, 255);
+        assert_eq!(mid.g, 0);
+        assert_eq!(mid.b, 0);
+        assert!((mid.a as i32 - 128).abs() <= 1, "mid alpha={}", mid.a);
+    }
+
+    #[test]
+    fn animation_batch_delay_delete_and_stamp_layer_to_all() {
+        let mut app = crate::app::EditorApp::test_new(Document::new(4, 4));
+        app.doc.active_layer_mut().surface = Surface::new(4, 4, Rgba8::RED);
+        app.add_animation_frame();
+        app.doc.active_layer_mut().surface = Surface::new(4, 4, Rgba8::GREEN);
+        app.add_animation_frame();
+        app.doc.active_layer_mut().surface = Surface::new(4, 4, Rgba8::BLUE);
+        app.add_animation_frame();
+        app.doc.active_layer_mut().surface = Surface::new(4, 4, Rgba8::WHITE);
+        assert_eq!(app.animation_frames.len(), 4);
+
+        // Batch delay on selected frames 1 & 2
+        app.animation_selected_frames = [1usize, 2].into_iter().collect();
+        app.apply_delay_to_selected_frames(275);
+        assert_eq!(app.animation_frames[1].delay_ms, 275);
+        assert_eq!(app.animation_frames[2].delay_ms, 275);
+        assert_ne!(app.animation_frames[0].delay_ms, 275);
+
+        // Stamp active layer onto all other frames as Overlay (top)
+        app.switch_animation_frame(0);
+        app.doc.add_layer("Watermark");
+        app.doc
+            .active_layer_mut()
+            .surface
+            .set(Point::new(0, 0), Rgba8::new(10, 20, 30, 255));
+        app.stamp_active_layer_to_all_frames(true);
+        for idx in 1..app.animation_frames.len() {
+            let layers = app.animation_frames[idx].document.layers();
+            assert_eq!(layers.last().unwrap().name, "Watermark");
+            assert_eq!(
+                app.animation_frames[idx]
+                    .document
+                    .composite()
+                    .get(Point::new(0, 0)),
+                Some(Rgba8::new(10, 20, 30, 255))
+            );
+        }
+
+        // Stamp a layer as Background (bottom)
+        app.doc.add_layer("Backdrop");
+        app.doc
+            .active_layer_mut()
+            .surface
+            .fill(Rgba8::new(90, 80, 70, 255));
+        app.stamp_active_layer_to_all_frames(false);
+        for idx in 1..app.animation_frames.len() {
+            assert_eq!(app.animation_frames[idx].document.layers()[0].name, "Backdrop");
+        }
+
+        // Batch delete selected frames (even when ALL are selected, keeps at least 1 frame!)
+        app.select_all_animation_frames();
+        assert_eq!(app.animation_selected_frames.len(), 4);
+        app.delete_selected_animation_frames();
+        assert_eq!(app.animation_frames.len(), 1);
+        assert_eq!(app.animation_frame_histories.len(), 1);
+        assert!(app.animation_selected_frames.is_empty());
+    }
+
+    #[test]
+    fn animation_multi_frame_resize_canvas_and_crop_keep_dimensions_consistent() {
+        let dir = std::env::temp_dir().join(format!(
+            "vpaint_wave2_sync_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut app = crate::app::EditorApp::test_new(Document::new(8, 6));
+        app.doc.active_layer_mut().surface = Surface::new(8, 6, Rgba8::RED);
+        app.add_animation_frame();
+        app.doc.active_layer_mut().surface = Surface::new(8, 6, Rgba8::BLUE);
+        app.add_animation_frame();
+        app.doc.active_layer_mut().surface = Surface::new(8, 6, Rgba8::GREEN);
+
+        // 1. Resize image
+        app.resize_image_to_with_dpi(12, 10, ResampleFilter::Nearest, 96.0, 96.0);
+        assert_eq!((app.doc.width(), app.doc.height()), (12, 10));
+        app.sync_animation_frame();
+        for frame in &app.animation_frames {
+            assert_eq!((frame.document.width(), frame.document.height()), (12, 10));
+        }
+
+        // 2. Resize canvas anchored
+        app.resize_canvas_anchored(16, 14, CanvasAnchor::Center, Rgba8::TRANSPARENT);
+        assert_eq!((app.doc.width(), app.doc.height()), (16, 14));
+        app.sync_animation_frame();
+        for frame in &app.animation_frames {
+            assert_eq!((frame.document.width(), frame.document.height()), (16, 14));
+        }
+
+        // 3. Crop document to rect
+        app.crop_document_to_rect(Rect::new(2, 2, 10, 8));
+        assert_eq!((app.doc.width(), app.doc.height()), (10, 8));
+        app.sync_animation_frame();
+        for frame in &app.animation_frames {
+            assert_eq!((frame.document.width(), frame.document.height()), (10, 8));
+        }
+
+        // 4. Crop to selection
+        app.doc.select_rect(Rect::new(1, 1, 6, 4));
+        app.crop_to_selection();
+        assert_eq!((app.doc.width(), app.doc.height()), (6, 4));
+        app.sync_animation_frame();
+        for frame in &app.animation_frames {
+            assert_eq!((frame.document.width(), frame.document.height()), (6, 4));
+        }
+
+        // 5. Export APNG & PNG sequence cleanly without any dimension mismatch!
+        let apng_path = dir.join("synced.apng");
+        app.animation_export_path = apng_path.display().to_string();
+        app.export_animation();
+        assert!(app.error.is_none(), "apng export error: {:?}", app.error);
+        assert!(apng_path.is_file());
+        assert!(app.animation_last_export_bytes.is_some_and(|b| b > 0));
+
+        let png_seq_path = dir.join("seq").join("shot.png");
+        app.animation_export_path = png_seq_path.display().to_string();
+        app.export_animation();
+        assert!(app.error.is_none(), "png seq export error: {:?}", app.error);
+        for i in 1..=3 {
+            let f = dir.join("seq").join(format!("shot_{i:04}.png"));
+            assert!(f.is_file(), "missing {}", f.display());
         }
 
         let _ = std::fs::remove_dir_all(&dir);

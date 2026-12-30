@@ -268,6 +268,168 @@ pub fn save_webp_animation(
     result
 }
 
+const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+
+fn write_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) -> anyhow::Result<()> {
+    let length = u32::try_from(data.len())
+        .map_err(|_| anyhow::anyhow!("APNG chunk payload exceeds 4 GiB limit"))?;
+    let mut crc = flate2::Crc::new();
+    crc.update(kind);
+    crc.update(data);
+    out.extend_from_slice(&length.to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    out.extend_from_slice(&crc.sum().to_be_bytes());
+    Ok(())
+}
+
+/// Extracts the raw `IHDR` payload and all `IDAT` payloads from an encoded PNG stream.
+fn extract_png_ihdr_and_idats(png: &[u8]) -> anyhow::Result<(Vec<u8>, Vec<Vec<u8>>)> {
+    if png.get(..8) != Some(&PNG_SIGNATURE) {
+        return Err(anyhow::anyhow!("APNG: encoded frame is missing PNG signature"));
+    }
+    let mut pos = 8usize;
+    let mut ihdr: Option<Vec<u8>> = None;
+    let mut idats: Vec<Vec<u8>> = Vec::new();
+    while pos + 12 <= png.len() {
+        let length = u32::from_be_bytes([png[pos], png[pos + 1], png[pos + 2], png[pos + 3]])
+            as usize;
+        let kind = &png[pos + 4..pos + 8];
+        let data_start = pos + 8;
+        let data_end = data_start
+            .checked_add(length)
+            .ok_or_else(|| anyhow::anyhow!("APNG: PNG chunk length overflow"))?;
+        if data_end + 4 > png.len() {
+            return Err(anyhow::anyhow!("APNG: truncated PNG chunk"));
+        }
+        let data = &png[data_start..data_end];
+        if kind == b"IHDR" {
+            ihdr = Some(data.to_vec());
+        } else if kind == b"IDAT" {
+            idats.push(data.to_vec());
+        } else if kind == b"IEND" {
+            break;
+        }
+        pos = data_end + 4;
+    }
+    let ihdr = ihdr.ok_or_else(|| anyhow::anyhow!("APNG: encoded frame missing IHDR chunk"))?;
+    if idats.is_empty() {
+        return Err(anyhow::anyhow!("APNG: encoded frame missing IDAT chunk"));
+    }
+    Ok((ihdr, idats))
+}
+
+fn encode_fctl_payload(
+    sequence_number: u32,
+    width: u32,
+    height: u32,
+    delay_ms: u32,
+) -> [u8; 26] {
+    let delay_num = delay_ms.clamp(10, u16::MAX as u32) as u16;
+    let delay_den: u16 = 1000;
+    let mut buf = [0u8; 26];
+    buf[0..4].copy_from_slice(&sequence_number.to_be_bytes());
+    buf[4..8].copy_from_slice(&width.to_be_bytes());
+    buf[8..12].copy_from_slice(&height.to_be_bytes());
+    buf[12..16].copy_from_slice(&0u32.to_be_bytes()); // x_offset
+    buf[16..20].copy_from_slice(&0u32.to_be_bytes()); // y_offset
+    buf[20..22].copy_from_slice(&delay_num.to_be_bytes());
+    buf[22..24].copy_from_slice(&delay_den.to_be_bytes());
+    buf[24] = 1; // APNG_DISPOSE_OP_BACKGROUND
+    buf[25] = 0; // APNG_BLEND_OP_SOURCE
+    buf
+}
+
+/// Saves animation frames as a numbered PNG image sequence (`<prefix>_0001.png`,
+/// `<prefix>_0002.png`, …) into `dir`, creating `dir` if needed.
+///
+/// Each file is written atomically via [`crate::save_image`]. Returns the number
+/// of frames written.
+pub fn save_png_sequence(frames: &[Surface], dir: &Path, prefix: &str) -> anyhow::Result<usize> {
+    if frames.is_empty() {
+        return Err(anyhow::anyhow!(
+            "PNG sequence: at least one frame is required"
+        ));
+    }
+    for frame in frames {
+        if frame.width() == 0 || frame.height() == 0 {
+            return Err(anyhow::anyhow!(
+                "PNG sequence: frames must have nonzero dimensions"
+            ));
+        }
+    }
+    let prefix = prefix.trim();
+    let prefix = if prefix.is_empty() { "frame" } else { prefix };
+    std::fs::create_dir_all(dir)?;
+    for (index, surface) in frames.iter().enumerate() {
+        let filename = format!("{prefix}_{:04}.png", index + 1);
+        let doc = vpaint_core::Document::from_surface(surface.clone(), "frame");
+        crate::save_image(&doc, &dir.join(filename))?;
+    }
+    Ok(frames.len())
+}
+
+/// Saves a lossless RGBA APNG animation atomically without external tools.
+///
+/// Returns the written file size in bytes.
+pub fn save_apng_animation(
+    frames: &[Surface],
+    delays_ms: &[u32],
+    path: &Path,
+    looped: bool,
+) -> anyhow::Result<usize> {
+    let (width, height) = validate_frames(frames, delays_ms)?;
+    let num_frames = u32::try_from(frames.len())
+        .map_err(|_| anyhow::anyhow!("APNG: too many frames"))?;
+    let num_plays: u32 = if looped { 0 } else { 1 };
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&PNG_SIGNATURE);
+
+    let png0 = crate::image_io::encode_png(&frames[0])?;
+    let (ihdr0, idats0) = extract_png_ihdr_and_idats(&png0)?;
+    write_png_chunk(&mut out, b"IHDR", &ihdr0)?;
+
+    let mut actl = [0u8; 8];
+    actl[0..4].copy_from_slice(&num_frames.to_be_bytes());
+    actl[4..8].copy_from_slice(&num_plays.to_be_bytes());
+    write_png_chunk(&mut out, b"acTL", &actl)?;
+
+    // Frame 0: fcTL (seq=0) + IDAT chunk(s)
+    let fctl0 = encode_fctl_payload(0, width, height, delays_ms[0]);
+    write_png_chunk(&mut out, b"fcTL", &fctl0)?;
+    for idat in &idats0 {
+        write_png_chunk(&mut out, b"IDAT", idat)?;
+    }
+
+    // Subsequent frames: fcTL (seq = 2*i - 1) + fdAT (seq = 2*i || IDAT bytes)
+    for (i, (surface, &delay_ms)) in frames.iter().zip(delays_ms).enumerate().skip(1) {
+        let fctl_seq = u32::try_from(2 * i - 1)
+            .map_err(|_| anyhow::anyhow!("APNG: sequence number overflow"))?;
+        let fdat_seq = u32::try_from(2 * i)
+            .map_err(|_| anyhow::anyhow!("APNG: sequence number overflow"))?;
+
+        let fctl = encode_fctl_payload(fctl_seq, width, height, delay_ms);
+        write_png_chunk(&mut out, b"fcTL", &fctl)?;
+
+        let png_i = crate::image_io::encode_png(surface)?;
+        let (_ihdr_i, idats_i) = extract_png_ihdr_and_idats(&png_i)?;
+        let idat_total: usize = idats_i.iter().map(Vec::len).sum();
+        let mut fdat = Vec::with_capacity(4 + idat_total);
+        fdat.extend_from_slice(&fdat_seq.to_be_bytes());
+        for idat in &idats_i {
+            fdat.extend_from_slice(idat);
+        }
+        write_png_chunk(&mut out, b"fdAT", &fdat)?;
+    }
+
+    write_png_chunk(&mut out, b"IEND", &[])?;
+    let len = out.len();
+    crate::atomic::write_atomic(path, &out)?;
+    Ok(len)
+}
+
+
 /// Composes equal-sized animation frames into a single grid sprite sheet surface.
 ///
 /// Frames are placed left-to-right, top-to-bottom with `columns` cells per row.
@@ -553,5 +715,109 @@ mod tests {
         assert!(slice_sprite_sheet(&frame, 1, 0, None).is_err());
         assert!(slice_sprite_sheet(&frame, 3, 1, None).is_err());
         assert!(slice_sprite_sheet(&frame, 1, 1, Some(0)).is_err());
+    }
+
+    #[test]
+    fn png_sequence_writes_numbered_files_and_validates_frames() {
+        let dir = std::env::temp_dir().join(format!(
+            "vpaint-png-seq-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let f0 = Surface::new(3, 2, vpaint_core::Rgba8::RED);
+        let f1 = Surface::new(3, 2, vpaint_core::Rgba8::GREEN);
+        let f2 = Surface::new(3, 2, vpaint_core::Rgba8::BLUE);
+
+        let count = save_png_sequence(&[f0, f1, f2], &dir, "walk").expect("save png sequence");
+        assert_eq!(count, 3);
+        for (idx, expected) in [
+            vpaint_core::Rgba8::RED,
+            vpaint_core::Rgba8::GREEN,
+            vpaint_core::Rgba8::BLUE,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let file = dir.join(format!("walk_{:04}.png", idx + 1));
+            assert!(file.is_file(), "missing {}", file.display());
+            let doc = crate::load_image(&file).expect("load sequence frame");
+            assert_eq!((doc.width(), doc.height()), (3, 2));
+            assert_eq!(
+                doc.composite().get(vpaint_core::Point::new(0, 0)),
+                Some(expected)
+            );
+        }
+
+        // Validation errors
+        assert!(save_png_sequence(&[], &dir, "empty").is_err());
+        assert!(save_png_sequence(&[Surface::transparent(0, 0)], &dir, "zero").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apng_export_writes_valid_chunks_crcs_and_decodes_frame_zero() {
+        let path = std::env::temp_dir().join(format!(
+            "vpaint-animation-apng-{}.apng",
+            std::process::id()
+        ));
+        let f0 = Surface::new(4, 3, vpaint_core::Rgba8::new(220, 40, 60, 200));
+        let f1 = Surface::new(4, 3, vpaint_core::Rgba8::new(30, 180, 90, 255));
+        let f2 = Surface::new(4, 3, vpaint_core::Rgba8::new(40, 80, 240, 128));
+        let written = save_apng_animation(&[f0, f1, f2], &[100, 150, 200], &path, true)
+            .expect("save apng");
+        let bytes = std::fs::read(&path).expect("read apng");
+        assert_eq!(written, bytes.len());
+        assert!(bytes.starts_with(&PNG_SIGNATURE));
+
+        // Walk every chunk and verify CRC32 + sequence ordering.
+        let mut pos = 8usize;
+        let mut kinds = Vec::new();
+        let mut fctl_seqs = Vec::new();
+        let mut fdat_seqs = Vec::new();
+        let mut actl_payload = None;
+        while pos < bytes.len() {
+            assert!(pos + 12 <= bytes.len(), "truncated chunk header");
+            let len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+            let kind: [u8; 4] = bytes[pos + 4..pos + 8].try_into().unwrap();
+            let data = &bytes[pos + 8..pos + 8 + len];
+            let stored_crc =
+                u32::from_be_bytes(bytes[pos + 8 + len..pos + 12 + len].try_into().unwrap());
+            let mut crc = flate2::Crc::new();
+            crc.update(&kind);
+            crc.update(data);
+            assert_eq!(stored_crc, crc.sum(), "CRC mismatch for chunk {:?}", kind);
+
+            kinds.push(kind);
+            if &kind == b"acTL" {
+                actl_payload = Some(data.to_vec());
+            } else if &kind == b"fcTL" {
+                assert_eq!(data.len(), 26);
+                let seq = u32::from_be_bytes(data[0..4].try_into().unwrap());
+                fctl_seqs.push(seq);
+            } else if &kind == b"fdAT" {
+                assert!(data.len() > 4);
+                let seq = u32::from_be_bytes(data[0..4].try_into().unwrap());
+                fdat_seqs.push(seq);
+            }
+            pos += 12 + len;
+        }
+        assert_eq!(pos, bytes.len());
+        assert_eq!(kinds.first(), Some(b"IHDR"));
+        assert_eq!(kinds.get(1), Some(b"acTL"));
+        assert_eq!(kinds.last(), Some(b"IEND"));
+        let actl = actl_payload.expect("acTL chunk");
+        assert_eq!(u32::from_be_bytes(actl[0..4].try_into().unwrap()), 3);
+        assert_eq!(u32::from_be_bytes(actl[4..8].try_into().unwrap()), 0);
+        assert_eq!(fctl_seqs, vec![0, 1, 3]);
+        assert_eq!(fdat_seqs, vec![2, 4]);
+
+        // Frame 0 decodes cleanly via standard `image::load_from_memory` (lossless RGBA!).
+        let decoded = image::load_from_memory(&bytes)
+            .expect("decode APNG frame 0")
+            .into_rgba8();
+        assert_eq!((decoded.width(), decoded.height()), (4, 3));
+        assert_eq!(decoded.get_pixel(0, 0).0, [220, 40, 60, 200]);
+
+        let _ = std::fs::remove_file(path);
     }
 }

@@ -5802,6 +5802,16 @@ impl super::app::EditorApp {
                     if ui
                         .add_enabled(
                             frame_count >= 2,
+                            crate::theme::CornerButton::new("Tween…").small(),
+                        )
+                        .on_hover_text("Insert premultiplied-alpha interpolated frames between the current and next frame")
+                        .clicked()
+                    {
+                        self.show_tween_dialog = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            frame_count >= 2,
                             crate::theme::CornerButton::new("AI Interpolate (RIFE)…").small(),
                         )
                         .clicked()
@@ -5813,6 +5823,58 @@ impl super::app::EditorApp {
                         .clicked()
                     {
                         self.show_sprite_sheet_dialog = true;
+                    }
+                    if frame_count >= 2 {
+                        ui.separator();
+                        if crate::theme::small_button(ui, "Select All")
+                            .on_hover_text("Select all frames (Ctrl+Click toggles, Shift+Click selects range)")
+                            .clicked()
+                        {
+                            self.select_all_animation_frames();
+                        }
+                        let selected_count = self.animation_selected_frames.len();
+                        if selected_count > 1 {
+                            let cur_delay = self.animation_frames[self.animation_index].delay_ms;
+                            if crate::theme::small_button(ui, "Batch Delay")
+                                .on_hover_text(format!(
+                                    "Apply current delay ({cur_delay} ms) to all {selected_count} selected frames"
+                                ))
+                                .clicked()
+                            {
+                                self.apply_delay_to_selected_frames(cur_delay);
+                            }
+                            if crate::theme::small_button(
+                                ui,
+                                format!("Delete Selected ({selected_count})"),
+                            )
+                            .on_hover_text("Delete all selected frames (always keeps at least 1 frame)")
+                            .clicked()
+                            {
+                                self.delete_selected_animation_frames();
+                            }
+                        }
+                        let mut stamp_action: Option<bool> = None;
+                        ui.menu_button("Stamp Layer → All", |ui| {
+                            if ui
+                                .button("As Overlay (Top)")
+                                .on_hover_text("Copy active layer onto the top of every other frame")
+                                .clicked()
+                            {
+                                stamp_action = Some(true);
+                                ui.close_menu();
+                            }
+                            if ui
+                                .button("As Background (Bottom)")
+                                .on_hover_text("Copy active layer onto the bottom of every other frame")
+                                .clicked()
+                            {
+                                stamp_action = Some(false);
+                                ui.close_menu();
+                            }
+                        });
+                        if let Some(as_overlay) = stamp_action {
+                            self.stamp_active_layer_to_all_frames(as_overlay);
+                        }
                     }
                 });
 
@@ -5935,6 +5997,7 @@ impl super::app::EditorApp {
                             const THUMB_H: f32 = 44.0;
                             for index in 0..self.animation_frames.len() {
                                 let is_active = index == self.animation_index;
+                                let is_selected = self.animation_selected_frames.contains(&index);
                                 let delay_ms = self.animation_frames[index].delay_ms;
                                 let tag_color = self
                                     .animation_tags
@@ -5949,11 +6012,15 @@ impl super::app::EditorApp {
                                     });
                                 let border = if is_active {
                                     egui::Stroke::new(2.0_f32, accent)
+                                } else if is_selected {
+                                    egui::Stroke::new(1.5_f32, accent.gamma_multiply(0.75))
                                 } else {
                                     ui.visuals().widgets.noninteractive.bg_stroke
                                 };
                                 let fill = if is_active {
                                     ui.visuals().selection.bg_fill.gamma_multiply(0.35)
+                                } else if is_selected {
+                                    accent.gamma_multiply(0.18)
                                 } else {
                                     ui.visuals().faint_bg_color
                                 };
@@ -6044,7 +6111,24 @@ impl super::app::EditorApp {
                         });
                     });
                 if let Some(index) = switch_to {
-                    self.switch_animation_frame(index);
+                    let mods = ctx.input(|i| i.modifiers);
+                    if mods.command || mods.ctrl {
+                        if self.animation_selected_frames.is_empty() && index != self.animation_index
+                        {
+                            self.animation_selected_frames.insert(self.animation_index);
+                        }
+                        if !self.animation_selected_frames.remove(&index) {
+                            self.animation_selected_frames.insert(index);
+                        }
+                    } else if mods.shift {
+                        let lo = self.animation_index.min(index);
+                        let hi = self.animation_index.max(index);
+                        self.animation_selected_frames = (lo..=hi).collect();
+                    } else {
+                        self.animation_selected_frames.clear();
+                        self.animation_selected_frames.insert(index);
+                        self.switch_animation_frame(index);
+                    }
                 }
 
                 // Row 3: Timing & playback
@@ -6130,8 +6214,8 @@ impl super::app::EditorApp {
                 ui.horizontal_wrapped(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.animation_export_path)
-                            .desired_width(180.0)
-                            .hint_text("animation.gif / animation.webp"),
+                            .desired_width(210.0)
+                            .hint_text("animation.gif / .apng / .webp / .png (sequence)"),
                     );
                     if crate::theme::small_button(ui, "Browse…").clicked() {
                         self.open_dialog(FileDialog::ExportAnimation);
@@ -6327,6 +6411,71 @@ impl super::app::EditorApp {
         }
         if trigger_import {
             self.import_sprite_sheet();
+        }
+    }
+
+    pub(crate) fn tween_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_tween_dialog;
+        let mut trigger_tween = false;
+        let len = self.animation_frames.len();
+        let next_label = if len < 2 {
+            "none (need ≥ 2 frames)".to_owned()
+        } else if self.animation_index + 1 < len {
+            format!("frame #{}", self.animation_index + 2)
+        } else if self.animation_looped {
+            "frame #1 (loop wrap)".to_owned()
+        } else {
+            "none (enable Loop to wrap)".to_owned()
+        };
+        let can_tween =
+            len >= 2 && (self.animation_index + 1 < len || self.animation_looped);
+        egui::Window::new("Tween Frames")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(300.0)
+            .show(ctx, |ui| {
+                ui.weak(format!(
+                    "Blend from frame #{} → {}",
+                    self.animation_index + 1,
+                    next_label
+                ));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("Frames to insert:");
+                    ui.add(
+                        egui::DragValue::new(&mut self.tween_frame_count)
+                            .range(1..=20),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Delay (ms):");
+                    ui.add(
+                        egui::DragValue::new(&mut self.tween_delay_ms)
+                            .range(0..=10_000)
+                            .suffix(" ms"),
+                    )
+                    .on_hover_text("0 = inherit average delay of the two endpoint frames");
+                    if self.tween_delay_ms == 0 {
+                        ui.weak("(auto)");
+                    }
+                });
+                ui.add_space(6.0);
+                if ui
+                    .add_enabled(
+                        can_tween,
+                        crate::theme::CornerButton::new("Insert Tween Frames"),
+                    )
+                    .clicked()
+                {
+                    trigger_tween = true;
+                }
+            });
+        self.show_tween_dialog = open;
+        if trigger_tween {
+            let steps = self.tween_frame_count;
+            self.tween_animation_frames(steps);
+            self.show_tween_dialog = false;
         }
     }
 
@@ -7081,6 +7230,9 @@ impl super::app::EditorApp {
         }
         if self.show_sprite_sheet_dialog {
             self.sprite_sheet_dialog(ctx);
+        }
+        if self.show_tween_dialog {
+            self.tween_dialog(ctx);
         }
         if self.show_ai_models_dialog {
             self.ai_models_dialog(ctx);

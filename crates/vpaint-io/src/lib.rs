@@ -81,8 +81,8 @@ mod testutil;
 
 pub use animation::{
     GifExportOptions, GifRepeatMode, compose_sprite_sheet, load_gif_animation,
-    optimize_consecutive_frames, save_gif_animation, save_gif_animation_with_options,
-    save_webp_animation, slice_sprite_sheet,
+    optimize_consecutive_frames, save_apng_animation, save_gif_animation,
+    save_gif_animation_with_options, save_png_sequence, save_webp_animation, slice_sprite_sheet,
 };
 pub use error::IoError;
 pub use image_io::{load_image, save_image, save_image_with_icc};
