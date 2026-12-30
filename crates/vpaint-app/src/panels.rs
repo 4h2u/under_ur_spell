@@ -3095,7 +3095,7 @@ impl super::app::EditorApp {
             }
             if self.show_radial_tool_options {
                 let mut open = true;
-                egui::Window::new(format!("Tool Options — {}", self.tool.label()))
+                egui::Window::new(format!("Tool Settings — {}", self.tool.label()))
                     .id(egui::Id::new("vpaint_radial_tool_options"))
                     .collapsible(false)
                     .movable(true)
@@ -3245,7 +3245,7 @@ impl super::app::EditorApp {
                 crate::app::PanelKind::Colors => "COLOR 色",
                 crate::app::PanelKind::History => "HISTORY 履歴",
                 crate::app::PanelKind::Layers => "LAYERS 層",
-                crate::app::PanelKind::Settings => "SETTINGS 設定",
+                crate::app::PanelKind::Settings => "TOOL SETTINGS 設定",
                 crate::app::PanelKind::Tools => "",
             };
             let title = egui::RichText::new(title)
