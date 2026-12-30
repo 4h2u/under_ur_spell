@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/vpaint-hero.png" width="640" alt="Vulkan Paint hero artwork">
+  <img src="assets/vpaint-hero-v2.png" width="640" alt="Vulkan Paint hero artwork">
 </p>
 
 <h1 align="center">Vulkan Paint</h1>
