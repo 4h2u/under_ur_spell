@@ -29,10 +29,21 @@ pub enum BlendMode {
     Saturation,
     Color,
     Luminosity,
+    LinearBurn,
+    LinearDodge,
+    LinearLight,
+    VividLight,
+    PinLight,
+    HardMix,
+    Subtract,
+    Divide,
+    GrainExtract,
+    GrainMerge,
+    Average,
 }
 
 impl BlendMode {
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 32] = [
         Self::Normal,
         Self::Multiply,
         Self::Screen,
@@ -54,6 +65,17 @@ impl BlendMode {
         Self::Saturation,
         Self::Color,
         Self::Luminosity,
+        Self::LinearBurn,
+        Self::LinearDodge,
+        Self::LinearLight,
+        Self::VividLight,
+        Self::PinLight,
+        Self::HardMix,
+        Self::Subtract,
+        Self::Divide,
+        Self::GrainExtract,
+        Self::GrainMerge,
+        Self::Average,
     ];
 
     pub const COUNT: usize = Self::ALL.len();
@@ -81,6 +103,17 @@ impl BlendMode {
             Self::Saturation => "Saturation",
             Self::Color => "Color",
             Self::Luminosity => "Luminosity",
+            Self::LinearBurn => "Linear Burn",
+            Self::LinearDodge => "Linear Dodge",
+            Self::LinearLight => "Linear Light",
+            Self::VividLight => "Vivid Light",
+            Self::PinLight => "Pin Light",
+            Self::HardMix => "Hard Mix",
+            Self::Subtract => "Subtract",
+            Self::Divide => "Divide",
+            Self::GrainExtract => "Grain Extract",
+            Self::GrainMerge => "Grain Merge",
+            Self::Average => "Average",
         }
     }
 
@@ -112,6 +145,17 @@ impl BlendMode {
             18 => Some(Self::Saturation),
             19 => Some(Self::Color),
             20 => Some(Self::Luminosity),
+            21 => Some(Self::LinearBurn),
+            22 => Some(Self::LinearDodge),
+            23 => Some(Self::LinearLight),
+            24 => Some(Self::VividLight),
+            25 => Some(Self::PinLight),
+            26 => Some(Self::HardMix),
+            27 => Some(Self::Subtract),
+            28 => Some(Self::Divide),
+            29 => Some(Self::GrainExtract),
+            30 => Some(Self::GrainMerge),
+            31 => Some(Self::Average),
             _ => None,
         }
     }
@@ -216,6 +260,51 @@ pub fn blend_channel(mode: BlendMode, base: f32, src: f32) -> f32 {
         BlendMode::Exclusion => base + src - 2.0 * base * src,
         // HSL modes use all three channels and are handled in blend_over_f32.
         BlendMode::Hue | BlendMode::Saturation | BlendMode::Color | BlendMode::Luminosity => src,
+        BlendMode::LinearBurn => (base + src - 1.0).max(0.0),
+        BlendMode::LinearDodge => (base + src).min(1.0),
+        BlendMode::LinearLight => (base + 2.0 * src - 1.0).clamp(0.0, 1.0),
+        BlendMode::VividLight => {
+            if src <= 0.5 {
+                let s2 = 2.0 * src;
+                if s2 <= 0.0 {
+                    0.0
+                } else {
+                    1.0 - ((1.0 - base) / s2).min(1.0)
+                }
+            } else {
+                let s2 = 2.0 * src - 1.0;
+                if s2 >= 1.0 {
+                    1.0
+                } else {
+                    (base / (1.0 - s2)).min(1.0)
+                }
+            }
+        }
+        BlendMode::PinLight => {
+            if src <= 0.5 {
+                base.min(2.0 * src)
+            } else {
+                base.max(2.0 * src - 1.0)
+            }
+        }
+        BlendMode::HardMix => {
+            if base + src >= 1.0 {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        BlendMode::Subtract => (base - src).max(0.0),
+        BlendMode::Divide => {
+            if src <= 0.0 {
+                1.0
+            } else {
+                (base / src).min(1.0)
+            }
+        }
+        BlendMode::GrainExtract => (base - src + 0.5).clamp(0.0, 1.0),
+        BlendMode::GrainMerge => (base + src - 0.5).clamp(0.0, 1.0),
+        BlendMode::Average => (base + src) * 0.5,
     };
     unit(out)
 }
@@ -426,7 +515,12 @@ mod tests {
                 | BlendMode::SoftLight
                 | BlendMode::Hue
                 | BlendMode::Saturation
-                | BlendMode::Color => Rgba8::BLACK,
+                | BlendMode::Color
+                | BlendMode::LinearBurn
+                | BlendMode::Subtract
+                | BlendMode::Divide
+                | BlendMode::GrainExtract => Rgba8::BLACK,
+                BlendMode::GrainMerge | BlendMode::Average => Rgba8::new(128, 128, 128, 255),
                 _ => Rgba8::WHITE,
             };
             assert_eq!(out, expected_black, "{mode:?} over black");
@@ -439,7 +533,12 @@ mod tests {
                 | BlendMode::Darken
                 | BlendMode::ColorBurn
                 | BlendMode::HardLight
-                | BlendMode::Luminosity => Rgba8::BLACK,
+                | BlendMode::Luminosity
+                | BlendMode::LinearBurn
+                | BlendMode::LinearLight
+                | BlendMode::VividLight
+                | BlendMode::PinLight => Rgba8::BLACK,
+                BlendMode::GrainMerge | BlendMode::Average => Rgba8::new(128, 128, 128, 255),
                 _ => Rgba8::WHITE,
             };
             assert_eq!(out, expected_white, "{mode:?} over white");
@@ -667,8 +766,8 @@ mod tests {
 
     #[test]
     fn new_blend_modes_metadata_ids_and_serde() {
-        assert_eq!(BlendMode::COUNT, 21);
-        assert_eq!(BlendMode::ALL.len(), 21);
+        assert_eq!(BlendMode::COUNT, 32);
+        assert_eq!(BlendMode::ALL.len(), 32);
         let expected = [
             (BlendMode::ColorBurn, 8u32, "Color Burn", "\"color_burn\""),
             (BlendMode::ColorDodge, 9, "Color Dodge", "\"color_dodge\""),
@@ -687,7 +786,7 @@ mod tests {
             assert_eq!(BlendMode::ALL[id as usize], mode);
         }
         assert_eq!(BlendMode::from_shader_id(14), Some(BlendMode::SoftLight));
-        assert_eq!(BlendMode::from_shader_id(21), None);
+        assert_eq!(BlendMode::from_shader_id(32), None);
         assert_eq!(BlendMode::from_shader_id(u32::MAX), None);
     }
 

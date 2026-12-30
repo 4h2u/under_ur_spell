@@ -117,6 +117,54 @@ fn blend_channel(mode: u32, base: f32, src: f32) -> f32 {
         }
     } else if (mode == 16u) {
         out = b + s - 2.0 * b * s;
+    } else if (mode == 21u) {
+        out = max(b + s - 1.0, 0.0);
+    } else if (mode == 22u) {
+        out = min(b + s, 1.0);
+    } else if (mode == 23u) {
+        out = clamp(b + 2.0 * s - 1.0, 0.0, 1.0);
+    } else if (mode == 24u) {
+        if (s <= 0.5) {
+            let s2 = 2.0 * s;
+            if (s2 <= 0.0) {
+                out = 0.0;
+            } else {
+                out = 1.0 - min((1.0 - b) / s2, 1.0);
+            }
+        } else {
+            let s2 = 2.0 * s - 1.0;
+            if (s2 >= 1.0) {
+                out = 1.0;
+            } else {
+                out = min(b / (1.0 - s2), 1.0);
+            }
+        }
+    } else if (mode == 25u) {
+        if (s <= 0.5) {
+            out = min(b, 2.0 * s);
+        } else {
+            out = max(b, 2.0 * s - 1.0);
+        }
+    } else if (mode == 26u) {
+        if (b + s >= 1.0) {
+            out = 1.0;
+        } else {
+            out = 0.0;
+        }
+    } else if (mode == 27u) {
+        out = max(b - s, 0.0);
+    } else if (mode == 28u) {
+        if (s <= 0.0) {
+            out = 1.0;
+        } else {
+            out = min(b / s, 1.0);
+        }
+    } else if (mode == 29u) {
+        out = clamp(b - s + 0.5, 0.0, 1.0);
+    } else if (mode == 30u) {
+        out = clamp(b + s - 0.5, 0.0, 1.0);
+    } else if (mode == 31u) {
+        out = (b + s) * 0.5;
     } else {
         out = s;
     }
