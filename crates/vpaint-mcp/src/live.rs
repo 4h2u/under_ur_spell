@@ -32,12 +32,13 @@ const ERR_INVALID_PARAMS: i64 = -32602;
 
 const LIVE_IO_TIMEOUT_SECS: u64 = 60;
 
-/// Ordered names of all 10 Live GUI MCP tools.
+/// Ordered names of all 11 Live GUI MCP tools.
 pub const LIVE_TOOL_NAMES: &[&str] = &[
     "live_status",
     "live_screenshot",
     "live_layers",
     "live_draw",
+    "live_paste_image",
     "live_apply_effect",
     "live_sweep_preview",
     "live_selection",
@@ -53,7 +54,7 @@ Recommended workflow: \
 2) live_screenshot (optionally with `crop: \"ai_zone\"` or `grid_overlay: true`) to see the current canvas and pixel coordinates; \
 3) live_layers to add/select/rename/reorder layers or adjust visibility, opacity, and blend mode (if `ai_zone.lock_layer` is true, stay on the active layer); \
 4) live_selection to set or modify marching-ants selections live; \
-5) live_draw / live_selection_edit / live_apply_effect to edit the active layer with real GUI undo steps (automatically clipped to `ai_zone` when active); \
+5) live_draw / live_paste_image / live_selection_edit / live_apply_effect to edit the active layer with real GUI undo steps (automatically clipped to `ai_zone` when active; `live_paste_image` lets image-generation models paste PNG/JPG/WebP files or base64 images directly into `ai_zone`); \
 6) live_sweep_preview to compare classical effect variants non-destructively in a contact sheet before applying; \
 7) live_undo_redo to step through the editor's undo/redo history; \
 8) live_export to write the current composite atomically to disk without modifying the open document.";
@@ -325,6 +326,81 @@ pub fn live_tool_definitions() -> Vec<Value> {
                     "grid_overlay": grid_overlay_schema
                 },
                 "required": ["ops"]
+            }
+        }),
+        json!({
+            "name": "live_paste_image",
+            "description": "Paste a raster image (from a local `path` or `image_base64` PNG/JPG/WebP/GIF/BMP) directly onto the active layer in the open GUI window as one real GUI undo step. When an AI Work Zone is active, defaults to fitting (`fit: \"cover\"`) into the AI Work Zone's bounding box and strictly clips all pixels to the AI Work Zone mask (including Ellipse and Lasso shapes).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Local file path to an image (PNG, JPG, WebP, AVIF, GIF, BMP, TIFF). Provide either `path` or `image_base64`."
+                    },
+                    "image_base64": {
+                        "type": "string",
+                        "description": "Base64-encoded image bytes (raw base64 or `data:image/...;base64,...` data URI). Provide either `path` or `image_base64`."
+                    },
+                    "fit": {
+                        "type": "string",
+                        "enum": ["cover", "contain", "stretch", "none"],
+                        "description": "How to scale the image into the target box. Defaults to \"cover\" when an AI Work Zone is active or `width`/`height` are given, otherwise \"none\" (1:1 pixels)."
+                    },
+                    "x": {
+                        "type": "integer",
+                        "description": "Destination left coordinate in document pixels (defaults to AI Work Zone left when active, else 0)."
+                    },
+                    "y": {
+                        "type": "integer",
+                        "description": "Destination top coordinate in document pixels (defaults to AI Work Zone top when active, else 0)."
+                    },
+                    "width": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Destination target box width in document pixels (defaults to AI Work Zone width when active, else source width)."
+                    },
+                    "height": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Destination target box height in document pixels (defaults to AI Work Zone height when active, else source height)."
+                    },
+                    "opacity": {
+                        "type": "number",
+                        "minimum": 0.0,
+                        "maximum": 1.0,
+                        "default": 1.0,
+                        "description": "Compositing opacity in 0.0..=1.0."
+                    },
+                    "blend_mode": {
+                        "type": "string",
+                        "default": "normal",
+                        "description": "snake_case BlendMode (e.g. \"normal\", \"multiply\", \"screen\", \"overlay\", \"soft_light\")."
+                    },
+                    "interpolation": {
+                        "type": "string",
+                        "enum": ["bilinear", "nearest"],
+                        "default": "bilinear",
+                        "description": "Resampling filter when scaling the pasted image."
+                    },
+                    "ignore_mask": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Ignore the active GUI selection mask when no AI Work Zone is active. Never bypasses an active AI Work Zone."
+                    },
+                    "respect_selection": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When an AI Work Zone is active, intersect it with the human's active GUI selection instead of operating independently inside the full AI Work Zone."
+                    },
+                    "preview_max_dim": {
+                        "type": "integer",
+                        "minimum": 64,
+                        "maximum": 1536,
+                        "default": 512
+                    },
+                    "grid_overlay": grid_overlay_schema
+                }
             }
         }),
         json!({
@@ -787,7 +863,7 @@ impl LiveMcpServer {
     }
 }
 
-const MAX_STDIN_LINE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_STDIN_LINE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_IPC_RESPONSE_BYTES: u64 = 32 * 1024 * 1024;
 
 enum BoundedRead {
@@ -1039,9 +1115,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn live_tool_definitions_lists_all_10_tools() {
+    fn live_tool_definitions_lists_all_11_tools() {
         let defs = live_tool_definitions();
-        assert_eq!(defs.len(), 10);
+        assert_eq!(defs.len(), 11);
         let names: Vec<&str> = defs
             .iter()
             .map(|d| d["name"].as_str().expect("tool name"))
@@ -1158,7 +1234,7 @@ mod tests {
         assert_eq!(lines[1]["result"], json!({}));
 
         assert_eq!(lines[2]["id"], 3);
-        assert_eq!(lines[2]["result"]["tools"].as_array().unwrap().len(), 10);
+        assert_eq!(lines[2]["result"]["tools"].as_array().unwrap().len(), 11);
 
         assert_eq!(lines[3]["id"], 4);
         assert_eq!(lines[3]["result"]["isError"], true);

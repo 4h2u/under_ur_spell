@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use vpaint_core::geom::{Point, Rect};
 use vpaint_core::{
     BlendMode, EffectSpec, Rgba8, Selection, SelectionCombineMode, Surface, apply_effect,
-    apply_masked,
+    apply_masked, blend_over,
 };
 use vpaint_headless::{
     ChainStep, default_workflows_dir, effect_name, list_workflows, load_workflow, parse_step_value,
@@ -33,7 +33,7 @@ use vpaint_headless::{
 };
 use vpaint_mcp::contact_sheet::{
     CheckerboardMode, ContactTile, CropRect, DEFAULT_TILE_SIZE, apply_crop, compose_contact_sheet,
-    encode_surface_png_base64, prepare_preview_surface_with_grid,
+    decode_image_base64, encode_surface_png_base64, prepare_preview_surface_with_grid,
 };
 use vpaint_mcp::draw_ops::{execute_draw_batch, parse_points_array};
 use vpaint_mcp::mask_ops::{
@@ -388,6 +388,7 @@ impl EditorApp {
             "live_screenshot" => self.live_tool_screenshot(args),
             "live_layers" => self.live_tool_layers(args),
             "live_draw" => self.live_tool_draw(args),
+            "live_paste_image" => self.live_tool_paste_image(args),
             "live_apply_effect" => self.live_tool_apply_effect(args),
             "live_sweep_preview" => self.live_tool_sweep_preview(args),
             "live_selection" => self.live_tool_selection(args),
@@ -1027,6 +1028,204 @@ impl EditorApp {
         let payload = json!({
             "ops_applied": op_names.len(),
             "ops": op_names,
+            "mask_used": mask_used,
+            "clipped_to_ai_zone": clipped_to_ai_zone,
+            "active_layer_index": self.doc.active_index(),
+            "width": composite.width(),
+            "height": composite.height(),
+            "undo_count": self.history.undo_labels().count(),
+            "metrics": metrics,
+            "grid_overlay": grid_overlay,
+        });
+        Ok(ToolResult::ok_image_and_json(png_b64, &payload))
+    }
+
+    fn live_tool_paste_image(&mut self, args: &Value) -> Result<ToolResult, String> {
+        self.ensure_no_active_gui_interaction()?;
+        if self.doc.active_layer().is_group() {
+            return Err("active layer is a group; select a bitmap layer first".to_owned());
+        }
+
+        let path_arg = args.get("path").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+        let b64_arg = args
+            .get("image_base64")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let source: Surface = match (path_arg, b64_arg) {
+            (Some(_), Some(_)) => {
+                return Err("provide either `path` or `image_base64`, not both".to_owned());
+            }
+            (None, None) => {
+                return Err("missing required parameter `path` or `image_base64`".to_owned());
+            }
+            (Some(raw_path), None) => vpaint_io::load_image(Path::new(raw_path))
+                .map_err(|err| format!("failed to load image `{raw_path}`: {err}"))?
+                .composite(),
+            (None, Some(b64)) => decode_image_base64(b64)?,
+        };
+        if source.width() == 0 || source.height() == 0 {
+            return Err("source image is empty".to_owned());
+        }
+
+        let ignore_mask = args
+            .get("ignore_mask")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let respect_selection = args
+            .get("respect_selection")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let opacity = args
+            .get("opacity")
+            .and_then(Value::as_f64)
+            .map(|v| (v as f32).clamp(0.0, 1.0))
+            .unwrap_or(1.0);
+        let blend_mode = if let Some(raw_mode) = args.get("blend_mode").and_then(Value::as_str) {
+            let norm = raw_mode.trim().to_ascii_lowercase();
+            serde_json::from_value::<BlendMode>(Value::String(norm.clone())).map_err(|_| {
+                format!(
+                    "invalid `blend_mode` `{norm}` (expected snake_case BlendMode such as normal, multiply, screen, overlay, soft_light, etc.)"
+                )
+            })?
+        } else {
+            BlendMode::Normal
+        };
+        let nearest = match args
+            .get("interpolation")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            None | Some("bilinear") => false,
+            Some("nearest") => true,
+            Some(other) => {
+                return Err(format!(
+                    "invalid `interpolation` `{other}` (expected \"bilinear\" or \"nearest\")"
+                ));
+            }
+        };
+        let preview_max_dim = parse_preview_max_dim(args, 512);
+        let grid_overlay = parse_grid_overlay(args);
+
+        let ai_zone_bounds = self.active_ai_zone().and_then(Selection::bounds);
+        let clipped_to_ai_zone = self.active_ai_zone().is_some();
+        let effective_mask = self.effective_ai_mask(ignore_mask, respect_selection)?;
+        let mask_used = effective_mask.is_some();
+
+        let explicit_x = args
+            .get("x")
+            .and_then(Value::as_i64)
+            .map(|v| i32::try_from(v).map_err(|_| "`x` out of i32 range".to_owned()))
+            .transpose()?;
+        let explicit_y = args
+            .get("y")
+            .and_then(Value::as_i64)
+            .map(|v| i32::try_from(v).map_err(|_| "`y` out of i32 range".to_owned()))
+            .transpose()?;
+        let explicit_w = args
+            .get("width")
+            .and_then(Value::as_u64)
+            .map(|v| {
+                let w = u32::try_from(v).map_err(|_| "`width` out of u32 range".to_owned())?;
+                if w == 0 {
+                    return Err("`width` must be >= 1".to_owned());
+                }
+                Ok(w)
+            })
+            .transpose()?;
+        let explicit_h = args
+            .get("height")
+            .and_then(Value::as_u64)
+            .map(|v| {
+                let h = u32::try_from(v).map_err(|_| "`height` out of u32 range".to_owned())?;
+                if h == 0 {
+                    return Err("`height` must be >= 1".to_owned());
+                }
+                Ok(h)
+            })
+            .transpose()?;
+
+        let default_fit = if ai_zone_bounds.is_some() || explicit_w.is_some() || explicit_h.is_some()
+        {
+            "cover"
+        } else {
+            "none"
+        };
+        let fit_mode = args
+            .get("fit")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_else(|| default_fit.to_owned());
+        if !matches!(fit_mode.as_str(), "cover" | "contain" | "stretch" | "none") {
+            return Err(format!(
+                "invalid `fit` `{fit_mode}` (expected \"cover\", \"contain\", \"stretch\", or \"none\")"
+            ));
+        }
+
+        let target_x = explicit_x.unwrap_or_else(|| ai_zone_bounds.map_or(0, |b| b.x));
+        let target_y = explicit_y.unwrap_or_else(|| ai_zone_bounds.map_or(0, |b| b.y));
+        let target_w = explicit_w.unwrap_or_else(|| {
+            if let Some(b) = ai_zone_bounds {
+                b.width
+            } else if fit_mode == "none" {
+                source.width()
+            } else {
+                self.doc.width()
+            }
+        });
+        let target_h = explicit_h.unwrap_or_else(|| {
+            if let Some(b) = ai_zone_bounds {
+                b.height
+            } else if fit_mode == "none" {
+                source.height()
+            } else {
+                self.doc.height()
+            }
+        });
+
+        let mut dst = self.doc.active_layer().surface.clone();
+        let (placed_rect, pixels_written) = paste_surface_into_target(
+            &mut dst,
+            &source,
+            Rect::new(target_x, target_y, target_w, target_h),
+            &fit_mode,
+            effective_mask.as_ref(),
+            blend_mode,
+            opacity,
+            nearest,
+        );
+
+        let label = "Live MCP: paste image".to_owned();
+        self.record_before_labeled(label.clone());
+        self.doc.active_layer_mut().surface = dst;
+        self.thumbnails_dirty = true;
+        self.status = label;
+        self.error = None;
+
+        let composite = self.doc.composite();
+        let metrics = compute_metrics(&composite, None);
+        let preview = prepare_preview_surface_with_grid(
+            &composite,
+            preview_max_dim,
+            CheckerboardMode::Auto,
+            grid_overlay,
+        );
+        let png_b64 = encode_surface_png_base64(&preview)?;
+
+        let payload = json!({
+            "source_width": source.width(),
+            "source_height": source.height(),
+            "fit": fit_mode,
+            "placed_rect": {
+                "x": placed_rect.x,
+                "y": placed_rect.y,
+                "width": placed_rect.width,
+                "height": placed_rect.height,
+            },
+            "pixels_written": pixels_written,
+            "opacity": opacity,
+            "blend_mode": blend_mode,
             "mask_used": mask_used,
             "clipped_to_ai_zone": clipped_to_ai_zone,
             "active_layer_index": self.doc.active_index(),
@@ -1779,7 +1978,7 @@ fn run_live_listener_loop(
         let Ok(read_stream) = stream.try_clone() else {
             continue;
         };
-        const MAX_LIVE_IPC_LINE_BYTES: u64 = 4 * 1024 * 1024;
+        const MAX_LIVE_IPC_LINE_BYTES: u64 = 32 * 1024 * 1024;
         let mut reader = BufReader::new(read_stream);
         let mut line = String::new();
         match reader
@@ -1907,7 +2106,7 @@ fn run_live_tcp_listener_loop(
         let Ok(read_stream) = stream.try_clone() else {
             continue;
         };
-        const MAX_LIVE_IPC_LINE_BYTES: u64 = 4 * 1024 * 1024;
+        const MAX_LIVE_IPC_LINE_BYTES: u64 = 32 * 1024 * 1024;
         let mut reader = BufReader::new(read_stream);
         let mut line = String::new();
         match reader
@@ -2130,6 +2329,169 @@ fn draw_ai_zone_border(surface: &mut Surface, zone: &Selection) {
             }
         }
     }
+}
+
+/// Composites `source` into `dst` inside `target` using `fit_mode`
+/// (`"cover"`, `"contain"`, `"stretch"`, `"none"`), strictly clipped to `mask`
+/// (preserving anti-aliased/feathered mask coverage).
+#[allow(clippy::too_many_arguments)]
+fn paste_surface_into_target(
+    dst: &mut Surface,
+    source: &Surface,
+    target: Rect,
+    fit_mode: &str,
+    mask: Option<&Selection>,
+    blend_mode: BlendMode,
+    opacity: f32,
+    nearest: bool,
+) -> (Rect, u64) {
+    let sw = source.width();
+    let sh = source.height();
+    let dw = dst.width();
+    let dh = dst.height();
+    if sw == 0
+        || sh == 0
+        || dw == 0
+        || dh == 0
+        || target.width == 0
+        || target.height == 0
+        || opacity <= 0.0
+    {
+        return (Rect::new(target.x, target.y, 0, 0), 0);
+    }
+
+    let (placed, scale_x, scale_y, src_off_x, src_off_y) = match fit_mode {
+        "none" => (Rect::new(target.x, target.y, sw, sh), 1.0_f32, 1.0_f32, 0.0_f32, 0.0_f32),
+        "stretch" => (
+            target,
+            sw as f32 / target.width as f32,
+            sh as f32 / target.height as f32,
+            0.0_f32,
+            0.0_f32,
+        ),
+        "contain" => {
+            let scale = (target.width as f32 / sw as f32).min(target.height as f32 / sh as f32);
+            let pw = (sw as f32 * scale).round().max(1.0) as u32;
+            let ph = (sh as f32 * scale).round().max(1.0) as u32;
+            let px = target.x + (target.width as i32 - pw as i32) / 2;
+            let py = target.y + (target.height as i32 - ph as i32) / 2;
+            (
+                Rect::new(px, py, pw, ph),
+                sw as f32 / pw as f32,
+                sh as f32 / ph as f32,
+                0.0_f32,
+                0.0_f32,
+            )
+        }
+        _ => {
+            // "cover": uniform scale filling `target`, centered.
+            let scale = (target.width as f32 / sw as f32).max(target.height as f32 / sh as f32);
+            let inv = 1.0 / scale;
+            let off_x = (sw as f32 - target.width as f32 * inv) * 0.5;
+            let off_y = (sh as f32 - target.height as f32 * inv) * 0.5;
+            (target, inv, inv, off_x, off_y)
+        }
+    };
+
+    let x0 = placed.x.max(0);
+    let y0 = placed.y.max(0);
+    let x1 = (placed.x.saturating_add(placed.width as i32)).min(dw as i32);
+    let y1 = (placed.y.saturating_add(placed.height as i32)).min(dh as i32);
+    if x0 >= x1 || y0 >= y1 {
+        return (placed, 0);
+    }
+
+    let mut written = 0_u64;
+    for dy in y0..y1 {
+        let v = ((dy - placed.y) as f32 + 0.5) * scale_y + src_off_y;
+        for dx in x0..x1 {
+            let cov = match mask {
+                Some(sel) => sel.coverage(Point::new(dx, dy)),
+                None => 255,
+            };
+            if cov == 0 {
+                continue;
+            }
+            let u = ((dx - placed.x) as f32 + 0.5) * scale_x + src_off_x;
+            let src_px = if nearest {
+                sample_surface_nearest(source, u, v)
+            } else {
+                sample_surface_bilinear(source, u, v)
+            };
+            if src_px.a == 0 {
+                continue;
+            }
+            let eff_opacity = opacity * (f32::from(cov) / 255.0);
+            let p = Point::new(dx, dy);
+            if let Some(base_px) = dst.get(p) {
+                let blended = blend_over(base_px, src_px, blend_mode, eff_opacity);
+                let _ = dst.set(p, blended);
+                written += 1;
+            }
+        }
+    }
+
+    (placed, written)
+}
+
+fn sample_surface_nearest(surface: &Surface, u: f32, v: f32) -> Rgba8 {
+    let sx = (u.floor() as i32).clamp(0, surface.width() as i32 - 1);
+    let sy = (v.floor() as i32).clamp(0, surface.height() as i32 - 1);
+    surface
+        .get(Point::new(sx, sy))
+        .unwrap_or(Rgba8::TRANSPARENT)
+}
+
+/// Premultiplied-alpha bilinear sampler so transparent edges never bleed dark halos.
+fn sample_surface_bilinear(surface: &Surface, u: f32, v: f32) -> Rgba8 {
+    let w = surface.width() as i32;
+    let h = surface.height() as i32;
+    let fx = (u - 0.5).clamp(0.0, (w - 1).max(0) as f32);
+    let fy = (v - 0.5).clamp(0.0, (h - 1).max(0) as f32);
+    let x0 = fx.floor() as i32;
+    let y0 = fy.floor() as i32;
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+
+    let p00 = surface.get(Point::new(x0, y0)).unwrap_or(Rgba8::TRANSPARENT);
+    let p10 = surface.get(Point::new(x1, y0)).unwrap_or(Rgba8::TRANSPARENT);
+    let p01 = surface.get(Point::new(x0, y1)).unwrap_or(Rgba8::TRANSPARENT);
+    let p11 = surface.get(Point::new(x1, y1)).unwrap_or(Rgba8::TRANSPARENT);
+
+    let w00 = (1.0 - tx) * (1.0 - ty);
+    let w10 = tx * (1.0 - ty);
+    let w01 = (1.0 - tx) * ty;
+    let w11 = tx * ty;
+
+    let premul = |c: Rgba8| -> [f32; 4] {
+        let a = f32::from(c.a) / 255.0;
+        [
+            (f32::from(c.r) / 255.0) * a,
+            (f32::from(c.g) / 255.0) * a,
+            (f32::from(c.b) / 255.0) * a,
+            a,
+        ]
+    };
+    let c00 = premul(p00);
+    let c10 = premul(p10);
+    let c01 = premul(p01);
+    let c11 = premul(p11);
+
+    let a = c00[3] * w00 + c10[3] * w10 + c01[3] * w01 + c11[3] * w11;
+    if a <= 1e-6 {
+        return Rgba8::TRANSPARENT;
+    }
+    let r = (c00[0] * w00 + c10[0] * w10 + c01[0] * w01 + c11[0] * w11) / a;
+    let g = (c00[1] * w00 + c10[1] * w10 + c01[1] * w01 + c11[1] * w11) / a;
+    let b = (c00[2] * w00 + c10[2] * w10 + c01[2] * w01 + c11[2] * w11) / a;
+    Rgba8::new(
+        (r.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (g.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (b.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (a.clamp(0.0, 1.0) * 255.0).round() as u8,
+    )
 }
 
 #[cfg(test)]
@@ -2725,5 +3087,120 @@ mod tests {
             Some(bg)
         );
         assert_eq!(app.history.undo_labels().count(), 0);
+    }
+
+    #[test]
+    fn live_paste_image_base64_auto_fits_and_clips_to_ellipse_ai_zone() {
+        let mut doc = Document::new(64, 64);
+        let bg = Rgba8::opaque(20, 30, 40);
+        doc.active_layer_mut().surface.fill(bg);
+        let mut app = EditorApp::test_new(doc);
+
+        // Set an Ellipse AI Zone covering (16..48, 16..48).
+        let ellipse = Selection::ellipse(64, 64, Rect::new(16, 16, 32, 32));
+        app.ai_zone = Some(ellipse);
+
+        // Build a 12x8 solid magenta source image and encode as a data URI.
+        let magenta = Rgba8::opaque(240, 40, 180);
+        let src = Surface::new(12, 8, magenta);
+        let b64 = encode_surface_png_base64(&src).expect("encode png");
+        let data_uri = format!("data:image/png;base64,{b64}");
+
+        let res = app.execute_live_tool(
+            "live_paste_image",
+            &json!({
+                "image_base64": data_uri,
+                "ignore_mask": true
+            }),
+        );
+        assert!(has_image(&res));
+        let json = extract_json(&res);
+        assert_eq!(json["clipped_to_ai_zone"], true);
+        assert_eq!(json["mask_used"], true);
+        assert_eq!(json["fit"], "cover");
+        assert_eq!(json["undo_count"], 1);
+        assert!(json["pixels_written"].as_u64().unwrap() > 0);
+
+        // Center of the ellipse MUST be painted magenta.
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(32, 32)),
+            Some(magenta)
+        );
+        // Bounding-box corner (16, 16) is OUTSIDE the ellipse and MUST remain untouched.
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(16, 16)),
+            Some(bg)
+        );
+        // Pixel completely outside AI Zone MUST remain untouched.
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(4, 4)),
+            Some(bg)
+        );
+
+        // One undo step restores the entire layer.
+        app.undo();
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(32, 32)),
+            Some(bg)
+        );
+    }
+
+    #[test]
+    fn live_paste_image_from_path_supports_contain_opacity_and_validation() {
+        let mut doc = Document::new(40, 40);
+        let bg = Rgba8::opaque(0, 0, 0);
+        doc.active_layer_mut().surface.fill(bg);
+        let mut app = EditorApp::test_new(doc);
+
+        // Save a 20x10 pure white PNG to a temp file.
+        let src = Surface::new(20, 10, Rgba8::opaque(255, 255, 255));
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "vpaint_live_paste_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let img_path = tmp_dir.join("gen.png");
+        vpaint_io::save_image(&Document::from_surface(src, "gen"), &img_path).expect("save png");
+
+        let res = app.execute_live_tool(
+            "live_paste_image",
+            &json!({
+                "path": img_path.to_string_lossy(),
+                "x": 10,
+                "y": 10,
+                "width": 20,
+                "height": 20,
+                "fit": "contain",
+                "opacity": 0.5,
+                "interpolation": "nearest"
+            }),
+        );
+        let json = extract_json(&res);
+        assert_eq!(json["fit"], "contain");
+        assert_eq!(json["placed_rect"]["x"], 10);
+        assert_eq!(json["placed_rect"]["y"], 15);
+        assert_eq!(json["placed_rect"]["width"], 20);
+        assert_eq!(json["placed_rect"]["height"], 10);
+        assert_eq!(json["undo_count"], 1);
+
+        // Center pixel blended at 50% white over black -> ~128 gray.
+        let mid = app
+            .doc
+            .active_layer()
+            .surface
+            .get(Point::new(20, 20))
+            .unwrap();
+        assert!((mid.r as i32 - 128).abs() <= 2, "expected ~128, got {mid:?}");
+        // Letterboxed top bar inside target rect (y=11) stays black.
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(20, 11)),
+            Some(bg)
+        );
+
+        // Missing both `path` and `image_base64` returns an error.
+        let err_res = app.execute_live_tool("live_paste_image", &json!({}));
+        assert!(err_res.is_error);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

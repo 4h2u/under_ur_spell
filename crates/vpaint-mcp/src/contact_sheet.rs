@@ -763,6 +763,38 @@ pub fn encode_surface_png_base64(surface: &Surface) -> Result<String, String> {
     Ok(base64::engine::general_purpose::STANDARD.encode(&png_bytes))
 }
 
+/// Decodes a base64-encoded image (raw base64 or `data:image/...;base64,...`)
+/// into an RGBA8 [`Surface`]. Supports PNG, JPEG, WebP, GIF, BMP, and TIFF.
+pub fn decode_image_base64(input: &str) -> Result<Surface, String> {
+    let trimmed = input.trim();
+    let payload = if let Some(rest) = trimmed.strip_prefix("data:") {
+        rest.split_once(";base64,")
+            .map(|(_, b64)| b64)
+            .ok_or_else(|| "invalid data URI: expected `;base64,` payload".to_owned())?
+    } else {
+        trimmed
+    };
+    let clean: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
+    if clean.is_empty() {
+        return Err("image_base64 is empty".to_owned());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(clean)
+        .map_err(|err| format!("invalid base64 image data: {err}"))?;
+    let dyn_img = image::load_from_memory(&bytes)
+        .map_err(|err| format!("failed to decode image bytes: {err}"))?;
+    let rgba = dyn_img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 {
+        return Err(format!("decoded image has zero dimension ({w}x{h})"));
+    }
+    let mut surface = Surface::new(w, h, Rgba8::TRANSPARENT);
+    for (dst, px) in surface.pixels_mut().iter_mut().zip(rgba.pixels()) {
+        *dst = Rgba8::new(px[0], px[1], px[2], px[3]);
+    }
+    Ok(surface)
+}
+
 fn fill_rect(surface: &mut Surface, x: u32, y: u32, w: u32, h: u32, color: Rgba8) {
     let sw = surface.width();
     let sh = surface.height();
