@@ -42,14 +42,28 @@ impl LayerMask {
         } else {
             1.0
         };
-        for (pixel, mask) in result.pixels_mut().iter_mut().zip(mask.pixels()) {
-            let coverage = f32::from(mask.a) / 255.0;
-            let coverage = if self.invert {
-                1.0 - coverage
-            } else {
-                coverage
-            };
-            pixel.a = (f32::from(pixel.a) * coverage * density).round() as u8;
+        let w = result.width() as usize;
+        let h = result.height() as usize;
+        let mask_px = mask.pixels();
+        let invert = self.invert;
+        if w * h == mask_px.len() {
+            crate::parallel::par_rows_mut(result.pixels_mut(), w, h, |y, row_out| {
+                let m_row = &mask_px[y * w..(y + 1) * w];
+                for (pixel, &m) in row_out.iter_mut().zip(m_row) {
+                    if pixel.a == 0 {
+                        continue;
+                    }
+                    let coverage = f32::from(m.a) / 255.0;
+                    let coverage = if invert { 1.0 - coverage } else { coverage };
+                    pixel.a = (f32::from(pixel.a) * coverage * density).round() as u8;
+                }
+            });
+        } else {
+            for (pixel, mask) in result.pixels_mut().iter_mut().zip(mask_px) {
+                let coverage = f32::from(mask.a) / 255.0;
+                let coverage = if invert { 1.0 - coverage } else { coverage };
+                pixel.a = (f32::from(pixel.a) * coverage * density).round() as u8;
+            }
         }
         result
     }

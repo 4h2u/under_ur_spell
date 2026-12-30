@@ -728,40 +728,41 @@ impl Selection {
 
         // Horizontal pass into f32 scratch, no intermediate u8 rounding.
         let mut temp = vec![0.0f32; width * height];
-        for y in 0..height {
+        let src_mask = &self.mask;
+        crate::parallel::par_rows_mut(&mut temp, width, height, |y, row_out| {
             let row = y * width;
-            for x in 0..width {
+            for (x, slot) in row_out.iter_mut().enumerate() {
                 let mut acc = 0.0f32;
                 for (k, &weight) in kernel.iter().enumerate() {
                     let x0 = edge_index(x as i64 - k as i64, width);
-                    acc += f32::from(self.mask[row + x0]) / 255.0 * weight;
+                    acc += f32::from(src_mask[row + x0]) / 255.0 * weight;
                     if k > 0 {
                         let x1 = edge_index(x as i64 + k as i64, width);
-                        acc += f32::from(self.mask[row + x1]) / 255.0 * weight;
+                        acc += f32::from(src_mask[row + x1]) / 255.0 * weight;
                     }
                 }
-                temp[row + x] = acc;
+                *slot = acc;
             }
-        }
+        });
 
         // Vertical pass, then quantize back to 8-bit coverage.
         let mut out = Selection::empty(self.width, self.height);
         let out_mask = Arc::make_mut(&mut out.mask);
-        for y in 0..height {
-            for x in 0..width {
+        let temp_ref = &temp;
+        crate::parallel::par_rows_mut(out_mask, width, height, |y, row_out| {
+            for (x, slot) in row_out.iter_mut().enumerate() {
                 let mut acc = 0.0f32;
                 for (k, &weight) in kernel.iter().enumerate() {
                     let y0 = edge_index(y as i64 - k as i64, height);
-                    acc += temp[y0 * width + x] * weight;
+                    acc += temp_ref[y0 * width + x] * weight;
                     if k > 0 {
                         let y1 = edge_index(y as i64 + k as i64, height);
-                        acc += temp[y1 * width + x] * weight;
+                        acc += temp_ref[y1 * width + x] * weight;
                     }
                 }
-                let coverage = (acc.clamp(0.0, 1.0) * 255.0).round() as u8;
-                out_mask[y * width + x] = coverage;
+                *slot = (acc.clamp(0.0, 1.0) * 255.0).round() as u8;
             }
-        }
+        });
         out
     }
 

@@ -216,6 +216,43 @@ fn stamp_impl(
 
     let width = surface.width() as usize;
     let pixels = surface.pixels_mut();
+    let clip_area = (clip.width as usize).saturating_mul(clip.height as usize);
+    if clip_area >= 16_384 {
+        let y0 = clip.y as usize;
+        let y1 = clip.bottom() as usize;
+        let x0 = clip.x;
+        let x1 = clip.right();
+        let band = &mut pixels[y0 * width..y1 * width];
+        let geom_ref = &geometry;
+        crate::parallel::par_rows_mut(band, width, y1 - y0, |local_y, row| {
+            let y = clip.y + local_y as i32;
+            for x in x0..x1 {
+                let p = Point::new(x, y);
+                let Some(brush_coverage) = geom_ref.coverage(center, p) else {
+                    continue;
+                };
+                let selection_coverage =
+                    selection.map_or(1.0, |s| f32::from(s.coverage(p)) / 255.0);
+                let coverage = (brush_coverage * selection_coverage).clamp(0.0, 1.0);
+                if coverage <= 0.0 {
+                    continue;
+                }
+                let px = &mut row[x as usize];
+                match kind {
+                    BrushKind::Paint => {
+                        *px = crate::blend::blend_over(*px, color, BlendMode::Normal, coverage);
+                    }
+                    BrushKind::Erase => {
+                        if px.a != 0 {
+                            px.a = (f32::from(px.a) * (1.0 - coverage)).round() as u8;
+                        }
+                    }
+                }
+            }
+        });
+        return Some(clip);
+    }
+
     let mut min_x = i32::MAX;
     let mut max_x = i32::MIN;
     let mut min_y = i32::MAX;

@@ -7007,11 +7007,14 @@ impl eframe::App for EditorApp {
                     self.drag,
                     Some(DragState::Move { .. } | DragState::Gradient { .. })
                 );
+            let large_canvas =
+                u64::from(self.doc.width()) * u64::from(self.doc.height()) >= 2_000_000;
             let now = Instant::now();
             let due = !interactive_drag
-                || self
-                    .last_thumbnail_refresh
-                    .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(120));
+                || (!large_canvas
+                    && self.last_thumbnail_refresh.is_none_or(|last| {
+                        now.duration_since(last) >= Duration::from_millis(250)
+                    }));
             if due {
                 self.refresh_layer_thumbnails(ctx);
                 self.thumbnails_dirty = false;

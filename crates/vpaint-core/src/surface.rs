@@ -271,17 +271,34 @@ impl Surface {
     ) -> Option<Rect> {
         let clip = Self::clip_destination(src, at, self.bounds())?;
         self.pixels_for_mutation();
-        let width = self.width as usize;
+        let dst_w = self.width as usize;
+        let src_w = src.width as usize;
+        let src_px = src.pixels();
         let destination = Arc::make_mut(&mut self.pixels);
-        for y in clip.y..clip.bottom() {
-            for x in clip.x..clip.right() {
-                let src_p = Point::new(x.wrapping_sub(at.x), y.wrapping_sub(at.y));
-                if let Some(si) = src.index(src_p) {
-                    let di = y as usize * width + x as usize;
-                    destination[di] = blend_over(destination[di], src.pixels[si], mode, opacity);
+        let y0 = clip.y as usize;
+        let y1 = clip.bottom() as usize;
+        let x0 = clip.x as usize;
+        let clip_w = clip.width as usize;
+        let src_x0 = clip.x.wrapping_sub(at.x) as usize;
+        let src_y0 = clip.y.wrapping_sub(at.y) as usize;
+        let opaque_normal = mode == BlendMode::Normal && opacity.is_finite() && opacity >= 1.0;
+
+        let band = &mut destination[y0 * dst_w..y1 * dst_w];
+        crate::parallel::par_rows_mut(band, dst_w, y1 - y0, |local_y, dst_row| {
+            let sy = src_y0 + local_y;
+            let src_slice = &src_px[sy * src_w + src_x0..sy * src_w + src_x0 + clip_w];
+            let dst_slice = &mut dst_row[x0..x0 + clip_w];
+            for (dst, &s) in dst_slice.iter_mut().zip(src_slice) {
+                if s.a == 0 {
+                    continue;
+                }
+                if opaque_normal && s.a == 255 {
+                    *dst = s;
+                } else {
+                    *dst = blend_over(*dst, s, mode, opacity);
                 }
             }
-        }
+        });
         self.mark_mutated();
         Some(clip)
     }
@@ -317,17 +334,26 @@ impl Surface {
         if width == 0 || height == 0 || self.is_empty() {
             return out;
         }
-        for y in 0..height {
-            let sy = ((u64::from(y) * u64::from(self.height)) / u64::from(height))
-                .min(u64::from(self.height - 1)) as u32;
-            for x in 0..width {
-                let sx = ((u64::from(x) * u64::from(self.width)) / u64::from(width))
-                    .min(u64::from(self.width - 1)) as u32;
-                let si = sy as usize * self.width as usize + sx as usize;
-                let di = y as usize * width as usize + x as usize;
-                Arc::make_mut(&mut out.pixels)[di] = self.pixels[si];
+        let src_w = self.width as usize;
+        let src_h = self.height;
+        let dst_w = width as usize;
+        let dst_h = height as usize;
+        let x_map: Vec<usize> = (0..width)
+            .map(|x| {
+                ((u64::from(x) * u64::from(self.width)) / u64::from(width))
+                    .min(u64::from(self.width - 1)) as usize
+            })
+            .collect();
+        let src_px = &self.pixels;
+        let destination = Arc::make_mut(&mut out.pixels);
+        crate::parallel::par_rows_mut(destination, dst_w, dst_h, |y, dst_row| {
+            let sy = ((u64::from(y as u32) * u64::from(src_h)) / u64::from(height))
+                .min(u64::from(src_h - 1)) as usize;
+            let src_row = &src_px[sy * src_w..(sy + 1) * src_w];
+            for (&sx, slot) in x_map.iter().zip(dst_row.iter_mut()) {
+                *slot = src_row[sx];
             }
-        }
+        });
         out
     }
 
@@ -362,6 +388,11 @@ impl Surface {
         }
         let scale_x = f64::from(self.width) / f64::from(width);
         let scale_y = f64::from(self.height) / f64::from(height);
+        let src_width = self.width as usize;
+        let src_height = self.height;
+        let dst_width = width as usize;
+        let dst_height = height as usize;
+        let src_px = &self.pixels;
         match filter {
             ResampleFilter::Nearest => {
                 let x_map: Vec<usize> = (0..width)
@@ -371,22 +402,16 @@ impl Surface {
                     })
                     .collect();
                 let destination = Arc::make_mut(&mut out.pixels);
-                for y in 0..height {
-                    let sy = (((f64::from(y) + 0.5) * scale_y).floor() as u32).min(self.height - 1);
-                    let source = &self.pixels[sy as usize * self.width as usize
-                        ..(sy as usize + 1) * self.width as usize];
-                    let start = y as usize * width as usize;
-                    for (x, slot) in destination[start..start + width as usize]
-                        .iter_mut()
-                        .enumerate()
-                    {
-                        *slot = source[x_map[x]];
+                crate::parallel::par_rows_mut(destination, dst_width, dst_height, |y, dst_row| {
+                    let sy = (((f64::from(y as u32) + 0.5) * scale_y).floor() as u32)
+                        .min(src_height - 1) as usize;
+                    let source = &src_px[sy * src_width..(sy + 1) * src_width];
+                    for (&sx, slot) in x_map.iter().zip(dst_row.iter_mut()) {
+                        *slot = source[sx];
                     }
-                }
+                });
             }
             ResampleFilter::Bilinear => {
-                let src_width = self.width as usize;
-                let dst_width = width as usize;
                 let x_taps: Vec<(usize, usize, f32)> = (0..width)
                     .map(|x| {
                         let (x0, x1, tx) = bilinear_weights(x, scale_x, self.width);
@@ -394,12 +419,10 @@ impl Surface {
                     })
                     .collect();
                 let destination = Arc::make_mut(&mut out.pixels);
-                for y in 0..height {
-                    let (y0, y1, ty) = bilinear_weights(y, scale_y, self.height);
-                    let row0 = &self.pixels[y0 as usize * src_width..(y0 as usize + 1) * src_width];
-                    let row1 = &self.pixels[y1 as usize * src_width..(y1 as usize + 1) * src_width];
-                    let dst_row =
-                        &mut destination[y as usize * dst_width..(y as usize + 1) * dst_width];
+                crate::parallel::par_rows_mut(destination, dst_width, dst_height, |y, dst_row| {
+                    let (y0, y1, ty) = bilinear_weights(y as u32, scale_y, src_height);
+                    let row0 = &src_px[y0 as usize * src_width..(y0 as usize + 1) * src_width];
+                    let row1 = &src_px[y1 as usize * src_width..(y1 as usize + 1) * src_width];
                     for (&(x0, x1, tx), slot) in x_taps.iter().zip(dst_row.iter_mut()) {
                         let p00 = row0[x0].to_premultiplied();
                         let p10 = row0[x1].to_premultiplied();
@@ -413,7 +436,7 @@ impl Surface {
                         }
                         *slot = Rgba8::from_premultiplied(mixed);
                     }
-                }
+                });
             }
         }
         out
