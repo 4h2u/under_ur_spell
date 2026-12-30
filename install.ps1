@@ -242,6 +242,12 @@ function Install-UserIntegration {
     }
     Set-ItemProperty -Path $progIdKey -Name '(default)' -Value 'Vulkan Paint Document'
 
+    $iconKey = "$progIdKey\DefaultIcon"
+    if (-not (Test-Path -LiteralPath $iconKey)) {
+        New-Item -Path $iconKey -Force | Out-Null
+    }
+    Set-ItemProperty -Path $iconKey -Name '(default)' -Value ('"{0}",0' -f $exePath)
+
     if (-not (Test-Path -LiteralPath $cmdKey)) {
         New-Item -Path $cmdKey -Force | Out-Null
     }
@@ -381,15 +387,33 @@ if ($NoBuild -and -not $FullRelease -and [string]::IsNullOrWhiteSpace($env:VPAIN
 $SourceExe = Join-Path $ReleaseDir 'vpaint.exe'
 $SourceUpdater = Join-Path $RepoRoot 'update.ps1'
 
+function Add-NasmToPathIfInstalled {
+    if ($null -ne (Get-Command nasm -ErrorAction SilentlyContinue)) {
+        return $true
+    }
+    $nasmDirs = @(
+        (Join-Path $env:ProgramFiles 'NASM'),
+        $(if (-not [string]::IsNullOrWhiteSpace(${env:ProgramFiles(x86)})) { Join-Path ${env:ProgramFiles(x86)} 'NASM' } else { '' }),
+        $(if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) { Join-Path $env:LOCALAPPDATA 'bin\NASM' } else { '' }),
+        $(if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) { Join-Path $env:LOCALAPPDATA 'Programs\NASM' } else { '' }),
+        $(if (-not [string]::IsNullOrWhiteSpace($env:ProgramData)) { Join-Path $env:ProgramData 'chocolatey\bin' } else { '' })
+    ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+    foreach ($dir in $nasmDirs) {
+        if (Test-Path -LiteralPath (Join-Path $dir 'nasm.exe') -PathType Leaf) {
+            $env:PATH = "$dir;$env:PATH"
+            Write-Output "[install] Found nasm in '$dir'."
+            return $true
+        }
+    }
+    return $false
+}
+
 if (-not $NoBuild) {
     $cargoCmd = Get-Command cargo -ErrorAction SilentlyContinue
     if ($null -eq $cargoCmd) {
         Fail 'cargo was not found in PATH. Install Rust via rustup from https://rustup.rs and re-run this script.'
     }
-    $nasmCmd = Get-Command nasm -ErrorAction SilentlyContinue
-    if ($null -eq $nasmCmd) {
-        Fail 'nasm was not found in PATH (required to build the AVIF decoder). Install it via "winget install NASM.NASM" or from https://nasm.us and re-run this script.'
-    }
+    $prevPath = $env:PATH
     $prevRustcWrapper = $env:RUSTC_WRAPPER
     $prevRustFlags = $env:RUSTFLAGS
     $buildArgs = @('build', '--locked')
@@ -399,14 +423,18 @@ if (-not $NoBuild) {
         $buildArgs += @('--profile', $BuildProfile)
     }
     $buildArgs += @('-p', 'vpaint-app', '-p', 'vpaint-mcp', '-p', 'vpaint-plugin-sepia', '-p', 'vpaint-plugin-ascii-wake')
-    Write-Output "[install] Building binary and plugins ($BuildProfile)..."
     Push-Location $RepoRoot
     try {
+        if (-not (Add-NasmToPathIfInstalled)) {
+            Fail 'nasm was not found in PATH or standard install folders (required to build the AVIF encoder). Install it via "winget install -e --id NASM.NASM" or from https://nasm.us and re-run this script.'
+        }
+        Write-Output "[install] Building binary and plugins ($BuildProfile)..."
         Initialize-CargoBuildEnv
         & cargo @buildArgs
         $buildExit = $LASTEXITCODE
     } finally {
         Pop-Location
+        $env:PATH = $prevPath
         $env:RUSTC_WRAPPER = $prevRustcWrapper
         $env:RUSTFLAGS = $prevRustFlags
     }

@@ -719,16 +719,39 @@ if (Test-Path -LiteralPath $pluginsDest -PathType Container) {
     $buildArgs += @('-p', 'vpaint-plugin-sepia', '-p', 'vpaint-plugin-ascii-wake')
 }
 
+function Add-NasmToPathIfInstalled {
+    if ($null -ne (Get-Command nasm -ErrorAction SilentlyContinue)) {
+        return
+    }
+    $nasmDirs = @(
+        (Join-Path $env:ProgramFiles 'NASM'),
+        $(if (-not [string]::IsNullOrWhiteSpace(${env:ProgramFiles(x86)})) { Join-Path ${env:ProgramFiles(x86)} 'NASM' } else { '' }),
+        $(if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) { Join-Path $env:LOCALAPPDATA 'bin\NASM' } else { '' }),
+        $(if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) { Join-Path $env:LOCALAPPDATA 'Programs\NASM' } else { '' }),
+        $(if (-not [string]::IsNullOrWhiteSpace($env:ProgramData)) { Join-Path $env:ProgramData 'chocolatey\bin' } else { '' })
+    ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+    foreach ($dir in $nasmDirs) {
+        if (Test-Path -LiteralPath (Join-Path $dir 'nasm.exe') -PathType Leaf) {
+            $env:PATH = "$dir;$env:PATH"
+            Write-Output "[update] Found nasm in '$dir'."
+            return
+        }
+    }
+}
+
+$prevPath = $env:PATH
 $prevRustcWrapper = $env:RUSTC_WRAPPER
 $prevRustFlags = $env:RUSTFLAGS
 Write-Output "[update] Building ($BuildProfile)..."
 Push-Location $ResolvedSource
 try {
+    Add-NasmToPathIfInstalled
     Initialize-CargoBuildEnv
     & cargo @buildArgs
     $buildExit = $LASTEXITCODE
 } finally {
     Pop-Location
+    $env:PATH = $prevPath
     $env:RUSTC_WRAPPER = $prevRustcWrapper
     $env:RUSTFLAGS = $prevRustFlags
 }
