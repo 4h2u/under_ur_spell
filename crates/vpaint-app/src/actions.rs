@@ -1239,6 +1239,20 @@ impl EditorApp {
                 }
             }
             dirty
+        } else if !self.brush_v2.is_plain_round() {
+            let v2 = self.brush_v2;
+            let (surface, selection) = self.doc.active_layer_surface_and_selection_mut();
+            vpaint_core::paint_line_v2_dirty(
+                surface,
+                selection,
+                color,
+                &settings,
+                &v2,
+                kind,
+                from,
+                to,
+                skip_first,
+            )
         } else {
             let (surface, selection) = self.doc.active_layer_surface_and_selection_mut();
             if skip_first {

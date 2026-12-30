@@ -5388,6 +5388,93 @@ impl super::app::EditorApp {
                 );
             }
         }
+        egui::CollapsingHeader::new("Brush Engine v2 (Tips & Textures)")
+            .id_salt("vpaint_brush_v2_section")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Tip");
+                    egui::ComboBox::from_id_salt("vpaint_brush_tip_shape")
+                        .selected_text(self.brush_v2.tip_shape.label())
+                        .show_ui(ui, |ui| {
+                            for shape in vpaint_core::BrushTipShape::ALL {
+                                crate::theme::selectable_value(
+                                    ui,
+                                    &mut self.brush_v2.tip_shape,
+                                    shape,
+                                    shape.label(),
+                                );
+                            }
+                        });
+                });
+                crate::theme::note_slider(ui.ctx());
+                ui.add(
+                    egui::Slider::new(&mut self.brush_v2.aspect_ratio, 0.1..=1.0)
+                        .text("Aspect")
+                        .fixed_decimals(2),
+                );
+                crate::theme::note_slider(ui.ctx());
+                ui.add(
+                    egui::Slider::new(&mut self.brush_v2.angle_deg, -180.0..=180.0)
+                        .text("Angle")
+                        .suffix("°")
+                        .fixed_decimals(0),
+                );
+                ui.checkbox(&mut self.brush_v2.follow_stroke_angle, "Follow stroke angle");
+                crate::theme::note_slider(ui.ctx());
+                ui.add(
+                    egui::Slider::new(&mut self.brush_v2.scatter, 0.0..=4.0)
+                        .text("Scatter")
+                        .fixed_decimals(2),
+                );
+                ui.checkbox(&mut self.brush_v2.wet_edges, "Wet edges (watercolor)");
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("Texture");
+                    egui::ComboBox::from_id_salt("vpaint_brush_texture_kind")
+                        .selected_text(self.brush_v2.texture.label())
+                        .show_ui(ui, |ui| {
+                            for tex in vpaint_core::BrushTextureKind::ALL {
+                                crate::theme::selectable_value(
+                                    ui,
+                                    &mut self.brush_v2.texture,
+                                    tex,
+                                    tex.label(),
+                                );
+                            }
+                        });
+                });
+                if self.brush_v2.texture != vpaint_core::BrushTextureKind::None {
+                    crate::theme::note_slider(ui.ctx());
+                    ui.add(
+                        egui::Slider::new(&mut self.brush_v2.texture_scale, 2.0..=32.0)
+                            .text("Tex scale")
+                            .fixed_decimals(1),
+                    );
+                    crate::theme::note_slider(ui.ctx());
+                    ui.add(
+                        egui::Slider::new(&mut self.brush_v2.texture_strength, 0.0..=1.0)
+                            .text("Tex strength")
+                            .fixed_decimals(2),
+                    );
+                }
+                ui.separator();
+                crate::theme::note_slider(ui.ctx());
+                ui.add(
+                    egui::Slider::new(&mut self.brush_v2.size_curve.gamma, 0.2..=3.0)
+                        .text("Size curve γ")
+                        .fixed_decimals(2),
+                );
+                crate::theme::note_slider(ui.ctx());
+                ui.add(
+                    egui::Slider::new(&mut self.brush_v2.opacity_curve.gamma, 0.2..=3.0)
+                        .text("Opacity curve γ")
+                        .fixed_decimals(2),
+                );
+                if crate::theme::small_button(ui, "Reset Brush v2").clicked() {
+                    self.brush_v2 = vpaint_core::BrushEngineV2Options::default();
+                }
+            });
         if crate::theme::small_button(ui, "Reset").clicked() {
             self.apply_brush_preset(0);
         }
