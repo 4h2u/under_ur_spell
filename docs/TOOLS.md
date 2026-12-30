@@ -78,3 +78,7 @@ All drag shapes support `Filled`, `Outline`, and `Filled + Outline` (primary fil
 | **Zoom** | `Z` | Left-click zooms in (`1.25×`), drag draws a marquee zoom rectangle, right-click zooms out (`0.8×`). |
 | **Pan** | `H` | Drag pans the canvas (also available in any tool via middle-drag or holding **Space**). |
 | **Measure** | — | Distance & angle measurement (`px` / `cm`), `Angle snap (0–90°)`, `Show guides`, `Snap to guides`, `Guide color`, `Clear guides`. See [`GRID-RULERS.md`](GRID-RULERS.md). |
+
+---
+
+Looking for filters and AI tools? See [`EFFECTS.md`](EFFECTS.md) (112 classical effects + **Favorites** & AI effects) and [`HEADLESS.md`](HEADLESS.md) (CLI/Workchain effect schemas).
