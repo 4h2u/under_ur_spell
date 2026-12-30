@@ -521,36 +521,87 @@ function Initialize-CargoBuildEnv {
     }
 }
 
+function Invoke-CleanupStaleInstallLeftovers {
+    param([string]$InstallDir)
+    if (-not (Test-Path -LiteralPath $InstallDir -PathType Container)) {
+        return
+    }
+    $removed = 0
+    $candidates = @(
+        'vpaint.exe.tmp',
+        'vpaint-mcp.exe.tmp',
+        'vpaint-mcp-live.exe.tmp',
+        'update.ps1.tmp',
+        'installed-commit.prev.tmp',
+        'vpaint.exe.rollback',
+        'installed-commit.rollback'
+    )
+    foreach ($name in $candidates) {
+        $p = Join-Path $InstallDir $name
+        if (Test-Path -LiteralPath $p -PathType Leaf) {
+            Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
+            if (-not (Test-Path -LiteralPath $p -PathType Leaf)) {
+                $removed++
+            }
+        }
+    }
+    $pluginsDir = Join-Path $InstallDir 'plugins'
+    if (Test-Path -LiteralPath $pluginsDir -PathType Container) {
+        $stalePluginTemps = @(Get-ChildItem -LiteralPath $pluginsDir -Filter '*.tmp' -File -ErrorAction SilentlyContinue)
+        foreach ($f in $stalePluginTemps) {
+            Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue
+            if (-not (Test-Path -LiteralPath $f.FullName -PathType Leaf)) {
+                $removed++
+            }
+        }
+    }
+    if ($removed -gt 0) {
+        Write-Output "[update] Removed $removed orphaned temporary/rollback file(s) from '$InstallDir'."
+    }
+}
+
 function Invoke-PruneBuildCache {
     param(
         [string]$RepoDir,
-        [string]$ActiveProfile
+        [string]$ActiveProfile,
+        [bool]$Explicit = $false
     )
+    if (-not $Explicit -and -not [string]::IsNullOrWhiteSpace($env:VPAINT_KEEP_CACHE)) {
+        return
+    }
     $targetDir = Join-Path $RepoDir 'target'
     if (-not (Test-Path -LiteralPath $targetDir -PathType Container)) {
         return
     }
     $inactiveProfile = if ($ActiveProfile -eq 'release') { 'release-fast' } else { 'release' }
+    $staleDays = if ($Explicit) { 7 } else { 14 }
+    $didWork = $false
     $beforeBytes = (Get-ChildItem -LiteralPath $targetDir -Recurse -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
     if ($null -eq $beforeBytes) { $beforeBytes = 0 }
 
     $inactiveDir = Join-Path $targetDir $inactiveProfile
     if (Test-Path -LiteralPath $inactiveDir -PathType Container) {
+        $didWork = $true
         Remove-Item -LiteralPath $inactiveDir -Recurse -Force -ErrorAction SilentlyContinue
     }
-    $cutoff = (Get-Date).AddDays(-7)
+    $cutoff = (Get-Date).AddDays(-$staleDays)
     foreach ($sub in @('deps', 'incremental')) {
         $subDir = Join-Path (Join-Path $targetDir $ActiveProfile) $sub
         if (Test-Path -LiteralPath $subDir -PathType Container) {
-            Get-ChildItem -LiteralPath $subDir -Recurse -File -ErrorAction SilentlyContinue |
-                Where-Object { $_.LastWriteTime -lt $cutoff } |
-                Remove-Item -Force -ErrorAction SilentlyContinue
+            $staleFiles = @(Get-ChildItem -LiteralPath $subDir -Recurse -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.LastWriteTime -lt $cutoff })
+            if ($staleFiles.Count -gt 0) {
+                $didWork = $true
+                $staleFiles | Remove-Item -Force -ErrorAction SilentlyContinue
+            }
         }
     }
     $afterBytes = (Get-ChildItem -LiteralPath $targetDir -Recurse -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
     if ($null -eq $afterBytes) { $afterBytes = 0 }
     $freedMb = if ($beforeBytes -gt $afterBytes) { [math]::Floor(($beforeBytes - $afterBytes) / 1MB) } else { 0 }
-    Write-Output "[update] Pruned stale Cargo cache in target\ (freed ~${freedMb} MB; kept active $ActiveProfile cache)."
+    if ($Explicit -or $didWork) {
+        Write-Output "[update] Cleaned stale Cargo cache in target\ (freed ~${freedMb} MB; kept active $ActiveProfile cache)."
+    }
 }
 
 $BuildProfile = if ($FullRelease) {
@@ -565,9 +616,8 @@ if (-not $Force -and
     $InstalledCommit -ne 'none' -and
     $InstalledCommit -eq $cmp.SourceCommit -and
     (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
-    if ($PruneCache) {
-        Invoke-PruneBuildCache -RepoDir $ResolvedSource -ActiveProfile $BuildProfile
-    }
+    Invoke-CleanupStaleInstallLeftovers -InstallDir $ResolvedPrefix
+    Invoke-PruneBuildCache -RepoDir $ResolvedSource -ActiveProfile $BuildProfile -Explicit $PruneCache.IsPresent
     Write-StatusReport -InstalledCommit $InstalledCommit -SourceCommit $cmp.SourceCommit -UpstreamCommit $cmp.UpstreamCommit -SourceState $cmp.SourceState -Status 'up-to-date'
     if ($Run) {
         Start-InstalledApp -InstallDir $ResolvedPrefix
@@ -689,9 +739,8 @@ if (Test-Path -LiteralPath $SourceUpdater -PathType Leaf) {
 }
 
 Write-Utf8NoBom -Path $CommitPath -Content $cmp.SourceCommit
-if ($PruneCache) {
-    Invoke-PruneBuildCache -RepoDir $ResolvedSource -ActiveProfile $BuildProfile
-}
+Invoke-CleanupStaleInstallLeftovers -InstallDir $ResolvedPrefix
+Invoke-PruneBuildCache -RepoDir $ResolvedSource -ActiveProfile $BuildProfile -Explicit $PruneCache.IsPresent
 Write-StatusReport -InstalledCommit $cmp.SourceCommit -SourceCommit $cmp.SourceCommit -UpstreamCommit $cmp.UpstreamCommit -SourceState $cmp.SourceState -Status 'updated'
 
 if ($Run) {

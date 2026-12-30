@@ -893,9 +893,28 @@ do_rollback() {
     echo "[update] Previous binary restored. Settings were not modified."
 }
 
+cleanup_stale_install_leftovers() {
+    local dir removed=0
+    for dir in "$PREFIX/lib/$APP_ID" "$PREFIX/share/vpaint/plugins" "$PREFIX/bin"; do
+        [ -d "$dir" ] && [ ! -L "$dir" ] || continue
+        while IFS= read -r -d '' stale; do
+            if [ -f "$stale" ] && [ ! -L "$stale" ]; then
+                rm -f -- "$stale" 2>/dev/null && removed=$((removed + 1)) || true
+            fi
+        done < <(find "$dir" -maxdepth 1 -type f \( -name '.vpaint-tmp.*' -o -name '*.tmp' \) -print0 2>/dev/null || true)
+    done
+    if [ "$removed" -gt 0 ]; then
+        echo "[update] Removed $removed orphaned temporary file(s) from $PREFIX."
+    fi
+}
+
 prune_build_cache() {
+    local explicit=${1:-0}
     local target_dir="$REPO_ROOT/target"
-    local active_profile inactive_profile before_kb=0 after_kb=0 freed_mb=0
+    local active_profile inactive_profile stale_days before_kb=0 after_kb=0 freed_mb=0 did_work=0
+    if [ "$explicit" -eq 0 ] && [ -n "${VPAINT_KEEP_CACHE:-}" ]; then
+        return 0
+    fi
     [ -d "$target_dir" ] && [ ! -L "$target_dir" ] || return 0
     active_profile=${VPAINT_BUILD_PROFILE:-release-fast}
     if [ "$FULL_RELEASE" -eq 1 ]; then
@@ -906,25 +925,37 @@ prune_build_cache() {
     else
         inactive_profile=release
     fi
+    stale_days=14
+    if [ "$explicit" -eq 1 ]; then
+        stale_days=7
+    fi
     if command -v du >/dev/null 2>&1; then
         before_kb=$(du -sk "$target_dir" 2>/dev/null | awk '{print $1}' || echo 0)
     fi
-    # Remove the other release profile directory so only the active one stays cached.
+    # Retroactively remove the other release profile directory (e.g. old target/release
+    # left over from pre-release-fast updates) so only the active profile stays cached.
     if [ -d "$target_dir/$inactive_profile" ] && [ ! -L "$target_dir/$inactive_profile" ]; then
+        did_work=1
         if command -v cargo >/dev/null 2>&1; then
             ( cd "$REPO_ROOT" && cargo clean --profile "$inactive_profile" >/dev/null 2>&1 ) || true
         else
             find "$target_dir/$inactive_profile" -depth -delete 2>/dev/null || true
         fi
     fi
-    # Prune stale dependency/incremental artifacts older than 7 days inside the active profile
-    # without wiping fresh artifacts needed for fast incremental rebuilds.
+    # Prune stale dependency/incremental artifacts older than stale_days inside the active
+    # profile without wiping fresh artifacts needed for fast incremental rebuilds.
     if [ -d "$target_dir/$active_profile/deps" ]; then
-        find "$target_dir/$active_profile/deps" -type f -mtime +7 -delete 2>/dev/null || true
+        if [ -n "$(find "$target_dir/$active_profile/deps" -type f -mtime +"$stale_days" -print -quit 2>/dev/null || true)" ]; then
+            did_work=1
+            find "$target_dir/$active_profile/deps" -type f -mtime +"$stale_days" -delete 2>/dev/null || true
+        fi
     fi
     if [ -d "$target_dir/$active_profile/incremental" ]; then
-        find "$target_dir/$active_profile/incremental" -type f -mtime +7 -delete 2>/dev/null || true
-        find "$target_dir/$active_profile/incremental" -type d -empty -delete 2>/dev/null || true
+        if [ -n "$(find "$target_dir/$active_profile/incremental" -type f -mtime +"$stale_days" -print -quit 2>/dev/null || true)" ]; then
+            did_work=1
+            find "$target_dir/$active_profile/incremental" -type f -mtime +"$stale_days" -delete 2>/dev/null || true
+            find "$target_dir/$active_profile/incremental" -type d -empty -delete 2>/dev/null || true
+        fi
     fi
     if command -v du >/dev/null 2>&1; then
         after_kb=$(du -sk "$target_dir" 2>/dev/null | awk '{print $1}' || echo 0)
@@ -932,7 +963,9 @@ prune_build_cache() {
             freed_mb=$(( (before_kb - after_kb) / 1024 ))
         fi
     fi
-    echo "[update] Pruned stale Cargo cache in target/ (freed ~${freed_mb} MB; kept active $active_profile cache)."
+    if [ "$explicit" -eq 1 ] || [ "$did_work" -eq 1 ]; then
+        echo "[update] Cleaned stale Cargo cache in target/ (freed ~${freed_mb} MB; kept active $active_profile cache)."
+    fi
 }
 
 do_update() {
@@ -944,9 +977,8 @@ do_update() {
         installer_needed=0
     fi
     if [ "$installer_needed" -eq 0 ]; then
-        if [ "$PRUNE_CACHE" -eq 1 ]; then
-            prune_build_cache
-        fi
+        cleanup_stale_install_leftovers
+        prune_build_cache "$PRUNE_CACHE"
         release_lock
         echo "status: up-to-date"
         echo "[update] Already up to date ($SOURCE_VERSION, $(git -C "$REPO_ROOT" rev-parse --short=12 HEAD))."
@@ -959,9 +991,8 @@ do_update() {
     echo "[update] Recording the installed commit."
     write_marker
     RESTORE_ON_FAIL=0
-    if [ "$PRUNE_CACHE" -eq 1 ]; then
-        prune_build_cache
-    fi
+    cleanup_stale_install_leftovers
+    prune_build_cache "$PRUNE_CACHE"
     release_lock
     echo "status: updated"
     echo "[update] Updated to $SOURCE_VERSION ($(git -C "$REPO_ROOT" rev-parse HEAD))."
