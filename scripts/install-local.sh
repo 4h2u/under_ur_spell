@@ -247,38 +247,108 @@ if ! command -v cargo >/dev/null 2>&1; then
     exit 1
 fi
 
-BIN_SRC="$REPO_ROOT/target/release/$BIN_NAME"
-PLUGIN_SRC="$REPO_ROOT/target/release/libvpaint_plugin_ascii_wake.so"
+BUILD_PROFILE=${VPAINT_BUILD_PROFILE:-}
+if [ -z "$BUILD_PROFILE" ]; then
+    if [ -x "$REPO_ROOT/target/release/$BIN_NAME" ]; then
+        BUILD_PROFILE=release
+    else
+        BUILD_PROFILE=release-fast
+    fi
+fi
+
+configure_fast_build_env() {
+    if [ -z "${RUSTC_WRAPPER:-}" ] && command -v sccache >/dev/null 2>&1; then
+        export RUSTC_WRAPPER=sccache
+        echo "[install] Build cache: sccache"
+    fi
+    if [ -n "${VPAINT_NO_FAST_LINKER:-}" ]; then
+        return 0
+    fi
+    case "${RUSTFLAGS:-}" in
+        *-fuse-ld=*|*linker=*) return 0 ;;
+    esac
+    local linker=""
+    if command -v mold >/dev/null 2>&1 && cc -fuse-ld=mold -Wl,--version >/dev/null 2>&1; then
+        linker=mold
+    elif { command -v lld >/dev/null 2>&1 || command -v ld.lld >/dev/null 2>&1; } \
+        && cc -fuse-ld=lld -Wl,--version >/dev/null 2>&1; then
+        linker=lld
+    fi
+    if [ -n "$linker" ]; then
+        export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C link-arg=-fuse-ld=${linker}"
+        echo "[install] Fast linker: $linker"
+    fi
+}
+
+cargo_fetch_if_needed() {
+    local lock_file="$REPO_ROOT/Cargo.lock"
+    local stamp_file="$REPO_ROOT/target/.cargo-lock.sha256"
+    local current_sha="" cached_sha=""
+    if command -v sha256sum >/dev/null 2>&1 && [ -f "$lock_file" ]; then
+        current_sha=$(sha256sum "$lock_file" | awk '{print $1}')
+        if [ -f "$stamp_file" ]; then
+            cached_sha=$(cat "$stamp_file" 2>/dev/null || true)
+        fi
+        if [ -n "$current_sha" ] && [ "$current_sha" = "$cached_sha" ]; then
+            return 0
+        fi
+    fi
+    ( cd "$REPO_ROOT" && cargo fetch --locked )
+    if [ -n "$current_sha" ]; then
+        mkdir -p "$REPO_ROOT/target"
+        printf '%s\n' "$current_sha" > "$stamp_file"
+    fi
+}
+
+BIN_SRC="$REPO_ROOT/target/$BUILD_PROFILE/$BIN_NAME"
+PLUGIN_SRC="$REPO_ROOT/target/$BUILD_PROFILE/libvpaint_plugin_ascii_wake.so"
 # A missing or stale binary uses the same locked Cargo path as the
 # root installer.
-NEEDS_BUILD=0
+NEEDS_APP_BUILD=0
 if [ ! -x "$BIN_SRC" ]; then
-    NEEDS_BUILD=1
+    NEEDS_APP_BUILD=1
 else
-    NEWER=$(find "$REPO_ROOT/crates" "$REPO_ROOT/plugins" "$REPO_ROOT/assets" "$REPO_ROOT/packaging" \
+    NEWER=$(find "$REPO_ROOT/crates" "$REPO_ROOT/assets" "$REPO_ROOT/packaging" \
         "$REPO_ROOT/Cargo.toml" "$REPO_ROOT/Cargo.lock" "$REPO_ROOT/rust-toolchain.toml" \
         -newer "$BIN_SRC" -print -quit 2>/dev/null || true)
     if [ -n "$NEWER" ]; then
-        NEEDS_BUILD=1
+        NEEDS_APP_BUILD=1
     fi
 fi
 # The binary can be newer than plugin sources while the plugin artifact is
 # still the previous build. Compare the artifact itself, not only the app binary.
-if [ -f "$PLUGIN_SRC" ] && [ -d "$REPO_ROOT/plugins/vpaint-plugin-ascii-wake" ]; then
+NEEDS_PLUGIN_BUILD=0
+if [ ! -f "$PLUGIN_SRC" ]; then
+    NEEDS_PLUGIN_BUILD=1
+elif [ -d "$REPO_ROOT/plugins/vpaint-plugin-ascii-wake" ]; then
     PLUGIN_NEWER=$(find "$REPO_ROOT/plugins/vpaint-plugin-ascii-wake" \
+        "$REPO_ROOT/crates/vpaint-plugin" \
+        "$REPO_ROOT/Cargo.toml" "$REPO_ROOT/Cargo.lock" "$REPO_ROOT/rust-toolchain.toml" \
         -newer "$PLUGIN_SRC" -print -quit 2>/dev/null || true)
     if [ -n "$PLUGIN_NEWER" ]; then
-        NEEDS_BUILD=1
+        NEEDS_PLUGIN_BUILD=1
     fi
 fi
-if [ "$NEEDS_BUILD" -eq 1 ]; then
+if [ "$NEEDS_APP_BUILD" -eq 1 ] || [ "$NEEDS_PLUGIN_BUILD" -eq 1 ]; then
     [ -f "$REPO_ROOT/Cargo.lock" ] \
         || { echo "Error: Cargo.lock is missing; a --locked release build is not possible." >&2; exit 1; }
-    echo "[install] Building release binary ($CARGO_PACKAGE, --locked)…"
-    ( cd "$REPO_ROOT" && cargo fetch --locked && cargo build --release --locked -p "$CARGO_PACKAGE" -p "$PLUGIN_PACKAGE" )
-fi
-if [ ! -f "$PLUGIN_SRC" ]; then
-    ( cd "$REPO_ROOT" && cargo fetch --locked && cargo build --release --locked -p "$PLUGIN_PACKAGE" )
+    configure_fast_build_env
+    cargo_fetch_if_needed
+    BUILD_PKGS=""
+    if [ "$NEEDS_APP_BUILD" -eq 1 ]; then
+        BUILD_PKGS="$BUILD_PKGS -p $CARGO_PACKAGE"
+    fi
+    if [ "$NEEDS_PLUGIN_BUILD" -eq 1 ]; then
+        BUILD_PKGS="$BUILD_PKGS -p $PLUGIN_PACKAGE"
+    fi
+    echo "[install] Building ($BUILD_PROFILE, --locked):$BUILD_PKGS…"
+    if [ "$BUILD_PROFILE" = "release" ]; then
+        # shellcheck disable=SC2086
+        ( cd "$REPO_ROOT" && cargo build --release --locked $BUILD_PKGS )
+    else
+        # shellcheck disable=SC2086
+        ( cd "$REPO_ROOT" && cargo build --profile "$BUILD_PROFILE" --locked $BUILD_PKGS )
+    fi
 fi
 if [ ! -x "$BIN_SRC" ]; then
     echo "Error: release binary not found: $BIN_SRC" >&2

@@ -12,6 +12,7 @@
     .\install.ps1
     .\install.ps1 -Run
     .\install.ps1 -NoBuild
+    .\install.ps1 -FullRelease
     .\install.ps1 -Prefix C:\Tools\vpaint
     .\install.ps1 -Uninstall
 #>
@@ -19,6 +20,7 @@
 param(
     [switch]$Run,
     [switch]$NoBuild,
+    [switch]$FullRelease,
     [switch]$Uninstall,
     [string]$Prefix = (Join-Path $env:LOCALAPPDATA 'Programs\vpaint')
 )
@@ -321,7 +323,45 @@ if ($Uninstall) {
     exit 0
 }
 
-$ReleaseDir = Join-Path $RepoRoot 'target\release'
+function Initialize-CargoBuildEnv {
+    if ([string]::IsNullOrWhiteSpace($env:RUSTC_WRAPPER) -and
+        $null -ne (Get-Command sccache -ErrorAction SilentlyContinue)) {
+        $env:RUSTC_WRAPPER = 'sccache'
+        Write-Output '[install] Build cache: sccache'
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:VPAINT_NO_FAST_LINKER)) {
+        return
+    }
+    $existingFlags = if ($null -eq $env:RUSTFLAGS) { '' } else { $env:RUSTFLAGS }
+    if ($existingFlags -match 'linker=' -or
+        -not [string]::IsNullOrWhiteSpace($env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER)) {
+        return
+    }
+    if ($null -ne (Get-Command lld-link -ErrorAction SilentlyContinue)) {
+        $env:RUSTFLAGS = if ([string]::IsNullOrWhiteSpace($existingFlags)) {
+            '-C linker=lld-link'
+        } else {
+            "$existingFlags -C linker=lld-link"
+        }
+        Write-Output '[install] Fast linker: lld-link'
+    }
+}
+
+$BuildProfile = if ($FullRelease) {
+    'release'
+} elseif (-not [string]::IsNullOrWhiteSpace($env:VPAINT_BUILD_PROFILE)) {
+    $env:VPAINT_BUILD_PROFILE.Trim()
+} else {
+    'release-fast'
+}
+
+$ReleaseDir = Join-Path (Join-Path $RepoRoot 'target') $BuildProfile
+if ($NoBuild -and -not $FullRelease -and [string]::IsNullOrWhiteSpace($env:VPAINT_BUILD_PROFILE) -and
+    -not (Test-Path -LiteralPath (Join-Path $ReleaseDir 'vpaint.exe') -PathType Leaf) -and
+    (Test-Path -LiteralPath (Join-Path $RepoRoot 'target\release\vpaint.exe') -PathType Leaf)) {
+    $BuildProfile = 'release'
+    $ReleaseDir = Join-Path $RepoRoot 'target\release'
+}
 $SourceExe = Join-Path $ReleaseDir 'vpaint.exe'
 $SourceUpdater = Join-Path $RepoRoot 'update.ps1'
 
@@ -334,10 +374,18 @@ if (-not $NoBuild) {
     if ($null -eq $nasmCmd) {
         Fail 'nasm was not found in PATH (required to build the AVIF decoder). Install it via "winget install NASM.NASM" or from https://nasm.us and re-run this script.'
     }
-    Write-Output '[install] Building release binary and plugins...'
+    Initialize-CargoBuildEnv
+    $buildArgs = @('build', '--locked')
+    if ($BuildProfile -eq 'release') {
+        $buildArgs += '--release'
+    } else {
+        $buildArgs += @('--profile', $BuildProfile)
+    }
+    $buildArgs += @('-p', 'vpaint-app', '-p', 'vpaint-mcp', '-p', 'vpaint-plugin-sepia', '-p', 'vpaint-plugin-ascii-wake')
+    Write-Output "[install] Building binary and plugins ($BuildProfile)..."
     Push-Location $RepoRoot
     try {
-        & cargo build --release -p vpaint-app -p vpaint-mcp -p vpaint-plugin-sepia -p vpaint-plugin-ascii-wake
+        & cargo @buildArgs
         $buildExit = $LASTEXITCODE
     } finally {
         Pop-Location
@@ -348,7 +396,7 @@ if (-not $NoBuild) {
 }
 
 if (-not (Test-Path -LiteralPath $SourceExe -PathType Leaf)) {
-    Fail "Release binary not found at '$SourceExe'. Run without -NoBuild to build it first."
+    Fail "Binary not found at '$SourceExe'. Run without -NoBuild to build it first."
 }
 if (-not (Test-Path -LiteralPath $SourceUpdater -PathType Leaf)) {
     Fail "Updater script not found at '$SourceUpdater'."

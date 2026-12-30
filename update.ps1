@@ -13,6 +13,8 @@
     .\update.ps1 -Check -NoPull
     .\update.ps1
     .\update.ps1 -NoPull
+    .\update.ps1 -FullRelease
+    .\update.ps1 -PruneCache
     .\update.ps1 -Rollback
     .\update.ps1 -Run
 #>
@@ -20,6 +22,9 @@
 param(
     [switch]$Check,
     [switch]$NoPull,
+    [switch]$Force,
+    [switch]$FullRelease,
+    [switch]$PruneCache,
     [switch]$Rollback,
     [switch]$Run,
     [string]$Prefix = '',
@@ -492,9 +497,77 @@ if ($cmp.SourceCommit -eq 'none') {
     Fail 'Could not determine source git HEAD commit.'
 }
 
-if ($InstalledCommit -ne 'none' -and
+function Initialize-CargoBuildEnv {
+    if ([string]::IsNullOrWhiteSpace($env:RUSTC_WRAPPER) -and
+        $null -ne (Get-Command sccache -ErrorAction SilentlyContinue)) {
+        $env:RUSTC_WRAPPER = 'sccache'
+        Write-Output '[update] Build cache: sccache'
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:VPAINT_NO_FAST_LINKER)) {
+        return
+    }
+    $existingFlags = if ($null -eq $env:RUSTFLAGS) { '' } else { $env:RUSTFLAGS }
+    if ($existingFlags -match 'linker=' -or
+        -not [string]::IsNullOrWhiteSpace($env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER)) {
+        return
+    }
+    if ($null -ne (Get-Command lld-link -ErrorAction SilentlyContinue)) {
+        $env:RUSTFLAGS = if ([string]::IsNullOrWhiteSpace($existingFlags)) {
+            '-C linker=lld-link'
+        } else {
+            "$existingFlags -C linker=lld-link"
+        }
+        Write-Output '[update] Fast linker: lld-link'
+    }
+}
+
+function Invoke-PruneBuildCache {
+    param(
+        [string]$RepoDir,
+        [string]$ActiveProfile
+    )
+    $targetDir = Join-Path $RepoDir 'target'
+    if (-not (Test-Path -LiteralPath $targetDir -PathType Container)) {
+        return
+    }
+    $inactiveProfile = if ($ActiveProfile -eq 'release') { 'release-fast' } else { 'release' }
+    $beforeBytes = (Get-ChildItem -LiteralPath $targetDir -Recurse -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
+    if ($null -eq $beforeBytes) { $beforeBytes = 0 }
+
+    $inactiveDir = Join-Path $targetDir $inactiveProfile
+    if (Test-Path -LiteralPath $inactiveDir -PathType Container) {
+        Remove-Item -LiteralPath $inactiveDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    $cutoff = (Get-Date).AddDays(-7)
+    foreach ($sub in @('deps', 'incremental')) {
+        $subDir = Join-Path (Join-Path $targetDir $ActiveProfile) $sub
+        if (Test-Path -LiteralPath $subDir -PathType Container) {
+            Get-ChildItem -LiteralPath $subDir -Recurse -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.LastWriteTime -lt $cutoff } |
+                Remove-Item -Force -ErrorAction SilentlyContinue
+        }
+    }
+    $afterBytes = (Get-ChildItem -LiteralPath $targetDir -Recurse -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
+    if ($null -eq $afterBytes) { $afterBytes = 0 }
+    $freedMb = if ($beforeBytes -gt $afterBytes) { [math]::Floor(($beforeBytes - $afterBytes) / 1MB) } else { 0 }
+    Write-Output "[update] Pruned stale Cargo cache in target\ (freed ~${freedMb} MB; kept active $ActiveProfile cache)."
+}
+
+$BuildProfile = if ($FullRelease) {
+    'release'
+} elseif (-not [string]::IsNullOrWhiteSpace($env:VPAINT_BUILD_PROFILE)) {
+    $env:VPAINT_BUILD_PROFILE.Trim()
+} else {
+    'release-fast'
+}
+
+if (-not $Force -and
+    $InstalledCommit -ne 'none' -and
     $InstalledCommit -eq $cmp.SourceCommit -and
     (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
+    if ($PruneCache) {
+        Invoke-PruneBuildCache -RepoDir $ResolvedSource -ActiveProfile $BuildProfile
+    }
     Write-StatusReport -InstalledCommit $InstalledCommit -SourceCommit $cmp.SourceCommit -UpstreamCommit $cmp.UpstreamCommit -SourceState $cmp.SourceState -Status 'up-to-date'
     if ($Run) {
         Start-InstalledApp -InstallDir $ResolvedPrefix
@@ -507,9 +580,32 @@ if ($null -eq $cargoCmd) {
     Fail 'cargo was not found in PATH. Install Rust via rustup from https://rustup.rs and re-run this script.'
 }
 
+Initialize-CargoBuildEnv
+
+$buildArgs = @('build', '--locked')
+if ($BuildProfile -eq 'release') {
+    $buildArgs += '--release'
+} else {
+    $buildArgs += @('--profile', $BuildProfile)
+}
+$buildArgs += @('-p', 'vpaint-app')
+
+# Rebuild MCP binaries and plugins too when they are already installed in the prefix
+# so Windows updates don't leave stale MCP or plugin binaries behind.
+$hasInstalledMcp = (Test-Path -LiteralPath (Join-Path $ResolvedPrefix 'vpaint-mcp.exe') -PathType Leaf) -or
+    (Test-Path -LiteralPath (Join-Path $ResolvedPrefix 'vpaint-mcp-live.exe') -PathType Leaf)
+if ($hasInstalledMcp) {
+    $buildArgs += @('-p', 'vpaint-mcp')
+}
+$pluginsDest = Join-Path $ResolvedPrefix 'plugins'
+if (Test-Path -LiteralPath $pluginsDest -PathType Container) {
+    $buildArgs += @('-p', 'vpaint-plugin-sepia', '-p', 'vpaint-plugin-ascii-wake')
+}
+
+Write-Output "[update] Building ($BuildProfile)..."
 Push-Location $ResolvedSource
 try {
-    & cargo build --release -p vpaint-app
+    & cargo @buildArgs
     $buildExit = $LASTEXITCODE
 } finally {
     Pop-Location
@@ -518,7 +614,8 @@ if ($buildExit -ne 0) {
     Fail "cargo build failed with exit code $buildExit."
 }
 
-$BuiltExe = Join-Path $ResolvedSource 'target\release\vpaint.exe'
+$BuildOutDir = Join-Path (Join-Path $ResolvedSource 'target') $BuildProfile
+$BuiltExe = Join-Path $BuildOutDir 'vpaint.exe'
 if (-not (Test-Path -LiteralPath $BuiltExe -PathType Leaf)) {
     Fail "Build completed but '$BuiltExe' was not found."
 }
@@ -553,6 +650,26 @@ try {
     Fail "Failed to install new binary: $($_.Exception.Message)"
 }
 
+# Sync updated MCP binaries and plugins when present in the build output.
+foreach ($mcpExe in @('vpaint-mcp.exe', 'vpaint-mcp-live.exe')) {
+    $builtMcp = Join-Path $BuildOutDir $mcpExe
+    if (Test-Path -LiteralPath $builtMcp -PathType Leaf) {
+        $destMcp = Join-Path $ResolvedPrefix $mcpExe
+        $tmpMcp = "$destMcp.tmp"
+        Copy-Item -LiteralPath $builtMcp -Destination $tmpMcp -Force
+        Move-Item -LiteralPath $tmpMcp -Destination $destMcp -Force
+    }
+}
+if (Test-Path -LiteralPath $pluginsDest -PathType Container) {
+    $pluginDlls = @(Get-ChildItem -LiteralPath $BuildOutDir -Filter 'vpaint_plugin_*.dll' -File -ErrorAction SilentlyContinue)
+    foreach ($dll in $pluginDlls) {
+        $destDll = Join-Path $pluginsDest $dll.Name
+        $tmpDll = "$destDll.tmp"
+        Copy-Item -LiteralPath $dll.FullName -Destination $tmpDll -Force
+        Move-Item -LiteralPath $tmpDll -Destination $destDll -Force
+    }
+}
+
 if (Test-Path -LiteralPath $CommitPath -PathType Leaf) {
     $tmpCommitPrev = "$PrevCommitPath.tmp"
     Copy-Item -LiteralPath $CommitPath -Destination $tmpCommitPrev -Force
@@ -572,6 +689,9 @@ if (Test-Path -LiteralPath $SourceUpdater -PathType Leaf) {
 }
 
 Write-Utf8NoBom -Path $CommitPath -Content $cmp.SourceCommit
+if ($PruneCache) {
+    Invoke-PruneBuildCache -RepoDir $ResolvedSource -ActiveProfile $BuildProfile
+}
 Write-StatusReport -InstalledCommit $cmp.SourceCommit -SourceCommit $cmp.SourceCommit -UpstreamCommit $cmp.UpstreamCommit -SourceState $cmp.SourceState -Status 'updated'
 
 if ($Run) {

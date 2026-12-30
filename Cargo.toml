@@ -50,3 +50,13 @@ wgpu = "24.0.5"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# Fast incremental release profile used by local install/update scripts.
+# Keeps opt-level = 3 from [profile.release] while cutting incremental rebuild
+# times by ~3-5x. Official packaged releases still use [profile.release].
+[profile.release-fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+

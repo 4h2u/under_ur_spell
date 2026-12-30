@@ -32,7 +32,7 @@ RESTORE_ON_FAIL=0
 
 usage() {
     cat <<USAGE
-Usage: $0 [--check] [--no-pull] [--force] [--rollback] [--run] [--prefix DIR]
+Usage: $0 [--check] [--no-pull] [--force] [--full-release] [--prune-cache] [--rollback] [--run] [--prefix DIR]
 
 Update a user-local Vulkan Paint install from this git source checkout.
 
@@ -48,39 +48,45 @@ Default:
   fast-forward only the current branch to its upstream. If master has no
   upstream, origin/master is used when that remote ref exists. The updater
   does not set upstream and does not run git hooks. It then runs ./install.sh
-  (locked Cargo fetch/build, no sudo) into PREFIX (default: \$HOME/.local).
+  (locked Cargo fetch/build using the fast incremental release-fast profile,
+  no sudo) into PREFIX (default: \$HOME/.local).
   Settings in ~/.config/vpaint/settings.json are not read or written. The
   previous regular-file binary is copied to \$PREFIX/lib/vpaint/vpaint.prev.
   \$PREFIX/lib/vpaint/installed.marker records the version, commit, and
   binary sha256 so --check can compare the install with source and upstream.
 
 Options:
-  --check       Fetch origin (unless --no-pull) and report installed,
-                source, and upstream version/commit. No build, no install,
-                no backup, and no fast-forward. Exit 0 when the report
-                succeeds, including when an update is available or the
-                install is missing. Read the status: line.
-  --no-pull     Do not fetch or fast-forward. With the default action, build
-                and install the current checkout. With --check, compare
-                against local refs only.
-  --force       Rebuild and reinstall even if the marker already matches
-                the current commit and binary sha256.
-  --rollback    Restore the previous regular-file binary and marker backup.
-                Does not fetch, build, or modify the git work tree. A
-                symlink at the backup or destination is refused, not followed.
-  --run         After a successful update, an already up-to-date result, or
-                a rollback, start the regular file at \$PREFIX/lib/vpaint/vpaint.
-                Not accepted with --check.
-  --prefix DIR  Installation prefix. Overrides PREFIX. A leading ~/ is
-                expanded. Empty, missing, and the root directory are rejected.
-  -h, --help    Show this help.
+  --check         Fetch origin (unless --no-pull) and report installed,
+                  source, and upstream version/commit. No build, no install,
+                  no backup, and no fast-forward. Exit 0 when the report
+                  succeeds, including when an update is available or the
+                  install is missing. Read the status: line.
+  --no-pull       Do not fetch or fast-forward. With the default action, build
+                  and install the current checkout. With --check, compare
+                  against local refs only.
+  --force         Rebuild and reinstall even if the marker already matches
+                  the current commit and binary sha256.
+  --full-release  Build with [profile.release] (ThinLTO, codegen-units=1)
+                  instead of the faster incremental [profile.release-fast].
+  --prune-cache   Remove unused Cargo profile directories and stale (>7 days)
+                  dependency/incremental cache files in target/ after updating.
+  --rollback      Restore the previous regular-file binary and marker backup.
+                  Does not fetch, build, or modify the git work tree. A
+                  symlink at the backup or destination is refused, not followed.
+  --run           After a successful update, an already up-to-date result, or
+                  a rollback, start the regular file at \$PREFIX/lib/vpaint/vpaint.
+                  Not accepted with --check.
+  --prefix DIR    Installation prefix. Overrides PREFIX. A leading ~/ is
+                  expanded. Empty, missing, and the root directory are rejected.
+  -h, --help      Show this help.
 
 Environment:
-  PREFIX        Installation prefix when --prefix is omitted
-                (default: \$HOME/.local). An empty PREFIX uses that default.
+  PREFIX                Installation prefix when --prefix is omitted
+                        (default: \$HOME/.local). An empty PREFIX uses that default.
+  VPAINT_BUILD_PROFILE  Cargo profile to build (default: release-fast).
   VPAINT_UPDATE_SOURCE
-                Checkout to update when this is the installed copy of
-                update.sh (the startup check sets it to the recorded path).
+                        Checkout to update when this is the installed copy of
+                        update.sh (the startup check sets it to the recorded path).
 
 Status lines (stdout):
   up-to-date, update-available, not-installed, diverged, ahead,
@@ -450,6 +456,8 @@ reexec_checkout_updater() {
     fi
     [ "$CHECK" -eq 1 ] && args+=(--check)
     [ "$FORCE" -eq 1 ] && args+=(--force)
+    [ "$FULL_RELEASE" -eq 1 ] && args+=(--full-release)
+    [ "$PRUNE_CACHE" -eq 1 ] && args+=(--prune-cache)
     [ "$RUN" -eq 1 ] && args+=(--run)
     args+=(--prefix "$PREFIX")
     exec "$current" "${args[@]}"
@@ -739,13 +747,17 @@ restore_previous() {
 
 run_installer() {
     local installer="$REPO_ROOT/install.sh"
-    local resolved bin
+    local resolved bin build_profile
+    build_profile=${VPAINT_BUILD_PROFILE:-release-fast}
+    if [ "$FULL_RELEASE" -eq 1 ]; then
+        build_profile=release
+    fi
     [ -f "$installer" ] && [ ! -L "$installer" ] && [ -x "$installer" ] \
         || fail "install.sh is missing or is not a regular executable. Refusing to download an installer."
     resolved=$(realpath -e -- "$installer") || fail "Cannot resolve install.sh."
     [ "$resolved" = "$installer" ] || fail "install.sh resolves outside the checkout. Refusing to run it."
-    echo "[update] Building and installing with install.sh (locked Cargo, no sudo)."
-    if ! PREFIX="$PREFIX" "$installer"; then
+    echo "[update] Building and installing with install.sh (profile: $build_profile, locked Cargo, no sudo)."
+    if ! VPAINT_BUILD_PROFILE="$build_profile" PREFIX="$PREFIX" "$installer"; then
         echo "Error: install.sh failed. Attempting to restore the previous binary." >&2
         restore_previous || true
         if [ "$BACKED_UP_BIN" -eq 1 ]; then
@@ -881,6 +893,48 @@ do_rollback() {
     echo "[update] Previous binary restored. Settings were not modified."
 }
 
+prune_build_cache() {
+    local target_dir="$REPO_ROOT/target"
+    local active_profile inactive_profile before_kb=0 after_kb=0 freed_mb=0
+    [ -d "$target_dir" ] && [ ! -L "$target_dir" ] || return 0
+    active_profile=${VPAINT_BUILD_PROFILE:-release-fast}
+    if [ "$FULL_RELEASE" -eq 1 ]; then
+        active_profile=release
+    fi
+    if [ "$active_profile" = "release" ]; then
+        inactive_profile=release-fast
+    else
+        inactive_profile=release
+    fi
+    if command -v du >/dev/null 2>&1; then
+        before_kb=$(du -sk "$target_dir" 2>/dev/null | awk '{print $1}' || echo 0)
+    fi
+    # Remove the other release profile directory so only the active one stays cached.
+    if [ -d "$target_dir/$inactive_profile" ] && [ ! -L "$target_dir/$inactive_profile" ]; then
+        if command -v cargo >/dev/null 2>&1; then
+            ( cd "$REPO_ROOT" && cargo clean --profile "$inactive_profile" >/dev/null 2>&1 ) || true
+        else
+            find "$target_dir/$inactive_profile" -depth -delete 2>/dev/null || true
+        fi
+    fi
+    # Prune stale dependency/incremental artifacts older than 7 days inside the active profile
+    # without wiping fresh artifacts needed for fast incremental rebuilds.
+    if [ -d "$target_dir/$active_profile/deps" ]; then
+        find "$target_dir/$active_profile/deps" -type f -mtime +7 -delete 2>/dev/null || true
+    fi
+    if [ -d "$target_dir/$active_profile/incremental" ]; then
+        find "$target_dir/$active_profile/incremental" -type f -mtime +7 -delete 2>/dev/null || true
+        find "$target_dir/$active_profile/incremental" -type d -empty -delete 2>/dev/null || true
+    fi
+    if command -v du >/dev/null 2>&1; then
+        after_kb=$(du -sk "$target_dir" 2>/dev/null | awk '{print $1}' || echo 0)
+        if [ "$before_kb" -gt "$after_kb" ]; then
+            freed_mb=$(( (before_kb - after_kb) / 1024 ))
+        fi
+    fi
+    echo "[update] Pruned stale Cargo cache in target/ (freed ~${freed_mb} MB; kept active $active_profile cache)."
+}
+
 do_update() {
     local installer_needed=1
     acquire_lock
@@ -890,6 +944,9 @@ do_update() {
         installer_needed=0
     fi
     if [ "$installer_needed" -eq 0 ]; then
+        if [ "$PRUNE_CACHE" -eq 1 ]; then
+            prune_build_cache
+        fi
         release_lock
         echo "status: up-to-date"
         echo "[update] Already up to date ($SOURCE_VERSION, $(git -C "$REPO_ROOT" rev-parse --short=12 HEAD))."
@@ -902,6 +959,9 @@ do_update() {
     echo "[update] Recording the installed commit."
     write_marker
     RESTORE_ON_FAIL=0
+    if [ "$PRUNE_CACHE" -eq 1 ]; then
+        prune_build_cache
+    fi
     release_lock
     echo "status: updated"
     echo "[update] Updated to $SOURCE_VERSION ($(git -C "$REPO_ROOT" rev-parse HEAD))."
@@ -949,6 +1009,8 @@ validate_prefix() {
 CHECK=0
 NO_PULL=0
 FORCE=0
+FULL_RELEASE=0
+PRUNE_CACHE=0
 ROLLBACK=0
 RUN=0
 CLI_PREFIX_SET=0
@@ -963,6 +1025,8 @@ while [ $# -gt 0 ]; do
         --check) CHECK=1 ;;
         --no-pull) NO_PULL=1 ;;
         --force) FORCE=1 ;;
+        --full-release) FULL_RELEASE=1 ;;
+        --prune-cache) PRUNE_CACHE=1 ;;
         --rollback) ROLLBACK=1 ;;
         --run) RUN=1 ;;
         --prefix)
@@ -992,11 +1056,11 @@ while [ $# -gt 0 ]; do
     shift
 done
 
-if [ "$ROLLBACK" -eq 1 ] && { [ "$CHECK" -eq 1 ] || [ "$FORCE" -eq 1 ] || [ "$NO_PULL" -eq 1 ]; }; then
-    usage_error "--rollback cannot be combined with --check, --force, or --no-pull."
+if [ "$ROLLBACK" -eq 1 ] && { [ "$CHECK" -eq 1 ] || [ "$FORCE" -eq 1 ] || [ "$NO_PULL" -eq 1 ] || [ "$FULL_RELEASE" -eq 1 ] || [ "$PRUNE_CACHE" -eq 1 ]; }; then
+    usage_error "--rollback cannot be combined with --check, --force, --no-pull, --full-release, or --prune-cache."
 fi
-if [ "$CHECK" -eq 1 ] && [ "$FORCE" -eq 1 ]; then
-    usage_error "--check cannot be combined with --force."
+if [ "$CHECK" -eq 1 ] && { [ "$FORCE" -eq 1 ] || [ "$FULL_RELEASE" -eq 1 ] || [ "$PRUNE_CACHE" -eq 1 ]; }; then
+    usage_error "--check cannot be combined with --force, --full-release, or --prune-cache."
 fi
 if [ "$CHECK" -eq 1 ] && [ "$RUN" -eq 1 ]; then
     usage_error "--check cannot be combined with --run."

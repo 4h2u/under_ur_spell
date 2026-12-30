@@ -40,15 +40,18 @@ esac
 
 usage() {
     cat <<USAGE
-Usage: $0 [--run] [--no-build] [--uninstall] [--help]
+Usage: $0 [--run] [--no-build] [--full-release] [--uninstall] [--help]
 
-  --run         Start vpaint after installation.
-  --no-build    Do not run a release build (install an existing binary).
-  --uninstall   Remove the installed files.
-  --help        Show this help.
+  --run           Start vpaint after installation.
+  --no-build      Do not run a build (install an existing binary).
+  --full-release  Build with [profile.release] (ThinLTO, codegen-units=1)
+                  instead of the faster incremental [profile.release-fast].
+  --uninstall     Remove the installed files.
+  --help          Show this help.
 
 Environment:
-  PREFIX        Installation prefix (default: \$HOME/.local)
+  PREFIX                Installation prefix (default: \$HOME/.local)
+  VPAINT_BUILD_PROFILE  Cargo profile to build (default: release-fast)
 USAGE
 }
 
@@ -92,12 +95,14 @@ reject_unsafe_prefix() {
 RUN=0
 NO_BUILD=0
 UNINSTALL=0
+FULL_RELEASE=0
 
 for arg in "$@"; do
     case "$arg" in
         --help|-h) usage; exit 0 ;;
         --run) RUN=1 ;;
         --no-build) NO_BUILD=1 ;;
+        --full-release) FULL_RELEASE=1 ;;
         --uninstall) UNINSTALL=1 ;;
         *)
             echo "Error: unknown argument: $arg" >&2
@@ -279,25 +284,92 @@ check_runtime_deps() {
     return 1
 }
 
+configure_fast_build_env() {
+    if [ -z "${RUSTC_WRAPPER:-}" ] && command -v sccache >/dev/null 2>&1; then
+        export RUSTC_WRAPPER=sccache
+        echo "[install] Build cache: sccache"
+    fi
+    if [ -n "${VPAINT_NO_FAST_LINKER:-}" ]; then
+        return 0
+    fi
+    case "${RUSTFLAGS:-}" in
+        *-fuse-ld=*|*linker=*) return 0 ;;
+    esac
+    local linker=""
+    if command -v mold >/dev/null 2>&1 && cc -fuse-ld=mold -Wl,--version >/dev/null 2>&1; then
+        linker=mold
+    elif { command -v lld >/dev/null 2>&1 || command -v ld.lld >/dev/null 2>&1; } \
+        && cc -fuse-ld=lld -Wl,--version >/dev/null 2>&1; then
+        linker=lld
+    fi
+    if [ -n "$linker" ]; then
+        export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C link-arg=-fuse-ld=${linker}"
+        echo "[install] Fast linker: $linker"
+    fi
+}
+
+cargo_fetch_if_needed() {
+    local lock_file="$REPO_ROOT/Cargo.lock"
+    local stamp_file="$REPO_ROOT/target/.cargo-lock.sha256"
+    local current_sha="" cached_sha=""
+    if command -v sha256sum >/dev/null 2>&1 && [ -f "$lock_file" ]; then
+        current_sha=$(sha256sum "$lock_file" | awk '{print $1}')
+        if [ -f "$stamp_file" ]; then
+            cached_sha=$(cat "$stamp_file" 2>/dev/null || true)
+        fi
+        if [ -n "$current_sha" ] && [ "$current_sha" = "$cached_sha" ]; then
+            return 0
+        fi
+    fi
+    echo "[install] Fetching Cargo dependencies (--locked)…"
+    (cd "$REPO_ROOT" && rustup run "$CHANNEL" cargo fetch --locked)
+    if [ -n "$current_sha" ]; then
+        mkdir -p "$REPO_ROOT/target"
+        printf '%s\n' "$current_sha" > "$stamp_file"
+    fi
+}
+
+BUILD_PROFILE=${VPAINT_BUILD_PROFILE:-release-fast}
+if [ "$FULL_RELEASE" -eq 1 ]; then
+    BUILD_PROFILE=release
+fi
+
 if [ "$NO_BUILD" -eq 0 ]; then
     ensure_rust
     ensure_build_deps
-    echo "[install] Fetching Cargo dependencies (--locked)…"
-    (cd "$REPO_ROOT" && rustup run "$CHANNEL" cargo fetch --locked)
-    echo "[install] Building release binary and ASCII Wake plugin…"
-    (cd "$REPO_ROOT" && rustup run "$CHANNEL" cargo build --release --locked -p vpaint-app -p vpaint-plugin-ascii-wake)
+    configure_fast_build_env
+    cargo_fetch_if_needed
+    PLUGIN_SRC="$REPO_ROOT/target/$BUILD_PROFILE/libvpaint_plugin_ascii_wake.so"
+    BUILD_PKGS=(-p vpaint-app)
+    if [ ! -f "$PLUGIN_SRC" ] || [ -n "$(find "$REPO_ROOT/plugins/vpaint-plugin-ascii-wake" \
+        "$REPO_ROOT/crates/vpaint-plugin" \
+        "$REPO_ROOT/Cargo.toml" "$REPO_ROOT/Cargo.lock" "$REPO_ROOT/rust-toolchain.toml" \
+        -newer "$PLUGIN_SRC" -print -quit 2>/dev/null || true)" ]; then
+        BUILD_PKGS+=(-p vpaint-plugin-ascii-wake)
+    fi
+    echo "[install] Building ($BUILD_PROFILE, --locked): ${BUILD_PKGS[*]}…"
+    if [ "$BUILD_PROFILE" = "release" ]; then
+        (cd "$REPO_ROOT" && rustup run "$CHANNEL" cargo build --release --locked "${BUILD_PKGS[@]}")
+    else
+        (cd "$REPO_ROOT" && rustup run "$CHANNEL" cargo build --profile "$BUILD_PROFILE" --locked "${BUILD_PKGS[@]}")
+    fi
 else
-    [ -x "$REPO_ROOT/target/release/vpaint" ] \
-        || fail "No release binary at target/release/vpaint; run without --no-build."
-    [ -f "$REPO_ROOT/target/release/libvpaint_plugin_ascii_wake.so" ] \
-        || fail "No ASCII Wake plugin at target/release; run without --no-build."
+    if [ -z "${VPAINT_BUILD_PROFILE:-}" ] && [ "$FULL_RELEASE" -eq 0 ] \
+        && [ ! -x "$REPO_ROOT/target/$BUILD_PROFILE/vpaint" ] \
+        && [ -x "$REPO_ROOT/target/release/vpaint" ]; then
+        BUILD_PROFILE=release
+    fi
+    [ -x "$REPO_ROOT/target/$BUILD_PROFILE/vpaint" ] \
+        || fail "No binary at target/$BUILD_PROFILE/vpaint; run without --no-build."
+    [ -f "$REPO_ROOT/target/$BUILD_PROFILE/libvpaint_plugin_ascii_wake.so" ] \
+        || fail "No ASCII Wake plugin at target/$BUILD_PROFILE; run without --no-build."
 fi
 
 if ! check_runtime_deps && [ "$RUN" -eq 1 ]; then
     fail "vpaint cannot be started without the Vulkan loader."
 fi
 
-PREFIX="$PREFIX" "$REPO_ROOT/scripts/install-local.sh"
+VPAINT_BUILD_PROFILE="$BUILD_PROFILE" PREFIX="$PREFIX" "$REPO_ROOT/scripts/install-local.sh"
 
 if [ "$RUN" -eq 1 ]; then
     exec "$PREFIX/bin/vpaint"
