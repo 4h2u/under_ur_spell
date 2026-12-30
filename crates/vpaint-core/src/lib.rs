@@ -28,6 +28,7 @@ pub mod glitch_effects;
 pub mod gradient;
 pub mod healing;
 pub mod history;
+pub mod krita_pro;
 pub mod layer;
 pub mod layer_styles;
 pub mod lineart;
@@ -196,6 +197,10 @@ pub use layer_styles::{
 };
 pub use transform::{
     cage_transform, perspective_transform, solve_homography, warp_mesh_transform,
+};
+pub use krita_pro::{
+    ActionMacro, EasingCurve, GamutMaskKind, MacroStep, SurfaceF32, apply_gamut_mask,
+    apply_gamut_mask_to_surface, cmyk_to_rgba, rgba_to_cmyk, run_macro_on_surface,
 };
 pub use vector_layer::{VectorLayer, VectorObject, VectorObjectKind};
 

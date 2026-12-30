@@ -113,6 +113,13 @@ pub(crate) struct KritaSuiteState {
     pub(crate) vector_layer: vpaint_core::VectorLayer,
     pub(crate) selected_vector_idx: usize,
     pub(crate) vector_svg_export_path: String,
+    pub(crate) show_color_studio: bool,
+    pub(crate) gamut_mask: vpaint_core::GamutMaskKind,
+    pub(crate) gamut_anchor_hue: f32,
+    pub(crate) hdr_exposure_ev: f32,
+    pub(crate) show_macro_recorder: bool,
+    pub(crate) macro_steps: Vec<vpaint_core::MacroStep>,
+    pub(crate) macro_json_path: String,
 }
 
 fn surface_to_color_image(surface: &Surface, grayscale: bool) -> egui::ColorImage {
@@ -143,6 +150,8 @@ impl EditorApp {
         self.show_manga_studio_docker(ctx);
         self.show_layer_styles_dialog(ctx);
         self.show_vector_layer_docker(ctx);
+        self.show_color_gamut_hdr_studio(ctx);
+        self.show_macro_recorder_docker(ctx);
     }
 
     pub(crate) fn add_reference_surface(&mut self, name: impl Into<String>, surface: Surface) {
@@ -1152,6 +1161,222 @@ impl EditorApp {
         }
         if !open {
             self.krita_suite.show_vector_docker = false;
+        }
+    }
+
+    fn show_color_gamut_hdr_studio(&mut self, ctx: &egui::Context) {
+        if !self.krita_suite.show_color_studio {
+            return;
+        }
+        let mut open = true;
+        let mut apply_gamut = false;
+        let mut apply_hdr = false;
+        let accent = self.accent_color();
+        let cmyk = vpaint_core::rgba_to_cmyk(self.color);
+
+        egui::Window::new("Gamut Masking, Linear HDR & CMYK")
+            .id(egui::Id::new("vpaint_color_gamut_hdr_studio"))
+            .open(&mut open)
+            .default_width(320.0)
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .stroke(egui::Stroke::new(1.5_f32, accent)),
+            )
+            .show(ctx, |ui| {
+                ui.strong("CMYK Readout (Primary Color)");
+                ui.label(format!(
+                    "C {:.0}%  M {:.0}%  Y {:.0}%  K {:.0}%",
+                    cmyk[0] * 100.0,
+                    cmyk[1] * 100.0,
+                    cmyk[2] * 100.0,
+                    cmyk[3] * 100.0
+                ));
+                ui.separator();
+                ui.strong("Gamut Masking (Color Harmony)");
+                egui::ComboBox::from_id_salt("vpaint_gamut_mask_kind")
+                    .selected_text(self.krita_suite.gamut_mask.label())
+                    .show_ui(ui, |ui| {
+                        for m in vpaint_core::GamutMaskKind::ALL {
+                            crate::theme::selectable_value(
+                                ui,
+                                &mut self.krita_suite.gamut_mask,
+                                m,
+                                m.label(),
+                            );
+                        }
+                    });
+                ui.add(
+                    egui::Slider::new(&mut self.krita_suite.gamut_anchor_hue, 0.0..=360.0)
+                        .text("Anchor Hue")
+                        .suffix("°")
+                        .fixed_decimals(0),
+                );
+                if crate::theme::button(ui, "Apply Gamut Mask to Active Layer").clicked() {
+                    apply_gamut = true;
+                }
+                ui.separator();
+                ui.strong("32-bit Linear Float ACES HDR Tonemap");
+                ui.add(
+                    egui::Slider::new(&mut self.krita_suite.hdr_exposure_ev, -4.0..=4.0)
+                        .text("Exposure")
+                        .suffix(" EV")
+                        .fixed_decimals(2),
+                );
+                if crate::theme::button(ui, "Apply Linear ACES Tonemap").clicked() {
+                    apply_hdr = true;
+                }
+            });
+
+        if apply_gamut && !self.doc.active_layer().is_group() {
+            let out = vpaint_core::apply_gamut_mask_to_surface(
+                &self.doc.active_layer().surface,
+                self.krita_suite.gamut_mask,
+                self.krita_suite.gamut_anchor_hue,
+            );
+            self.record_before_labeled("Color: Gamut Mask");
+            self.doc.active_layer_mut().surface = out;
+            self.dirty = true;
+            self.gpu_dirty = true;
+            self.status = "Gamut Mask applied".to_owned();
+        }
+        if apply_hdr && !self.doc.active_layer().is_group() {
+            let hdr = vpaint_core::SurfaceF32::from_srgb_surface(&self.doc.active_layer().surface);
+            let out = hdr.to_srgb_surface_tonemapped(self.krita_suite.hdr_exposure_ev);
+            self.record_before_labeled("Color: Linear HDR ACES Tonemap");
+            self.doc.active_layer_mut().surface = out;
+            self.dirty = true;
+            self.gpu_dirty = true;
+            self.status = "Linear HDR ACES Tonemap applied".to_owned();
+        }
+        if !open {
+            self.krita_suite.show_color_studio = false;
+        }
+    }
+
+    fn show_macro_recorder_docker(&mut self, ctx: &egui::Context) {
+        if !self.krita_suite.show_macro_recorder {
+            return;
+        }
+        let mut open = true;
+        let mut run_now = false;
+        let accent = self.accent_color();
+        egui::Window::new("Action Macro Recorder & Batch Runner")
+            .id(egui::Id::new("vpaint_macro_recorder_docker"))
+            .open(&mut open)
+            .default_width(330.0)
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .stroke(egui::Stroke::new(1.5_f32, accent)),
+            )
+            .show(ctx, |ui| {
+                ui.label("Add Action Step:");
+                ui.horizontal_wrapped(|ui| {
+                    if crate::theme::small_button(ui, "+ Flip H").clicked() {
+                        self.krita_suite
+                            .macro_steps
+                            .push(vpaint_core::MacroStep::FlipHorizontal);
+                    }
+                    if crate::theme::small_button(ui, "+ Flip V").clicked() {
+                        self.krita_suite
+                            .macro_steps
+                            .push(vpaint_core::MacroStep::FlipVertical);
+                    }
+                    if crate::theme::small_button(ui, "+ HDR Tonemap").clicked() {
+                        self.krita_suite.macro_steps.push(vpaint_core::MacroStep::HdrTonemap {
+                            exposure_ev: self.krita_suite.hdr_exposure_ev,
+                        });
+                    }
+                    if crate::theme::small_button(ui, "+ Gamut Mask").clicked() {
+                        self.krita_suite.macro_steps.push(vpaint_core::MacroStep::ApplyGamutMask {
+                            mask: self.krita_suite.gamut_mask,
+                            anchor_hue_deg: self.krita_suite.gamut_anchor_hue,
+                        });
+                    }
+                    if crate::theme::small_button(ui, "+ Layer Styles").clicked() {
+                        self.krita_suite.macro_steps.push(
+                            vpaint_core::MacroStep::ApplyLayerStyles(
+                                self.krita_suite.layer_style_cfg,
+                            ),
+                        );
+                    }
+                });
+                ui.separator();
+                let mut remove_idx = None;
+                for (i, step) in self.krita_suite.macro_steps.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("{}. {}", i + 1, step.label()));
+                        if crate::theme::small_button(ui, "✕").clicked() {
+                            remove_idx = Some(i);
+                        }
+                    });
+                }
+                if let Some(i) = remove_idx {
+                    self.krita_suite.macro_steps.remove(i);
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !self.krita_suite.macro_steps.is_empty(),
+                            crate::theme::CornerButton::new("Run Macro on Active Layer"),
+                        )
+                        .clicked()
+                    {
+                        run_now = true;
+                    }
+                    if !self.krita_suite.macro_steps.is_empty()
+                        && crate::theme::small_button(ui, "Clear").clicked()
+                    {
+                        self.krita_suite.macro_steps.clear();
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.krita_suite.macro_json_path)
+                            .hint_text("macro.json path…")
+                            .desired_width(160.0),
+                    );
+                    if crate::theme::small_button(ui, "Save").clicked() {
+                        let path = self.krita_suite.macro_json_path.trim();
+                        if !path.is_empty() {
+                            let m = vpaint_core::ActionMacro {
+                                name: "Custom Macro".to_owned(),
+                                steps: self.krita_suite.macro_steps.clone(),
+                            };
+                            if let Ok(json) = serde_json::to_string_pretty(&m) {
+                                let _ = std::fs::write(path, json);
+                                self.status = format!("Saved macro to {path}");
+                            }
+                        }
+                    }
+                    if crate::theme::small_button(ui, "Load").clicked() {
+                        let path = self.krita_suite.macro_json_path.trim();
+                        if let Ok(raw) = std::fs::read_to_string(path)
+                            && let Ok(m) = serde_json::from_str::<vpaint_core::ActionMacro>(&raw)
+                        {
+                            self.krita_suite.macro_steps = m.steps;
+                            self.status = format!("Loaded macro from {path}");
+                        }
+                    }
+                });
+            });
+
+        if run_now && !self.doc.active_layer().is_group() {
+            let out = vpaint_core::run_macro_on_surface(
+                &self.doc.active_layer().surface,
+                &self.krita_suite.macro_steps,
+            );
+            self.record_before_labeled("Macro: Run Actions");
+            self.doc.active_layer_mut().surface = out;
+            self.dirty = true;
+            self.gpu_dirty = true;
+            self.status = format!(
+                "Macro executed ({} steps)",
+                self.krita_suite.macro_steps.len()
+            );
+        }
+        if !open {
+            self.krita_suite.show_macro_recorder = false;
         }
     }
 }

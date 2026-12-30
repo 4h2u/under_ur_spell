@@ -1110,6 +1110,14 @@ impl super::app::EditorApp {
                             &mut self.krita_suite.show_vector_docker,
                             "Vector Layer Studio (SVG)",
                         );
+                        ui.checkbox(
+                            &mut self.krita_suite.show_color_studio,
+                            "Gamut Masking, Linear HDR & CMYK",
+                        );
+                        ui.checkbox(
+                            &mut self.krita_suite.show_macro_recorder,
+                            "Action Macro Recorder",
+                        );
                         if crate::theme::button(ui, "Advanced Transform (Perspective / Warp / Cage)…").clicked() {
                             self.krita_suite.transform.open = true;
                             ui.close_menu();
