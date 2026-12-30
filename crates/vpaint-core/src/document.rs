@@ -620,28 +620,28 @@ fn composite_layers(layers: &[Layer], width: u32, height: u32) -> Surface {
             && let Some(spec) = layer.adjustment
         {
             let adjusted = crate::effects::apply_effect(&out, &spec);
-            for (pixel, adjusted) in out.pixels_mut().iter_mut().zip(adjusted.pixels()) {
-                *pixel = blend_over(*pixel, *adjusted, BlendMode::Normal, layer.opacity);
-            }
+            composite_over(&mut out, &adjusted, BlendMode::Normal, layer.opacity);
             continue;
         }
-        if !layer.visible || layer.opacity <= 0.0 {
+        if !layer.visible || !layer.opacity.is_finite() || layer.opacity <= 0.0 {
             continue;
         }
         if layer.is_group() {
             let group_surface = composite_layers(&layer.children, width, height);
             composite_over(&mut out, &group_surface, layer.blend_mode, layer.opacity);
-        } else {
+        } else if layer.mask.as_ref().is_some_and(|m| m.enabled) {
             let masked = layer.masked_surface();
             composite_over(&mut out, &masked, layer.blend_mode, layer.opacity);
+        } else {
+            composite_over(&mut out, &layer.surface, layer.blend_mode, layer.opacity);
         }
     }
     out
 }
 
 /// Blend `source` over `destination` with the layer's blend mode/opacity.
-/// Uses multi-core row parallelism plus fast paths for transparent pixels and
-/// opaque Normal blends (15x-40x faster on 4K/8K multi-layer documents).
+/// Uses multi-core row parallelism plus fast paths for transparent pixels,
+/// transparent destination backdrops (`dst.a == 0`), and opaque Normal blends.
 fn composite_over(
     destination: &mut Surface,
     source: &Surface,
@@ -668,15 +668,19 @@ fn composite_over(
         return;
     }
     let src_px = source.pixels();
-    let opaque_normal = blend_mode == BlendMode::Normal && opacity >= 1.0;
+    let full_opacity = opacity >= 1.0;
+    let opaque_normal = blend_mode == BlendMode::Normal && full_opacity;
     crate::parallel::par_rows_mut(destination.pixels_mut(), w, h, |y, dst_row| {
         let src_row = &src_px[y * w..(y + 1) * w];
         for (dst, &src) in dst_row.iter_mut().zip(src_row) {
             if src.a == 0 {
                 continue;
             }
-            if opaque_normal && src.a == 255 {
+            if (opaque_normal && src.a == 255) || (full_opacity && dst.a == 0) {
                 *dst = src;
+            } else if dst.a == 0 {
+                let out_a = ((f32::from(src.a) / 255.0) * opacity * 255.0).round() as u8;
+                *dst = Rgba8::new(src.r, src.g, src.b, out_a);
             } else {
                 *dst = blend_over(*dst, src, blend_mode, opacity);
             }

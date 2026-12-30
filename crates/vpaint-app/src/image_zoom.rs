@@ -25,6 +25,7 @@ pub(crate) struct DisplayRevision {
     pub(crate) onion_next_frames: usize,
     pub(crate) onion_tint: bool,
     pub(crate) onion_loop_wrap: bool,
+    pub(crate) onion_ghosts_revision: u64,
     pub(crate) softproof_profile: u64,
     pub(crate) display_profile: u64,
     pub(crate) rendering_intent: crate::settings::RenderingIntent,
@@ -112,6 +113,7 @@ fn hash_layer(layer: &vpaint_core::Layer, hasher: &mut DefaultHasher) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn display_revision(
     softproof: bool,
     onion_skin: bool,
@@ -121,6 +123,7 @@ pub(crate) fn display_revision(
     onion_next_frames: usize,
     onion_tint: bool,
     onion_loop_wrap: bool,
+    onion_ghosts_revision: u64,
     softproof_profile: Option<&std::path::Path>,
     display_profile: Option<&std::path::Path>,
     rendering_intent: crate::settings::RenderingIntent,
@@ -134,6 +137,7 @@ pub(crate) fn display_revision(
         onion_next_frames,
         onion_tint,
         onion_loop_wrap,
+        onion_ghosts_revision,
         softproof_profile: path_revision(softproof_profile),
         display_profile: path_revision(display_profile),
         rendering_intent,

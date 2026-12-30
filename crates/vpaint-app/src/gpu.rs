@@ -108,6 +108,21 @@ impl GpuBridge {
         display: Option<&Surface>,
         smooth: bool,
     ) -> Option<egui::TextureId> {
+        self.texture_with_onion(ctx, dirty, doc, partial, display, None, &[], smooth)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn texture_with_onion(
+        &mut self,
+        ctx: &egui::Context,
+        dirty: bool,
+        doc: &Document,
+        partial: Option<vpaint_gpu::PartialUpload>,
+        display: Option<&Surface>,
+        precomposited_active: Option<&Surface>,
+        onion_ghosts: &[vpaint_gpu::OnionGhost<'_>],
+        smooth: bool,
+    ) -> Option<egui::TextureId> {
         let filter_changed = self.smooth != smooth;
         self.smooth = smooth;
         let doc_dirty = dirty;
@@ -154,9 +169,18 @@ impl GpuBridge {
                     wgpu::FilterMode::Nearest
                 };
                 if doc_dirty || !cached {
-                    // Composite first (may update the texture size),
-                    // then query size and view separately.
-                    engine.composite_with_partial(doc, partial);
+                    // Composite active frame + any VRAM-cached onion-skin ghosts
+                    // directly on Vulkan without CPU full-frame readback/upload.
+                    if precomposited_active.is_some() || !onion_ghosts.is_empty() {
+                        engine.composite_with_onion(
+                            doc,
+                            partial,
+                            precomposited_active,
+                            onion_ghosts,
+                        );
+                    } else {
+                        engine.composite_with_partial(doc, partial);
+                    }
                 }
                 let size = engine.size();
                 let view = engine.display_view();
@@ -188,11 +212,26 @@ impl GpuBridge {
             return Some(id);
         }
 
-        // CPU fallback: rebuild only when needed.
+        // CPU fallback (only when no wgpu/Vulkan engine is available): rebuild only when needed.
         if !dirty && self.cpu_texture.is_some() {
             return self.cpu_texture.as_ref().map(|handle| handle.id());
         }
-        let composite = doc.composite();
+        let base = precomposited_active
+            .cloned()
+            .unwrap_or_else(|| doc.composite());
+        let composite = if onion_ghosts.is_empty() {
+            base
+        } else {
+            let specs: Vec<vpaint_core::OnionGhostSpec<'_>> = onion_ghosts
+                .iter()
+                .map(|g| vpaint_core::OnionGhostSpec {
+                    surface: g.surface,
+                    opacity: g.opacity,
+                    tint: g.tint,
+                })
+                .collect();
+            vpaint_core::composite_onion_ghosts(&base, &specs)
+        };
         let size = [composite.width() as usize, composite.height() as usize];
         let image = egui::ColorImage::from_rgba_unmultiplied(size, composite.as_bytes());
         match &mut self.cpu_texture {

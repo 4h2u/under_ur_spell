@@ -5953,33 +5953,12 @@ impl super::app::EditorApp {
     // ----------------------------------------------------------- Statusbar
 
     fn refresh_animation_thumbnails(&mut self, ctx: &egui::Context) {
-        fn hash_layer(hasher: &mut std::collections::hash_map::DefaultHasher, layer: &vpaint_core::Layer) {
-            use std::hash::Hash;
-            layer.id.hash(hasher);
-            layer.visible.hash(hasher);
-            layer.opacity.to_bits().hash(hasher);
-            (layer.blend_mode as u8).hash(hasher);
-            let rev = layer.surface.revision();
-            rev.identity.hash(hasher);
-            rev.generation.hash(hasher);
-            layer.children().len().hash(hasher);
-            for child in layer.children() {
-                hash_layer(hasher, child);
-            }
-        }
-        fn doc_stamp(doc: &vpaint_core::Document) -> u64 {
-            use std::hash::{Hash, Hasher};
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            doc.width().hash(&mut hasher);
-            doc.height().hash(&mut hasher);
-            doc.layers().len().hash(&mut hasher);
-            for layer in doc.layers() {
-                hash_layer(&mut hasher, layer);
-            }
-            hasher.finish()
+        let count = self.animation_frames.len();
+        let size_mismatch = self.animation_thumbs.len() != count;
+        if !size_mismatch && !self.animation_thumbnails_dirty {
+            return;
         }
 
-        let count = self.animation_frames.len();
         if self.animation_thumbs.len() > count {
             self.animation_thumbs.truncate(count);
         }
@@ -5987,23 +5966,58 @@ impl super::app::EditorApp {
             self.animation_thumbs.push(None);
         }
 
-        for index in 0..count {
+        // Never stall active brush strokes with timeline thumbnail builds:
+        // defer completely on >= 1 MP canvases until stroke release, and
+        // throttle to 200 ms on small canvases.
+        let interactive_drag = self.is_interactive_canvas_drag();
+        let canvas_pixels = u64::from(self.doc.width()) * u64::from(self.doc.height());
+        let now = std::time::Instant::now();
+        if interactive_drag {
+            if canvas_pixels >= 1_000_000 {
+                return;
+            }
+            if self
+                .last_anim_thumbnail_refresh
+                .is_some_and(|last| now.duration_since(last) < std::time::Duration::from_millis(200))
+            {
+                return;
+            }
+        }
+
+        const MAX_BUILDS_PER_PASS: usize = 24;
+        let mut built = 0usize;
+        let mut remaining_dirty = false;
+
+        // Prioritize the active frame first, then sweep all frames in order.
+        let active = self.animation_index.min(count.saturating_sub(1));
+        let order = std::iter::once(active).chain((0..count).filter(move |&i| i != active));
+
+        for index in order {
             let doc = if index == self.animation_index {
                 &self.doc
             } else {
                 &self.animation_frames[index].document
             };
-            let stamp = doc_stamp(doc);
+            let stamp = vpaint_core::doc_render_stamp(doc);
             if self.animation_thumbs[index]
                 .as_ref()
                 .is_some_and(|(cached, _)| *cached == stamp)
             {
                 continue;
             }
-            let surface = doc.composite();
-            let Some(image) = crate::thumbs::thumbnail_image(&surface) else {
+            if built >= MAX_BUILDS_PER_PASS {
+                remaining_dirty = true;
+                break;
+            }
+            let (tw, th) = crate::thumbs::thumbnail_dimensions(doc.width(), doc.height());
+            if tw == 0 || th == 0 {
                 continue;
-            };
+            }
+            let thumb = vpaint_core::composite_thumbnail_fast(doc, tw, th);
+            let image = egui::ColorImage::from_rgba_unmultiplied(
+                [tw as usize, th as usize],
+                thumb.as_bytes(),
+            );
             let size = [image.size[0], image.size[1]];
             match &mut self.animation_thumbs[index] {
                 Some((cached, handle)) if handle.size() == size => {
@@ -6019,6 +6033,13 @@ impl super::app::EditorApp {
                     *slot = Some((stamp, handle));
                 }
             }
+            built += 1;
+        }
+
+        self.animation_thumbnails_dirty = remaining_dirty;
+        self.last_anim_thumbnail_refresh = Some(now);
+        if remaining_dirty {
+            ctx.request_repaint();
         }
     }
 
@@ -6191,10 +6212,10 @@ impl super::app::EditorApp {
                             egui::Color32::from_rgba_unmultiplied(r, g, b, 42)
                         };
                         let stroke = if is_selected {
-                            egui::Stroke::new(1.5, egui::Color32::from_rgb(r, g, b))
+                            egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(r, g, b))
                         } else {
                             egui::Stroke::new(
-                                1.0,
+                                1.0_f32,
                                 egui::Color32::from_rgba_unmultiplied(r, g, b, 140),
                             )
                         };
@@ -6284,129 +6305,156 @@ impl super::app::EditorApp {
                     self.delete_animation_tag(idx);
                 }
 
-                // Row 2: Horizontal scrollable filmstrip of visual frame cards
+                // Row 2: Viewport-virtualized horizontal filmstrip (O(visible) widgets)
                 let mut switch_to: Option<usize> = None;
+                let total_frames = self.animation_frames.len();
                 egui::ScrollArea::horizontal()
                     .id_salt("vpaint_timeline_strip")
                     .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            const THUMB_W: f32 = 56.0;
-                            const THUMB_H: f32 = 44.0;
-                            for index in 0..self.animation_frames.len() {
-                                let is_active = index == self.animation_index;
-                                let is_selected = self.animation_selected_frames.contains(&index);
-                                let delay_ms = self.animation_frames[index].delay_ms;
-                                let tag_color = self
-                                    .animation_tags
-                                    .iter()
-                                    .find(|tag| index >= tag.start && index <= tag.end)
-                                    .map(|tag| {
-                                        egui::Color32::from_rgb(
-                                            tag.color[0],
-                                            tag.color[1],
-                                            tag.color[2],
-                                        )
-                                    });
-                                let border = if is_active {
-                                    egui::Stroke::new(2.0_f32, accent)
-                                } else if is_selected {
-                                    egui::Stroke::new(1.5_f32, accent.gamma_multiply(0.75))
-                                } else {
-                                    ui.visuals().widgets.noninteractive.bg_stroke
-                                };
-                                let fill = if is_active {
-                                    ui.visuals().selection.bg_fill.gamma_multiply(0.35)
-                                } else if is_selected {
-                                    accent.gamma_multiply(0.18)
-                                } else {
-                                    ui.visuals().faint_bg_color
-                                };
-                                let resp = egui::Frame::new()
-                                    .fill(fill)
-                                    .stroke(border)
-                                    .corner_radius(3.0)
-                                    .inner_margin(egui::Margin::same(3))
-                                    .show(ui, |ui| {
-                                        ui.vertical(|ui| {
-                                            let (preview_rect, img_resp) = ui.allocate_exact_size(
-                                                egui::vec2(THUMB_W, THUMB_H),
-                                                egui::Sense::click(),
-                                            );
-                                            let uv = egui::Rect::from_min_max(
-                                                egui::pos2(0.0, 0.0),
-                                                egui::pos2(
-                                                    preview_rect.width() / checker_w,
-                                                    preview_rect.height() / checker_h,
-                                                ),
-                                            );
-                                            ui.painter().image(
-                                                checker_id,
-                                                preview_rect,
-                                                uv,
-                                                egui::Color32::WHITE,
-                                            );
-                                            if let Some((_, texture)) = self
-                                                .animation_thumbs
-                                                .get(index)
-                                                .and_then(|slot| slot.as_ref())
-                                            {
-                                                let sz = texture.size();
-                                                let tw = (sz[0] as f32).max(1.0);
-                                                let th = (sz[1] as f32).max(1.0);
-                                                let scale = (THUMB_W / tw).min(THUMB_H / th);
-                                                let fit = egui::vec2(tw * scale, th * scale);
-                                                let dest = egui::Rect::from_center_size(
-                                                    preview_rect.center(),
-                                                    fit,
-                                                );
-                                                ui.painter().image(
-                                                    texture.id(),
-                                                    dest,
-                                                    egui::Rect::from_min_max(
-                                                        egui::pos2(0.0, 0.0),
-                                                        egui::pos2(1.0, 1.0),
-                                                    ),
-                                                    egui::Color32::WHITE,
-                                                );
-                                            }
-                                            if let Some(color) = tag_color {
-                                                let bar = egui::Rect::from_min_max(
-                                                    preview_rect.min,
-                                                    egui::pos2(
-                                                        preview_rect.max.x,
-                                                        preview_rect.min.y + 3.0,
-                                                    ),
-                                                );
-                                                ui.painter().rect_filled(bar, 0.0, color);
-                                            }
-                                            ui.painter().rect_stroke(
-                                                preview_rect,
-                                                1.0,
-                                                egui::Stroke::new(
-                                                    1.0_f32,
-                                                    egui::Color32::from_black_alpha(70),
-                                                ),
-                                                egui::StrokeKind::Inside,
-                                            );
-                                            let label_text =
-                                                format!("#{} · {}ms", index + 1, delay_ms);
-                                            let lbl_resp = ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(label_text).small(),
-                                                )
-                                                .sense(egui::Sense::click()),
-                                            );
-                                            if img_resp.clicked() || lbl_resp.clicked() {
-                                                switch_to = Some(index);
-                                            }
-                                        });
-                                    });
-                                if resp.response.interact(egui::Sense::click()).clicked() {
-                                    switch_to = Some(index);
-                                }
+                    .show_viewport(ui, |ui, viewport| {
+                        const THUMB_W: f32 = 56.0;
+                        const THUMB_H: f32 = 44.0;
+                        const CARD_W: f32 = 66.0;
+                        const CARD_H: f32 = 66.0;
+                        const CARD_GAP: f32 = 6.0;
+                        const STEP: f32 = CARD_W + CARD_GAP;
+
+                        let total_width = if total_frames == 0 {
+                            CARD_W
+                        } else {
+                            total_frames as f32 * STEP - CARD_GAP
+                        };
+                        let (strip_rect, _) = ui.allocate_exact_size(
+                            egui::vec2(total_width.max(CARD_W), CARD_H),
+                            egui::Sense::hover(),
+                        );
+                        if total_frames == 0 {
+                            return;
+                        }
+
+                        let first_vis = ((viewport.min.x / STEP).floor().max(0.0) as usize)
+                            .saturating_sub(1)
+                            .min(total_frames - 1);
+                        let last_vis = (((viewport.max.x / STEP).ceil().max(0.0) as usize) + 1)
+                            .min(total_frames - 1);
+
+                        let font_id = egui::TextStyle::Small.resolve(ui.style());
+                        let text_color = ui.visuals().text_color();
+
+                        for index in first_vis..=last_vis {
+                            let card_min = egui::pos2(
+                                strip_rect.min.x + index as f32 * STEP,
+                                strip_rect.min.y,
+                            );
+                            let card_rect =
+                                egui::Rect::from_min_size(card_min, egui::vec2(CARD_W, CARD_H));
+                            let card_resp = ui.interact(
+                                card_rect,
+                                ui.id().with(("vpaint_anim_card", index)),
+                                egui::Sense::click(),
+                            );
+                            if card_resp.clicked() {
+                                switch_to = Some(index);
                             }
-                        });
+
+                            let is_active = index == self.animation_index;
+                            let is_selected = self.animation_selected_frames.contains(&index);
+                            let delay_ms = self.animation_frames[index].delay_ms;
+                            let tag_color = self
+                                .animation_tags
+                                .iter()
+                                .find(|tag| index >= tag.start && index <= tag.end)
+                                .map(|tag| {
+                                    egui::Color32::from_rgb(
+                                        tag.color[0],
+                                        tag.color[1],
+                                        tag.color[2],
+                                    )
+                                });
+                            let border = if is_active {
+                                egui::Stroke::new(2.0_f32, accent)
+                            } else if is_selected {
+                                egui::Stroke::new(1.5_f32, accent.gamma_multiply(0.75))
+                            } else {
+                                ui.visuals().widgets.noninteractive.bg_stroke
+                            };
+                            let fill = if is_active {
+                                ui.visuals().selection.bg_fill.gamma_multiply(0.35)
+                            } else if is_selected {
+                                accent.gamma_multiply(0.18)
+                            } else {
+                                ui.visuals().faint_bg_color
+                            };
+
+                            let painter = ui.painter();
+                            painter.rect_filled(card_rect, 3.0, fill);
+                            painter.rect_stroke(
+                                card_rect,
+                                3.0,
+                                border,
+                                egui::StrokeKind::Inside,
+                            );
+
+                            let preview_rect = egui::Rect::from_min_size(
+                                egui::pos2(
+                                    card_rect.center().x - THUMB_W * 0.5,
+                                    card_rect.min.y + 4.0,
+                                ),
+                                egui::vec2(THUMB_W, THUMB_H),
+                            );
+                            let uv = egui::Rect::from_min_max(
+                                egui::pos2(0.0, 0.0),
+                                egui::pos2(
+                                    preview_rect.width() / checker_w,
+                                    preview_rect.height() / checker_h,
+                                ),
+                            );
+                            painter.image(checker_id, preview_rect, uv, egui::Color32::WHITE);
+
+                            if let Some((_, texture)) = self
+                                .animation_thumbs
+                                .get(index)
+                                .and_then(|slot| slot.as_ref())
+                            {
+                                let sz = texture.size();
+                                let tw = (sz[0] as f32).max(1.0);
+                                let th = (sz[1] as f32).max(1.0);
+                                let scale = (THUMB_W / tw).min(THUMB_H / th);
+                                let fit = egui::vec2(tw * scale, th * scale);
+                                let dest =
+                                    egui::Rect::from_center_size(preview_rect.center(), fit);
+                                painter.image(
+                                    texture.id(),
+                                    dest,
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(0.0, 0.0),
+                                        egui::pos2(1.0, 1.0),
+                                    ),
+                                    egui::Color32::WHITE,
+                                );
+                            }
+                            if let Some(color) = tag_color {
+                                let bar = egui::Rect::from_min_max(
+                                    preview_rect.min,
+                                    egui::pos2(preview_rect.max.x, preview_rect.min.y + 3.0),
+                                );
+                                painter.rect_filled(bar, 0.0, color);
+                            }
+                            painter.rect_stroke(
+                                preview_rect,
+                                1.0,
+                                egui::Stroke::new(1.0_f32, egui::Color32::from_black_alpha(70)),
+                                egui::StrokeKind::Inside,
+                            );
+                            let label_text = format!("#{} · {}ms", index + 1, delay_ms);
+                            painter.text(
+                                egui::pos2(card_rect.center().x, preview_rect.max.y + 9.0),
+                                egui::Align2::CENTER_CENTER,
+                                label_text,
+                                font_id.clone(),
+                                text_color,
+                            );
+                        }
                     });
                 if let Some(index) = switch_to {
                     let mods = ctx.input(|i| i.modifiers);
@@ -6456,6 +6504,7 @@ impl super::app::EditorApp {
                                 .text("Onion opacity"),
                         )
                         .changed()
+                        && self.onion_skin
                     {
                         self.gpu_dirty = true;
                     }
@@ -6505,6 +6554,14 @@ impl super::app::EditorApp {
                     if crate::theme::button(ui, label).clicked() {
                         self.animation_playing = !self.animation_playing;
                         self.animation_last_tick = std::time::Instant::now();
+                        if !self.animation_playing {
+                            self.gpu_dirty = true;
+                            self.thumbnails_dirty = true;
+                            self.animation_thumbnails_dirty = true;
+                        }
+                    }
+                    if self.animation_playing {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(16));
                     }
                 });
 

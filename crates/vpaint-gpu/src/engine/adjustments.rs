@@ -246,15 +246,8 @@ impl GpuEngine {
                     continue;
                 }
                 if !has_base {
-                    let clear_slot = push_layer_param(
-                        params_list,
-                        LayerParams {
-                            mode: 0,
-                            first: 1,
-                            has_layer: 0,
-                            opacity: 0.0,
-                        },
-                    );
+                    let clear_slot =
+                        push_layer_param(params_list, LayerParams::untinted(0, 1, 0, 0.0));
                     ops.push(RenderOp::Clear {
                         uniform_slot: clear_slot,
                     });
@@ -264,12 +257,12 @@ impl GpuEngine {
                 }
                 let blend_slot = push_layer_param(
                     params_list,
-                    LayerParams {
-                        mode: BlendMode::Normal.shader_id(),
-                        first: 0,
-                        has_layer: 1,
-                        opacity: layer.opacity.clamp(0.0, 1.0),
-                    },
+                    LayerParams::untinted(
+                        BlendMode::Normal.shader_id(),
+                        0,
+                        1,
+                        layer.opacity.clamp(0.0, 1.0),
+                    ),
                 );
                 ops.push(RenderOp::Adjustment {
                     spec: Box::new(spec),
@@ -300,12 +293,12 @@ impl GpuEngine {
             }
             let blend_slot = push_layer_param(
                 params_list,
-                LayerParams {
-                    mode: layer.blend_mode.shader_id(),
-                    first: u32::from(first),
-                    has_layer: 1,
-                    opacity: layer.opacity.clamp(0.0, 1.0),
-                },
+                LayerParams::untinted(
+                    layer.blend_mode.shader_id(),
+                    u32::from(first),
+                    1,
+                    layer.opacity.clamp(0.0, 1.0),
+                ),
             );
             if top_level || layer.is_group() {
                 ops.push(RenderOp::BlendTop {
@@ -326,15 +319,7 @@ impl GpuEngine {
         }
 
         if !has_base {
-            let clear_slot = push_layer_param(
-                params_list,
-                LayerParams {
-                    mode: 0,
-                    first: 1,
-                    has_layer: 0,
-                    opacity: 0.0,
-                },
-            );
+            let clear_slot = push_layer_param(params_list, LayerParams::untinted(0, 1, 0, 0.0));
             ops.push(RenderOp::Clear {
                 uniform_slot: clear_slot,
             });

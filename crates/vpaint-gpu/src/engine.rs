@@ -37,8 +37,12 @@ mod ai_resources;
 mod ai_restore;
 mod ai_upscale;
 
-/// Size of the `LayerParams` uniform struct (`u32`, `u32`, `u32`, `f32`).
-const PARAMS_SIZE: u64 = 16;
+/// Size of the `LayerParams` uniform struct (8x 32-bit fields = 32 bytes).
+const PARAMS_SIZE: u64 = 32;
+/// Maximum number of VRAM frame/ghost textures retained in `onion_cache`.
+const MAX_ONION_CACHE_TEXTURES: usize = 32;
+/// Maximum total VRAM budget (256 MiB) for cached timeline frame/ghost textures.
+const MAX_ONION_CACHE_BYTES: usize = 256 * 1024 * 1024;
 /// Size of the `EffectParams` uniform struct (`u32`, 4x `f32`, 3x pad).
 const EFFECT_PARAMS_SIZE: u64 = 32;
 /// Number of entries in the per-channel u8 effect LUT (Levels/Posterize).
@@ -73,7 +77,8 @@ const DROP_SHADOW_SHADER_SRC: &str = include_str!("../shaders/drop_shadow.wgsl")
 
 const ACCUMULATOR_USAGE: wgpu::TextureUsages = wgpu::TextureUsages::STORAGE_BINDING
     .union(wgpu::TextureUsages::TEXTURE_BINDING)
-    .union(wgpu::TextureUsages::COPY_SRC);
+    .union(wgpu::TextureUsages::COPY_SRC)
+    .union(wgpu::TextureUsages::COPY_DST);
 const LAYER_USAGE: wgpu::TextureUsages =
     wgpu::TextureUsages::TEXTURE_BINDING.union(wgpu::TextureUsages::COPY_DST);
 const EFFECT_SOURCE_USAGE: wgpu::TextureUsages =
@@ -106,6 +111,47 @@ struct LayerParams {
     first: u32,
     has_layer: u32,
     opacity: f32,
+    tint_r: u32,
+    tint_g: u32,
+    tint_b: u32,
+    tint_enabled: u32,
+}
+
+impl LayerParams {
+    const fn untinted(mode: u32, first: u32, has_layer: u32, opacity: f32) -> Self {
+        Self {
+            mode,
+            first,
+            has_layer,
+            opacity,
+            tint_r: 0,
+            tint_g: 0,
+            tint_b: 0,
+            tint_enabled: 0,
+        }
+    }
+
+    const fn with_tint(
+        mode: u32,
+        first: u32,
+        has_layer: u32,
+        opacity: f32,
+        tint: Option<[u8; 3]>,
+    ) -> Self {
+        match tint {
+            Some([r, g, b]) => Self {
+                mode,
+                first,
+                has_layer,
+                opacity,
+                tint_r: r as u32,
+                tint_g: g as u32,
+                tint_b: b as u32,
+                tint_enabled: 1,
+            },
+            None => Self::untinted(mode, first, has_layer, opacity),
+        }
+    }
 }
 
 /// `std140`-compatible uniform block; must match `EffectParams` in effect.wgsl.
@@ -648,6 +694,26 @@ struct CachedLayerTexture {
     texture: GpuTexture,
 }
 
+/// Cached GPU texture of one composited timeline frame / onion-skin ghost surface.
+/// Keyed by globally unique `SurfaceRevision` (`identity` + `generation`), so
+/// neighbor frames stay resident in VRAM across active brush strokes, opacity
+/// slider drags, frame flips, and loop playback.
+struct CachedOnionTexture {
+    revision: vpaint_core::SurfaceRevision,
+    width: u32,
+    height: u32,
+    last_used: u64,
+    texture: GpuTexture,
+}
+
+/// One onion-skin ghost frame to blend over the active frame on the GPU.
+#[derive(Clone, Copy, Debug)]
+pub struct OnionGhost<'a> {
+    pub surface: &'a Surface,
+    pub opacity: f32,
+    pub tint: Option<[u8; 3]>,
+}
+
 /// Dirty rectangle for [`GpuEngine::composite_with_partial`]: only this region
 /// of the cached texture of `layer_id` is re-uploaded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -757,6 +823,10 @@ pub struct GpuEngine {
     /// re-upload unchanged sibling bitmaps, while `cached_layer_count()` keeps
     /// reporting top-level layers and synthetic group textures.
     child_layer_cache: HashMap<u64, CachedLayerTexture>,
+    /// Bounded VRAM LRU cache of composited timeline frame / onion-skin textures.
+    onion_cache: Vec<CachedOnionTexture>,
+    onion_clock: u64,
+    last_onion_uploads: usize,
     /// Number of layer textures uploaded during the last `composite` call.
     last_layer_uploads: usize,
     /// Number of bytes uploaded during the last `composite` call.
@@ -1468,6 +1538,9 @@ impl GpuEngine {
             last_adjustment_passes: 0,
             layer_cache: HashMap::new(),
             child_layer_cache: HashMap::new(),
+            onion_cache: Vec::new(),
+            onion_clock: 0,
+            last_onion_uploads: 0,
             last_layer_uploads: 0,
             last_upload_bytes: 0,
             display,
@@ -1491,19 +1564,12 @@ impl GpuEngine {
         self.composite_with_partial(doc, None)
     }
 
-    /// Like [`Self::composite`], but re-uploads only `partial.rect` of the
-    /// cached texture of `partial.layer_id` when possible.
-    ///
-    /// The caller promises that only the pixels inside the rect changed for that
-    /// bitmap layer. Unknown/group layer ids, missing cache entries, size
-    /// changes or empty/out-of-bounds rects fall back to a full upload. The
-    /// cache signature is set to the current surface state afterwards, so a
-    /// following unchanged frame performs no upload at all.
-    /// Drop cached layer textures. Call when the active document changes so a
-    /// reused layer id cannot keep another image's pixels.
+    /// Drop cached layer and onion-skin textures. Call when the active document
+    /// or session tab changes.
     pub fn invalidate_layer_cache(&mut self) {
         self.layer_cache.clear();
         self.child_layer_cache.clear();
+        self.onion_cache.clear();
     }
 
     pub fn composite_with_partial(
@@ -1513,7 +1579,24 @@ impl GpuEngine {
     ) -> &wgpu::TextureView {
         // Errors are represented by leaving the previous (valid) display
         // frame in place; the API contract has no error channel here.
+        self.last_onion_uploads = 0;
         let _ = self.composite_inner(doc, partial);
+        &self.display.view
+    }
+
+    /// Composites the active document (preserving dirty-rect `partial` uploads
+    /// for brush strokes, or using `precomposited_active` from the VRAM frame
+    /// cache during loop playback) and blends `onion_ghosts` (with optional
+    /// warm/cool tinting) directly on the GPU in VRAM.
+    pub fn composite_with_onion(
+        &mut self,
+        doc: &Document,
+        partial: Option<PartialUpload>,
+        precomposited_active: Option<&Surface>,
+        onion_ghosts: &[OnionGhost<'_>],
+    ) -> &wgpu::TextureView {
+        self.last_onion_uploads = 0;
+        let _ = self.composite_with_onion_inner(doc, partial, precomposited_active, onion_ghosts);
         &self.display.view
     }
 
@@ -1532,6 +1615,18 @@ impl GpuEngine {
     /// the layer texture cache.
     pub fn last_layer_uploads(&self) -> usize {
         self.last_layer_uploads
+    }
+
+    /// Number of onion-skin / precomposited frame textures uploaded during the
+    /// last [`Self::composite_with_onion`] call (`0` when all ghost frames hit
+    /// the VRAM `onion_cache`).
+    pub fn last_onion_uploads(&self) -> usize {
+        self.last_onion_uploads
+    }
+
+    /// Number of frame/ghost textures currently held in the VRAM `onion_cache`.
+    pub fn cached_onion_count(&self) -> usize {
+        self.onion_cache.len()
     }
 
     /// Number of bytes uploaded during the last composite call (`0` when every
@@ -3725,23 +3820,18 @@ impl GpuEngine {
         let stride = self.uniform_stride as usize;
         let mut uniform_bytes = vec![0u8; pass_count * stride];
         for (slot, layer) in visible.iter().enumerate() {
-            let params = LayerParams {
-                mode: layer.blend_mode.shader_id(),
-                first: u32::from(slot == 0),
-                has_layer: 1,
-                opacity: layer.opacity.clamp(0.0, 1.0),
-            };
+            let params = LayerParams::untinted(
+                layer.blend_mode.shader_id(),
+                u32::from(slot == 0),
+                1,
+                layer.opacity.clamp(0.0, 1.0),
+            );
             let start = slot * stride;
             uniform_bytes[start..start + PARAMS_SIZE as usize]
                 .copy_from_slice(bytemuck::bytes_of(&params));
         }
         if visible.is_empty() {
-            let params = LayerParams {
-                mode: 0,
-                first: 1,
-                has_layer: 0,
-                opacity: 0.0,
-            };
+            let params = LayerParams::untinted(0, 1, 0, 0.0);
             uniform_bytes[..PARAMS_SIZE as usize].copy_from_slice(bytemuck::bytes_of(&params));
         }
         self.queue.write_buffer(uniform_buffer, 0, &uniform_bytes);
@@ -3824,11 +3914,365 @@ impl GpuEngine {
         Ok(())
     }
 
+    /// Ensures `surface` is uploaded in [`Self::onion_cache`] and returns its
+    /// index. Reuses existing `GpuTexture` allocations in-place on LRU eviction
+    /// to avoid Vulkan image allocation churn when scrubbing long timelines.
+    fn ensure_onion_texture(&mut self, surface: &Surface) -> usize {
+        let width = surface.width();
+        let height = surface.height();
+        let rev = surface.revision();
+        self.onion_clock = self.onion_clock.wrapping_add(1);
+        let tick = self.onion_clock;
+
+        if let Some(idx) = self.onion_cache.iter().position(|entry| {
+            entry.revision == rev && entry.width == width && entry.height == height
+        }) {
+            self.onion_cache[idx].last_used = tick;
+            return idx;
+        }
+
+        let frame_bytes = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4);
+        // Always allow at least 8 concurrent textures so active + up to 6 onion
+        // ghosts never self-evict within a single command submission.
+        let max_entries = (MAX_ONION_CACHE_BYTES / frame_bytes.max(1))
+            .clamp(8, MAX_ONION_CACHE_TEXTURES);
+
+        self.last_onion_uploads += 1;
+        self.last_upload_bytes += frame_bytes;
+
+        if self.onion_cache.len() >= max_entries
+            && let Some((evict_idx, _)) = self
+                .onion_cache
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, entry)| entry.last_used)
+        {
+            if self.onion_cache[evict_idx].width == width
+                && self.onion_cache[evict_idx].height == height
+            {
+                let entry = &mut self.onion_cache[evict_idx];
+                self.queue.write_texture(
+                    entry.texture.texture.as_image_copy(),
+                    surface.as_bytes(),
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(width * 4),
+                        rows_per_image: None,
+                    },
+                    wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                entry.revision = rev;
+                entry.last_used = tick;
+                return evict_idx;
+            }
+            self.onion_cache.swap_remove(evict_idx);
+        }
+
+        let texture = GpuTexture::new(
+            &self.device,
+            "vpaint onion frame",
+            width,
+            height,
+            wgpu::TextureFormat::Rgba8Unorm,
+            LAYER_USAGE,
+        );
+        self.queue.write_texture(
+            texture.texture.as_image_copy(),
+            surface.as_bytes(),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: None,
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.onion_cache.push(CachedOnionTexture {
+            revision: rev,
+            width,
+            height,
+            last_used: tick,
+            texture,
+        });
+        self.onion_cache.len() - 1
+    }
+
+    fn composite_with_onion_inner(
+        &mut self,
+        doc: &Document,
+        partial: Option<PartialUpload>,
+        precomposited_active: Option<&Surface>,
+        onion_ghosts: &[OnionGhost<'_>],
+    ) -> Result<(), GpuError> {
+        let (width, height) = (doc.width(), doc.height());
+        if width == 0 || height == 0 || width > self.max_dimension || height > self.max_dimension {
+            return self.composite_inner(doc, partial);
+        }
+
+        let valid_ghosts: Vec<OnionGhost<'_>> = onion_ghosts
+            .iter()
+            .copied()
+            .filter(|g| {
+                g.surface.width() == width
+                    && g.surface.height() == height
+                    && g.opacity.is_finite()
+                    && g.opacity > 0.0
+            })
+            .collect();
+
+        // Fast playback/frame-flip path: if the caller supplied a precomposited
+        // active frame (e.g. during timeline Play), serve BOTH the active frame
+        // and any onion ghosts straight from `onion_cache` in VRAM!
+        if let Some(active_surface) = precomposited_active
+            .filter(|s| s.width() == width && s.height() == height)
+        {
+            self.last_layer_uploads = 0;
+            self.last_upload_bytes = 0;
+            self.last_adjustment_passes = 0;
+            let size_changed =
+                self.size != (width, height) || self.display.size() != (width, height);
+            if size_changed {
+                self.layer_cache.clear();
+                self.child_layer_cache.clear();
+                self.onion_cache.clear();
+            }
+            let total_passes = 1 + valid_ghosts.len();
+            self.ensure_resources(width, height, total_passes);
+
+            let active_rev = active_surface.revision();
+            self.ensure_onion_texture(active_surface);
+            let mut ghost_revs = Vec::with_capacity(valid_ghosts.len());
+            for ghost in &valid_ghosts {
+                self.ensure_onion_texture(ghost.surface);
+                ghost_revs.push((
+                    ghost.surface.revision(),
+                    ghost.opacity.clamp(0.0, 1.0),
+                    ghost.tint,
+                ));
+            }
+
+            let stride = self.uniform_stride as usize;
+            let mut uniform_bytes = vec![0u8; total_passes * stride];
+            let active_params = LayerParams::untinted(0, 1, 1, 1.0);
+            uniform_bytes[..PARAMS_SIZE as usize]
+                .copy_from_slice(bytemuck::bytes_of(&active_params));
+            for (i, &(_, opacity, tint)) in ghost_revs.iter().enumerate() {
+                let params = LayerParams::with_tint(0, 0, 1, opacity, tint);
+                let start = (i + 1) * stride;
+                uniform_bytes[start..start + PARAMS_SIZE as usize]
+                    .copy_from_slice(bytemuck::bytes_of(&params));
+            }
+            self.queue
+                .write_buffer(&self.uniform_buffer, 0, &uniform_bytes);
+
+            let ping = self
+                .ping
+                .as_ref()
+                .ok_or_else(|| GpuError::Resource("Ping-Pong-Texturen fehlen".into()))?;
+            let mut encoder =
+                self.device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("vpaint playback+onion composite"),
+                    });
+
+            let mut src = 0usize;
+            let mut dst = 1usize;
+            for slot in 0..total_passes {
+                let rev = if slot == 0 {
+                    active_rev
+                } else {
+                    ghost_revs[slot - 1].0
+                };
+                let entry = self
+                    .onion_cache
+                    .iter()
+                    .find(|e| e.revision == rev && e.width == width && e.height == height)
+                    .ok_or_else(|| GpuError::Resource("Onion-Textur fehlt im Cache".into()))?;
+                let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("vpaint onion bind group"),
+                    layout: &self.bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &self.uniform_buffer,
+                                offset: 0,
+                                size: wgpu::BufferSize::new(PARAMS_SIZE),
+                            }),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&ping[src].view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(&ping[dst].view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(&entry.texture.view),
+                        },
+                    ],
+                });
+                let uniform_offset = (slot as u64 * self.uniform_stride) as u32;
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("vpaint onion pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, &bind_group, &[uniform_offset]);
+                pass.dispatch_workgroups(
+                    width.div_ceil(WORKGROUP_SIZE),
+                    height.div_ceil(WORKGROUP_SIZE),
+                    1,
+                );
+                drop(pass);
+                std::mem::swap(&mut src, &mut dst);
+            }
+
+            encoder.copy_texture_to_texture(
+                ping[src].texture.as_image_copy(),
+                self.display.texture.as_image_copy(),
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            self.queue.submit(Some(encoder.finish()));
+            self.size = (width, height);
+            return Ok(());
+        }
+
+        // Standard active editing path: composite `doc` (using `partial` dirty-rect
+        // upload when painting!) into `self.display`, then blend cached VRAM onion
+        // ghosts on top if any are active.
+        self.composite_inner(doc, partial)?;
+        if valid_ghosts.is_empty() {
+            return Ok(());
+        }
+
+        self.ensure_resources(width, height, valid_ghosts.len());
+        let mut ghost_revs = Vec::with_capacity(valid_ghosts.len());
+        for ghost in &valid_ghosts {
+            self.ensure_onion_texture(ghost.surface);
+            ghost_revs.push((
+                ghost.surface.revision(),
+                ghost.opacity.clamp(0.0, 1.0),
+                ghost.tint,
+            ));
+        }
+
+        let stride = self.uniform_stride as usize;
+        let mut uniform_bytes = vec![0u8; ghost_revs.len() * stride];
+        for (slot, &(_, opacity, tint)) in ghost_revs.iter().enumerate() {
+            let params = LayerParams::with_tint(0, 0, 1, opacity, tint);
+            let start = slot * stride;
+            uniform_bytes[start..start + PARAMS_SIZE as usize]
+                .copy_from_slice(bytemuck::bytes_of(&params));
+        }
+        self.queue
+            .write_buffer(&self.uniform_buffer, 0, &uniform_bytes);
+
+        let ping = self
+            .ping
+            .as_ref()
+            .ok_or_else(|| GpuError::Resource("Ping-Pong-Texturen fehlen".into()))?;
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("vpaint onion overlay"),
+            });
+
+        // Seed ping[0] from the freshly composited active frame in VRAM.
+        encoder.copy_texture_to_texture(
+            self.display.texture.as_image_copy(),
+            ping[0].texture.as_image_copy(),
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        let mut src = 0usize;
+        let mut dst = 1usize;
+        for (slot, &(rev, _, _)) in ghost_revs.iter().enumerate() {
+            let entry = self
+                .onion_cache
+                .iter()
+                .find(|e| e.revision == rev && e.width == width && e.height == height)
+                .ok_or_else(|| GpuError::Resource("Onion-Textur fehlt im Cache".into()))?;
+            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("vpaint onion overlay bind group"),
+                layout: &self.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &self.uniform_buffer,
+                            offset: 0,
+                            size: wgpu::BufferSize::new(PARAMS_SIZE),
+                        }),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&ping[src].view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&ping[dst].view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(&entry.texture.view),
+                    },
+                ],
+            });
+            let uniform_offset = (slot as u64 * self.uniform_stride) as u32;
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("vpaint onion overlay pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &bind_group, &[uniform_offset]);
+            pass.dispatch_workgroups(
+                width.div_ceil(WORKGROUP_SIZE),
+                height.div_ceil(WORKGROUP_SIZE),
+                1,
+            );
+            drop(pass);
+            std::mem::swap(&mut src, &mut dst);
+        }
+
+        encoder.copy_texture_to_texture(
+            ping[src].texture.as_image_copy(),
+            self.display.texture.as_image_copy(),
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(Some(encoder.finish()));
+        Ok(())
+    }
+
     /// Re-creates the ping-pong/display textures when the document size changed
     /// and grows the per-layer uniform buffer as needed. Layer textures live in
     /// [`Self::layer_cache`] and are managed by `composite_inner`.
     fn ensure_resources(&mut self, width: u32, height: u32, layer_count: usize) {
         if self.size != (width, height) || self.display.size() != (width, height) {
+            self.onion_cache.clear();
             self.ping = Some([
                 GpuTexture::new(
                     &self.device,

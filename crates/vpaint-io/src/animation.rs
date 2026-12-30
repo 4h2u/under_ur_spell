@@ -136,7 +136,8 @@ pub fn optimize_consecutive_frames<'a>(
         if let Some((prev_surface, prev_delay)) = out.last_mut()
             && prev_surface.width() == surface.width()
             && prev_surface.height() == surface.height()
-            && prev_surface.as_bytes() == surface.as_bytes()
+            && (prev_surface.revision() == surface.revision()
+                || prev_surface.as_bytes() == surface.as_bytes())
         {
             *prev_delay = prev_delay.saturating_add(clamped_delay).min(10_000);
             continue;

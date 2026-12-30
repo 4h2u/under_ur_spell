@@ -23,6 +23,10 @@ struct LayerParams {
     first: u32,
     has_layer: u32,
     opacity: f32,
+    tint_r: u32,
+    tint_g: u32,
+    tint_b: u32,
+    tint_enabled: u32,
 };
 
 @group(0) @binding(0) var<uniform> params: LayerParams;
@@ -268,18 +272,30 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let src = textureLoad(src_tex, coord, 0);
+    let raw_src = textureLoad(src_tex, coord, 0);
     var base = textureLoad(base_tex, coord, 0);
     if (params.first != 0u) {
         // The CPU reference starts compositing on a transparent surface.
         base = vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }
 
-    let sa = clamp(src.a * params.opacity, 0.0, 1.0);
+    let sa = clamp(raw_src.a * params.opacity, 0.0, 1.0);
     if (sa <= 0.0) {
         // Transparent source: the CPU reference returns the base untouched.
         textureStore(dst_tex, coord, base);
         return;
+    }
+
+    var src_rgb = raw_src.rgb;
+    if (params.tint_enabled != 0u) {
+        let pr = u32(round(clamp(raw_src.r, 0.0, 1.0) * 255.0));
+        let pg = u32(round(clamp(raw_src.g, 0.0, 1.0) * 255.0));
+        let pb = u32(round(clamp(raw_src.b, 0.0, 1.0) * 255.0));
+        src_rgb = vec3<f32>(
+            f32((pr * 64u + params.tint_r * 191u + 127u) / 255u) / 255.0,
+            f32((pg * 64u + params.tint_g * 191u + 127u) / 255u) / 255.0,
+            f32((pb * 64u + params.tint_b * 191u + 127u) / 255u) / 255.0,
+        );
     }
 
     let ba = base.a;
@@ -297,8 +313,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     //
     // The `(1 - ba)` term keeps the plain source color wherever the backdrop is
     // transparent (nothing to blend the source against).
-    let blended = blend_rgb(params.mode, base.rgb, src.rgb);
-    let effective = (1.0 - ba) * src.rgb + ba * blended;
+    let blended = blend_rgb(params.mode, base.rgb, src_rgb);
+    let effective = (1.0 - ba) * src_rgb + ba * blended;
     let out_rgb = (sa * effective + (1.0 - sa) * ba * base.rgb) / out_a;
     textureStore(
         dst_tex,

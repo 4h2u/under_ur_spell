@@ -77,9 +77,11 @@ pub(crate) fn load_document_with_animation(
             let mut frames: Vec<crate::app::AnimationFrame> = anim
                 .frames
                 .into_iter()
-                .map(|frame| crate::app::AnimationFrame {
-                    document: frame.document,
-                    delay_ms: frame.delay_ms.clamp(10, 10_000),
+                .map(|frame| {
+                    crate::app::AnimationFrame::new(
+                        frame.document,
+                        frame.delay_ms.clamp(10, 10_000),
+                    )
                 })
                 .collect();
             if let Some(name) = &stem {
@@ -110,9 +112,13 @@ pub(crate) fn load_document_with_animation(
         let doc_name = stem.unwrap_or_else(|| "Animation".to_owned());
         let frames: Vec<crate::app::AnimationFrame> = gif_frames
             .into_iter()
-            .map(|(surface, delay_ms)| crate::app::AnimationFrame {
-                document: Document::from_surface(surface, doc_name.clone()),
-                delay_ms: delay_ms.clamp(10, 10_000),
+            .map(|(surface, delay_ms)| {
+                let doc = Document::from_surface(surface.clone(), doc_name.clone());
+                crate::app::AnimationFrame::with_cached_surface(
+                    doc,
+                    delay_ms.clamp(10, 10_000),
+                    surface,
+                )
             })
             .collect();
         let active_doc = frames[0].document.clone();
@@ -7314,6 +7320,7 @@ impl EditorApp {
     fn apply_loaded_animation(&mut self, anim: Option<LoadedAnimation>, path: &Path) {
         self.animation_playing = false;
         self.animation_thumbs.clear();
+        self.animation_thumbnails_dirty = true;
         self.animation_history.clear();
         self.animation_last_export_bytes = None;
         self.animation_active_tag = None;
@@ -7348,10 +7355,8 @@ impl EditorApp {
             };
         } else {
             let delay_ms = (1000 / self.animation_fps.max(1)).max(10);
-            self.animation_frames = vec![crate::app::AnimationFrame {
-                document: self.doc.clone(),
-                delay_ms,
-            }];
+            self.animation_frames =
+                vec![crate::app::AnimationFrame::new(self.doc.clone(), delay_ms)];
             self.animation_index = 0;
             self.animation_frame_histories = vec![self.fresh_history()];
             self.animation_tags.clear();
@@ -7487,18 +7492,21 @@ impl EditorApp {
         self.sync_animation_frame();
         let next = self.animation_index + 1;
         let document = Document::new(self.doc.width(), self.doc.height());
+        let white_surface = document.active_layer().surface.clone();
         self.animation_frames.insert(
             next,
-            crate::app::AnimationFrame {
+            crate::app::AnimationFrame::with_cached_surface(
                 document,
-                delay_ms: (1000 / self.animation_fps.max(1)).max(10),
-            },
+                (1000 / self.animation_fps.max(1)).max(10),
+                white_surface,
+            ),
         );
         let fresh = self.fresh_history();
         self.animation_frame_histories.insert(next, fresh);
         if next <= self.animation_thumbs.len() {
             self.animation_thumbs.insert(next, None);
         }
+        self.animation_thumbnails_dirty = true;
         self.clamp_animation_tags();
         self.switch_animation_frame(next);
     }
@@ -7520,6 +7528,7 @@ impl EditorApp {
         if next <= self.animation_thumbs.len() {
             self.animation_thumbs.insert(next, None);
         }
+        self.animation_thumbnails_dirty = true;
         self.clamp_animation_tags();
         self.switch_animation_frame(next);
     }
@@ -7637,6 +7646,7 @@ impl EditorApp {
             self.animation_thumbs.reverse();
         } else {
             self.animation_thumbs.clear();
+            self.animation_thumbnails_dirty = true;
         }
         for tag in &mut self.animation_tags {
             let new_start = len.saturating_sub(1).saturating_sub(tag.end);
@@ -7675,6 +7685,7 @@ impl EditorApp {
         if self.animation_thumbs.len() == len {
             self.animation_thumbs.resize_with(len + added, || None);
         }
+        self.animation_thumbnails_dirty = true;
         self.clamp_animation_tags();
         self.gpu_dirty = true;
         self.status = format!("Ping-pong: {} frames", self.animation_frames.len());
@@ -7707,14 +7718,12 @@ impl EditorApp {
         self.ensure_animation_frame_histories();
         self.sync_animation_frame();
 
-        let frame_a = self.animation_frames[self.animation_index].document.composite();
-        let frame_b = self.animation_frames[next_idx].document.composite();
+        let frame_a = self.animation_frames[self.animation_index].composite_cached();
+        let frame_b = self.animation_frames[next_idx].composite_cached();
         if (frame_a.width(), frame_a.height()) != (frame_b.width(), frame_b.height()) {
             self.error = Some("Tween: endpoint frames have mismatched dimensions.".to_owned());
             return;
         }
-        let width = frame_a.width();
-        let height = frame_a.height();
         let delay_ms = if self.tween_delay_ms > 0 {
             self.tween_delay_ms.clamp(10, 10_000)
         } else {
@@ -7727,33 +7736,11 @@ impl EditorApp {
         let base_name = self.doc.name.clone();
         for k in 1..=steps {
             let t = k as f32 / (steps + 1) as f32;
-            let inv = 1.0 - t;
-            let mut pixels = Vec::with_capacity(frame_a.pixels().len());
-            for (pa, pb) in frame_a.pixels().iter().zip(frame_b.pixels().iter()) {
-                let aa = pa.a as f32 / 255.0;
-                let ab = pb.a as f32 / 255.0;
-                let a = aa * inv + ab * t;
-                let px = if a <= 1e-6 {
-                    Rgba8::TRANSPARENT
-                } else {
-                    let r = ((pa.r as f32 * aa) * inv + (pb.r as f32 * ab) * t) / a;
-                    let g = ((pa.g as f32 * aa) * inv + (pb.g as f32 * ab) * t) / a;
-                    let b = ((pa.b as f32 * aa) * inv + (pb.b as f32 * ab) * t) / a;
-                    Rgba8::new(
-                        r.round().clamp(0.0, 255.0) as u8,
-                        g.round().clamp(0.0, 255.0) as u8,
-                        b.round().clamp(0.0, 255.0) as u8,
-                        (a * 255.0).round().clamp(0.0, 255.0) as u8,
-                    )
-                };
-                pixels.push(px);
-            }
-            let surface = Surface::from_pixels(width, height, pixels)
-                .unwrap_or_else(|| Surface::transparent(width, height));
-            inserted_frames.push(crate::app::AnimationFrame {
-                document: Document::from_surface(surface, base_name.clone()),
-                delay_ms,
-            });
+            let surface = vpaint_core::tween_surfaces_premultiplied(&frame_a, &frame_b, t);
+            let doc = Document::from_surface(surface.clone(), base_name.clone());
+            inserted_frames.push(crate::app::AnimationFrame::with_cached_surface(
+                doc, delay_ms, surface,
+            ));
         }
 
         let insert_at = self.animation_index + 1;
@@ -7777,6 +7764,7 @@ impl EditorApp {
         self.clamp_animation_tags();
         self.dirty = true;
         self.gpu_dirty = true;
+        self.animation_thumbnails_dirty = true;
         self.status = format!(
             "Inserted {steps} tween frame(s) after frame #{}",
             self.animation_index + 1
@@ -7909,6 +7897,7 @@ impl EditorApp {
             stamped_count += 1;
         }
         self.animation_thumbs.clear();
+        self.animation_thumbnails_dirty = true;
         self.dirty = true;
         self.gpu_dirty = true;
         self.status = format!(
@@ -7949,6 +7938,9 @@ impl EditorApp {
                 range_start
             } else {
                 self.animation_playing = false;
+                self.gpu_dirty = true;
+                self.thumbnails_dirty = true;
+                self.animation_thumbnails_dirty = true;
                 return;
             };
             self.animation_last_tick = Instant::now();
@@ -7970,10 +7962,7 @@ impl EditorApp {
             (0, self.animation_frames.len().saturating_sub(1))
         };
         let slice = &self.animation_frames[start..=end];
-        let frames: Vec<Surface> = slice
-            .iter()
-            .map(|frame| frame.document.composite())
-            .collect();
+        let frames: Vec<Surface> = slice.iter().map(|frame| frame.composite_cached()).collect();
         let delays: Vec<u32> = slice.iter().map(|frame| frame.delay_ms).collect();
         let ext_lower = path
             .extension()
@@ -8046,7 +8035,7 @@ impl EditorApp {
         let frames: Vec<Surface> = self
             .animation_frames
             .iter()
-            .map(|frame| frame.document.composite())
+            .map(|frame| frame.composite_cached())
             .collect();
         let columns = self.sprite_sheet_columns.clamp(1, 64);
         match vpaint_io::compose_sprite_sheet(&frames, columns).and_then(|sheet| {
@@ -8095,6 +8084,7 @@ impl EditorApp {
                 let count = surfaces.len();
                 self.animation_playing = false;
                 self.animation_thumbs.clear();
+                self.animation_thumbnails_dirty = true;
                 self.animation_history.clear();
                 self.animation_tags.clear();
                 self.animation_active_tag = None;
@@ -8102,9 +8092,9 @@ impl EditorApp {
                 self.animation_last_export_bytes = None;
                 self.animation_frames = surfaces
                     .into_iter()
-                    .map(|surface| crate::app::AnimationFrame {
-                        document: Document::from_surface(surface, stem.clone()),
-                        delay_ms,
+                    .map(|surface| {
+                        let doc = Document::from_surface(surface.clone(), stem.clone());
+                        crate::app::AnimationFrame::with_cached_surface(doc, delay_ms, surface)
                     })
                     .collect();
                 self.animation_index = 0;
@@ -15920,6 +15910,46 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn timeline_frame_composite_cache_reuses_unchanged_ghosts_and_invalidates_on_edit() {
+        let mut app = crate::app::EditorApp::test_new(Document::new(32, 32));
+        app.doc.active_layer_mut().surface.fill(Rgba8::RED);
+        let top = app.doc.add_layer("Top");
+        app.doc.layers_mut()[top].surface.set(Point::new(2, 2), Rgba8::BLUE);
+
+        app.add_animation_frame();
+        app.doc.active_layer_mut().surface.fill(Rgba8::GREEN);
+        app.onion_skin = true;
+        app.onion_tint = true;
+        app.onion_prev_frames = 1;
+        app.onion_next_frames = 0;
+
+        let ghosts_first = app.active_onion_ghost_surfaces();
+        assert_eq!(ghosts_first.len(), 1);
+        let rev_before = app.active_onion_ghosts_revision();
+
+        // Editing the active frame (frame 1) must NOT force re-compositing frame 0:
+        // the returned Surface shares the exact same Arc allocation and revision!
+        app.doc
+            .active_layer_mut()
+            .surface
+            .set(Point::new(5, 5), Rgba8::WHITE);
+        let ghosts_second = app.active_onion_ghost_surfaces();
+        assert_eq!(ghosts_second.len(), 1);
+        assert!(
+            ghosts_first[0].0.shares_pixels_with(&ghosts_second[0].0),
+            "unchanged neighbor frame must reuse cached composite Surface Arc"
+        );
+        assert_eq!(ghosts_first[0].0.revision(), ghosts_second[0].0.revision());
+        assert_eq!(app.active_onion_ghosts_revision(), rev_before);
+
+        // Mutating neighbor frame 0 (e.g. via Stamp Layer -> All) invalidates the cache & revision.
+        app.stamp_active_layer_to_all_frames(true);
+        let ghosts_after_stamp = app.active_onion_ghost_surfaces();
+        assert!(!ghosts_first[0].0.shares_pixels_with(&ghosts_after_stamp[0].0));
+        assert_ne!(app.active_onion_ghosts_revision(), rev_before);
     }
 }
 

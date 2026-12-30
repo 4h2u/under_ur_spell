@@ -2318,7 +2318,12 @@ impl EditorApp {
                 self.vector_zoom,
                 self.vector_zoom_mode,
             );
-            let enhanced_texture = if plugin_texture.is_none() {
+            let enhanced_texture = if plugin_texture.is_none() && filter.is_some() {
+                let ghosts_rev = if self.onion_skin {
+                    self.active_onion_ghosts_revision()
+                } else {
+                    0
+                };
                 let display_revision = crate::image_zoom::display_revision(
                     self.softproof,
                     self.onion_skin,
@@ -2328,6 +2333,7 @@ impl EditorApp {
                     self.onion_next_frames,
                     self.onion_tint,
                     self.onion_loop_wrap,
+                    ghosts_rev,
                     self.softproof_profile.as_deref(),
                     self.display_profile.as_deref(),
                     self.rendering_intent,

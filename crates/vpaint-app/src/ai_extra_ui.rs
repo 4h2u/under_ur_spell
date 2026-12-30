@@ -1143,11 +1143,12 @@ impl EditorApp {
                             frame_a.delay_ms = half_delay;
                             next_frames.push(frame_a);
                             let mut mid_doc = Document::new(mid.width(), mid.height());
-                            mid_doc.active_layer_mut().surface = mid;
-                            next_frames.push(AnimationFrame {
-                                document: mid_doc,
-                                delay_ms: half_delay.max(default_delay / 2).max(10),
-                            });
+                            mid_doc.active_layer_mut().surface = mid.clone();
+                            next_frames.push(AnimationFrame::with_cached_surface(
+                                mid_doc,
+                                half_delay.max(default_delay / 2).max(10),
+                                mid,
+                            ));
                             inserted += 1;
                             if let Ok(mut guard) = progress.lock() {
                                 guard.step_done = inserted;
@@ -1171,8 +1172,8 @@ impl EditorApp {
                     } else {
                         current_index - 1
                     };
-                    let surf_a = frames[pair_start].document.composite();
-                    let surf_b = frames[pair_start + 1].document.composite();
+                    let surf_a = frames[pair_start].composite_cached();
+                    let surf_b = frames[pair_start + 1].composite_cached();
                     let mut job = vpaint_ai::invoke::SidecarJob::new(
                         &program,
                         "interpolate",
@@ -1190,13 +1191,10 @@ impl EditorApp {
                     let half_delay = (next_frames[pair_start].delay_ms / 2).max(10);
                     next_frames[pair_start].delay_ms = half_delay;
                     let mut mid_doc = Document::new(mid.width(), mid.height());
-                    mid_doc.active_layer_mut().surface = mid;
+                    mid_doc.active_layer_mut().surface = mid.clone();
                     next_frames.insert(
                         pair_start + 1,
-                        AnimationFrame {
-                            document: mid_doc,
-                            delay_ms: half_delay,
-                        },
+                        AnimationFrame::with_cached_surface(mid_doc, half_delay, mid),
                     );
                     let next_index = pair_start + 1;
                     let total_len = next_frames.len();
@@ -1421,14 +1419,8 @@ mod tests {
 
         let mut app = EditorApp::test_new(doc_a.clone());
         app.animation_frames = vec![
-            AnimationFrame {
-                document: doc_a,
-                delay_ms: 100,
-            },
-            AnimationFrame {
-                document: doc_b,
-                delay_ms: 100,
-            },
+            AnimationFrame::new(doc_a, 100),
+            AnimationFrame::new(doc_b, 100),
         ];
         app.animation_index = 0;
         app.ai_tool_state.device = "cpu".to_owned();

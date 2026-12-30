@@ -34,6 +34,7 @@ pub mod layer_styles;
 pub mod lineart;
 pub mod liquify;
 pub mod manga;
+pub mod onion;
 pub mod parallel;
 pub mod photo_effects;
 pub mod recolor;
@@ -45,6 +46,11 @@ pub mod surface;
 pub mod tool;
 pub mod transform;
 pub mod vector_layer;
+
+pub use onion::{
+    NEXT_ONION_TINT, OnionGhostSpec, PREV_ONION_TINT, composite_onion_ghosts,
+    composite_thumbnail_fast, doc_render_stamp, tint_onion_pixel, tween_surfaces_premultiplied,
+};
 
 pub use ai_framework::{
     AiPayload, BackendCaps, BackendKind, CacheKey, CacheStats, EffectCache, JobId, JobPhase,

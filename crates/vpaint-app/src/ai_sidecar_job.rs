@@ -944,18 +944,9 @@ mod tests {
 
         let mut app = EditorApp::test_new(doc_a.clone());
         app.animation_frames = vec![
-            AnimationFrame {
-                document: doc_a.clone(),
-                delay_ms: 100,
-            },
-            AnimationFrame {
-                document: doc_b.clone(),
-                delay_ms: 100,
-            },
-            AnimationFrame {
-                document: doc_c.clone(),
-                delay_ms: 100,
-            },
+            AnimationFrame::new(doc_a.clone(), 100),
+            AnimationFrame::new(doc_b.clone(), 100),
+            AnimationFrame::new(doc_c.clone(), 100),
         ];
         app.animation_index = 0;
         app.ai_tool_state.device = "cpu".to_owned();

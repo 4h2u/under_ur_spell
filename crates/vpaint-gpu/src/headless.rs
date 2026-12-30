@@ -7036,3 +7036,176 @@ fn ai_restore_gpu_matches_cpu_and_keeps_alpha() {
         }
     }
 }
+
+#[test]
+fn gpu_onion_skin_tinted_and_untinted_matches_cpu_reference() {
+    let Some(mut engine) = headless_engine() else {
+        return;
+    };
+    let mut doc = Document::new(9, 7);
+    doc.active_layer_mut().surface = Surface::transparent(9, 7);
+    for y in 0..7 {
+        for x in 0..9 {
+            let idx = (y * 9 + x) as u32;
+            let a = match idx % 3 {
+                0 => 0,
+                1 => 255,
+                _ => 140,
+            };
+            doc.active_layer_mut().surface.set(
+                Point::new(x, y),
+                Rgba8::new((idx * 23) as u8, (idx * 59) as u8, (idx * 101) as u8, a),
+            );
+        }
+    }
+
+    let mut prev2 = Surface::transparent(9, 7);
+    let mut prev1 = Surface::transparent(9, 7);
+    let mut next1 = Surface::transparent(9, 7);
+    for y in 0..7 {
+        for x in 0..9 {
+            let idx = (y * 9 + x) as u32;
+            prev2.set(
+                Point::new(x, y),
+                Rgba8::new(255, 220, 40, ((idx * 41) % 256) as u8),
+            );
+            prev1.set(
+                Point::new(x, y),
+                Rgba8::new(40, 200, 120, if idx % 2 == 0 { 255 } else { 0 }),
+            );
+            next1.set(
+                Point::new(x, y),
+                Rgba8::new(200, 60, 250, ((idx * 97) % 256) as u8),
+            );
+        }
+    }
+
+    for tinted in [true, false] {
+        let prev_tint = tinted.then_some(vpaint_core::PREV_ONION_TINT);
+        let next_tint = tinted.then_some(vpaint_core::NEXT_ONION_TINT);
+        let gpu_ghosts = [
+            crate::OnionGhost {
+                surface: &prev2,
+                opacity: 0.3,
+                tint: prev_tint,
+            },
+            crate::OnionGhost {
+                surface: &prev1,
+                opacity: 0.6,
+                tint: prev_tint,
+            },
+            crate::OnionGhost {
+                surface: &next1,
+                opacity: 0.6,
+                tint: next_tint,
+            },
+        ];
+        let cpu_ghosts = [
+            vpaint_core::OnionGhostSpec {
+                surface: &prev2,
+                opacity: 0.3,
+                tint: prev_tint,
+            },
+            vpaint_core::OnionGhostSpec {
+                surface: &prev1,
+                opacity: 0.6,
+                tint: prev_tint,
+            },
+            vpaint_core::OnionGhostSpec {
+                surface: &next1,
+                opacity: 0.6,
+                tint: next_tint,
+            },
+        ];
+
+        engine.composite_with_onion(&doc, None, None, &gpu_ghosts);
+        let gpu_rgba = engine.read_display_rgba();
+        let cpu_expected = vpaint_core::composite_onion_ghosts(&doc.composite(), &cpu_ghosts);
+        for (i, (gpu_px, cpu_px)) in gpu_rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(cpu_expected.pixels())
+            .enumerate()
+        {
+            assert!(
+                gpu_px[0].abs_diff(cpu_px.r) <= 1
+                    && gpu_px[1].abs_diff(cpu_px.g) <= 1
+                    && gpu_px[2].abs_diff(cpu_px.b) <= 1
+                    && gpu_px[3].abs_diff(cpu_px.a) <= 1,
+                "tinted={tinted} pixel {i}: gpu={gpu_px:?} cpu={cpu_px:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn onion_cache_skips_ghost_uploads_across_partial_brush_dabs_and_playback_loops() {
+    let Some(mut engine) = headless_engine() else {
+        return;
+    };
+    let mut doc = Document::new(32, 32);
+    let layer_id = doc.active_layer().id;
+    let prev = Surface::new(32, 32, Rgba8::new(220, 80, 40, 180));
+    let next = Surface::new(32, 32, Rgba8::new(40, 120, 240, 180));
+
+    let ghosts = [
+        crate::OnionGhost {
+            surface: &prev,
+            opacity: 0.5,
+            tint: Some(vpaint_core::PREV_ONION_TINT),
+        },
+        crate::OnionGhost {
+            surface: &next,
+            opacity: 0.5,
+            tint: Some(vpaint_core::NEXT_ONION_TINT),
+        },
+    ];
+
+    // Initial pass uploads active layer + 2 ghost textures.
+    engine.composite_with_onion(&doc, None, None, &ghosts);
+    assert_eq!(engine.last_layer_uploads(), 1);
+    assert_eq!(engine.last_onion_uploads(), 2);
+
+    // Painting a small 4x4 brush dab on the active layer uploads ONLY the 4x4
+    // partial rect (64 bytes!) and ZERO ghost frame textures!
+    doc.active_layer_mut()
+        .surface
+        .set(Point::new(5, 5), Rgba8::RED);
+    let partial = crate::PartialUpload {
+        layer_id,
+        rect: vpaint_core::Rect::new(4, 4, 4, 4),
+    };
+    engine.composite_with_onion(&doc, Some(partial), None, &ghosts);
+    assert_eq!(engine.last_layer_uploads(), 1);
+    assert_eq!(engine.last_onion_uploads(), 0, "ghosts stay resident in VRAM");
+    assert_eq!(engine.last_upload_bytes(), 4 * 4 * 4, "only dirty rect uploaded");
+
+    // Dragging onion opacity or toggling tint performs ZERO layer uploads and ZERO ghost uploads!
+    let adjusted_ghosts = [
+        crate::OnionGhost {
+            surface: &prev,
+            opacity: 0.85,
+            tint: None,
+        },
+        crate::OnionGhost {
+            surface: &next,
+            opacity: 0.85,
+            tint: None,
+        },
+    ];
+    engine.composite_with_onion(&doc, None, None, &adjusted_ghosts);
+    assert_eq!(engine.last_layer_uploads(), 0);
+    assert_eq!(engine.last_onion_uploads(), 0);
+    assert_eq!(engine.last_upload_bytes(), 0);
+
+    // Loop playback with precomposited frames hits VRAM cache on second loop with 0 uploads.
+    let f0 = Surface::new(32, 32, Rgba8::GREEN);
+    engine.composite_with_onion(&doc, None, Some(&f0), &ghosts);
+    assert_eq!(engine.last_onion_uploads(), 1, "first time f0 enters onion_cache");
+    engine.composite_with_onion(&doc, None, Some(&f0), &ghosts);
+    assert_eq!(engine.last_layer_uploads(), 0);
+    assert_eq!(engine.last_onion_uploads(), 0, "second loop hits VRAM with 0 uploads");
+    assert_eq!(engine.last_upload_bytes(), 0);
+}
+

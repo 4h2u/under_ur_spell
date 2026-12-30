@@ -324,10 +324,60 @@ pub(crate) struct FloatingShape {
     pub(crate) key: FloatingShapeKey,
 }
 
+/// Thread-safe structural-stamp cache for an [`AnimationFrame`]'s flattened
+/// composite [`Surface`]. Avoids re-compositing unchanged neighbor frames
+/// during onion-skin painting, playback, thumbnailing, and export.
+#[derive(Default)]
+pub(crate) struct FrameCompositeCache(std::sync::Mutex<Option<(u64, Surface)>>);
+
+impl Clone for FrameCompositeCache {
+    fn clone(&self) -> Self {
+        let cached = self.0.lock().ok().and_then(|guard| guard.clone());
+        Self(std::sync::Mutex::new(cached))
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct AnimationFrame {
     pub(crate) document: Document,
     pub(crate) delay_ms: u32,
+    pub(crate) composite_cache: FrameCompositeCache,
+}
+
+impl AnimationFrame {
+    pub(crate) fn new(document: Document, delay_ms: u32) -> Self {
+        Self {
+            document,
+            delay_ms,
+            composite_cache: FrameCompositeCache::default(),
+        }
+    }
+
+    pub(crate) fn with_cached_surface(document: Document, delay_ms: u32, surface: Surface) -> Self {
+        let stamp = vpaint_core::doc_render_stamp(&document);
+        Self {
+            document,
+            delay_ms,
+            composite_cache: FrameCompositeCache(std::sync::Mutex::new(Some((stamp, surface)))),
+        }
+    }
+
+    /// Returns the flattened [`Surface`] of `self.document`, serving an `O(1)`
+    /// `Arc::clone` hit whenever `doc_render_stamp(&self.document)` is unchanged.
+    pub(crate) fn composite_cached(&self) -> Surface {
+        let stamp = vpaint_core::doc_render_stamp(&self.document);
+        if let Ok(guard) = self.composite_cache.0.lock()
+            && let Some((cached_stamp, surface)) = guard.as_ref()
+            && *cached_stamp == stamp
+        {
+            return surface.clone();
+        }
+        let surface = self.document.composite();
+        if let Ok(mut guard) = self.composite_cache.0.lock() {
+            *guard = Some((stamp, surface.clone()));
+        }
+        surface
+    }
 }
 
 impl PasteTransform {
@@ -2828,6 +2878,8 @@ pub(crate) struct EditorApp {
     pub(crate) animation_frames: Vec<AnimationFrame>,
     pub(crate) animation_frame_histories: Vec<History>,
     pub(crate) animation_thumbs: Vec<Option<(u64, egui::TextureHandle)>>,
+    pub(crate) animation_thumbnails_dirty: bool,
+    pub(crate) last_anim_thumbnail_refresh: Option<Instant>,
     pub(crate) animation_index: usize,
     pub(crate) animation_history:
         std::collections::HashMap<u64, crate::ai_sidecar_job::AnimationHistoryTransition>,
@@ -3310,10 +3362,7 @@ impl EditorApp {
             crate::effect_menu::favorite_ids_from_settings(&settings.favorite_effects);
         let mut history = History::new(settings.undo_limit.max(1));
         history.set_memory_limit(undo_memory_limit_bytes(settings.undo_memory_mb));
-        let animation_frames = vec![AnimationFrame {
-            document: doc.clone(),
-            delay_ms: 100,
-        }];
+        let animation_frames = vec![AnimationFrame::new(doc.clone(), 100)];
         let mut app = Self {
             doc,
             history,
@@ -3616,6 +3665,8 @@ impl EditorApp {
                 vec![h]
             },
             animation_thumbs: Vec::new(),
+            animation_thumbnails_dirty: true,
+            last_anim_thumbnail_refresh: None,
             animation_index: 0,
             animation_history: std::collections::HashMap::new(),
             next_animation_history_tag: 1,
@@ -4420,65 +4471,42 @@ impl EditorApp {
         self.status = "Brush preset saved".to_owned();
     }
 
-    pub(crate) fn animation_display(&self) -> Surface {
-        let mut surface = self.doc.composite();
+    /// Returns `(frame_index, opacity, optional_tint)` in bottom-to-top paint
+    /// order for all currently active onion-skin neighbor frames.
+    pub(crate) fn active_onion_ghost_descriptors(&self) -> Vec<(usize, f32, Option<[u8; 3]>)> {
         let frame_count = self.animation_frames.len();
-        if !self.onion_skin || frame_count <= 1 {
-            return surface;
+        if !self.onion_skin || frame_count <= 1 || !self.onion_opacity.is_finite() {
+            return Vec::new();
         }
         let base_opacity = self.onion_opacity.clamp(0.0, 1.0);
         if base_opacity <= 0.0 {
-            return surface;
+            return Vec::new();
         }
 
-        const PREV_TINT: [u8; 3] = [235, 80, 120];
-        const NEXT_TINT: [u8; 3] = [64, 175, 245];
-
-        let tint_pixel = |pixel: Rgba8, tint: [u8; 3]| -> Rgba8 {
-            if pixel.a == 0 {
-                return pixel;
-            }
-            let r = ((pixel.r as u32 * 64 + tint[0] as u32 * 191 + 127) / 255) as u8;
-            let g = ((pixel.g as u32 * 64 + tint[1] as u32 * 191 + 127) / 255) as u8;
-            let b = ((pixel.b as u32 * 64 + tint[2] as u32 * 191 + 127) / 255) as u8;
-            Rgba8::new(r, g, b, pixel.a)
-        };
-
-        let mut composite_ghost = |frame_idx: usize, dist: usize, tint: [u8; 3]| {
-            let ghost = self.animation_frames[frame_idx].document.composite();
-            if ghost.width() != surface.width() || ghost.height() != surface.height() {
-                return;
-            }
-            let opacity = (base_opacity / dist as f32).clamp(0.0, 1.0);
-            for (pixel, &ghost_px) in surface.pixels_mut().iter_mut().zip(ghost.pixels()) {
-                if ghost_px.a == 0 {
-                    continue;
-                }
-                let src = if self.onion_tint {
-                    tint_pixel(ghost_px, tint)
-                } else {
-                    ghost_px
-                };
-                *pixel = vpaint_core::blend_over(*pixel, src, BlendMode::Normal, opacity);
-            }
-        };
-
+        let prev_tint = self.onion_tint.then_some(vpaint_core::PREV_ONION_TINT);
+        let next_tint = self.onion_tint.then_some(vpaint_core::NEXT_ONION_TINT);
         let prev_count = self.onion_prev_frames.min(3);
+        let next_count = self.onion_next_frames.min(3);
+        let mut out = Vec::with_capacity(prev_count + next_count);
+
         for dist in (1..=prev_count).rev() {
             let idx = if self.animation_index >= dist {
                 Some(self.animation_index - dist)
             } else if self.onion_loop_wrap {
-                let wrapped = (self.animation_index + frame_count - (dist % frame_count)) % frame_count;
+                let wrapped =
+                    (self.animation_index + frame_count - (dist % frame_count)) % frame_count;
                 (wrapped != self.animation_index).then_some(wrapped)
             } else {
                 None
             };
             if let Some(frame_idx) = idx {
-                composite_ghost(frame_idx, dist, PREV_TINT);
+                let opacity = (base_opacity / dist as f32).clamp(0.0, 1.0);
+                if opacity > 0.0 {
+                    out.push((frame_idx, opacity, prev_tint));
+                }
             }
         }
 
-        let next_count = self.onion_next_frames.min(3);
         for dist in (1..=next_count).rev() {
             let idx = if self.animation_index + dist < frame_count {
                 Some(self.animation_index + dist)
@@ -4489,11 +4517,81 @@ impl EditorApp {
                 None
             };
             if let Some(frame_idx) = idx {
-                composite_ghost(frame_idx, dist, NEXT_TINT);
+                let opacity = (base_opacity / dist as f32).clamp(0.0, 1.0);
+                if opacity > 0.0 {
+                    out.push((frame_idx, opacity, next_tint));
+                }
             }
         }
 
-        surface
+        out
+    }
+
+    /// Resolves cached composited surfaces for all active onion-skin neighbor frames.
+    /// Neighbor frames that have not been edited hit [`AnimationFrame::composite_cached`]
+    /// in `O(1)` (`Arc::clone`, zero pixel math).
+    pub(crate) fn active_onion_ghost_surfaces(&self) -> Vec<(Surface, f32, Option<[u8; 3]>)> {
+        let width = self.doc.width();
+        let height = self.doc.height();
+        self.active_onion_ghost_descriptors()
+            .into_iter()
+            .filter_map(|(frame_idx, opacity, tint)| {
+                let frame = self.animation_frames.get(frame_idx)?;
+                if (frame.document.width(), frame.document.height()) != (width, height) {
+                    return None;
+                }
+                Some((frame.composite_cached(), opacity, tint))
+            })
+            .collect()
+    }
+
+    /// Allocation-free structural revision stamp across all currently visible
+    /// onion-skin neighbor frames (used by `ImageZoomCache` invalidation).
+    pub(crate) fn active_onion_ghosts_revision(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let descriptors = self.active_onion_ghost_descriptors();
+        if descriptors.is_empty() {
+            return 0;
+        }
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for (frame_idx, opacity, tint) in descriptors {
+            frame_idx.hash(&mut hasher);
+            opacity.to_bits().hash(&mut hasher);
+            tint.hash(&mut hasher);
+            if let Some(frame) = self.animation_frames.get(frame_idx) {
+                vpaint_core::doc_render_stamp(&frame.document).hash(&mut hasher);
+            }
+        }
+        hasher.finish()
+    }
+
+    pub(crate) fn animation_display(&self) -> Surface {
+        let base = self.doc.composite();
+        let ghosts = self.active_onion_ghost_surfaces();
+        if ghosts.is_empty() {
+            return base;
+        }
+        let specs: Vec<vpaint_core::OnionGhostSpec<'_>> = ghosts
+            .iter()
+            .map(|(surface, opacity, tint)| vpaint_core::OnionGhostSpec {
+                surface,
+                opacity: *opacity,
+                tint: *tint,
+            })
+            .collect();
+        vpaint_core::composite_onion_ghosts(&base, &specs)
+    }
+
+    pub(crate) fn is_interactive_canvas_drag(&self) -> bool {
+        self.stroke.is_some()
+            || self.clone_stroke.is_some()
+            || self.recolor_stroke.is_some()
+            || self.pencil_last.is_some()
+            || self.paste_drag.is_some()
+            || matches!(
+                self.drag,
+                Some(DragState::Move { .. } | DragState::Gradient { .. })
+            )
     }
 
     /// The same overlay priority for the ordinary texture and enhanced zoom:
@@ -7007,33 +7105,54 @@ impl eframe::App for EditorApp {
         let partial = self
             .take_partial_upload()
             .map(|(layer_id, rect)| vpaint_gpu::PartialUpload { layer_id, rect });
-        let display = if dirty && (self.softproof || self.onion_skin) {
-            let display = self.enhanced_display_source();
-            display
+        // Only ICC softproof needs a CPU display buffer; onion skinning + tinting
+        // executes natively on Vulkan in VRAM while preserving partial brush uploads!
+        let softproof_display = if dirty && self.softproof {
+            self.enhanced_display_source()
         } else {
             None
         };
-        self.texture_id = self.gpu.texture(
+        let onion_surfaces = if dirty && !self.softproof && self.onion_skin {
+            self.active_onion_ghost_surfaces()
+        } else {
+            Vec::new()
+        };
+        let onion_ghosts: Vec<vpaint_gpu::OnionGhost<'_>> = onion_surfaces
+            .iter()
+            .map(|(surface, opacity, tint)| vpaint_gpu::OnionGhost {
+                surface,
+                opacity: *opacity,
+                tint: *tint,
+            })
+            .collect();
+        let playback_active_surface = if dirty
+            && !self.softproof
+            && self.animation_playing
+            && partial.is_none()
+            && let Some(frame) = self.animation_frames.get(self.animation_index)
+        {
+            Some(frame.composite_cached())
+        } else {
+            None
+        };
+        self.texture_id = self.gpu.texture_with_onion(
             ctx,
             dirty,
             &self.doc,
             partial,
-            display.as_ref(),
+            softproof_display.as_ref(),
+            playback_active_surface.as_ref(),
+            &onion_ghosts,
             self.vector_zoom,
         );
         if dirty {
             self.thumbnails_dirty = true;
+            if !self.animation_playing {
+                self.animation_thumbnails_dirty = true;
+            }
         }
-        if self.thumbnails_dirty {
-            let interactive_drag = self.stroke.is_some()
-                || self.clone_stroke.is_some()
-                || self.recolor_stroke.is_some()
-                || self.pencil_last.is_some()
-                || self.paste_drag.is_some()
-                || matches!(
-                    self.drag,
-                    Some(DragState::Move { .. } | DragState::Gradient { .. })
-                );
+        if self.thumbnails_dirty && !self.animation_playing {
+            let interactive_drag = self.is_interactive_canvas_drag();
             let large_canvas =
                 u64::from(self.doc.width()) * u64::from(self.doc.height()) >= 2_000_000;
             let now = Instant::now();
