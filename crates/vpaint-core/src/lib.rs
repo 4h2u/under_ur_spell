@@ -53,12 +53,13 @@ pub use ai_upscale::{
 };
 pub use blend::{BlendMode, blend_channel, blend_over, blend_over_f32};
 pub use brush::{
-    BrushKind, BrushSettings, DEFAULT_TONAL_EXPOSURE, FilterBrush, FilterBrushOptions,
-    MAX_BRUSH_RADIUS, SpongeMode, SymmetryMode, TonalRange, paint_filter_line,
-    paint_filter_line_with_options, paint_line, paint_line_dirty, paint_pencil_line, stamp,
-    stamp_dirty, symmetry_points,
+    BrushKind, BrushSettings, DEFAULT_FILTER_STRENGTH, DEFAULT_TONAL_EXPOSURE, FilterBrush,
+    FilterBrushOptions, MAX_BRUSH_RADIUS, SmudgeCarry, SpongeMode, SymmetryMode, TonalRange,
+    paint_filter_line, paint_filter_line_continue, paint_filter_line_with_options, paint_line,
+    paint_line_dirty, paint_line_dirty_continue, paint_pencil_line, paint_pencil_line_sized,
+    paint_smudge_line, paint_smudge_line_ex, stamp, stamp_dirty, symmetry_points,
 };
-pub use clone_stamp::{clone_line, clone_stamp};
+pub use clone_stamp::{clone_line, clone_stamp, clone_stamp_line_continue};
 pub use color::Rgba8;
 pub use content_fill::{ContentFillOptions, content_aware_fill};
 pub use cube_lut::{apply_cube_lut, identity_cube_lut, parse_cube_lut};
@@ -144,13 +145,16 @@ pub use effects::{
 };
 pub use geom::{Point, Rect, Size};
 pub use gradient::{GradientKind, GradientOptions, paint_gradient};
-pub use healing::{healing_line, healing_stamp, spot_healing_line, spot_healing_stamp};
+pub use healing::{
+    healing_line, healing_line_continue, healing_stamp, spot_healing_line,
+    spot_healing_line_continue, spot_healing_stamp,
+};
 pub use history::{DEFAULT_HISTORY_LABEL, History};
 pub use layer::{
     AdjustmentRevision, Layer, LayerId, LayerMask, LayerMaskRevision, LayerMeta, LayerRevision,
 };
 pub use liquify::{LiquifyMode, LiquifyOptions, liquify_dab, liquify_line};
-pub use recolor::{recolor_line, recolor_matches, recolor_stamp};
+pub use recolor::{recolor_line, recolor_line_continue, recolor_matches, recolor_stamp};
 pub use recolor_effects::{
     color_transfer, gradient_map, gradient_map_lut, histogram_match, oklch_tint, palette_map,
     reference_moments, reference_quantiles, rgb_to_oklab, selective_chroma,
@@ -169,6 +173,7 @@ pub use shapes::{
     paint_polygon_shape_with_outline, paint_polyline_styled, paint_rect, paint_rect_with_outline,
     paint_rounded_rect, paint_rounded_rect_with_outline, regular_polygon_points,
     sample_path_points, sanitize_corner_radius, sanitize_curve_bend, sanitize_stroke_width,
+    trim_polyline_for_arrowheads,
 };
 pub use surface::{ResampleFilter, Surface, SurfaceRevision};
 pub use tool::Tool;

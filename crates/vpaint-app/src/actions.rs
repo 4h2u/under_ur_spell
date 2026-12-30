@@ -12,16 +12,17 @@ use vpaint_core::{
     SelectionCombineMode, ShapeOptions, ShapeStyle, Surface, Tool,
     blend::BlendMode,
     brush::{
-        BrushKind, FilterBrush, SmudgeCarry, paint_filter_line_with_options, paint_line_dirty,
-        paint_smudge_line,
+        BrushKind, FilterBrush, SmudgeCarry, paint_filter_line_continue,
+        paint_filter_line_with_options, paint_line_dirty, paint_line_dirty_continue,
+        paint_smudge_line_ex,
     },
-    clone_line, clone_stamp,
+    clone_stamp, clone_stamp_line_continue,
     geom::Rect,
     paint_curve_shape_styled, paint_curve_shape_with_outline, paint_ellipse,
     paint_ellipse_with_outline, paint_gradient, paint_line_shape_styled,
-    paint_line_shape_with_outline, paint_pencil_line, paint_polygon_shape,
+    paint_line_shape_with_outline, paint_pencil_line_sized, paint_polygon_shape,
     paint_polygon_shape_with_outline, paint_polyline_styled, paint_rect, paint_rect_with_outline,
-    paint_rounded_rect, paint_rounded_rect_with_outline, recolor_line, recolor_stamp,
+    paint_rounded_rect, paint_rounded_rect_with_outline, recolor_line_continue, recolor_stamp,
     selection::Selection,
     surface::ResampleFilter,
 };
@@ -772,7 +773,18 @@ impl EditorApp {
 
     pub(crate) fn symmetry_active_for_tool(&self) -> bool {
         self.symmetry_mode != vpaint_core::SymmetryMode::Off
-            && matches!(self.tool, Tool::Brush | Tool::Pencil | Tool::Eraser)
+            && matches!(
+                self.tool,
+                Tool::Brush
+                    | Tool::Pencil
+                    | Tool::Eraser
+                    | Tool::BlurBrush
+                    | Tool::SharpenBrush
+                    | Tool::Dodge
+                    | Tool::Burn
+                    | Tool::Sponge
+                    | Tool::Smudge
+            )
             && !(self.tool == Tool::Eraser
                 && self.eraser_mode == crate::settings::EraserMode::MagicFlood)
     }
@@ -792,14 +804,14 @@ impl EditorApp {
             spot_healing: false,
             liquify: false,
         });
-        self.paint_segment(p, p);
+        self.paint_segment(p, p, false);
         self.status = match kind {
             BrushKind::Paint => "Brush stroke".to_owned(),
             BrushKind::Erase => "Radieren".to_owned(),
         };
     }
 
-    pub(crate) fn paint_segment(&mut self, from: Point, to: Point) {
+    pub(crate) fn paint_segment(&mut self, from: Point, to: Point, is_continuation: bool) {
         if self.doc.active_layer().is_group() {
             return;
         }
@@ -813,6 +825,7 @@ impl EditorApp {
         let spot_healing = stroke.spot_healing;
         let liquify = stroke.liquify;
         let smudging = stroke.smudge.is_some();
+        let skip_first = is_continuation && from != to;
         let settings = crate::ops::dynamic_brush_settings(&self.brush, from, to);
         let selection = self.doc.selection().cloned();
         let dirty_rect = if liquify {
@@ -848,18 +861,40 @@ impl EditorApp {
                 let to_pts = vpaint_core::symmetry_points(to, axis, sym_mode, sym_segs);
                 let mut dirty = None;
                 for (&f, &t) in from_pts.iter().zip(to_pts.iter()) {
-                    let rect = paint_line_dirty(
-                        &mut mask.surface,
-                        selection.as_ref(),
-                        mask_color,
-                        &settings,
-                        kind,
-                        f,
-                        t,
-                    );
+                    let rect = if is_continuation && f != t {
+                        paint_line_dirty_continue(
+                            &mut mask.surface,
+                            selection.as_ref(),
+                            mask_color,
+                            &settings,
+                            kind,
+                            f,
+                            t,
+                        )
+                    } else {
+                        paint_line_dirty(
+                            &mut mask.surface,
+                            selection.as_ref(),
+                            mask_color,
+                            &settings,
+                            kind,
+                            f,
+                            t,
+                        )
+                    };
                     dirty = union_dirty_rect(dirty, rect);
                 }
                 dirty
+            } else if skip_first {
+                paint_line_dirty_continue(
+                    &mut mask.surface,
+                    selection.as_ref(),
+                    mask_color,
+                    &settings,
+                    kind,
+                    from,
+                    to,
+                )
             } else {
                 paint_line_dirty(
                     &mut mask.surface,
@@ -872,14 +907,25 @@ impl EditorApp {
                 )
             }
         } else if spot_healing {
-            vpaint_core::spot_healing_line(
-                &mut self.doc.active_layer_mut().surface,
-                selection.as_ref(),
-                from,
-                to,
-                &settings,
-                self.healing_strength,
-            )
+            if skip_first {
+                vpaint_core::spot_healing_line_continue(
+                    &mut self.doc.active_layer_mut().surface,
+                    selection.as_ref(),
+                    from,
+                    to,
+                    &settings,
+                    self.healing_strength,
+                )
+            } else {
+                vpaint_core::spot_healing_line(
+                    &mut self.doc.active_layer_mut().surface,
+                    selection.as_ref(),
+                    from,
+                    to,
+                    &settings,
+                    self.healing_strength,
+                )
+            }
         } else if healing {
             let Some(clone) = self.clone_stroke.as_ref() else {
                 return;
@@ -890,54 +936,175 @@ impl EditorApp {
                 from.x.saturating_add(offset.x),
                 from.y.saturating_add(offset.y),
             );
-            vpaint_core::healing_line(
-                &mut self.doc.active_layer_mut().surface,
-                selection.as_ref(),
-                &source,
-                source_origin,
-                from,
-                to,
-                &settings,
-                self.healing_strength,
-            )
+            let dirty = if skip_first {
+                vpaint_core::healing_line_continue(
+                    &mut self.doc.active_layer_mut().surface,
+                    selection.as_ref(),
+                    &source,
+                    source_origin,
+                    from,
+                    to,
+                    &settings,
+                    self.healing_strength,
+                )
+            } else {
+                vpaint_core::healing_line(
+                    &mut self.doc.active_layer_mut().surface,
+                    selection.as_ref(),
+                    &source,
+                    source_origin,
+                    from,
+                    to,
+                    &settings,
+                    self.healing_strength,
+                )
+            };
+            if let Some(cs) = self.clone_stroke.as_mut() {
+                cs.last = to;
+            }
+            dirty
         } else if smudging {
-            let mut carry = self
+            let mut carries = self
                 .stroke
                 .as_mut()
                 .and_then(|stroke| stroke.smudge.take())
                 .unwrap_or_default();
-            let dirty = paint_smudge_line(
-                &mut self.doc.active_layer_mut().surface,
-                selection.as_ref(),
-                &settings,
-                from,
-                to,
-                &mut carry,
-            );
+            let strength = self.smudge_strength;
+            let dirty = if self.symmetry_mode != vpaint_core::SymmetryMode::Off {
+                let axis = self.effective_symmetry_axis();
+                let from_pts = vpaint_core::symmetry_points(
+                    from,
+                    axis,
+                    self.symmetry_mode,
+                    self.symmetry_radial_segments,
+                );
+                let to_pts = vpaint_core::symmetry_points(
+                    to,
+                    axis,
+                    self.symmetry_mode,
+                    self.symmetry_radial_segments,
+                );
+                let arms = from_pts.len().min(to_pts.len());
+                if carries.len() < arms {
+                    carries.resize_with(arms, SmudgeCarry::default);
+                }
+                let surface = &mut self.doc.active_layer_mut().surface;
+                let mut dirty = None;
+                for i in 0..arms {
+                    let f = from_pts[i];
+                    let t = to_pts[i];
+                    let rect = paint_smudge_line_ex(
+                        surface,
+                        selection.as_ref(),
+                        &settings,
+                        &mut carries[i],
+                        f,
+                        t,
+                        strength,
+                        is_continuation && f != t,
+                    );
+                    dirty = union_dirty_rect(dirty, rect);
+                }
+                dirty
+            } else {
+                if carries.is_empty() {
+                    carries.push(SmudgeCarry::default());
+                }
+                paint_smudge_line_ex(
+                    &mut self.doc.active_layer_mut().surface,
+                    selection.as_ref(),
+                    &settings,
+                    &mut carries[0],
+                    from,
+                    to,
+                    strength,
+                    skip_first,
+                )
+            };
             if let Some(stroke) = self.stroke.as_mut() {
-                stroke.smudge = Some(carry);
+                stroke.smudge = Some(carries);
             }
             dirty
         } else if let Some(filter) = filter {
+            let filter_strength = match filter {
+                FilterBrush::Blur => self.blur_brush_strength,
+                FilterBrush::Sharpen => self.sharpen_brush_strength,
+                _ => vpaint_core::DEFAULT_FILTER_STRENGTH,
+            };
             let options = match filter {
                 FilterBrush::Sponge(_) => FilterBrushOptions {
                     tonal_range: vpaint_core::TonalRange::Midtones,
                     exposure: self.sponge_strength,
+                    filter_strength,
                 },
                 _ => FilterBrushOptions {
                     tonal_range: self.dodge_burn_range,
                     exposure: self.dodge_burn_exposure,
+                    filter_strength,
                 },
             };
-            paint_filter_line_with_options(
-                &mut self.doc.active_layer_mut().surface,
-                selection.as_ref(),
-                &settings,
-                filter,
-                options,
-                from,
-                to,
-            )
+            if self.symmetry_mode != vpaint_core::SymmetryMode::Off {
+                let axis = self.effective_symmetry_axis();
+                let from_pts = vpaint_core::symmetry_points(
+                    from,
+                    axis,
+                    self.symmetry_mode,
+                    self.symmetry_radial_segments,
+                );
+                let to_pts = vpaint_core::symmetry_points(
+                    to,
+                    axis,
+                    self.symmetry_mode,
+                    self.symmetry_radial_segments,
+                );
+                let surface = &mut self.doc.active_layer_mut().surface;
+                let mut dirty = None;
+                for (&f, &t) in from_pts.iter().zip(to_pts.iter()) {
+                    let rect = if is_continuation && f != t {
+                        paint_filter_line_continue(
+                            surface,
+                            selection.as_ref(),
+                            &settings,
+                            filter,
+                            options,
+                            f,
+                            t,
+                        )
+                    } else {
+                        paint_filter_line_with_options(
+                            surface,
+                            selection.as_ref(),
+                            &settings,
+                            filter,
+                            options,
+                            f,
+                            t,
+                        )
+                    };
+                    dirty = union_dirty_rect(dirty, rect);
+                }
+                dirty
+            } else if skip_first {
+                paint_filter_line_continue(
+                    &mut self.doc.active_layer_mut().surface,
+                    selection.as_ref(),
+                    &settings,
+                    filter,
+                    options,
+                    from,
+                    to,
+                )
+            } else {
+                paint_filter_line_with_options(
+                    &mut self.doc.active_layer_mut().surface,
+                    selection.as_ref(),
+                    &settings,
+                    filter,
+                    options,
+                    from,
+                    to,
+                )
+            }
         } else if self.symmetry_mode != vpaint_core::SymmetryMode::Off {
             let axis = self.effective_symmetry_axis();
             let from_pts = vpaint_core::symmetry_points(
@@ -955,11 +1122,32 @@ impl EditorApp {
             let surface = &mut self.doc.active_layer_mut().surface;
             let mut dirty = None;
             for (&f, &t) in from_pts.iter().zip(to_pts.iter()) {
-                let rect =
-                    paint_line_dirty(surface, selection.as_ref(), color, &settings, kind, f, t);
+                let rect = if is_continuation && f != t {
+                    paint_line_dirty_continue(
+                        surface,
+                        selection.as_ref(),
+                        color,
+                        &settings,
+                        kind,
+                        f,
+                        t,
+                    )
+                } else {
+                    paint_line_dirty(surface, selection.as_ref(), color, &settings, kind, f, t)
+                };
                 dirty = union_dirty_rect(dirty, rect);
             }
             dirty
+        } else if skip_first {
+            paint_line_dirty_continue(
+                &mut self.doc.active_layer_mut().surface,
+                selection.as_ref(),
+                color,
+                &settings,
+                kind,
+                from,
+                to,
+            )
         } else {
             paint_line_dirty(
                 &mut self.doc.active_layer_mut().surface,
@@ -983,7 +1171,7 @@ impl EditorApp {
         if let Some(stroke) = self.stroke.as_mut() {
             stroke.last = p;
         }
-        self.paint_segment(last, p);
+        self.paint_segment(last, p, true);
     }
 
     pub(crate) fn begin_smudge(&mut self, p: Point) {
@@ -995,13 +1183,13 @@ impl EditorApp {
             last: p,
             kind: BrushKind::Paint,
             color: self.color,
-            smudge: Some(SmudgeCarry::default()),
+            smudge: Some(Vec::new()),
             filter: None,
             healing: false,
             spot_healing: false,
             liquify: false,
         });
-        self.paint_segment(p, p);
+        self.paint_segment(p, p, false);
         self.status = "Smudge".to_owned();
     }
 
@@ -1027,7 +1215,7 @@ impl EditorApp {
             spot_healing: false,
             liquify: false,
         });
-        self.paint_segment(p, p);
+        self.paint_segment(p, p, false);
         self.status = label.to_owned();
     }
 
@@ -1048,13 +1236,29 @@ impl EditorApp {
                 liquify: false,
             });
             self.clone_stroke = None;
-            self.paint_segment(p, p);
+            self.paint_segment(p, p, false);
             self.status = "Spot healing stroke".to_owned();
             return;
         }
         let Some(source_point) = self.clone_source_anchor else {
             self.status = "Healing: Alt+click to set a source point first.".to_owned();
             return;
+        };
+        let offset = if self.healing_aligned {
+            if let Some(existing) = self.healing_aligned_offset {
+                existing
+            } else {
+                let computed = crate::app::clone_stroke_offset(source_point, p);
+                self.healing_aligned_offset = Some(computed);
+                computed
+            }
+        } else {
+            crate::app::clone_stroke_offset(source_point, p)
+        };
+        let source = if self.healing_sample_all_layers {
+            self.doc.composite()
+        } else {
+            self.doc.active_layer().surface.clone()
         };
         self.record_before_labeled("Healing");
         self.stroke = Some(crate::app::Stroke {
@@ -1068,12 +1272,12 @@ impl EditorApp {
             liquify: false,
         });
         self.clone_stroke = Some(crate::app::CloneStroke {
-            source: self.doc.active_layer().surface.clone(),
-            offset: Point::new(source_point.x - p.x, source_point.y - p.y),
+            source,
+            offset,
             last: p,
             before: None,
         });
-        self.paint_segment(p, p);
+        self.paint_segment(p, p, false);
         self.status = "Healing stroke".to_owned();
     }
 
@@ -1100,7 +1304,7 @@ impl EditorApp {
             self.liquify_mode,
             vpaint_core::LiquifyMode::Twirl | vpaint_core::LiquifyMode::Pinch
         ) {
-            self.paint_segment(p, p);
+            self.paint_segment(p, p, false);
         }
         self.status = "Liquify stroke".to_owned();
     }
@@ -1399,7 +1603,13 @@ impl EditorApp {
             self.status = "Polygonal Lasso: at least 3 points needed.".to_owned();
             return false;
         }
-        let selection = Selection::from_polygon(self.doc.width(), self.doc.height(), &points);
+        let sampled = vpaint_core::sample_path_points(
+            &points,
+            self.poly_lasso_line_mode,
+            self.poly_lasso_smoothness,
+            true,
+        );
+        let selection = Selection::from_polygon(self.doc.width(), self.doc.height(), &sampled);
         self.apply_selection_shape(selection, "Polygonal Lasso", mode);
         true
     }
@@ -1410,6 +1620,72 @@ impl EditorApp {
         self.poly_lasso_cursor = None;
         if had {
             self.status = "Polygonal Lasso cancelled.".to_owned();
+        }
+    }
+
+    pub(crate) fn add_ai_zone_poly_point(&mut self, p: Point) {
+        if self.doc.width() == 0 || self.doc.height() == 0 {
+            return;
+        }
+        let clamped = ops::clamp_point_to_document(p, self.doc.width(), self.doc.height());
+        if self
+            .ai_zone_poly_points
+            .last()
+            .is_none_or(|last| *last != clamped)
+        {
+            self.ai_zone_poly_points.push(clamped);
+        }
+        self.status = format!(
+            "AI Zone Polygonal Lasso: {} point(s) — Enter or double-click closes, Backspace undoes, Esc cancels.",
+            self.ai_zone_poly_points.len()
+        );
+    }
+
+    pub(crate) fn undo_last_ai_zone_poly_point(&mut self) -> bool {
+        let Some(removed) = self.ai_zone_poly_points.pop() else {
+            return false;
+        };
+        if self.ai_zone_poly_points.is_empty() {
+            self.ai_zone_poly_cursor = None;
+        }
+        self.status = format!(
+            "AI Zone Polygonal Lasso: removed ({}, {}). {} point(s) left.",
+            removed.x,
+            removed.y,
+            self.ai_zone_poly_points.len()
+        );
+        true
+    }
+
+    pub(crate) fn close_ai_zone_poly(&mut self, mode: SelectionCombineMode) -> bool {
+        let mut points = std::mem::take(&mut self.ai_zone_poly_points);
+        self.ai_zone_poly_cursor = None;
+        while points.len() >= 2 {
+            let last = points[points.len() - 1];
+            let prev = points[points.len() - 2];
+            let dx = i64::from(last.x) - i64::from(prev.x);
+            let dy = i64::from(last.y) - i64::from(prev.y);
+            if dx * dx + dy * dy <= 4 {
+                points.pop();
+            } else {
+                break;
+            }
+        }
+        if points.len() < 3 {
+            self.status = "AI Zone Polygonal Lasso: at least 3 points needed.".to_owned();
+            return false;
+        }
+        let selection = Selection::from_polygon(self.doc.width(), self.doc.height(), &points);
+        self.apply_ai_zone_shape(selection, "Polygonal Lasso", mode);
+        true
+    }
+
+    pub(crate) fn discard_ai_zone_poly(&mut self) {
+        let had = !self.ai_zone_poly_points.is_empty() || self.ai_zone_poly_cursor.is_some();
+        self.ai_zone_poly_points.clear();
+        self.ai_zone_poly_cursor = None;
+        if had {
+            self.status = "AI Zone Polygonal Lasso cancelled.".to_owned();
         }
     }
 
@@ -1621,10 +1897,14 @@ impl EditorApp {
             },
             corner_radius: self.shape_corner_radius.to_bits(),
             curve_bend: self.curve_bend.to_bits(),
+            curve_arrowhead: self.curve_arrowhead,
+            curve_arrowhead_size: self.curve_arrowhead_size.to_bits(),
             line_arrowhead: self.line_arrowhead,
             line_arrowhead_size: self.line_arrowhead_size.to_bits(),
             polygon_sides: self.polygon_sides,
             polygon_inner_ratio: self.polygon_inner_ratio.to_bits(),
+            freeform_line_mode: self.freeform_line_mode,
+            freeform_smoothness: self.freeform_smoothness.to_bits(),
         }
     }
 
@@ -1671,18 +1951,34 @@ impl EditorApp {
             }
             Tool::LineShape => {
                 let (from, to) = shape_line(shape.start, shape.current)?;
-                if options.style == ShapeStyle::FilledAndOutline {
-                    paint_line_shape_with_outline(
-                        &mut full,
-                        selection,
-                        from,
-                        to,
-                        self.color,
-                        self.color2,
+                let shaft_pts = if self.line_arrowhead != vpaint_core::ArrowheadStyle::None {
+                    vpaint_core::trim_polyline_for_arrowheads(
+                        &[from, to],
                         options.stroke_width,
-                    );
+                        self.line_arrowhead,
+                        self.line_arrowhead_size,
+                    )
                 } else {
-                    paint_line_shape_styled(&mut full, selection, from, to, self.color, options);
+                    vec![from, to]
+                };
+                if shaft_pts.len() >= 2 {
+                    let s_from = shaft_pts[0];
+                    let s_to = *shaft_pts.last().unwrap();
+                    if options.style == ShapeStyle::FilledAndOutline {
+                        paint_line_shape_with_outline(
+                            &mut full,
+                            selection,
+                            s_from,
+                            s_to,
+                            self.color,
+                            self.color2,
+                            options.stroke_width,
+                        );
+                    } else {
+                        paint_line_shape_styled(
+                            &mut full, selection, s_from, s_to, self.color, options,
+                        );
+                    }
                 }
                 if self.line_arrowhead != vpaint_core::ArrowheadStyle::None {
                     let outline =
@@ -1720,39 +2016,116 @@ impl EditorApp {
             }
             Tool::CurveShape => {
                 let bend = crate::app::sanitize_curve_bend(self.curve_bend);
-                match options.style {
-                    ShapeStyle::FilledAndOutline => {
-                        paint_curve_shape_with_outline(
+                if self.curve_arrowhead != vpaint_core::ArrowheadStyle::None
+                    && shape.start != shape.current
+                {
+                    let sampled = if bend == 0.0 {
+                        vec![shape.start, shape.current]
+                    } else {
+                        crate::app::curve_preview_points(shape.start, shape.current, bend)
+                    };
+                    let trimmed = vpaint_core::trim_polyline_for_arrowheads(
+                        &sampled,
+                        options.stroke_width,
+                        self.curve_arrowhead,
+                        self.curve_arrowhead_size,
+                    );
+                    if trimmed.len() >= 2 {
+                        paint_polyline_styled(
                             &mut full,
                             selection,
-                            shape.start,
-                            shape.current,
-                            bend,
+                            &trimmed,
                             self.color,
                             self.color2,
+                            options.style,
                             options.stroke_width,
                         );
                     }
-                    ShapeStyle::Filled | ShapeStyle::Outline => {
-                        paint_curve_shape_styled(
-                            &mut full,
-                            selection,
-                            shape.start,
-                            shape.current,
-                            bend,
-                            self.color,
-                            options,
-                        );
+                    if let Some((start_tip, start_tail, end_tip, end_tail)) =
+                        path_tangent_endpoints(&sampled)
+                    {
+                        let outline_opt =
+                            (options.style == ShapeStyle::FilledAndOutline).then_some(self.color2);
+                        if matches!(
+                            self.curve_arrowhead,
+                            vpaint_core::ArrowheadStyle::End | vpaint_core::ArrowheadStyle::Both
+                        ) {
+                            vpaint_core::paint_line_arrowheads(
+                                &mut full,
+                                selection,
+                                end_tail,
+                                end_tip,
+                                self.color,
+                                outline_opt,
+                                options.style,
+                                options.stroke_width,
+                                vpaint_core::ArrowheadStyle::End,
+                                self.curve_arrowhead_size,
+                            );
+                        }
+                        if self.curve_arrowhead == vpaint_core::ArrowheadStyle::Both {
+                            vpaint_core::paint_line_arrowheads(
+                                &mut full,
+                                selection,
+                                start_tail,
+                                start_tip,
+                                self.color,
+                                outline_opt,
+                                options.style,
+                                options.stroke_width,
+                                vpaint_core::ArrowheadStyle::End,
+                                self.curve_arrowhead_size,
+                            );
+                        }
+                    }
+                } else {
+                    match options.style {
+                        ShapeStyle::FilledAndOutline => {
+                            paint_curve_shape_with_outline(
+                                &mut full,
+                                selection,
+                                shape.start,
+                                shape.current,
+                                bend,
+                                self.color,
+                                self.color2,
+                                options.stroke_width,
+                            );
+                        }
+                        ShapeStyle::Filled | ShapeStyle::Outline => {
+                            paint_curve_shape_styled(
+                                &mut full,
+                                selection,
+                                shape.start,
+                                shape.current,
+                                bend,
+                                self.color,
+                                options,
+                            );
+                        }
                     }
                 }
             }
             Tool::FreeformShape => {
                 let stroke_width = crate::app::freeform_stroke_width(self.shape_stroke_width);
+                let sampled_points;
+                let render_points: &[Point] =
+                    if self.freeform_line_mode == vpaint_core::PathLineMode::Smooth {
+                        sampled_points = vpaint_core::sample_path_points(
+                            &shape.points,
+                            vpaint_core::PathLineMode::Smooth,
+                            self.freeform_smoothness,
+                            true,
+                        );
+                        &sampled_points
+                    } else {
+                        &shape.points
+                    };
                 if options.style == ShapeStyle::FilledAndOutline {
                     paint_polygon_shape_with_outline(
                         &mut full,
                         selection,
-                        &shape.points,
+                        render_points,
                         self.color,
                         self.color2,
                         stroke_width,
@@ -1761,7 +2134,7 @@ impl EditorApp {
                     paint_polygon_shape(
                         &mut full,
                         selection,
-                        &shape.points,
+                        render_points,
                         self.color,
                         crate::app::freeform_fill_enabled(options.style),
                         stroke_width,
@@ -2018,16 +2391,21 @@ impl EditorApp {
 
     // -------------------------------------------------- Bleistift / Freiform
 
-    /// Starts a 1 px pencil stroke (primary color, no brush settings).
+    /// Starts a pencil stroke using the primary color.
     pub(crate) fn begin_pencil(&mut self, point: Point) {
+        self.begin_pencil_with_color(point, self.color);
+    }
+
+    /// Starts a pencil stroke using `color` and `self.pencil_size` (1..=32 px).
+    pub(crate) fn begin_pencil_with_color(&mut self, point: Point, color: Rgba8) {
         if self.active_bitmap_layer_mut("Pencil").is_none() {
             return;
         }
-        let color = self.color;
         if color.a == 0 {
             self.status = "Pencil: primary color is transparent.".to_owned();
             return;
         }
+        let size = self.pencil_size.clamp(1, 32);
         let selection = self.doc.selection().cloned();
         self.record_before_labeled("Pencil");
         let rect = if self.symmetry_mode != vpaint_core::SymmetryMode::Off {
@@ -2041,24 +2419,41 @@ impl EditorApp {
             let surface = &mut self.doc.active_layer_mut().surface;
             let mut dirty = None;
             for &pt in &pts {
-                let r = paint_pencil_line(surface, selection.as_ref(), color, pt, pt);
+                let r = paint_pencil_line_sized(
+                    surface,
+                    selection.as_ref(),
+                    color,
+                    pt,
+                    pt,
+                    size,
+                    false,
+                );
                 dirty = union_dirty_rect(dirty, r);
             }
             dirty
         } else {
             let surface = &mut self.doc.active_layer_mut().surface;
-            paint_pencil_line(surface, selection.as_ref(), color, point, point)
+            paint_pencil_line_sized(
+                surface,
+                selection.as_ref(),
+                color,
+                point,
+                point,
+                size,
+                false,
+            )
         };
         self.pencil_last = Some(point);
+        self.pencil_color = color;
         if rect.is_some() {
             self.dirty = true;
             self.gpu_dirty = true;
             self.accumulate_partial_upload(rect);
         }
-        self.status = "Pencil: 1-px line".to_owned();
+        self.status = format!("Pencil: {size}-px line");
     }
 
-    /// Continues the pencil stroke to `point` (Bresenham).
+    /// Continues the pencil stroke to `point` (Bresenham) with `self.pencil_color` and `self.pencil_size`.
     pub(crate) fn continue_pencil(&mut self, point: Point) {
         let Some(last) = self.pencil_last else {
             return;
@@ -2066,7 +2461,8 @@ impl EditorApp {
         if last == point {
             return;
         }
-        let color = self.color;
+        let color = self.pencil_color;
+        let size = self.pencil_size.clamp(1, 32);
         let selection = self.doc.selection().cloned();
         let rect = if self.symmetry_mode != vpaint_core::SymmetryMode::Off {
             let axis = self.effective_symmetry_axis();
@@ -2085,13 +2481,14 @@ impl EditorApp {
             let surface = &mut self.doc.active_layer_mut().surface;
             let mut dirty = None;
             for (&f, &t) in from_pts.iter().zip(to_pts.iter()) {
-                let r = paint_pencil_line(surface, selection.as_ref(), color, f, t);
+                let r =
+                    paint_pencil_line_sized(surface, selection.as_ref(), color, f, t, size, f != t);
                 dirty = union_dirty_rect(dirty, r);
             }
             dirty
         } else {
             let surface = &mut self.doc.active_layer_mut().surface;
-            paint_pencil_line(surface, selection.as_ref(), color, last, point)
+            paint_pencil_line_sized(surface, selection.as_ref(), color, last, point, size, true)
         };
         self.pencil_last = Some(point);
         if rect.is_some() {
@@ -2186,23 +2583,43 @@ impl EditorApp {
         let draw_stroke = self.path_draw_stroke || self.path_text.trim().is_empty();
         let anchors =
             crate::text::polyline_char_anchors(&sampled, &self.path_text, self.path_offset);
-        let style = crate::text::TextStyle::default();
+        let style = crate::text::TextStyle {
+            bold: self.path_bold,
+            italic: self.path_italic,
+        };
+        let font_family = self.path_font_family.clone();
         self.record_before_labeled("Path");
         if draw_stroke {
-            paint_polyline_styled(
-                &mut self.doc.active_layer_mut().surface,
-                selection.as_ref(),
-                &sampled,
-                color,
-                outline_color,
-                self.path_style,
-                self.path_stroke_width,
-            );
-            if !closed
-                && self.path_arrowhead != vpaint_core::ArrowheadStyle::None
-                && let Some((start_tip, start_tail, end_tip, end_tail)) =
-                    path_tangent_endpoints(&sampled)
-            {
+            let has_arrow = !closed && self.path_arrowhead != vpaint_core::ArrowheadStyle::None;
+            let tangents = if has_arrow {
+                path_tangent_endpoints(&sampled)
+            } else {
+                None
+            };
+            let trimmed;
+            let stroke_pts: &[Point] = if has_arrow {
+                trimmed = vpaint_core::trim_polyline_for_arrowheads(
+                    &sampled,
+                    self.path_stroke_width,
+                    self.path_arrowhead,
+                    self.path_arrowhead_size,
+                );
+                &trimmed
+            } else {
+                &sampled
+            };
+            if stroke_pts.len() >= 2 {
+                paint_polyline_styled(
+                    &mut self.doc.active_layer_mut().surface,
+                    selection.as_ref(),
+                    stroke_pts,
+                    color,
+                    outline_color,
+                    self.path_style,
+                    self.path_stroke_width,
+                );
+            }
+            if let Some((start_tip, start_tail, end_tip, end_tail)) = tangents {
                 let outline_opt =
                     (self.path_style == ShapeStyle::FilledAndOutline).then_some(outline_color);
                 if matches!(
@@ -2240,7 +2657,7 @@ impl EditorApp {
         }
         for (ch, anchor) in anchors {
             let top = crate::text::em_box_top(anchor.y, self.path_text_size, style);
-            crate::text::render_text(
+            crate::text::render_text_with_family(
                 &mut self.doc.active_layer_mut().surface,
                 selection.as_ref(),
                 &ch.to_string(),
@@ -2249,6 +2666,7 @@ impl EditorApp {
                 color,
                 style,
                 crate::text::TextAlign::Left,
+                &font_family,
             );
         }
         self.path_points.clear();
@@ -2278,26 +2696,55 @@ impl EditorApp {
             self.freeform_points.push(point);
         }
         self.status = format!(
-            "Freeform: {} point(s) — double-click/Enter closes, Esc discards.",
+            "Freeform: {} point(s) — double-click/Enter closes, Backspace undoes, Esc discards.",
             self.freeform_points.len()
         );
+    }
+
+    /// Removes the last placed freeform polygon vertex (Backspace / right-click).
+    pub(crate) fn undo_last_freeform_point(&mut self) -> bool {
+        let Some(removed) = self.freeform_points.pop() else {
+            return false;
+        };
+        if self.freeform_points.is_empty() {
+            self.freeform_cursor = None;
+        }
+        self.status = format!(
+            "Freeform: removed ({}, {}). {} point(s) left.",
+            removed.x,
+            removed.y,
+            self.freeform_points.len()
+        );
+        true
     }
 
     /// Closes the freeform polygon and paints it (fill/outline like shapes).
     pub(crate) fn close_freeform_shape(&mut self) {
         if self.active_bitmap_layer_mut("Freiform").is_none() {
             self.freeform_points.clear();
+            self.freeform_cursor = None;
             return;
         }
         if self.freeform_points.len() < 3 {
             self.status = "Freeform: at least 3 points needed.".to_owned();
             return;
         }
-        let points: Vec<Point> = std::mem::take(&mut self.freeform_points)
+        let mut points: Vec<Point> = std::mem::take(&mut self.freeform_points)
             .into_iter()
             .filter(|p| ops::document_contains_point(*p, self.doc.width(), self.doc.height()))
             .collect();
         self.freeform_cursor = None;
+        while points.len() >= 2 {
+            let last = points[points.len() - 1];
+            let prev = points[points.len() - 2];
+            let dx = i64::from(last.x) - i64::from(prev.x);
+            let dy = i64::from(last.y) - i64::from(prev.y);
+            if dx * dx + dy * dy <= 4 {
+                points.pop();
+            } else {
+                break;
+            }
+        }
         if points.len() < 3 {
             self.status = "Freeform: at least 3 points inside the image needed.".to_owned();
             return;
@@ -2309,11 +2756,12 @@ impl EditorApp {
 
     /// Discards the open freeform polygon (Esc).
     pub(crate) fn discard_freeform_shape(&mut self) {
-        if self.freeform_points.is_empty() {
-            return;
-        }
+        let had = !self.freeform_points.is_empty() || self.freeform_cursor.is_some();
         self.freeform_points.clear();
-        self.status = "Freiform verworfen.".to_owned();
+        self.freeform_cursor = None;
+        if had {
+            self.status = "Freiform verworfen.".to_owned();
+        }
     }
 
     /// Selection that covers the rendered text, clipped to the canvas and to
@@ -2743,6 +3191,7 @@ impl EditorApp {
         }
         self.clone_source_anchor = Some(position);
         self.clone_aligned_offset = None;
+        self.healing_aligned_offset = None;
         self.clone_stroke = None;
         self.status = format!(
             "Clone stamp source set: ({}, {}) — now drag to paint.",
@@ -2771,9 +3220,7 @@ impl EditorApp {
                 computed
             }
         } else {
-            let computed = crate::app::clone_stroke_offset(anchor, destination);
-            self.clone_aligned_offset = Some(computed);
-            computed
+            crate::app::clone_stroke_offset(anchor, destination)
         };
         let source = if self.clone_sample_all_layers {
             self.doc.composite()
@@ -2834,7 +3281,7 @@ impl EditorApp {
                 return;
             };
             let surface = &mut self.doc.active_layer_mut().surface;
-            clone_line(
+            clone_stamp_line_continue(
                 surface,
                 selection.as_ref(),
                 &clone.source,
@@ -2984,7 +3431,7 @@ impl EditorApp {
                 return;
             };
             let surface = &mut self.doc.active_layer_mut().surface;
-            recolor_line(
+            recolor_line_continue(
                 surface,
                 selection.as_ref(),
                 target,
@@ -3050,7 +3497,7 @@ impl EditorApp {
             first,
         );
         for segment in live.points.windows(2) {
-            recolor_line(
+            recolor_line_continue(
                 &mut surface,
                 live.selection.as_ref(),
                 target,
@@ -3972,6 +4419,8 @@ impl EditorApp {
             || self.freeform_cursor.is_some()
             || !self.poly_lasso_points.is_empty()
             || self.poly_lasso_cursor.is_some()
+            || !self.ai_zone_poly_points.is_empty()
+            || self.ai_zone_poly_cursor.is_some()
             || self.measurement.is_some()
             || self.drag.is_some()
             || self.stroke.is_some()
@@ -3988,6 +4437,8 @@ impl EditorApp {
         self.freeform_cursor = None;
         self.poly_lasso_points.clear();
         self.poly_lasso_cursor = None;
+        self.ai_zone_poly_points.clear();
+        self.ai_zone_poly_cursor = None;
         self.measurement = None;
         self.drag = None;
         self.stroke = None;
@@ -12275,6 +12726,809 @@ mod tests {
         cursor_app.path_cursor = Some(Point::new(20, 20));
         assert!(cursor_app.cancel_canvas_transients());
         assert!(cursor_app.path_cursor.is_none());
+    }
+
+    #[test]
+    fn freeform_undo_dedup_smooth_and_live_refresh() {
+        let mut app = crate::app::EditorApp::test_new(Document::new(80, 80));
+        app.tool = Tool::FreeformShape;
+        app.color = Rgba8::RED;
+        app.shape_style = ShapeStyle::Filled;
+
+        // undo_last_freeform_point pops & clears cursor when empty.
+        assert!(!app.undo_last_freeform_point());
+        app.add_freeform_point(Point::new(10, 10));
+        app.freeform_cursor = Some(Point::new(20, 20));
+        assert!(app.undo_last_freeform_point());
+        assert!(app.freeform_points.is_empty());
+        assert!(app.freeform_cursor.is_none());
+
+        // discard_freeform_shape clears both points and cursor.
+        app.add_freeform_point(Point::new(10, 10));
+        app.freeform_cursor = Some(Point::new(25, 25));
+        app.discard_freeform_shape();
+        assert!(app.freeform_points.is_empty());
+        assert!(app.freeform_cursor.is_none());
+
+        // Double-click safety: trailing point within 2 px is deduplicated, raw control points preserved.
+        app.add_freeform_point(Point::new(15, 65));
+        app.add_freeform_point(Point::new(40, 15));
+        app.add_freeform_point(Point::new(65, 65));
+        app.add_freeform_point(Point::new(66, 64)); // within 2 px of (65, 65)
+        app.freeform_line_mode = vpaint_core::PathLineMode::Straight;
+        app.close_freeform_shape();
+        assert!(app.freeform_points.is_empty());
+        assert!(app.freeform_cursor.is_none());
+        let floating = app.floating_shape.as_ref().expect("floating freeform");
+        assert_eq!(
+            floating.points,
+            vec![Point::new(15, 65), Point::new(40, 15), Point::new(65, 65)]
+        );
+        let straight_pixels = app.doc.active_layer().surface.pixels().to_vec();
+
+        // Live-refresh switching Straight -> Smooth re-samples raw control points smoothly.
+        app.freeform_line_mode = vpaint_core::PathLineMode::Smooth;
+        app.freeform_smoothness = 0.85;
+        app.refresh_floating_shape();
+        let smooth_pixels = app.doc.active_layer().surface.pixels().to_vec();
+        assert_ne!(
+            straight_pixels, smooth_pixels,
+            "switching freeform_line_mode to Smooth must live-refresh the floating shape"
+        );
+
+        // Live-refresh back to Straight restores exact original triangle pixels.
+        app.freeform_line_mode = vpaint_core::PathLineMode::Straight;
+        app.refresh_floating_shape();
+        assert_eq!(
+            app.doc.active_layer().surface.pixels(),
+            straight_pixels.as_slice(),
+            "raw control points must be preserved across Straight <-> Smooth refreshes"
+        );
+    }
+
+    #[test]
+    fn arrowhead_shaft_trimming_for_line_curve_and_path_plus_curve_arrowheads() {
+        // 1. LineShape Outline with End arrowhead: hollow arrowhead interior must have no shaft rails.
+        let mut line_app = crate::app::EditorApp::test_new(Document::new(120, 80));
+        line_app
+            .doc
+            .active_layer_mut()
+            .surface
+            .fill(Rgba8::TRANSPARENT);
+        line_app.tool = Tool::LineShape;
+        line_app.color = Rgba8::RED;
+        line_app.shape_style = ShapeStyle::Outline;
+        line_app.shape_stroke_width = 8.0;
+        line_app.line_arrowhead = vpaint_core::ArrowheadStyle::End;
+        line_app.line_arrowhead_size = 1.5;
+        line_app.drag = Some(DragState::Shape {
+            start: Point::new(10, 40),
+            current: Point::new(100, 40),
+        });
+        line_app.commit_shape();
+        // Inside the hollow arrowhead triangle (tip x=100, base ~x=50, stroke_width=8):
+        // x=70, y=40 is dead-center inside the hollow head!
+        assert_eq!(
+            line_app
+                .doc
+                .active_layer()
+                .surface
+                .get(Point::new(70, 40))
+                .unwrap()
+                .a,
+            0,
+            "trimmed LineShape shaft must not draw inside hollow arrowhead interior"
+        );
+        // Shaft behind the arrowhead base is still painted along top/bottom rails (y=40 +/- 4).
+        assert!(
+            line_app
+                .doc
+                .active_layer()
+                .surface
+                .get(Point::new(25, 36))
+                .unwrap()
+                .a
+                > 0,
+            "LineShape shaft behind arrowhead base must remain painted"
+        );
+
+        // 2. CurveShape arrowheads + live refresh via FloatingShapeKey.
+        let mut curve_app = crate::app::EditorApp::test_new(Document::new(140, 100));
+        curve_app
+            .doc
+            .active_layer_mut()
+            .surface
+            .fill(Rgba8::TRANSPARENT);
+        curve_app.tool = Tool::CurveShape;
+        curve_app.color = Rgba8::BLUE;
+        curve_app.shape_style = ShapeStyle::Outline;
+        curve_app.shape_stroke_width = 6.0;
+        curve_app.curve_bend = 0.4;
+        curve_app.curve_arrowhead = vpaint_core::ArrowheadStyle::None;
+        curve_app.curve_arrowhead_size = 1.5;
+        curve_app.drag = Some(DragState::Shape {
+            start: Point::new(20, 70),
+            current: Point::new(120, 70),
+        });
+        curve_app.commit_shape();
+        let no_arrow_pixels = curve_app.doc.active_layer().surface.pixels().to_vec();
+
+        curve_app.curve_arrowhead = vpaint_core::ArrowheadStyle::End;
+        curve_app.refresh_floating_shape();
+        let end_arrow_pixels = curve_app.doc.active_layer().surface.pixels().to_vec();
+        assert_ne!(
+            no_arrow_pixels, end_arrow_pixels,
+            "enabling curve_arrowhead must live-refresh CurveShape"
+        );
+
+        curve_app.curve_arrowhead = vpaint_core::ArrowheadStyle::Both;
+        curve_app.curve_arrowhead_size = 2.0;
+        curve_app.refresh_floating_shape();
+        let both_arrow_pixels = curve_app.doc.active_layer().surface.pixels().to_vec();
+        assert_ne!(
+            end_arrow_pixels, both_arrow_pixels,
+            "changing curve_arrowhead to Both / resizing must live-refresh CurveShape"
+        );
+
+        // Straight CurveShape (bend == 0.0) with Outline + End arrowhead also trims shaft cleanly.
+        let mut straight_curve = crate::app::EditorApp::test_new(Document::new(120, 80));
+        straight_curve
+            .doc
+            .active_layer_mut()
+            .surface
+            .fill(Rgba8::TRANSPARENT);
+        straight_curve.tool = Tool::CurveShape;
+        straight_curve.color = Rgba8::RED;
+        straight_curve.shape_style = ShapeStyle::Outline;
+        straight_curve.shape_stroke_width = 8.0;
+        straight_curve.curve_bend = 0.0;
+        straight_curve.curve_arrowhead = vpaint_core::ArrowheadStyle::End;
+        straight_curve.curve_arrowhead_size = 1.5;
+        straight_curve.drag = Some(DragState::Shape {
+            start: Point::new(10, 40),
+            current: Point::new(100, 40),
+        });
+        straight_curve.commit_shape();
+        assert_eq!(
+            straight_curve
+                .doc
+                .active_layer()
+                .surface
+                .get(Point::new(70, 40))
+                .unwrap()
+                .a,
+            0,
+            "trimmed CurveShape shaft must not draw inside hollow arrowhead interior"
+        );
+
+        // 3. Path Outline with End arrowhead trims shaft without affecting text placement.
+        let mut path_app = crate::app::EditorApp::test_new(Document::new(120, 80));
+        path_app
+            .doc
+            .active_layer_mut()
+            .surface
+            .fill(Rgba8::TRANSPARENT);
+        path_app.color = Rgba8::RED;
+        path_app.path_style = ShapeStyle::Outline;
+        path_app.path_stroke_width = 8.0;
+        path_app.path_arrowhead = vpaint_core::ArrowheadStyle::End;
+        path_app.path_arrowhead_size = 1.5;
+        path_app.path_points = vec![Point::new(10, 40), Point::new(100, 40)];
+        path_app.commit_path();
+        assert_eq!(
+            path_app
+                .doc
+                .active_layer()
+                .surface
+                .get(Point::new(70, 40))
+                .unwrap()
+                .a,
+            0,
+            "trimmed Path shaft must not draw inside hollow arrowhead interior"
+        );
+    }
+
+    #[test]
+    fn poly_lasso_smooth_and_ai_zone_poly_dedup_and_combine() {
+        // 1. Polygonal Lasso Smooth vs Straight produces distinct smooth polygon mask.
+        let mut straight = crate::app::EditorApp::test_new(Document::new(80, 80));
+        straight.poly_lasso_line_mode = vpaint_core::PathLineMode::Straight;
+        for pt in [Point::new(15, 65), Point::new(40, 15), Point::new(65, 65)] {
+            straight.add_poly_lasso_point(pt);
+        }
+        assert!(straight.close_poly_lasso(SelectionCombineMode::Replace));
+
+        let mut smooth = crate::app::EditorApp::test_new(Document::new(80, 80));
+        smooth.poly_lasso_line_mode = vpaint_core::PathLineMode::Smooth;
+        smooth.poly_lasso_smoothness = 0.85;
+        for pt in [Point::new(15, 65), Point::new(40, 15), Point::new(65, 65)] {
+            smooth.add_poly_lasso_point(pt);
+        }
+        assert!(smooth.close_poly_lasso(SelectionCombineMode::Replace));
+        assert_ne!(
+            straight.doc.selection(),
+            smooth.doc.selection(),
+            "Smooth polygonal lasso must differ from Straight polygonal lasso"
+        );
+
+        // 2. AI Zone Polygonal Lasso: clamp, exact dedup, undo, discard, 2px close dedup, combine.
+        let mut app = crate::app::EditorApp::test_new(Document::new(60, 60));
+        app.add_ai_zone_poly_point(Point::new(-5, -5));
+        app.add_ai_zone_poly_point(Point::new(0, 0)); // exact duplicate ignored
+        assert_eq!(app.ai_zone_poly_points, vec![Point::new(0, 0)]);
+
+        app.ai_zone_poly_cursor = Some(Point::new(10, 10));
+        assert!(app.undo_last_ai_zone_poly_point());
+        assert!(app.ai_zone_poly_points.is_empty());
+        assert!(app.ai_zone_poly_cursor.is_none());
+        assert!(!app.undo_last_ai_zone_poly_point());
+
+        // < 3 points after 2px trailing dedup fails cleanly.
+        app.add_ai_zone_poly_point(Point::new(5, 5));
+        app.add_ai_zone_poly_point(Point::new(30, 5));
+        app.add_ai_zone_poly_point(Point::new(31, 5)); // within 2px -> deduped
+        assert!(!app.close_ai_zone_poly(SelectionCombineMode::Replace));
+        assert!(app.ai_zone.is_none());
+        assert!(app.ai_zone_poly_points.is_empty());
+
+        // Discard clears points & cursor.
+        app.add_ai_zone_poly_point(Point::new(5, 5));
+        app.ai_zone_poly_cursor = Some(Point::new(15, 15));
+        app.discard_ai_zone_poly();
+        assert!(app.ai_zone_poly_points.is_empty());
+        assert!(app.ai_zone_poly_cursor.is_none());
+
+        // Valid triangle + trailing 2px duplicate -> Replace, then Subtract a small inner triangle.
+        for pt in [
+            Point::new(10, 10),
+            Point::new(50, 10),
+            Point::new(30, 50),
+            Point::new(31, 49),
+        ] {
+            app.add_ai_zone_poly_point(pt);
+        }
+        assert!(app.close_ai_zone_poly(SelectionCombineMode::Replace));
+        assert!(app.ai_zone_poly_points.is_empty());
+        assert!(app.ai_zone_poly_cursor.is_none());
+        assert!(app.ai_zone.as_ref().unwrap().coverage(Point::new(30, 22)) > 0);
+
+        for pt in [Point::new(25, 18), Point::new(35, 18), Point::new(30, 28)] {
+            app.add_ai_zone_poly_point(pt);
+        }
+        assert!(app.close_ai_zone_poly(SelectionCombineMode::Subtract));
+        assert_eq!(
+            app.ai_zone.as_ref().unwrap().coverage(Point::new(30, 22)),
+            0
+        );
+        assert!(app.ai_zone.as_ref().unwrap().coverage(Point::new(20, 14)) > 0);
+    }
+
+    #[test]
+    fn healing_crosshair_tracks_drag_aligned_sample_all_layers_and_clone_aligned_quirk() {
+        // 1. Manual Healing drag updates clone_stroke.last so live crosshair tracks cursor.
+        let mut app = crate::app::EditorApp::test_new(Document::new(30, 20));
+        app.doc.active_layer_mut().surface.fill(Rgba8::WHITE);
+        app.brush.radius = 2.0;
+        app.brush.hardness = 1.0;
+        app.brush.opacity = 1.0;
+        app.healing_mode = crate::settings::HealingMode::Manual;
+        app.healing_aligned = false;
+        app.set_clone_source(Point::new(2, 2));
+        app.begin_healing(Point::new(10, 10));
+        assert_eq!(app.clone_stroke.as_ref().unwrap().last, Point::new(10, 10));
+        assert!(
+            app.healing_aligned_offset.is_none(),
+            "unaligned healing must not write healing_aligned_offset"
+        );
+        app.continue_paint(Point::new(16, 12));
+        assert_eq!(
+            app.clone_stroke.as_ref().unwrap().last,
+            Point::new(16, 12),
+            "manual healing drag must update clone_stroke.last for live crosshair tracking"
+        );
+        app.end_stroke();
+
+        // 2. healing_aligned reuses healing_aligned_offset across strokes until set_clone_source resets both offsets.
+        app.healing_aligned = true;
+        app.set_clone_source(Point::new(3, 3));
+        app.begin_healing(Point::new(10, 10));
+        assert_eq!(app.healing_aligned_offset, Some(Point::new(-7, -7)));
+        app.end_stroke();
+        app.begin_healing(Point::new(20, 15));
+        assert_eq!(
+            app.clone_stroke.as_ref().unwrap().offset,
+            Point::new(-7, -7),
+            "aligned healing must reuse offset on subsequent strokes"
+        );
+        app.end_stroke();
+
+        app.clone_aligned_offset = Some(Point::new(1, 2));
+        app.set_clone_source(Point::new(4, 4));
+        assert!(app.clone_aligned_offset.is_none());
+        assert!(
+            app.healing_aligned_offset.is_none(),
+            "set_clone_source must reset healing_aligned_offset too"
+        );
+
+        // 3. healing_sample_all_layers snapshots composite from lower layer onto active layer.
+        let mut layered = crate::app::EditorApp::test_new(Document::new(24, 24));
+        layered
+            .doc
+            .active_layer_mut()
+            .surface
+            .fill(Rgba8::opaque(20, 200, 40));
+        layered.add_layer(); // transparent active layer on top
+        layered
+            .doc
+            .active_layer_mut()
+            .surface
+            .fill(Rgba8::opaque(180, 30, 30));
+        // Put a distinct blue patch ONLY on the lower layer at (4, 4) and clear top layer there.
+        layered.doc.layers_mut()[0]
+            .surface
+            .fill(Rgba8::opaque(20, 40, 220));
+        for y in 0..10 {
+            for x in 0..10 {
+                layered
+                    .doc
+                    .active_layer_mut()
+                    .surface
+                    .set(Point::new(x, y), Rgba8::TRANSPARENT);
+            }
+        }
+        layered.brush.radius = 2.0;
+        layered.brush.hardness = 1.0;
+        layered.brush.opacity = 1.0;
+        layered.healing_strength = 1.0;
+        layered.healing_mode = crate::settings::HealingMode::Manual;
+        layered.healing_sample_all_layers = true;
+        layered.set_clone_source(Point::new(4, 4));
+        layered.begin_healing(Point::new(16, 16));
+        layered.end_stroke();
+        let healed = layered
+            .doc
+            .active_layer()
+            .surface
+            .get(Point::new(16, 16))
+            .unwrap();
+        assert!(
+            healed.b > 120,
+            "healing_sample_all_layers must sample blue lower layer into active layer, got {healed:?}"
+        );
+
+        // 4. CloneStamp quirk fix: unaligned stroke must not pollute clone_aligned_offset.
+        let mut clone_app = crate::app::EditorApp::test_new(Document::new(30, 20));
+        clone_app.doc.active_layer_mut().surface.fill(Rgba8::WHITE);
+        clone_app.brush.radius = 1.0;
+        clone_app.brush.hardness = 1.0;
+        clone_app.brush.opacity = 1.0;
+        clone_app.clone_aligned = false;
+        clone_app.set_clone_source(Point::new(2, 2));
+        clone_app.begin_clone_stroke(Point::new(10, 10));
+        clone_app.end_clone_stroke();
+        assert!(
+            clone_app.clone_aligned_offset.is_none(),
+            "unaligned clone stroke must not write clone_aligned_offset"
+        );
+        // Toggling clone_aligned ON mid-session must compute fresh offset from anchor!
+        clone_app.clone_aligned = true;
+        clone_app.begin_clone_stroke(Point::new(20, 10));
+        assert_eq!(
+            clone_app.clone_aligned_offset,
+            Some(Point::new(-18, -8)),
+            "toggling clone_aligned on must start fresh from anchor"
+        );
+        clone_app.end_clone_stroke();
+    }
+
+    #[test]
+    fn continuation_no_double_stamp_and_sized_pencil_with_color() {
+        // 1. Translucent brush continuation must not double-stamp shared drag joint.
+        let mut app = crate::app::EditorApp::test_new(Document::new(24, 16));
+        app.doc.active_layer_mut().surface.fill(Rgba8::TRANSPARENT);
+        app.brush.radius = 1.0;
+        app.brush.hardness = 1.0;
+        app.brush.opacity = 0.5;
+        app.brush.spacing = 1.0;
+        app.begin_paint(Point::new(2, 8), BrushKind::Paint, Rgba8::RED);
+        app.continue_paint(Point::new(6, 8));
+        app.continue_paint(Point::new(10, 8));
+        app.end_stroke();
+        let joint = app
+            .doc
+            .active_layer()
+            .surface
+            .get(Point::new(6, 8))
+            .unwrap();
+        let mid = app
+            .doc
+            .active_layer()
+            .surface
+            .get(Point::new(4, 8))
+            .unwrap();
+        assert_eq!(
+            joint.a, mid.a,
+            "shared drag joint must not be double-stamped (joint={joint:?}, mid={mid:?})"
+        );
+
+        // 2. begin_pencil_with_color + continue_pencil honors explicit color, pencil_size, and skip_first.
+        let mut p_app = crate::app::EditorApp::test_new(Document::new(24, 16));
+        p_app
+            .doc
+            .active_layer_mut()
+            .surface
+            .fill(Rgba8::TRANSPARENT);
+        p_app.color = Rgba8::RED;
+        p_app.pencil_size = 3;
+        let semi_blue = Rgba8::new(0, 0, 255, 128);
+        p_app.begin_pencil_with_color(Point::new(4, 8), semi_blue);
+        p_app.continue_pencil(Point::new(10, 8));
+        p_app.continue_pencil(Point::new(16, 8));
+        p_app.end_pencil();
+        // Uses BLUE (not self.color RED), paints 3px tall band around y=8.
+        let p_mid = p_app
+            .doc
+            .active_layer()
+            .surface
+            .get(Point::new(7, 8))
+            .unwrap();
+        let p_joint = p_app
+            .doc
+            .active_layer()
+            .surface
+            .get(Point::new(10, 8))
+            .unwrap();
+        assert_eq!(p_mid.b, 255);
+        assert_eq!(p_mid.r, 0);
+        assert!(
+            p_app
+                .doc
+                .active_layer()
+                .surface
+                .get(Point::new(7, 7))
+                .unwrap()
+                .a
+                > 0
+                && p_app
+                    .doc
+                    .active_layer()
+                    .surface
+                    .get(Point::new(7, 9))
+                    .unwrap()
+                    .a
+                    > 0,
+            "pencil_size = 3 must paint 3px height"
+        );
+        assert_eq!(
+            p_joint.a, p_mid.a,
+            "semi-transparent pencil continuation must not double-stamp joint"
+        );
+
+        // 3. Translucent CloneStamp continuation must not double-stamp shared drag joint.
+        let mut c_app = crate::app::EditorApp::test_new(Document::new(30, 20));
+        c_app
+            .doc
+            .active_layer_mut()
+            .surface
+            .fill(Rgba8::TRANSPARENT);
+        for y in 0..8 {
+            for x in 0..30 {
+                c_app
+                    .doc
+                    .active_layer_mut()
+                    .surface
+                    .set(Point::new(x, y), Rgba8::RED);
+            }
+        }
+        c_app.brush.radius = 1.0;
+        c_app.brush.hardness = 1.0;
+        c_app.brush.opacity = 0.5;
+        c_app.brush.spacing = 1.0;
+        c_app.set_clone_source(Point::new(4, 3));
+        c_app.begin_clone_stroke(Point::new(4, 14));
+        c_app.continue_clone_stroke(Point::new(8, 14));
+        c_app.continue_clone_stroke(Point::new(12, 14));
+        c_app.end_clone_stroke();
+        let c_joint = c_app
+            .doc
+            .active_layer()
+            .surface
+            .get(Point::new(8, 14))
+            .unwrap();
+        let c_mid = c_app
+            .doc
+            .active_layer()
+            .surface
+            .get(Point::new(6, 14))
+            .unwrap();
+        assert_eq!(
+            c_joint.a, c_mid.a,
+            "clone stamp continuation must not double-stamp joint (joint={c_joint:?}, mid={c_mid:?})"
+        );
+
+        // 4. Translucent Recolor continuation + refresh_recolor_preview avoid double-stamping and match.
+        let mut r_app = crate::app::EditorApp::test_new(Document::new(24, 16));
+        r_app.doc.active_layer_mut().surface.fill(Rgba8::RED);
+        r_app.color = Rgba8::BLUE;
+        r_app.brush.radius = 1.0;
+        r_app.brush.hardness = 1.0;
+        r_app.brush.opacity = 0.5;
+        r_app.brush.spacing = 1.0;
+        r_app.begin_recolor_stroke(Point::new(2, 8));
+        r_app.continue_recolor_stroke(Point::new(6, 8));
+        r_app.continue_recolor_stroke(Point::new(10, 8));
+        r_app.end_recolor_stroke();
+        let stroke_pixels = r_app.doc.active_layer().surface.pixels().to_vec();
+        let r_joint = r_app
+            .doc
+            .active_layer()
+            .surface
+            .get(Point::new(6, 8))
+            .unwrap();
+        let r_mid = r_app
+            .doc
+            .active_layer()
+            .surface
+            .get(Point::new(4, 8))
+            .unwrap();
+        assert_eq!(
+            r_joint, r_mid,
+            "recolor continuation must not double-stamp joint"
+        );
+        r_app.refresh_recolor_preview();
+        assert_eq!(
+            r_app.doc.active_layer().surface.pixels(),
+            stroke_pixels.as_slice(),
+            "refresh_recolor_preview must match the original non-double-stamped stroke"
+        );
+    }
+
+    #[test]
+    fn blur_sharpen_smudge_strengths_path_font_style_and_retouch_symmetry() {
+        // 1. Blur & Sharpen strengths scale effect intensity.
+        let make_edge_app = || {
+            let mut app = crate::app::EditorApp::test_new(Document::new(24, 24));
+            for y in 0..24 {
+                for x in 0..24 {
+                    let c = if x < 12 {
+                        Rgba8::opaque(60, 60, 60)
+                    } else {
+                        Rgba8::opaque(200, 200, 200)
+                    };
+                    app.doc.active_layer_mut().surface.set(Point::new(x, y), c);
+                }
+            }
+            app.brush.radius = 4.0;
+            app.brush.hardness = 1.0;
+            app.brush.opacity = 1.0;
+            app
+        };
+
+        let mut blur_weak = make_edge_app();
+        blur_weak.blur_brush_strength = 0.1;
+        blur_weak.begin_filter(Point::new(12, 12), FilterBrush::Blur);
+        blur_weak.end_stroke();
+
+        let mut blur_strong = make_edge_app();
+        blur_strong.blur_brush_strength = 1.0;
+        blur_strong.begin_filter(Point::new(12, 12), FilterBrush::Blur);
+        blur_strong.end_stroke();
+        let w_blur = blur_weak
+            .doc
+            .active_layer()
+            .surface
+            .get(Point::new(12, 12))
+            .unwrap()
+            .r;
+        let s_blur = blur_strong
+            .doc
+            .active_layer()
+            .surface
+            .get(Point::new(12, 12))
+            .unwrap()
+            .r;
+        assert!(
+            (200 - s_blur) > (200 - w_blur),
+            "stronger blur_brush_strength must blur further from 200 (weak={w_blur}, strong={s_blur})"
+        );
+
+        let mut sharp_weak = make_edge_app();
+        sharp_weak.sharpen_brush_strength = 0.1;
+        sharp_weak.begin_filter(Point::new(12, 12), FilterBrush::Sharpen);
+        sharp_weak.end_stroke();
+
+        let mut sharp_strong = make_edge_app();
+        sharp_strong.sharpen_brush_strength = 1.0;
+        sharp_strong.begin_filter(Point::new(12, 12), FilterBrush::Sharpen);
+        sharp_strong.end_stroke();
+        let w_sharp = sharp_weak
+            .doc
+            .active_layer()
+            .surface
+            .get(Point::new(12, 12))
+            .unwrap()
+            .r;
+        let s_sharp = sharp_strong
+            .doc
+            .active_layer()
+            .surface
+            .get(Point::new(12, 12))
+            .unwrap()
+            .r;
+        assert!(
+            s_sharp > w_sharp,
+            "stronger sharpen_brush_strength must boost contrast more (weak={w_sharp}, strong={s_sharp})"
+        );
+
+        // 2. smudge_strength scales smudge pickup rate along the stroke.
+        let run_smudge = |strength: f32| {
+            let mut app = make_edge_app();
+            app.brush.radius = 1.0;
+            app.brush.spacing = 1.0;
+            app.brush.opacity = 0.5;
+            app.smudge_strength = strength;
+            app.begin_smudge(Point::new(10, 12));
+            app.continue_paint(Point::new(16, 12));
+            app.end_stroke();
+            app.doc
+                .active_layer()
+                .surface
+                .get(Point::new(16, 12))
+                .unwrap()
+                .r
+        };
+        let sm_low_pickup = run_smudge(0.1);
+        let sm_high_pickup = run_smudge(0.95);
+        assert!(
+            sm_high_pickup > sm_low_pickup,
+            "smudge_strength must control carry pickup rate (low={sm_low_pickup}, high={sm_high_pickup})"
+        );
+
+        // 3. Path bold/italic & font family render distinctly from default regular style.
+        let mut reg_path = crate::app::EditorApp::test_new(Document::new(140, 80));
+        reg_path.color = Rgba8::BLACK;
+        reg_path.path_draw_stroke = false;
+        reg_path.path_text = "HELLO".to_owned();
+        reg_path.path_text_size = 24.0;
+        reg_path.path_points = vec![Point::new(10, 60), Point::new(130, 60)];
+        reg_path.commit_path();
+
+        let mut bold_italic_path = crate::app::EditorApp::test_new(Document::new(140, 80));
+        bold_italic_path.color = Rgba8::BLACK;
+        bold_italic_path.path_draw_stroke = false;
+        bold_italic_path.path_text = "HELLO".to_owned();
+        bold_italic_path.path_text_size = 24.0;
+        bold_italic_path.path_font_family = "DejaVu Sans".to_owned();
+        bold_italic_path.path_bold = true;
+        bold_italic_path.path_italic = true;
+        bold_italic_path.path_points = vec![Point::new(10, 60), Point::new(130, 60)];
+        bold_italic_path.commit_path();
+
+        assert_ne!(
+            reg_path.doc.active_layer().surface.pixels(),
+            bold_italic_path.doc.active_layer().surface.pixels(),
+            "Path bold+italic style must render differently from regular style"
+        );
+
+        // 4. Symmetry for local retouch brushes (FilterBrush & Smudge).
+        let mut sym_app = crate::app::EditorApp::test_new(Document::new(60, 60));
+        sym_app.symmetry_mode = vpaint_core::SymmetryMode::Vertical;
+        for tool in [
+            Tool::BlurBrush,
+            Tool::SharpenBrush,
+            Tool::Dodge,
+            Tool::Burn,
+            Tool::Sponge,
+            Tool::Smudge,
+        ] {
+            sym_app.tool = tool;
+            assert!(
+                sym_app.symmetry_active_for_tool(),
+                "symmetry_active_for_tool must be true for {tool:?}"
+            );
+        }
+        sym_app.tool = Tool::Fill;
+        assert!(!sym_app.symmetry_active_for_tool());
+
+        // Dodge with Vertical symmetry lightens both (10, 30) and mirrored (50, 30) with union dirty rect.
+        sym_app
+            .doc
+            .active_layer_mut()
+            .surface
+            .fill(Rgba8::opaque(120, 120, 120));
+        sym_app.tool = Tool::Dodge;
+        sym_app.brush.radius = 2.0;
+        sym_app.brush.hardness = 1.0;
+        sym_app.brush.opacity = 1.0;
+        sym_app.dodge_burn_exposure = 0.8;
+        sym_app.begin_filter(Point::new(10, 30), FilterBrush::Dodge);
+        sym_app.end_stroke();
+        assert!(
+            sym_app
+                .doc
+                .active_layer()
+                .surface
+                .get(Point::new(10, 30))
+                .unwrap()
+                .r
+                > 120
+        );
+        assert!(
+            sym_app
+                .doc
+                .active_layer()
+                .surface
+                .get(Point::new(50, 30))
+                .unwrap()
+                .r
+                > 120
+        );
+        let dirty = sym_app
+            .gpu_partial_upload
+            .expect("dodge symmetry dirty rect")
+            .1;
+        assert!(
+            dirty.x <= 10 && dirty.right() > 50,
+            "FilterBrush symmetry dirty rect must cover both mirrored arms: {dirty:?}"
+        );
+
+        // Smudge with Vertical symmetry carries independently on both mirrored arms.
+        let mut sm_sym = crate::app::EditorApp::test_new(Document::new(60, 40));
+        sm_sym.doc.active_layer_mut().surface.fill(Rgba8::WHITE);
+        for y in 15..25 {
+            for x in 8..13 {
+                sm_sym
+                    .doc
+                    .active_layer_mut()
+                    .surface
+                    .set(Point::new(x, y), Rgba8::RED);
+            }
+            for x in 48..53 {
+                sm_sym
+                    .doc
+                    .active_layer_mut()
+                    .surface
+                    .set(Point::new(x, y), Rgba8::BLUE);
+            }
+        }
+        sm_sym.symmetry_mode = vpaint_core::SymmetryMode::Vertical;
+        sm_sym.tool = Tool::Smudge;
+        sm_sym.brush.radius = 2.0;
+        sm_sym.brush.hardness = 1.0;
+        sm_sym.brush.opacity = 1.0;
+        sm_sym.smudge_strength = 0.9;
+        sm_sym.begin_smudge(Point::new(10, 20));
+        sm_sym.continue_paint(Point::new(15, 20));
+        sm_sym.end_stroke();
+        // Left arm dragged RED right into WHITE at (15, 20); right arm dragged BLUE left into WHITE at (45, 20)!
+        let left_px = sm_sym
+            .doc
+            .active_layer()
+            .surface
+            .get(Point::new(15, 20))
+            .unwrap();
+        let right_px = sm_sym
+            .doc
+            .active_layer()
+            .surface
+            .get(Point::new(45, 20))
+            .unwrap();
+        assert!(
+            left_px.r > left_px.b + 40,
+            "left smudge arm must carry red: {left_px:?}"
+        );
+        assert!(
+            right_px.b > right_px.r + 40,
+            "right smudge arm must carry independent blue: {right_px:?}"
+        );
+        let sm_dirty = sm_sym
+            .gpu_partial_upload
+            .expect("smudge symmetry dirty rect")
+            .1;
+        assert!(
+            sm_dirty.x <= 10 && sm_dirty.right() > 45,
+            "Smudge symmetry dirty rect must cover both arms: {sm_dirty:?}"
+        );
     }
 }
 

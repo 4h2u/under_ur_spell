@@ -37,14 +37,19 @@ fn draw_dashed_segment(
 }
 
 /// Draws a hollow capsule outline around `screen_pts` (left & right offset rails
-/// by `±screen_width / 2` plus semicircular end-caps for open paths) when
-/// `screen_width > 2.5`, falling back to a single 1 px polyline otherwise.
+/// by `±doc_stroke_width * zoom / 2` plus semicircular end-caps for open paths)
+/// when `doc_stroke_width > 2.0`, falling back to a solid polyline matching
+/// commit when `doc_stroke_width <= 2.0`.
 fn paint_hollow_polyline_preview(
     painter: &egui::Painter,
     screen_pts: &[egui::Pos2],
-    screen_width: f32,
+    doc_stroke_width: f32,
+    zoom: f32,
     stroke_color: egui::Color32,
 ) {
+    if !doc_stroke_width.is_finite() || !zoom.is_finite() || zoom <= 0.0 {
+        return;
+    }
     let mut pts: Vec<egui::Pos2> = Vec::with_capacity(screen_pts.len());
     for &p in screen_pts {
         if pts.last().is_none_or(|prev| prev.distance(p) > 1e-3) {
@@ -54,12 +59,16 @@ fn paint_hollow_polyline_preview(
     if pts.len() < 2 {
         return;
     }
-    let border = egui::Stroke::new(1.0_f32, stroke_color);
-    if !screen_width.is_finite() || screen_width <= 2.5 {
-        painter.add(egui::Shape::line(pts, border));
+    let screen_width = (doc_stroke_width * zoom).max(1.0);
+    if doc_stroke_width <= 2.0 {
+        painter.add(egui::Shape::line(
+            pts,
+            egui::Stroke::new(screen_width, stroke_color),
+        ));
         return;
     }
 
+    let border = egui::Stroke::new(1.0_f32, stroke_color);
     let half = screen_width * 0.5;
     let seg_count = pts.len() - 1;
     let mut dirs = Vec::with_capacity(seg_count);
@@ -132,6 +141,106 @@ fn paint_hollow_polyline_preview(
             .collect();
         painter.add(egui::Shape::line(end_cap, border));
     }
+}
+
+/// Fills a simple (convex or concave) screen-space polygon into a single
+/// `egui::epaint::Mesh` via ear-clipping triangulation so concave shapes never
+/// exhibit `PathShape` fan glitches or semi-transparent spoke seams.
+fn paint_polygon_fill_mesh(
+    painter: &egui::Painter,
+    screen_pts: &[egui::Pos2],
+    fill: egui::Color32,
+) {
+    let mut pts: Vec<egui::Pos2> = Vec::with_capacity(screen_pts.len());
+    for &p in screen_pts {
+        if pts.last().is_none_or(|prev| prev.distance(p) > 1e-3) {
+            pts.push(p);
+        }
+    }
+    if pts.len() >= 2 && pts[0].distance(*pts.last().unwrap()) <= 1e-3 {
+        pts.pop();
+    }
+    if pts.len() < 3 {
+        return;
+    }
+
+    let mut signed_area2 = 0.0_f32;
+    for i in 0..pts.len() {
+        let a = pts[i];
+        let b = pts[(i + 1) % pts.len()];
+        signed_area2 += a.x * b.y - b.x * a.y;
+    }
+    if !signed_area2.is_finite() || signed_area2.abs() < 1e-3 {
+        return;
+    }
+    let sign = signed_area2.signum();
+    let cross2 = |u: egui::Vec2, v: egui::Vec2| u.x * v.y - u.y * v.x;
+
+    let mut remaining: Vec<usize> = (0..pts.len()).collect();
+    let mut indices: Vec<u32> = Vec::with_capacity((pts.len() - 2) * 3);
+    while remaining.len() > 3 {
+        let m = remaining.len();
+        let mut clipped = false;
+        for idx in 0..m {
+            let prev_i = remaining[(idx + m - 1) % m];
+            let curr_i = remaining[idx];
+            let next_i = remaining[(idx + 1) % m];
+            let a = pts[prev_i];
+            let b = pts[curr_i];
+            let c = pts[next_i];
+            if cross2(b - a, c - b) * sign <= 1e-4 {
+                continue;
+            }
+            let mut has_inside = false;
+            for (j, &vi) in remaining.iter().enumerate() {
+                if j == (idx + m - 1) % m || j == idx || j == (idx + 1) % m {
+                    continue;
+                }
+                let p = pts[vi];
+                if p.distance(a) <= 1e-3 || p.distance(b) <= 1e-3 || p.distance(c) <= 1e-3 {
+                    continue;
+                }
+                if cross2(b - a, p - a) * sign >= -1e-4
+                    && cross2(c - b, p - b) * sign >= -1e-4
+                    && cross2(a - c, p - c) * sign >= -1e-4
+                {
+                    has_inside = true;
+                    break;
+                }
+            }
+            if !has_inside {
+                indices.push(prev_i as u32);
+                indices.push(curr_i as u32);
+                indices.push(next_i as u32);
+                remaining.remove(idx);
+                clipped = true;
+                break;
+            }
+        }
+        if !clipped {
+            break;
+        }
+    }
+    if remaining.len() == 3 {
+        indices.push(remaining[0] as u32);
+        indices.push(remaining[1] as u32);
+        indices.push(remaining[2] as u32);
+    }
+    if indices.is_empty() {
+        return;
+    }
+
+    let mut mesh = egui::epaint::Mesh::default();
+    mesh.vertices = pts
+        .into_iter()
+        .map(|pos| egui::epaint::Vertex {
+            pos,
+            uv: egui::epaint::WHITE_UV,
+            color: fill,
+        })
+        .collect();
+    mesh.indices = indices;
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 #[cfg(test)]
@@ -1254,6 +1363,309 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn freeform_hover_cursor_right_click_undo_and_click_first_closes() {
+        let mut app = EditorApp::test_new(Document::new(80, 80));
+        app.fit_pending = false;
+        app.fit_retry_frames = 0;
+        app.show_rulers = false;
+        app.zoom = 2.0;
+        app.offset = egui::vec2(20.0, 20.0);
+        app.tool = Tool::FreeformShape;
+        app.freeform_line_mode = vpaint_core::PathLineMode::Smooth;
+        app.freeform_angle_mode = vpaint_core::PathAngleMode::Orthogonal;
+        app.shape_style = ShapeStyle::Filled;
+        let ctx = egui::Context::default();
+        let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 400.0));
+
+        // Click first point at (10, 10).
+        run_canvas_click(
+            &mut app,
+            &ctx,
+            Point::new(10, 10),
+            egui::PointerButton::Primary,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(app.freeform_points, vec![Point::new(10, 10)]);
+
+        // Hover at (40, 16) without clicking: freeform_cursor must update and snap orthogonally to y == 10.
+        let hover_pos = app.doc_to_screen(Point::new(40, 16)) + egui::vec2(1.0, 1.0);
+        let t = ctx.input(|i| i.time) + 0.05;
+        let mut hover_input = egui::RawInput {
+            screen_rect: Some(screen_rect),
+            events: vec![egui::Event::PointerMoved(hover_pos)],
+            ..Default::default()
+        };
+        hover_input.time = Some(t);
+        let _ = ctx.run(hover_input, |ctx| app.canvas(ctx));
+        let hovered = app
+            .freeform_cursor
+            .expect("hover must update freeform_cursor");
+        assert_eq!(
+            hovered.y, 10,
+            "Orthogonal mode must snap freeform_cursor horizontally"
+        );
+        assert!(
+            hovered.x >= 40,
+            "Orthogonal mode must preserve segment length along x, got {hovered:?}"
+        );
+
+        // Add second, third, and fourth points (switch back to Free for arbitrary triangle).
+        app.freeform_angle_mode = vpaint_core::PathAngleMode::Free;
+        run_canvas_click(
+            &mut app,
+            &ctx,
+            Point::new(50, 10),
+            egui::PointerButton::Primary,
+            egui::Modifiers::NONE,
+        );
+        run_canvas_click(
+            &mut app,
+            &ctx,
+            Point::new(50, 50),
+            egui::PointerButton::Primary,
+            egui::Modifiers::NONE,
+        );
+        run_canvas_click(
+            &mut app,
+            &ctx,
+            Point::new(20, 50),
+            egui::PointerButton::Primary,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(app.freeform_points.len(), 4);
+
+        // Right-click undoes the last point.
+        run_canvas_click(
+            &mut app,
+            &ctx,
+            Point::new(30, 30),
+            egui::PointerButton::Secondary,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(app.freeform_points.len(), 3);
+
+        // Clicking vertex 0 closes the freeform shape into a floating shape.
+        run_canvas_click(
+            &mut app,
+            &ctx,
+            Point::new(10, 10),
+            egui::PointerButton::Primary,
+            egui::Modifiers::NONE,
+        );
+        assert!(
+            app.freeform_points.is_empty(),
+            "clicking vertex 0 with >= 3 points must close FreeformShape"
+        );
+        assert!(
+            app.paste_transform.is_some(),
+            "closed FreeformShape must create floating shape preview"
+        );
+    }
+
+    #[test]
+    fn brush_right_single_click_and_pencil_secondary_paint_color2() {
+        let primary = Rgba8::opaque(255, 0, 0);
+        let secondary = Rgba8::opaque(0, 180, 255);
+
+        // 1. Brush right single-click paints color2.
+        let mut app = EditorApp::test_new(Document::new(40, 40));
+        app.fit_pending = false;
+        app.fit_retry_frames = 0;
+        app.show_rulers = false;
+        app.zoom = 4.0;
+        app.offset = egui::vec2(20.0, 20.0);
+        app.tool = Tool::Brush;
+        app.brush.radius = 4.0;
+        app.brush.hardness = 1.0;
+        app.brush.opacity = 1.0;
+        app.brush.flow = 1.0;
+        app.color = primary;
+        app.color2 = secondary;
+        let ctx = egui::Context::default();
+        run_canvas_click(
+            &mut app,
+            &ctx,
+            Point::new(15, 15),
+            egui::PointerButton::Secondary,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(15, 15)),
+            Some(secondary),
+            "Brush right single-click must paint secondary color"
+        );
+        assert_eq!(
+            app.color, primary,
+            "Brush right single-click must not change primary color"
+        );
+
+        // 2. Pencil right single-click paints color2 at pencil_size.
+        let mut pencil_app = EditorApp::test_new(Document::new(40, 40));
+        pencil_app.fit_pending = false;
+        pencil_app.fit_retry_frames = 0;
+        pencil_app.show_rulers = false;
+        pencil_app.zoom = 4.0;
+        pencil_app.offset = egui::vec2(20.0, 20.0);
+        pencil_app.tool = Tool::Pencil;
+        pencil_app.pencil_size = 5;
+        pencil_app.color = primary;
+        pencil_app.color2 = secondary;
+        let ctx2 = egui::Context::default();
+        run_canvas_click(
+            &mut pencil_app,
+            &ctx2,
+            Point::new(20, 20),
+            egui::PointerButton::Secondary,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(
+            pencil_app
+                .doc
+                .active_layer()
+                .surface
+                .get(Point::new(20, 20)),
+            Some(secondary),
+            "Pencil right single-click must paint center pixel with color2"
+        );
+        assert_eq!(
+            pencil_app
+                .doc
+                .active_layer()
+                .surface
+                .get(Point::new(21, 20)),
+            Some(secondary),
+            "Pencil right single-click with pencil_size=5 must paint neighboring pixel"
+        );
+
+        // 3. Pencil right-drag paints a stroke in color2.
+        run_canvas_drag(
+            &mut pencil_app,
+            &ctx2,
+            Point::new(5, 5),
+            Point::new(15, 5),
+            egui::PointerButton::Secondary,
+            egui::Modifiers::NONE,
+            false,
+        );
+        assert_eq!(
+            pencil_app.doc.active_layer().surface.get(Point::new(12, 5)),
+            Some(secondary),
+            "Pencil secondary drag must paint stroke in color2"
+        );
+    }
+
+    #[test]
+    fn ai_zone_polygonal_lasso_click_add_undo_and_close_first_point() {
+        let mut app = EditorApp::test_new(Document::new(64, 64));
+        app.fit_pending = false;
+        app.fit_retry_frames = 0;
+        app.show_rulers = false;
+        app.zoom = 4.0;
+        app.offset = egui::vec2(20.0, 20.0);
+        app.tool = Tool::AiZone;
+        app.ai_zone_shape = crate::app::AiZoneShape::Lasso;
+        app.ai_zone_lasso_mode = crate::settings::LassoMode::Polygonal;
+        let ctx = egui::Context::default();
+
+        for pt in [
+            Point::new(10, 10),
+            Point::new(40, 10),
+            Point::new(40, 40),
+            Point::new(10, 40),
+        ] {
+            run_canvas_click(
+                &mut app,
+                &ctx,
+                pt,
+                egui::PointerButton::Primary,
+                egui::Modifiers::NONE,
+            );
+        }
+        assert_eq!(app.ai_zone_poly_points.len(), 4);
+
+        // Right-click undoes the last point.
+        run_canvas_click(
+            &mut app,
+            &ctx,
+            Point::new(25, 25),
+            egui::PointerButton::Secondary,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(app.ai_zone_poly_points.len(), 3);
+
+        // Clicking vertex 0 closes the polygon into self.ai_zone.
+        run_canvas_click(
+            &mut app,
+            &ctx,
+            Point::new(10, 10),
+            egui::PointerButton::Primary,
+            egui::Modifiers::NONE,
+        );
+        assert!(app.ai_zone_poly_points.is_empty());
+        let zone = app
+            .ai_zone
+            .as_ref()
+            .expect("closing AI Zone polygonal lasso must populate ai_zone");
+        assert!(
+            zone.coverage(Point::new(30, 20)) > 0,
+            "interior of triangle (10,10)-(40,10)-(40,40) must be inside ai_zone"
+        );
+        assert_eq!(
+            zone.coverage(Point::new(5, 5)),
+            0,
+            "outside of triangle must not be inside ai_zone"
+        );
+    }
+
+    #[test]
+    fn paint_hollow_polyline_preview_respects_doc_width_at_high_zoom() {
+        let ctx = egui::Context::default();
+        let pts = [egui::pos2(20.0, 20.0), egui::pos2(120.0, 20.0)];
+
+        let count_paths = |doc_width: f32, zoom: f32| -> usize {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(200.0, 100.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        paint_hollow_polyline_preview(
+                            ui.painter(),
+                            &pts,
+                            doc_width,
+                            zoom,
+                            egui::Color32::WHITE,
+                        );
+                    });
+                },
+            );
+            output
+                .shapes
+                .iter()
+                .filter(|clipped| matches!(clipped.shape, egui::Shape::Path(_)))
+                .count()
+        };
+
+        // At zoom == 4.0, doc_stroke_width == 2.0 has screen_width == 8.0 (> 2.5),
+        // yet must still render a single solid polyline to match commit.
+        assert_eq!(
+            count_paths(2.0, 4.0),
+            1,
+            "doc_stroke_width <= 2.0 must emit a single solid polyline even at zoom == 4.0"
+        );
+        // With doc_stroke_width == 6.0 (> 2.0), it must emit 4 paths (2 rails + 2 caps).
+        assert_eq!(
+            count_paths(6.0, 1.0),
+            4,
+            "doc_stroke_width > 2.0 must emit hollow capsule rails and end-caps"
+        );
+    }
 }
 
 fn ai_zone_badge_origin(
@@ -1605,6 +2017,8 @@ impl EditorApp {
                     || self.pencil_last.is_some()
                     || self.paste_drag.is_some()
                     || !self.poly_lasso_points.is_empty()
+                    || !self.freeform_points.is_empty()
+                    || !self.ai_zone_poly_points.is_empty()
                     || self.spacebar_pan_active(ctx);
                 let ai_zone_close_resp =
                     self.draw_canvas(ctx, ui, &painter, &response, canvas_interaction_active);
@@ -2007,10 +2421,6 @@ impl EditorApp {
                 .collect();
             let backing = egui::Stroke::new(2.5_f32, egui::Color32::from_black_alpha(130));
             let edge_stroke = egui::Stroke::new(1.5_f32, accent);
-            for seg in screen_pts.windows(2) {
-                painter.line_segment([seg[0], seg[1]], backing);
-                painter.line_segment([seg[0], seg[1]], edge_stroke);
-            }
             let hover_pos = ctx.input(|i| i.pointer.hover_pos());
             let cursor_screen = self
                 .poly_lasso_cursor
@@ -2020,21 +2430,52 @@ impl EditorApp {
                 && hover_pos
                     .or(cursor_screen)
                     .is_some_and(|p| p.distance(screen_pts[0]) <= 8.0);
-            if let Some(last) = screen_pts.last().copied() {
-                let target = if close_snap {
-                    Some(screen_pts[0])
+            if self.poly_lasso_line_mode == vpaint_core::PathLineMode::Smooth
+                && self.poly_lasso_points.len() >= 2
+            {
+                let mut preview_doc = self.poly_lasso_points.clone();
+                if let Some(target_doc) = if close_snap {
+                    Some(self.poly_lasso_points[0])
                 } else {
-                    cursor_screen
-                };
-                if let Some(to) = target {
-                    draw_dashed_segment(
-                        painter,
-                        last,
-                        to,
-                        5.0,
-                        4.0,
-                        egui::Stroke::new(1.25_f32, accent.gamma_multiply(0.9)),
-                    );
+                    self.poly_lasso_cursor
+                } && preview_doc.last() != Some(&target_doc)
+                {
+                    preview_doc.push(target_doc);
+                }
+                let sampled_screen: Vec<egui::Pos2> = vpaint_core::sample_path_points(
+                    &preview_doc,
+                    self.poly_lasso_line_mode,
+                    self.poly_lasso_smoothness,
+                    false,
+                )
+                .into_iter()
+                .map(|p| self.doc_to_screen(p))
+                .collect();
+                if sampled_screen.len() >= 2 {
+                    painter.add(egui::Shape::line(sampled_screen.clone(), backing));
+                    painter.add(egui::Shape::line(sampled_screen, edge_stroke));
+                }
+            } else {
+                for seg in screen_pts.windows(2) {
+                    painter.line_segment([seg[0], seg[1]], backing);
+                    painter.line_segment([seg[0], seg[1]], edge_stroke);
+                }
+                if let Some(last) = screen_pts.last().copied() {
+                    let target = if close_snap {
+                        Some(screen_pts[0])
+                    } else {
+                        cursor_screen
+                    };
+                    if let Some(to) = target {
+                        draw_dashed_segment(
+                            painter,
+                            last,
+                            to,
+                            5.0,
+                            4.0,
+                            egui::Stroke::new(1.25_f32, accent.gamma_multiply(0.9)),
+                        );
+                    }
                 }
             }
             for (index, &pos) in screen_pts.iter().enumerate() {
@@ -2268,9 +2709,67 @@ impl EditorApp {
             }
         }
 
-        // Preview of the freeform polygon (points + cursor, closed outline
-        // once there are enough points).
+        // Preview of the AI Zone polygonal lasso (edges, rubber-band segment,
+        // vertex markers, and close-to-first-vertex highlight ring).
+        if self.tool == Tool::AiZone
+            && self.ai_zone_shape == crate::app::AiZoneShape::Lasso
+            && self.ai_zone_lasso_mode == crate::settings::LassoMode::Polygonal
+            && !self.ai_zone_poly_points.is_empty()
+        {
+            let accent = self.accent_color();
+            let screen_pts: Vec<egui::Pos2> = self
+                .ai_zone_poly_points
+                .iter()
+                .map(|p| self.doc_to_screen(*p))
+                .collect();
+            let backing = egui::Stroke::new(2.5_f32, egui::Color32::from_black_alpha(130));
+            let edge_stroke = egui::Stroke::new(1.5_f32, accent);
+            for seg in screen_pts.windows(2) {
+                painter.line_segment([seg[0], seg[1]], backing);
+                painter.line_segment([seg[0], seg[1]], edge_stroke);
+            }
+            let hover_pos = ctx.input(|i| i.pointer.hover_pos());
+            let cursor_screen = self
+                .ai_zone_poly_cursor
+                .map(|p| self.doc_to_screen(p))
+                .or(hover_pos);
+            let close_snap = screen_pts.len() >= 3
+                && hover_pos
+                    .or(cursor_screen)
+                    .is_some_and(|p| p.distance(screen_pts[0]) <= 8.0);
+            if let Some(last) = screen_pts.last().copied() {
+                let target = if close_snap {
+                    Some(screen_pts[0])
+                } else {
+                    cursor_screen
+                };
+                if let Some(to) = target {
+                    draw_dashed_segment(
+                        painter,
+                        last,
+                        to,
+                        5.0,
+                        4.0,
+                        egui::Stroke::new(1.25_f32, accent.gamma_multiply(0.9)),
+                    );
+                }
+            }
+            for (index, &pos) in screen_pts.iter().enumerate() {
+                if index == 0 && close_snap {
+                    painter.circle_stroke(pos, 8.0, egui::Stroke::new(2.0_f32, accent));
+                    painter.circle_filled(pos, 4.5, egui::Color32::WHITE);
+                    painter.circle_stroke(pos, 4.5, egui::Stroke::new(1.5_f32, accent));
+                } else {
+                    painter.circle_filled(pos, 3.0, egui::Color32::WHITE);
+                    painter.circle_stroke(pos, 3.0, egui::Stroke::new(1.25_f32, accent));
+                }
+            }
+        }
+
+        // Preview of the freeform polygon (points + cursor, smooth/straight,
+        // concave-safe mesh fill, style parity, and close-to-first-vertex ring).
         if self.tool == Tool::FreeformShape && !self.freeform_points.is_empty() {
+            let accent = self.accent_color();
             let color = self.color;
             let tint = egui::Color32::from_rgba_unmultiplied(color.r, color.g, color.b, 90);
             let stroke_color = if self.shape_style == ShapeStyle::FilledAndOutline {
@@ -2287,31 +2786,71 @@ impl EditorApp {
                     220,
                 ),
             );
-            let mut screen: Vec<egui::Pos2> = self
-                .freeform_points
+            let guide_stroke = egui::Stroke::new(
+                1.0_f32,
+                egui::Color32::from_rgba_unmultiplied(color.r, color.g, color.b, 160),
+            );
+            let first_screen = self.doc_to_screen(self.freeform_points[0]);
+            let hover_pos = ctx.input(|i| i.pointer.hover_pos());
+            let close_snap = self.freeform_points.len() >= 3
+                && hover_pos.is_some_and(|p| p.distance(first_screen) <= 8.0);
+            let mut doc_pts = self.freeform_points.clone();
+            if !close_snap
+                && let Some(cursor) = self.freeform_cursor
+                && doc_pts.last() != Some(&cursor)
+            {
+                doc_pts.push(cursor);
+            }
+            let sampled_doc = if self.freeform_line_mode == vpaint_core::PathLineMode::Smooth
+                && doc_pts.len() >= 3
+            {
+                vpaint_core::sample_path_points(
+                    &doc_pts,
+                    vpaint_core::PathLineMode::Smooth,
+                    self.freeform_smoothness,
+                    true,
+                )
+            } else {
+                doc_pts
+            };
+            let mut screen: Vec<egui::Pos2> = sampled_doc
                 .iter()
                 .map(|point| self.doc_to_screen(*point))
                 .collect();
-            if let Some(cursor) = self.freeform_cursor {
-                screen.push(self.doc_to_screen(cursor));
+            if screen.len() >= 2 && screen[0].distance(*screen.last().unwrap()) <= 1e-3 {
+                screen.pop();
             }
             if screen.len() >= 3 {
-                if crate::app::freeform_fill_enabled(self.shape_style) {
-                    painter.add(egui::Shape::Path(egui::epaint::PathShape {
-                        points: screen.clone(),
-                        closed: true,
-                        fill: tint,
-                        stroke: stroke.into(),
-                    }));
-                } else {
-                    painter.add(egui::Shape::closed_line(screen.clone(), stroke));
+                match self.shape_style {
+                    ShapeStyle::Filled => {
+                        paint_polygon_fill_mesh(painter, &screen, tint);
+                        painter.add(egui::Shape::closed_line(screen, guide_stroke));
+                    }
+                    ShapeStyle::Outline => {
+                        painter.add(egui::Shape::closed_line(screen, stroke));
+                    }
+                    ShapeStyle::FilledAndOutline => {
+                        paint_polygon_fill_mesh(painter, &screen, tint);
+                        painter.add(egui::Shape::closed_line(screen, stroke));
+                    }
                 }
             } else if screen.len() == 2 {
-                painter.line_segment([screen[0], screen[1]], stroke);
+                let seg_stroke = if self.shape_style == ShapeStyle::Filled {
+                    guide_stroke
+                } else {
+                    stroke
+                };
+                painter.line_segment([screen[0], screen[1]], seg_stroke);
             }
             for (index, point) in self.freeform_points.iter().enumerate() {
                 let pos = self.doc_to_screen(*point);
-                painter.circle_filled(pos, 3.5, self.accent_color());
+                if index == 0 && close_snap {
+                    painter.circle_stroke(pos, 8.0, egui::Stroke::new(2.0_f32, accent));
+                    painter.circle_filled(pos, 4.5, egui::Color32::WHITE);
+                    painter.circle_stroke(pos, 4.5, egui::Stroke::new(1.5_f32, accent));
+                } else {
+                    painter.circle_filled(pos, 3.5, accent);
+                }
                 painter.text(
                     pos + egui::vec2(6.0, -6.0),
                     egui::Align2::LEFT_BOTTOM,
@@ -2320,7 +2859,7 @@ impl EditorApp {
                         11.0,
                         self.ui_font_size,
                     )),
-                    self.accent_color(),
+                    accent,
                 );
             }
         }
@@ -2352,62 +2891,101 @@ impl EditorApp {
                         painter.rect_filled(preview_rect, 0.0, tint);
                     }
                     ShapeStyle::Outline => {
-                        painter.rect_stroke(preview_rect, 0.0, stroke, egui::StrokeKind::Middle);
+                        painter.rect_stroke(preview_rect, 0.0, stroke, egui::StrokeKind::Inside);
                     }
                     ShapeStyle::FilledAndOutline => {
                         painter.rect_filled(preview_rect, 0.0, tint);
-                        painter.rect_stroke(preview_rect, 0.0, stroke, egui::StrokeKind::Middle);
+                        painter.rect_stroke(preview_rect, 0.0, stroke, egui::StrokeKind::Inside);
                     }
                 },
                 Tool::EllipseShape => {
                     let center = preview_rect.center();
                     let radius = preview_rect.size() / 2.0;
+                    let doc_rect = Rect::from_points(*start, *current);
+                    let doc_rx = doc_rect.width as f32 * 0.5;
+                    let doc_ry = doc_rect.height as f32 * 0.5;
+                    let doc_stroke = vpaint_core::ShapeOptions::outline(self.shape_stroke_width)
+                        .sanitized()
+                        .stroke_width;
+                    let thick_outline = doc_stroke >= doc_rx.min(doc_ry);
+                    let stroke_w_screen = stroke.width;
+                    let inset_radius = egui::vec2(
+                        (radius.x - stroke_w_screen * 0.5).max(0.0),
+                        (radius.y - stroke_w_screen * 0.5).max(0.0),
+                    );
                     match self.shape_style {
                         ShapeStyle::Filled => {
                             painter.add(egui::Shape::ellipse_filled(center, radius, tint));
                         }
                         ShapeStyle::Outline => {
-                            painter.add(egui::Shape::ellipse_stroke(center, radius, stroke));
+                            if !thick_outline && inset_radius.x > 0.0 && inset_radius.y > 0.0 {
+                                painter.add(egui::Shape::ellipse_stroke(
+                                    center,
+                                    inset_radius,
+                                    stroke,
+                                ));
+                            }
                         }
                         ShapeStyle::FilledAndOutline => {
-                            painter.add(egui::Shape::ellipse_filled(center, radius, tint));
-                            painter.add(egui::Shape::ellipse_stroke(center, radius, stroke));
+                            if thick_outline {
+                                painter.add(egui::Shape::ellipse_filled(
+                                    center,
+                                    radius,
+                                    stroke.color,
+                                ));
+                            } else {
+                                painter.add(egui::Shape::ellipse_filled(center, radius, tint));
+                                if inset_radius.x > 0.0 && inset_radius.y > 0.0 {
+                                    painter.add(egui::Shape::ellipse_stroke(
+                                        center,
+                                        inset_radius,
+                                        stroke,
+                                    ));
+                                }
+                            }
                         }
                     }
                 }
                 Tool::LineShape => {
-                    match self.shape_style {
-                        ShapeStyle::Filled => {
-                            painter.line_segment([from, to], stroke);
-                        }
-                        ShapeStyle::Outline => {
-                            let delta = to - from;
-                            let length = delta.length();
-                            if length > 0.0 {
-                                let normal = egui::vec2(-delta.y, delta.x) / length
-                                    * (self.shape_stroke_width * self.zoom / 2.0).max(1.0);
-                                let thin = egui::Stroke::new(1.0_f32, stroke.color);
-                                painter.line_segment([from + normal, to + normal], thin);
-                                painter.line_segment([from - normal, to - normal], thin);
+                    let shaft_doc = if self.line_arrowhead != vpaint_core::ArrowheadStyle::None {
+                        vpaint_core::trim_polyline_for_arrowheads(
+                            &[*start, *current],
+                            self.shape_stroke_width,
+                            self.line_arrowhead,
+                            self.line_arrowhead_size,
+                        )
+                    } else {
+                        vec![*start, *current]
+                    };
+                    let shaft_screen: Vec<egui::Pos2> =
+                        shaft_doc.iter().map(|p| self.doc_to_screen(*p)).collect();
+                    if shaft_screen.len() >= 2 {
+                        match self.shape_style {
+                            ShapeStyle::Filled => {
+                                painter.add(egui::Shape::line(shaft_screen, stroke));
                             }
-                        }
-                        ShapeStyle::FilledAndOutline => {
-                            let fill_stroke = egui::Stroke::new(
-                                (self.shape_stroke_width * self.zoom).max(1.0),
-                                egui::Color32::from_rgba_unmultiplied(
-                                    color.r, color.g, color.b, 140,
-                                ),
-                            );
-                            painter.line_segment([from, to], fill_stroke);
-                            let delta = to - from;
-                            let length = delta.length();
-                            if length > 0.0 {
-                                let normal = egui::vec2(-delta.y, delta.x) / length
-                                    * (self.shape_stroke_width * self.zoom / 2.0).max(1.0);
-                                let border =
-                                    egui::Stroke::new((1.5_f32 * self.zoom).max(1.0), stroke.color);
-                                painter.line_segment([from + normal, to + normal], border);
-                                painter.line_segment([from - normal, to - normal], border);
+                            ShapeStyle::Outline => {
+                                paint_hollow_polyline_preview(
+                                    painter,
+                                    &shaft_screen,
+                                    self.shape_stroke_width,
+                                    self.zoom,
+                                    stroke.color,
+                                );
+                            }
+                            ShapeStyle::FilledAndOutline => {
+                                let outer = egui::Stroke::new(
+                                    (self.shape_stroke_width * self.zoom).max(1.0),
+                                    stroke.color,
+                                );
+                                let inner = egui::Stroke::new(
+                                    (self.shape_stroke_width - 2.0).max(0.5) * self.zoom,
+                                    egui::Color32::from_rgba_unmultiplied(
+                                        color.r, color.g, color.b, 180,
+                                    ),
+                                );
+                                painter.add(egui::Shape::line(shaft_screen.clone(), outer));
+                                painter.add(egui::Shape::line(shaft_screen, inner));
                             }
                         }
                     }
@@ -2466,7 +3044,7 @@ impl EditorApp {
                                 preview_rect,
                                 radius,
                                 stroke,
-                                egui::StrokeKind::Middle,
+                                egui::StrokeKind::Inside,
                             );
                         }
                         ShapeStyle::FilledAndOutline => {
@@ -2475,7 +3053,7 @@ impl EditorApp {
                                 preview_rect,
                                 radius,
                                 stroke,
-                                egui::StrokeKind::Middle,
+                                egui::StrokeKind::Inside,
                             );
                         }
                     }
@@ -2493,13 +3071,27 @@ impl EditorApp {
                         let fill_poly = |painter: &egui::Painter| {
                             let center = preview_rect.center();
                             let n = screen_pts.len();
-                            for i in 0..n {
-                                painter.add(egui::Shape::convex_polygon(
-                                    vec![center, screen_pts[i], screen_pts[(i + 1) % n]],
-                                    tint,
-                                    egui::Stroke::NONE,
-                                ));
+                            let mut mesh = egui::epaint::Mesh::default();
+                            mesh.vertices.reserve(n + 1);
+                            mesh.indices.reserve(n * 3);
+                            mesh.vertices.push(egui::epaint::Vertex {
+                                pos: center,
+                                uv: egui::epaint::WHITE_UV,
+                                color: tint,
+                            });
+                            for &pt in &screen_pts {
+                                mesh.vertices.push(egui::epaint::Vertex {
+                                    pos: pt,
+                                    uv: egui::epaint::WHITE_UV,
+                                    color: tint,
+                                });
                             }
+                            for i in 0..n {
+                                mesh.indices.push(0);
+                                mesh.indices.push((i + 1) as u32);
+                                mesh.indices.push(((i + 1) % n + 1) as u32);
+                            }
+                            painter.add(egui::Shape::mesh(mesh));
                         };
                         match self.shape_style {
                             ShapeStyle::Filled => {
@@ -2516,11 +3108,24 @@ impl EditorApp {
                     }
                 }
                 Tool::CurveShape => {
-                    let preview: Vec<egui::Pos2> =
-                        crate::app::curve_preview_points(*start, *current, self.curve_bend)
-                            .into_iter()
-                            .map(|point| self.doc_to_screen(point))
-                            .collect();
+                    let sampled_doc =
+                        crate::app::curve_preview_points(*start, *current, self.curve_bend);
+                    let has_arrow = self.curve_arrowhead != vpaint_core::ArrowheadStyle::None
+                        && *start != *current;
+                    let shaft_doc = if has_arrow {
+                        vpaint_core::trim_polyline_for_arrowheads(
+                            &sampled_doc,
+                            self.shape_stroke_width,
+                            self.curve_arrowhead,
+                            self.curve_arrowhead_size,
+                        )
+                    } else {
+                        sampled_doc.clone()
+                    };
+                    let preview: Vec<egui::Pos2> = shaft_doc
+                        .into_iter()
+                        .map(|point| self.doc_to_screen(point))
+                        .collect();
                     if preview.len() >= 2 {
                         match self.shape_style {
                             ShapeStyle::Filled => {
@@ -2530,23 +3135,70 @@ impl EditorApp {
                                 paint_hollow_polyline_preview(
                                     painter,
                                     &preview,
-                                    self.shape_stroke_width * self.zoom,
+                                    self.shape_stroke_width,
+                                    self.zoom,
                                     stroke.color,
                                 );
                             }
                             ShapeStyle::FilledAndOutline => {
                                 let outer = egui::Stroke::new(
-                                    ((self.shape_stroke_width + 2.0) * self.zoom).max(2.0),
+                                    (self.shape_stroke_width * self.zoom).max(1.0),
                                     stroke.color,
                                 );
                                 let inner = egui::Stroke::new(
-                                    (self.shape_stroke_width * self.zoom).max(1.0),
+                                    (self.shape_stroke_width - 2.0).max(0.5) * self.zoom,
                                     egui::Color32::from_rgba_unmultiplied(
                                         color.r, color.g, color.b, 180,
                                     ),
                                 );
                                 painter.add(egui::Shape::line(preview.clone(), outer));
                                 painter.add(egui::Shape::line(preview, inner));
+                            }
+                        }
+                    }
+                    if has_arrow
+                        && let Some((start_tip, start_tail, end_tip, end_tail)) =
+                            crate::actions::path_tangent_endpoints(&sampled_doc)
+                    {
+                        let draw_head = |tip: Point, tail: Point| {
+                            if let Some(tri) = vpaint_core::arrowhead_triangle(
+                                tip,
+                                tail,
+                                self.shape_stroke_width,
+                                self.curve_arrowhead_size,
+                            ) {
+                                let pts: Vec<egui::Pos2> =
+                                    tri.into_iter().map(|p| self.doc_to_screen(p)).collect();
+                                match self.shape_style {
+                                    ShapeStyle::Filled => {
+                                        painter.add(egui::Shape::convex_polygon(
+                                            pts,
+                                            egui::Color32::from_rgba_unmultiplied(
+                                                color.r, color.g, color.b, 200,
+                                            ),
+                                            egui::Stroke::NONE,
+                                        ));
+                                    }
+                                    ShapeStyle::Outline => {
+                                        painter.add(egui::Shape::closed_line(pts, stroke));
+                                    }
+                                    ShapeStyle::FilledAndOutline => {
+                                        painter.add(egui::Shape::convex_polygon(
+                                            pts.clone(),
+                                            tint,
+                                            egui::Stroke::NONE,
+                                        ));
+                                        painter.add(egui::Shape::closed_line(pts, stroke));
+                                    }
+                                }
+                            }
+                        };
+                        match self.curve_arrowhead {
+                            vpaint_core::ArrowheadStyle::None => {}
+                            vpaint_core::ArrowheadStyle::End => draw_head(end_tip, end_tail),
+                            vpaint_core::ArrowheadStyle::Both => {
+                                draw_head(end_tip, end_tail);
+                                draw_head(start_tip, start_tail);
                             }
                         }
                     }
@@ -2921,34 +3573,51 @@ impl EditorApp {
                     220,
                 );
                 let screen_width = (self.path_stroke_width * self.zoom).max(1.0);
-                match self.path_style {
-                    ShapeStyle::Filled => {
-                        painter.add(egui::Shape::line(
-                            preview_screen,
-                            egui::Stroke::new(screen_width, primary_col),
-                        ));
-                    }
-                    ShapeStyle::Outline => {
-                        paint_hollow_polyline_preview(
-                            painter,
-                            &preview_screen,
-                            self.path_stroke_width * self.zoom,
-                            outline_col,
-                        );
-                    }
-                    ShapeStyle::FilledAndOutline => {
-                        let outer = egui::Stroke::new(
-                            ((self.path_stroke_width + 2.0) * self.zoom).max(2.0),
-                            outline_col,
-                        );
-                        let inner = egui::Stroke::new(screen_width, fill_col);
-                        painter.add(egui::Shape::line(preview_screen.clone(), outer));
-                        painter.add(egui::Shape::line(preview_screen, inner));
+                let has_arrow =
+                    !closed_preview && self.path_arrowhead != vpaint_core::ArrowheadStyle::None;
+                let stroke_screen: Vec<egui::Pos2> = if has_arrow {
+                    vpaint_core::trim_polyline_for_arrowheads(
+                        &preview_sampled,
+                        self.path_stroke_width,
+                        self.path_arrowhead,
+                        self.path_arrowhead_size,
+                    )
+                    .iter()
+                    .map(|point| self.doc_to_screen(*point))
+                    .collect()
+                } else {
+                    preview_screen
+                };
+                if stroke_screen.len() >= 2 {
+                    match self.path_style {
+                        ShapeStyle::Filled => {
+                            painter.add(egui::Shape::line(
+                                stroke_screen,
+                                egui::Stroke::new(screen_width, primary_col),
+                            ));
+                        }
+                        ShapeStyle::Outline => {
+                            paint_hollow_polyline_preview(
+                                painter,
+                                &stroke_screen,
+                                self.path_stroke_width,
+                                self.zoom,
+                                outline_col,
+                            );
+                        }
+                        ShapeStyle::FilledAndOutline => {
+                            let outer = egui::Stroke::new(screen_width, outline_col);
+                            let inner = egui::Stroke::new(
+                                (self.path_stroke_width - 2.0).max(0.5) * self.zoom,
+                                fill_col,
+                            );
+                            painter.add(egui::Shape::line(stroke_screen.clone(), outer));
+                            painter.add(egui::Shape::line(stroke_screen, inner));
+                        }
                     }
                 }
 
-                if !closed_preview
-                    && self.path_arrowhead != vpaint_core::ArrowheadStyle::None
+                if has_arrow
                     && let Some((start_tip, start_tail, end_tip, end_tail)) =
                         crate::actions::path_tangent_endpoints(&preview_sampled)
                 {
@@ -3338,6 +4007,30 @@ impl EditorApp {
         {
             self.poly_lasso_cursor = response.hover_pos().map(|pos| {
                 let raw = self.screen_to_doc(pos);
+                let base = if self.snap_to_guides {
+                    crate::ops::snap_point_to_guides(raw, &self.guides, self.zoom)
+                } else {
+                    raw
+                };
+                let snapped = if let Some(&last) = self.poly_lasso_points.last() {
+                    crate::actions::snap_path_point(last, base, self.poly_lasso_angle_mode, false)
+                } else {
+                    base
+                };
+                crate::ops::clamp_point_to_document(snapped, self.doc.width(), self.doc.height())
+            });
+        } else {
+            self.poly_lasso_cursor = None;
+        }
+
+        // Update AI Zone Polygonal Lasso rubber-band cursor while points are being placed.
+        if self.tool == Tool::AiZone
+            && self.ai_zone_shape == crate::app::AiZoneShape::Lasso
+            && self.ai_zone_lasso_mode == crate::settings::LassoMode::Polygonal
+            && !self.ai_zone_poly_points.is_empty()
+        {
+            self.ai_zone_poly_cursor = response.hover_pos().map(|pos| {
+                let raw = self.screen_to_doc(pos);
                 let snapped = if self.snap_to_guides {
                     crate::ops::snap_point_to_guides(raw, &self.guides, self.zoom)
                 } else {
@@ -3346,7 +4039,33 @@ impl EditorApp {
                 crate::ops::clamp_point_to_document(snapped, self.doc.width(), self.doc.height())
             });
         } else {
-            self.poly_lasso_cursor = None;
+            self.ai_zone_poly_cursor = None;
+        }
+
+        // Update FreeformShape rubber-band cursor while points are being placed.
+        if self.tool == Tool::FreeformShape && !self.freeform_points.is_empty() {
+            let shift_held = ctx.input(|i| i.modifiers.shift);
+            self.freeform_cursor = response.hover_pos().map(|pos| {
+                let raw = self.screen_to_doc(pos);
+                let base = if self.snap_to_guides {
+                    crate::ops::snap_point_to_guides(raw, &self.guides, self.zoom)
+                } else {
+                    raw
+                };
+                let snapped = if let Some(&last) = self.freeform_points.last() {
+                    crate::actions::snap_path_point(
+                        last,
+                        base,
+                        self.freeform_angle_mode,
+                        shift_held,
+                    )
+                } else {
+                    base
+                };
+                crate::ops::clamp_point_to_document(snapped, self.doc.width(), self.doc.height())
+            });
+        } else {
+            self.freeform_cursor = None;
         }
 
         // Update Path rubber-band cursor while points are being placed.
@@ -3598,6 +4317,9 @@ impl EditorApp {
                     if self.stroke.is_some() {
                         self.continue_paint(doc_point);
                     }
+                } else if point_inside && response.clicked_by(secondary) && self.stroke.is_none() {
+                    self.begin_paint(doc_point, BrushKind::Paint, secondary_color);
+                    self.end_stroke();
                 }
             }
         }
@@ -3669,7 +4391,22 @@ impl EditorApp {
                         if close_to_first {
                             self.close_poly_lasso(selection_mode);
                         } else {
-                            self.add_poly_lasso_point(doc_point);
+                            let target = if let Some(&last) = self.poly_lasso_points.last() {
+                                let snapped = crate::actions::snap_path_point(
+                                    last,
+                                    doc_point,
+                                    self.poly_lasso_angle_mode,
+                                    false,
+                                );
+                                crate::ops::clamp_point_to_document(
+                                    snapped,
+                                    self.doc.width(),
+                                    self.doc.height(),
+                                )
+                            } else {
+                                doc_point
+                            };
+                            self.add_poly_lasso_point(target);
                         }
                     }
                     if response.clicked_by(secondary) {
@@ -3838,7 +4575,11 @@ impl EditorApp {
                 if point_inside && response.drag_started_by(primary) {
                     self.begin_pencil(doc_point);
                 } else if response.dragged_by(primary) {
-                    self.continue_pencil(doc_point);
+                    if self.pencil_last.is_none() && point_inside {
+                        self.begin_pencil(doc_point);
+                    } else {
+                        self.continue_pencil(doc_point);
+                    }
                 }
                 if response.drag_stopped_by(primary) {
                     self.end_pencil();
@@ -3847,13 +4588,63 @@ impl EditorApp {
                     self.begin_pencil(doc_point);
                     self.end_pencil();
                 }
+
+                if point_inside && response.drag_started_by(secondary) {
+                    self.begin_pencil_with_color(doc_point, self.color2);
+                } else if response.dragged_by(secondary) {
+                    if self.pencil_last.is_none() && point_inside {
+                        self.begin_pencil_with_color(doc_point, self.color2);
+                    } else {
+                        self.continue_pencil(doc_point);
+                    }
+                }
+                if response.drag_stopped_by(secondary) {
+                    self.end_pencil();
+                } else if point_inside
+                    && response.clicked_by(secondary)
+                    && self.pencil_last.is_none()
+                {
+                    self.begin_pencil_with_color(doc_point, self.color2);
+                    self.end_pencil();
+                }
             }
             Tool::FreeformShape => {
-                self.freeform_cursor = point_inside.then_some(doc_point);
-                if point_inside && response.double_clicked_by(primary) {
+                let close_to_first = self.freeform_points.len() >= 3
+                    && self
+                        .doc_to_screen(self.freeform_points[0])
+                        .distance(pointer)
+                        <= 8.0;
+                let close_to_last = self
+                    .freeform_points
+                    .last()
+                    .is_some_and(|last| self.doc_to_screen(*last).distance(pointer) <= 8.0);
+                if response.double_clicked_by(primary) && (close_to_first || close_to_last) {
                     self.close_freeform_shape();
-                } else if point_inside && response.clicked_by(primary) {
-                    self.add_freeform_point(doc_point);
+                } else if response.clicked_by(primary) {
+                    if close_to_first {
+                        self.close_freeform_shape();
+                    } else if point_inside {
+                        let shift_held = ctx.input(|i| i.modifiers.shift);
+                        let target = if let Some(&last) = self.freeform_points.last() {
+                            let snapped = crate::actions::snap_path_point(
+                                last,
+                                doc_point,
+                                self.freeform_angle_mode,
+                                shift_held,
+                            );
+                            crate::ops::clamp_point_to_document(
+                                snapped,
+                                self.doc.width(),
+                                self.doc.height(),
+                            )
+                        } else {
+                            doc_point
+                        };
+                        self.add_freeform_point(target);
+                    }
+                }
+                if response.clicked_by(secondary) {
+                    self.undo_last_freeform_point();
                 }
                 if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
                     self.close_freeform_shape();
@@ -4095,32 +4886,63 @@ impl EditorApp {
                             self.clear_ai_zone();
                         }
                     }
-                    crate::app::AiZoneShape::Lasso => {
-                        if response.drag_started_by(primary) {
-                            self.drag = Some(DragState::AiZoneLasso {
-                                points: vec![doc_point],
-                                current: doc_point,
-                            });
-                        } else if response.dragged_by(primary)
-                            && let Some(DragState::AiZoneLasso { points, current }) =
-                                self.drag.as_mut()
-                        {
-                            *current = doc_point;
-                            if points.last().is_none_or(|last| *last != doc_point) {
-                                points.push(doc_point);
+                    crate::app::AiZoneShape::Lasso => match self.ai_zone_lasso_mode {
+                        crate::settings::LassoMode::Freehand => {
+                            if response.drag_started_by(primary) {
+                                self.drag = Some(DragState::AiZoneLasso {
+                                    points: vec![doc_point],
+                                    current: doc_point,
+                                });
+                            } else if response.dragged_by(primary)
+                                && let Some(DragState::AiZoneLasso { points, current }) =
+                                    self.drag.as_mut()
+                            {
+                                *current = doc_point;
+                                if points.last().is_none_or(|last| *last != doc_point) {
+                                    points.push(doc_point);
+                                }
+                            }
+                            if response.drag_stopped_by(primary) {
+                                self.commit_ai_zone_lasso(zone_mode);
+                            } else if response.clicked_by(primary)
+                                && zone_mode == SelectionCombineMode::Replace
+                            {
+                                self.clear_ai_zone();
+                            }
+                            if response.clicked_by(secondary) {
+                                self.clear_ai_zone();
                             }
                         }
-                        if response.drag_stopped_by(primary) {
-                            self.commit_ai_zone_lasso(zone_mode);
-                        } else if response.clicked_by(primary)
-                            && zone_mode == SelectionCombineMode::Replace
-                        {
-                            self.clear_ai_zone();
+                        crate::settings::LassoMode::Polygonal => {
+                            let close_to_first = self.ai_zone_poly_points.len() >= 3
+                                && self
+                                    .doc_to_screen(self.ai_zone_poly_points[0])
+                                    .distance(pointer)
+                                    <= 8.0;
+                            let close_to_last =
+                                self.ai_zone_poly_points.last().is_some_and(|last| {
+                                    self.doc_to_screen(*last).distance(pointer) <= 8.0
+                                });
+                            if response.double_clicked_by(primary)
+                                && (close_to_last || close_to_first)
+                            {
+                                self.close_ai_zone_poly(zone_mode);
+                            } else if response.clicked_by(primary) {
+                                if close_to_first {
+                                    self.close_ai_zone_poly(zone_mode);
+                                } else {
+                                    self.add_ai_zone_poly_point(doc_point);
+                                }
+                            }
+                            if response.clicked_by(secondary) {
+                                if !self.ai_zone_poly_points.is_empty() {
+                                    self.undo_last_ai_zone_poly_point();
+                                } else {
+                                    self.clear_ai_zone();
+                                }
+                            }
                         }
-                        if response.clicked_by(secondary) {
-                            self.clear_ai_zone();
-                        }
-                    }
+                    },
                 }
             }
             Tool::Crop => {

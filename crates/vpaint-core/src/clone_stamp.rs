@@ -117,6 +117,36 @@ pub fn clone_line(
     from: Point,
     to: Point,
 ) -> Option<Rect> {
+    clone_line_impl(
+        surface, selection, source, offset, settings, from, to, false,
+    )
+}
+
+/// Like [`clone_line`], but skips stamping `from` when `from != to` so
+/// consecutive drag segments never double-stamp the shared joint.
+pub fn clone_stamp_line_continue(
+    surface: &mut Surface,
+    selection: Option<&Selection>,
+    source: &Surface,
+    offset: Point,
+    settings: &BrushSettings,
+    from: Point,
+    to: Point,
+) -> Option<Rect> {
+    clone_line_impl(surface, selection, source, offset, settings, from, to, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clone_line_impl(
+    surface: &mut Surface,
+    selection: Option<&Selection>,
+    source: &Surface,
+    offset: Point,
+    settings: &BrushSettings,
+    from: Point,
+    to: Point,
+    skip_first: bool,
+) -> Option<Rect> {
     if surface.is_empty() || source.is_empty() {
         return None;
     }
@@ -125,7 +155,11 @@ pub fn clone_line(
         return None;
     }
     let spacing = settings.sanitized().spacing;
-    let mut dirty = clone_stamp_with_geometry(surface, selection, source, offset, &geometry, from);
+    let mut dirty = if skip_first && from != to {
+        None
+    } else {
+        clone_stamp_with_geometry(surface, selection, source, offset, &geometry, from)
+    };
 
     let dx = f64::from(to.x) - f64::from(from.x);
     let dy = f64::from(to.y) - f64::from(from.y);
@@ -531,5 +565,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn clone_stamp_line_continue_avoids_joint_double_stamping() {
+        let source = Surface::new(24, 12, Rgba8::RED);
+        let settings = BrushSettings {
+            radius: 2.0,
+            hardness: 1.0,
+            opacity: 0.4,
+            spacing: 1.0,
+            ..BrushSettings::default()
+        };
+        let p0 = Point::new(4, 6);
+        let p1 = Point::new(10, 6);
+        let p2 = Point::new(16, 6);
+
+        let mut single = Surface::transparent(24, 12);
+        clone_line(&mut single, None, &source, Point::ZERO, &settings, p0, p2);
+
+        let mut chained = Surface::transparent(24, 12);
+        clone_line(&mut chained, None, &source, Point::ZERO, &settings, p0, p1);
+        clone_stamp_line_continue(&mut chained, None, &source, Point::ZERO, &settings, p1, p2);
+        assert_eq!(chained, single);
     }
 }

@@ -298,10 +298,14 @@ pub(crate) struct FloatingShapeKey {
     pub(crate) color2: [u8; 4],
     pub(crate) corner_radius: u32,
     pub(crate) curve_bend: u32,
+    pub(crate) curve_arrowhead: vpaint_core::ArrowheadStyle,
+    pub(crate) curve_arrowhead_size: u32,
     pub(crate) line_arrowhead: vpaint_core::ArrowheadStyle,
     pub(crate) line_arrowhead_size: u32,
     pub(crate) polygon_sides: u8,
     pub(crate) polygon_inner_ratio: u32,
+    pub(crate) freeform_line_mode: vpaint_core::PathLineMode,
+    pub(crate) freeform_smoothness: u32,
 }
 #[derive(Clone)]
 pub(crate) struct FloatingShape {
@@ -656,7 +660,7 @@ pub(crate) struct Stroke {
     pub(crate) last: Point,
     pub(crate) kind: BrushKind,
     pub(crate) color: Rgba8,
-    pub(crate) smudge: Option<vpaint_core::brush::SmudgeCarry>,
+    pub(crate) smudge: Option<Vec<vpaint_core::brush::SmudgeCarry>>,
     pub(crate) filter: Option<vpaint_core::brush::FilterBrush>,
     pub(crate) healing: bool,
     pub(crate) spot_healing: bool,
@@ -2436,6 +2440,8 @@ pub(crate) struct EditorApp {
     pub(crate) shape_corner_radius: f32,
     /// Bend of the curve tool (−2..=2, 0 = straight).
     pub(crate) curve_bend: f32,
+    pub(crate) curve_arrowhead: vpaint_core::ArrowheadStyle,
+    pub(crate) curve_arrowhead_size: f32,
     /// Gradient type for the gradient tool (G).
     pub(crate) gradient_kind: GradientKind,
     /// When true, Gradient fades from primary color to transparent instead of secondary color.
@@ -2537,6 +2543,12 @@ pub(crate) struct EditorApp {
     pub(crate) measure_unit: crate::settings::MeasureUnit,
     pub(crate) angle_snap: f32,
     pub(crate) healing_strength: f32,
+    pub(crate) healing_aligned: bool,
+    pub(crate) healing_sample_all_layers: bool,
+    pub(crate) healing_aligned_offset: Option<Point>,
+    pub(crate) blur_brush_strength: f32,
+    pub(crate) sharpen_brush_strength: f32,
+    pub(crate) smudge_strength: f32,
     pub(crate) lasso_mode: crate::settings::LassoMode,
     pub(crate) healing_mode: crate::settings::HealingMode,
     pub(crate) eraser_mode: crate::settings::EraserMode,
@@ -2551,6 +2563,9 @@ pub(crate) struct EditorApp {
     pub(crate) polygon_inner_ratio: f32,
     pub(crate) symmetry_mode: vpaint_core::SymmetryMode,
     pub(crate) symmetry_radial_segments: u8,
+    pub(crate) poly_lasso_line_mode: vpaint_core::PathLineMode,
+    pub(crate) poly_lasso_smoothness: f32,
+    pub(crate) poly_lasso_angle_mode: vpaint_core::PathAngleMode,
     pub(crate) poly_lasso_points: Vec<Point>,
     pub(crate) poly_lasso_cursor: Option<Point>,
     pub(crate) symmetry_axis: Option<Point>,
@@ -2636,11 +2651,16 @@ pub(crate) struct EditorApp {
     pub(crate) recolor_target: Option<Rgba8>,
     pub(crate) recolor_tolerance: u8,
     pub(crate) recolor_stroke: Option<RecolorStroke>,
-    /// Pencil: last point of the 1 px stroke.
+    /// Pencil: last point of the stroke, active stroke color, and pixel size (1..=32).
     pub(crate) pencil_last: Option<Point>,
+    pub(crate) pencil_color: Rgba8,
+    pub(crate) pencil_size: u32,
     /// Freeform polygon: collected click points + cursor for the preview.
     pub(crate) freeform_points: Vec<Point>,
     pub(crate) freeform_cursor: Option<Point>,
+    pub(crate) freeform_line_mode: vpaint_core::PathLineMode,
+    pub(crate) freeform_smoothness: f32,
+    pub(crate) freeform_angle_mode: vpaint_core::PathAngleMode,
     pub(crate) path_points: Vec<Point>,
     pub(crate) path_cursor: Option<Point>,
     pub(crate) path_stroke_width: f32,
@@ -2654,6 +2674,9 @@ pub(crate) struct EditorApp {
     pub(crate) path_arrowhead_size: f32,
     pub(crate) path_text: String,
     pub(crate) path_text_size: f32,
+    pub(crate) path_font_family: String,
+    pub(crate) path_bold: bool,
+    pub(crate) path_italic: bool,
     pub(crate) path_offset: f32,
     /// Last tool key for the Paint.NET group cycle (<1 s).
     pub(crate) last_tool_shortcut: Option<(char, std::time::Instant)>,
@@ -2678,6 +2701,9 @@ pub(crate) struct EditorApp {
     pub(crate) ai_zone_lock_layer: bool,
     pub(crate) ai_zone_shape: AiZoneShape,
     pub(crate) ai_zone_combine: SelectionCombineMode,
+    pub(crate) ai_zone_lasso_mode: crate::settings::LassoMode,
+    pub(crate) ai_zone_poly_points: Vec<Point>,
+    pub(crate) ai_zone_poly_cursor: Option<Point>,
     pub(crate) drag: Option<DragState>,
     /// Last internally copied image, including the original selection geometry.
     pub(crate) copied_from: Option<crate::clipboard::ClipboardCopy>,
@@ -3218,6 +3244,8 @@ impl EditorApp {
             shape_stroke_width: settings.shape_stroke_width,
             shape_corner_radius: settings.shape_corner_radius,
             curve_bend: settings.curve_bend,
+            curve_arrowhead: settings.curve_arrowhead,
+            curve_arrowhead_size: settings.curve_arrowhead_size,
             gradient_kind: settings.gradient_kind,
             gradient_transparency_mode: settings.gradient_transparency_mode,
             show_text_dialog: false,
@@ -3306,6 +3334,12 @@ impl EditorApp {
             adjustment_choice: 0,
             adjustment_edit: false,
             healing_strength: settings.healing_strength,
+            healing_aligned: settings.healing_aligned,
+            healing_sample_all_layers: settings.healing_sample_all_layers,
+            healing_aligned_offset: None,
+            blur_brush_strength: settings.blur_brush_strength,
+            sharpen_brush_strength: settings.sharpen_brush_strength,
+            smudge_strength: settings.smudge_strength,
             lasso_mode: settings.lasso_mode,
             healing_mode: settings.healing_mode,
             eraser_mode: settings.eraser_mode,
@@ -3320,6 +3354,9 @@ impl EditorApp {
             polygon_inner_ratio: settings.polygon_inner_ratio,
             symmetry_mode: settings.symmetry_mode,
             symmetry_radial_segments: settings.symmetry_radial_segments,
+            poly_lasso_line_mode: settings.poly_lasso_line_mode,
+            poly_lasso_smoothness: settings.poly_lasso_smoothness,
+            poly_lasso_angle_mode: settings.poly_lasso_angle_mode,
             poly_lasso_points: Vec::new(),
             poly_lasso_cursor: None,
             symmetry_axis: None,
@@ -3376,8 +3413,13 @@ impl EditorApp {
             recolor_tolerance: settings.recolor_tolerance,
             recolor_stroke: None,
             pencil_last: None,
+            pencil_color: Rgba8::BLACK,
+            pencil_size: settings.pencil_size,
             freeform_points: Vec::new(),
             freeform_cursor: None,
+            freeform_line_mode: settings.freeform_line_mode,
+            freeform_smoothness: settings.freeform_smoothness,
+            freeform_angle_mode: settings.freeform_angle_mode,
             path_points: Vec::new(),
             path_cursor: None,
             path_stroke_width: settings.path_stroke_width,
@@ -3391,6 +3433,9 @@ impl EditorApp {
             path_arrowhead_size: settings.path_arrowhead_size,
             path_text: String::new(),
             path_text_size: 24.0,
+            path_font_family: settings.path_font_family.clone(),
+            path_bold: settings.path_bold,
+            path_italic: settings.path_italic,
             path_offset: 0.0,
             last_tool_shortcut: None,
             last_effect: None,
@@ -3407,6 +3452,9 @@ impl EditorApp {
             ai_zone_lock_layer: false,
             ai_zone_shape: AiZoneShape::default(),
             ai_zone_combine: SelectionCombineMode::Replace,
+            ai_zone_lasso_mode: settings.ai_zone_lasso_mode,
+            ai_zone_poly_points: Vec::new(),
+            ai_zone_poly_cursor: None,
             drag: None,
             copied_from: None,
             clipboard_image_override: None,
@@ -4055,6 +4103,24 @@ impl EditorApp {
             polygon_inner_ratio: self.polygon_inner_ratio,
             symmetry_mode: self.symmetry_mode,
             symmetry_radial_segments: self.symmetry_radial_segments,
+            freeform_line_mode: self.freeform_line_mode,
+            freeform_smoothness: self.freeform_smoothness,
+            freeform_angle_mode: self.freeform_angle_mode,
+            curve_arrowhead: self.curve_arrowhead,
+            curve_arrowhead_size: self.curve_arrowhead_size,
+            poly_lasso_line_mode: self.poly_lasso_line_mode,
+            poly_lasso_smoothness: self.poly_lasso_smoothness,
+            poly_lasso_angle_mode: self.poly_lasso_angle_mode,
+            ai_zone_lasso_mode: self.ai_zone_lasso_mode,
+            healing_aligned: self.healing_aligned,
+            healing_sample_all_layers: self.healing_sample_all_layers,
+            blur_brush_strength: self.blur_brush_strength,
+            sharpen_brush_strength: self.sharpen_brush_strength,
+            smudge_strength: self.smudge_strength,
+            pencil_size: self.pencil_size,
+            path_font_family: self.path_font_family.clone(),
+            path_bold: self.path_bold,
+            path_italic: self.path_italic,
             undo_limit: self.undo_limit,
             checkerboard: self.checkerboard,
             checker_size: self.checker_size,
@@ -5261,6 +5327,12 @@ impl EditorApp {
         let poly_lasso_open = self.tool == Tool::LassoSelect
             && !self.show_text_dialog
             && !self.poly_lasso_points.is_empty();
+        let freeform_open = self.tool == Tool::FreeformShape
+            && !self.show_text_dialog
+            && !self.freeform_points.is_empty();
+        let ai_zone_poly_open = self.tool == Tool::AiZone
+            && !self.show_text_dialog
+            && !self.ai_zone_poly_points.is_empty();
         let (path_enter, path_backspace, path_undo_key) = ctx.input(|input| {
             let plain = !input.modifiers.ctrl
                 && !input.modifiers.command
@@ -5283,6 +5355,10 @@ impl EditorApp {
             self.undo_last_path_point();
         } else if poly_lasso_open && path_backspace && !text_focused {
             self.undo_last_poly_lasso_point();
+        } else if freeform_open && path_backspace && !text_focused {
+            self.undo_last_freeform_point();
+        } else if ai_zone_poly_open && path_backspace && !text_focused {
+            self.undo_last_ai_zone_poly_point();
         }
         if self.tool == Tool::Path
             && !self.show_text_dialog
@@ -5478,6 +5554,12 @@ impl EditorApp {
         {
             let mode = self.selection_mode;
             self.close_poly_lasso(mode);
+        } else if self.tool == Tool::AiZone
+            && !self.ai_zone_poly_points.is_empty()
+            && ctx.input(|i| i.key_pressed(egui::Key::Enter))
+        {
+            let mode = self.ai_zone_combine;
+            self.close_ai_zone_poly(mode);
         } else if !path_open
             && self.paste_transform.is_some()
             && !self.any_non_text_dialog_open()
@@ -5544,6 +5626,8 @@ impl EditorApp {
         if shortcut.fill_selection_primary
             && !(path_open && path_backspace)
             && !(poly_lasso_open && path_backspace)
+            && !(freeform_open && path_backspace)
+            && !(ai_zone_poly_open && path_backspace)
         {
             self.fill_selection_with_primary();
         }
@@ -9634,5 +9718,164 @@ mod tests {
 
         app.path_stroke_width = 20.0;
         assert_ne!(app.current_settings(), app.saved_settings);
+    }
+
+    #[test]
+    fn persisted_wave2_parity_settings_roundtrip_through_editor_app() {
+        let ctx = egui::Context::default();
+        let custom = PersistedSettings {
+            freeform_line_mode: vpaint_core::PathLineMode::Smooth,
+            freeform_smoothness: 0.7,
+            freeform_angle_mode: vpaint_core::PathAngleMode::Snap45,
+            curve_arrowhead: vpaint_core::ArrowheadStyle::End,
+            curve_arrowhead_size: 1.8,
+            poly_lasso_line_mode: vpaint_core::PathLineMode::Smooth,
+            poly_lasso_smoothness: 0.6,
+            poly_lasso_angle_mode: vpaint_core::PathAngleMode::Orthogonal,
+            ai_zone_lasso_mode: crate::settings::LassoMode::Polygonal,
+            healing_aligned: true,
+            healing_sample_all_layers: true,
+            blur_brush_strength: 0.4,
+            sharpen_brush_strength: 0.5,
+            smudge_strength: 0.65,
+            pencil_size: 5,
+            path_font_family: "Liberation Sans".to_owned(),
+            path_bold: true,
+            path_italic: true,
+            ..PersistedSettings::default()
+        };
+        let mut app = EditorApp::from_loaded(
+            Document::new(32, 32),
+            GpuBridge::test_stub(),
+            None,
+            None,
+            String::new(),
+            None,
+            custom.clone(),
+            &ctx,
+        );
+        assert_eq!(app.current_settings(), custom.sanitized());
+        assert!(app.ai_zone_poly_points.is_empty());
+        assert!(app.ai_zone_poly_cursor.is_none());
+        assert!(app.healing_aligned_offset.is_none());
+        assert_eq!(app.pencil_color, Rgba8::BLACK);
+
+        app.pencil_size = 9;
+        assert_ne!(app.current_settings(), app.saved_settings);
+    }
+
+    #[test]
+    fn freeform_and_ai_zone_poly_shortcuts_backspace_enter_escape_and_tab_switch() {
+        let ctx = egui::Context::default();
+        let key_input = |key: egui::Key| egui::RawInput {
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+
+        let mut app = EditorApp::test_new(Document::new(40, 40));
+        app.color = Rgba8::RED;
+        app.doc.active_layer_mut().surface.fill(Rgba8::WHITE);
+        let existing_sel = Selection::rectangle(40, 40, Rect::new(0, 0, 10, 10));
+        app.doc.set_selection(Some(existing_sel.clone()));
+
+        // 1. FreeformShape: Backspace undoes points without firing fill_selection_primary.
+        app.select_tool(Tool::FreeformShape);
+        app.add_freeform_point(Point::new(15, 15));
+        app.add_freeform_point(Point::new(35, 15));
+        app.freeform_cursor = Some(Point::new(25, 35));
+
+        let _ = ctx.run(key_input(egui::Key::Backspace), |ctx| {
+            app.handle_shortcuts(ctx)
+        });
+        assert_eq!(app.freeform_points, vec![Point::new(15, 15)]);
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(2, 2)),
+            Some(Rgba8::WHITE),
+            "Backspace with open FreeformShape must not fill existing selection"
+        );
+
+        let _ = ctx.run(key_input(egui::Key::Backspace), |ctx| {
+            app.handle_shortcuts(ctx)
+        });
+        assert!(app.freeform_points.is_empty());
+        assert!(app.freeform_cursor.is_none());
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(2, 2)),
+            Some(Rgba8::WHITE),
+            "Backspace popping final FreeformShape point must not fill existing selection"
+        );
+
+        // 2. AI Zone Polygonal Lasso: Backspace undoes without filling selection.
+        app.select_tool(Tool::AiZone);
+        app.ai_zone_shape = AiZoneShape::Lasso;
+        app.ai_zone_lasso_mode = crate::settings::LassoMode::Polygonal;
+        app.add_ai_zone_poly_point(Point::new(14, 14));
+        app.add_ai_zone_poly_point(Point::new(34, 14));
+        app.ai_zone_poly_cursor = Some(Point::new(24, 34));
+
+        let _ = ctx.run(key_input(egui::Key::Backspace), |ctx| {
+            app.handle_shortcuts(ctx)
+        });
+        assert_eq!(app.ai_zone_poly_points, vec![Point::new(14, 14)]);
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(2, 2)),
+            Some(Rgba8::WHITE),
+            "Backspace with open AI Zone poly must not fill existing selection"
+        );
+
+        let _ = ctx.run(key_input(egui::Key::Backspace), |ctx| {
+            app.handle_shortcuts(ctx)
+        });
+        assert!(app.ai_zone_poly_points.is_empty());
+        assert!(app.ai_zone_poly_cursor.is_none());
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(2, 2)),
+            Some(Rgba8::WHITE),
+            "Backspace popping final AI Zone poly point must not fill existing selection"
+        );
+
+        // Escape discards AI Zone poly without clearing existing document selection.
+        app.add_ai_zone_poly_point(Point::new(14, 14));
+        app.add_ai_zone_poly_point(Point::new(34, 14));
+        app.ai_zone_poly_cursor = Some(Point::new(24, 34));
+        let _ = ctx.run(key_input(egui::Key::Escape), |ctx| {
+            app.handle_shortcuts(ctx)
+        });
+        assert!(app.ai_zone_poly_points.is_empty());
+        assert!(app.ai_zone_poly_cursor.is_none());
+        assert_eq!(app.doc.selection(), Some(&existing_sel));
+
+        // Enter closes AI Zone poly into self.ai_zone using self.ai_zone_combine.
+        app.ai_zone_combine = SelectionCombineMode::Replace;
+        app.add_ai_zone_poly_point(Point::new(14, 14));
+        app.add_ai_zone_poly_point(Point::new(34, 14));
+        app.add_ai_zone_poly_point(Point::new(24, 34));
+        let _ = ctx.run(key_input(egui::Key::Enter), |ctx| app.handle_shortcuts(ctx));
+        assert!(app.ai_zone_poly_points.is_empty());
+        let zone = app.ai_zone.as_ref().expect("AI zone created by Enter");
+        assert!(zone.coverage(Point::new(24, 22)) > 0);
+        assert_eq!(zone.coverage(Point::new(2, 2)), 0);
+        assert_eq!(app.doc.selection(), Some(&existing_sel));
+
+        // Tool switch clears open AI Zone poly points & cursor.
+        app.add_ai_zone_poly_point(Point::new(5, 5));
+        app.ai_zone_poly_cursor = Some(Point::new(10, 10));
+        app.select_tool(Tool::Brush);
+        assert!(app.ai_zone_poly_points.is_empty());
+        assert!(app.ai_zone_poly_cursor.is_none());
+
+        // Tab switch clears open AI Zone poly points & cursor.
+        app.select_tool(Tool::AiZone);
+        app.add_ai_zone_poly_point(Point::new(6, 6));
+        app.ai_zone_poly_cursor = Some(Point::new(12, 12));
+        app.open_document_in_tab(Document::new(24, 24), None, "Tab 2".to_owned());
+        assert!(app.ai_zone_poly_points.is_empty());
+        assert!(app.ai_zone_poly_cursor.is_none());
     }
 }

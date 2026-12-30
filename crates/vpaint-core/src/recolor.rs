@@ -129,6 +129,41 @@ pub fn recolor_line(
     from: Point,
     to: Point,
 ) -> Option<Rect> {
+    recolor_line_impl(
+        surface, selection, target, color, tolerance, settings, from, to, false,
+    )
+}
+
+/// Like [`recolor_line`], but skips stamping `from` when `from != to` so
+/// consecutive drag segments never double-stamp the shared joint.
+#[allow(clippy::too_many_arguments)]
+pub fn recolor_line_continue(
+    surface: &mut Surface,
+    selection: Option<&Selection>,
+    target: Rgba8,
+    color: Rgba8,
+    tolerance: u8,
+    settings: &BrushSettings,
+    from: Point,
+    to: Point,
+) -> Option<Rect> {
+    recolor_line_impl(
+        surface, selection, target, color, tolerance, settings, from, to, true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recolor_line_impl(
+    surface: &mut Surface,
+    selection: Option<&Selection>,
+    target: Rgba8,
+    color: Rgba8,
+    tolerance: u8,
+    settings: &BrushSettings,
+    from: Point,
+    to: Point,
+    skip_first: bool,
+) -> Option<Rect> {
     if surface.is_empty() {
         return None;
     }
@@ -137,9 +172,13 @@ pub fn recolor_line(
         return None;
     }
     let spacing = settings.sanitized().spacing;
-    let mut dirty = recolor_stamp_with_geometry(
-        surface, selection, target, color, tolerance, &geometry, from,
-    );
+    let mut dirty = if skip_first && from != to {
+        None
+    } else {
+        recolor_stamp_with_geometry(
+            surface, selection, target, color, tolerance, &geometry, from,
+        )
+    };
     let dx = f64::from(to.x) - f64::from(from.x);
     let dy = f64::from(to.y) - f64::from(from.y);
     let distance = dx.hypot(dy);
@@ -561,5 +600,29 @@ mod tests {
             assert_eq!((pixel.r, pixel.g, pixel.b), (200, 100, 50));
             assert_eq!(pixel.a, 255);
         }
+    }
+
+    #[test]
+    fn recolor_line_continue_avoids_joint_double_stamping() {
+        let target = Rgba8::opaque(10, 20, 30);
+        let color = Rgba8::opaque(200, 100, 50);
+        let settings = BrushSettings {
+            radius: 2.0,
+            hardness: 1.0,
+            opacity: 0.4,
+            spacing: 1.0,
+            ..BrushSettings::default()
+        };
+        let p0 = Point::new(4, 6);
+        let p1 = Point::new(10, 6);
+        let p2 = Point::new(16, 6);
+
+        let mut single = Surface::new(24, 12, target);
+        recolor_line(&mut single, None, target, color, 255, &settings, p0, p2);
+
+        let mut chained = Surface::new(24, 12, target);
+        recolor_line(&mut chained, None, target, color, 255, &settings, p0, p1);
+        recolor_line_continue(&mut chained, None, target, color, 255, &settings, p1, p2);
+        assert_eq!(chained, single);
     }
 }

@@ -574,9 +574,10 @@ fn paint_line_shape_dirty_style(
 /// `fill = true` the interior is filled using the
 /// [`Selection::from_polygon`] coverage mask (soft coverage multiplied by the
 /// optional selection mask, Normal blend, like the other shape helpers). With
-/// `fill = false` only the outline is stroked: every polygon edge (including the
-/// closing edge) is painted via [`paint_line_shape_dirty`] with
-/// `stroke_width` (sanitized to `[1, MAX_STROKE_WIDTH]`).
+/// `fill = false` only the outline is stroked: the closed polyline (including
+/// the closing edge) is painted in a single seamless SDF pass via
+/// [`paint_polyline_styled`] with `stroke_width` (sanitized to
+/// `[1, MAX_STROKE_WIDTH]`) so vertices never double-blend.
 ///
 /// Fewer than three points, an empty surface, a fully transparent colour or a
 /// polygon entirely outside the surface paint nothing and return `None`.
@@ -624,20 +625,18 @@ pub fn paint_polygon_shape(
         }
         dirty
     } else {
-        let mut dirty: Option<Rect> = None;
-        for index in 0..points.len() {
-            let from = points[index];
-            let to = points[(index + 1) % points.len()];
-            if let Some(rect) =
-                paint_line_shape_dirty(surface, selection, from, to, color, stroke_width)
-            {
-                dirty = Some(match dirty {
-                    Some(acc) => acc.union(rect).unwrap_or(acc),
-                    None => rect,
-                });
-            }
-        }
-        dirty
+        let mut closed = Vec::with_capacity(points.len() + 1);
+        closed.extend_from_slice(points);
+        closed.push(points[0]);
+        paint_polyline_styled(
+            surface,
+            selection,
+            &closed,
+            color,
+            color,
+            ShapeStyle::Filled,
+            stroke_width,
+        )
     }
 }
 
@@ -707,12 +706,13 @@ fn curve_sample_points(from: Point, to: Point, bend: f32) -> Vec<Point> {
 ///
 /// `bend` (clamped to `[-2, 2]`, NaN -> 0) controls the control point
 /// `midpoint + normal * bend * |to - from| / 2`; the curve is sampled as a
-/// polyline with `CURVE_MIN_SEGMENTS..=CURVE_MAX_SEGMENTS` segments and each
-/// segment is painted with [`paint_line_shape_dirty`] (same selection/alpha rule
-/// as the line shape). `bend == 0` delegates to the straight line shape
-/// byte-exactly; coincident endpoints paint a line-shape dot. Returns the union
-/// of painted pixels as a dirty rectangle, or `None` for empty surfaces,
-/// transparent colours or curves that are fully clipped away.
+/// polyline with `CURVE_MIN_SEGMENTS..=CURVE_MAX_SEGMENTS` segments and
+/// painted in a single seamless SDF pass via [`paint_polyline_styled`] (same
+/// selection/alpha rule as the line shape without segment joint double-blending).
+/// `bend == 0` delegates to the straight line shape byte-exactly; coincident
+/// endpoints paint a line-shape dot. Returns the union of painted pixels as a
+/// dirty rectangle, or `None` for empty surfaces, transparent colours or curves
+/// that are fully clipped away.
 pub fn paint_curve_shape(
     surface: &mut Surface,
     selection: Option<&Selection>,
@@ -731,18 +731,15 @@ pub fn paint_curve_shape(
         return paint_line_shape_dirty(surface, selection, from, to, color, stroke_width);
     }
     let points = curve_sample_points(from, to, bend);
-    let mut dirty: Option<Rect> = None;
-    for pair in points.windows(2) {
-        if let Some(rect) =
-            paint_line_shape_dirty(surface, selection, pair[0], pair[1], color, stroke_width)
-        {
-            dirty = Some(match dirty {
-                Some(acc) => acc.union(rect).unwrap_or(acc),
-                None => rect,
-            });
-        }
-    }
-    dirty
+    paint_polyline_styled(
+        surface,
+        selection,
+        &points,
+        color,
+        color,
+        ShapeStyle::Filled,
+        stroke_width,
+    )
 }
 
 fn union_dirty(a: Option<Rect>, b: Option<Rect>) -> Option<Rect> {
@@ -755,7 +752,7 @@ fn union_dirty(a: Option<Rect>, b: Option<Rect>) -> Option<Rect> {
 }
 
 /// Paint a filled rectangle with `fill_color` and an outline with
-/// `outline_color` of `stroke_width` pixels.
+/// `outline_color` of `stroke_width` pixels in a single pass.
 pub fn paint_rect_with_outline(
     surface: &mut Surface,
     selection: Option<&Selection>,
@@ -764,18 +761,51 @@ pub fn paint_rect_with_outline(
     outline_color: Rgba8,
     stroke_width: f32,
 ) {
-    paint_rect(surface, selection, rect, fill_color, ShapeOptions::filled());
-    paint_rect(
-        surface,
-        selection,
-        rect,
-        outline_color,
-        ShapeOptions::outline(stroke_width),
-    );
+    if rect.is_empty() || surface.is_empty() || (fill_color.a == 0 && outline_color.a == 0) {
+        return;
+    }
+    let inset = sanitize_stroke_width(stroke_width);
+    let x0 = rect.x as f32;
+    let y0 = rect.y as f32;
+    let x1 = x0 + rect.width as f32;
+    let y1 = y0 + rect.height as f32;
+    let Some(clip) = rect.intersect(surface.bounds()) else {
+        return;
+    };
+    let inner_x0 = x0 + inset;
+    let inner_y0 = y0 + inset;
+    let inner_x1 = x1 - inset;
+    let inner_y1 = y1 - inset;
+    let has_inner = inner_x1 > inner_x0 && inner_y1 > inner_y0;
+    let surface_width = surface.width();
+    let pixels = surface.pixels_mut();
+    for py in clip.y..clip.bottom() {
+        for px in clip.x..clip.right() {
+            let outer = rect_pixel_coverage(px, py, x0, y0, x1, y1);
+            if outer <= 0.0 {
+                continue;
+            }
+            let inner = if has_inner {
+                rect_pixel_coverage(px, py, inner_x0, inner_y0, inner_x1, inner_y1)
+            } else {
+                0.0
+            };
+            paint_fill_and_outline_pixel(
+                pixels,
+                surface_width,
+                selection,
+                Point::new(px, py),
+                fill_color,
+                outline_color,
+                outer,
+                inner,
+            );
+        }
+    }
 }
 
 /// Paint a filled rounded rectangle with `fill_color` and an outline with
-/// `outline_color` of `stroke_width` pixels.
+/// `outline_color` of `stroke_width` pixels in a single pass.
 pub fn paint_rounded_rect_with_outline(
     surface: &mut Surface,
     selection: Option<&Selection>,
@@ -785,26 +815,62 @@ pub fn paint_rounded_rect_with_outline(
     stroke_width: f32,
     radius: f32,
 ) {
-    paint_rounded_rect(
-        surface,
-        selection,
-        rect,
-        fill_color,
-        ShapeOptions::filled(),
-        radius,
+    if rect.is_empty() || surface.is_empty() || (fill_color.a == 0 && outline_color.a == 0) {
+        return;
+    }
+    let inset = sanitize_stroke_width(stroke_width);
+    let radius = sanitize_corner_radius(radius);
+    let x0 = rect.x as f32;
+    let y0 = rect.y as f32;
+    let x1 = x0 + rect.width as f32;
+    let y1 = y0 + rect.height as f32;
+    let expanded = Rect::new(
+        rect.x.saturating_sub(1),
+        rect.y.saturating_sub(1),
+        rect.width.saturating_add(2),
+        rect.height.saturating_add(2),
     );
-    paint_rounded_rect(
-        surface,
-        selection,
-        rect,
-        outline_color,
-        ShapeOptions::outline(stroke_width),
-        radius,
-    );
+    let Some(clip) = expanded.intersect(surface.bounds()) else {
+        return;
+    };
+    let inner_x0 = x0 + inset;
+    let inner_y0 = y0 + inset;
+    let inner_x1 = x1 - inset;
+    let inner_y1 = y1 - inset;
+    let inner_radius = (radius - inset).max(0.0);
+    let has_inner = inner_x1 > inner_x0 && inner_y1 > inner_y0;
+    let surface_width = surface.width();
+    let pixels = surface.pixels_mut();
+    for py in clip.y..clip.bottom() {
+        for px in clip.x..clip.right() {
+            let outer = rounded_coverage(px, py, x0, y0, x1, y1, radius);
+            if outer <= 0.0 {
+                continue;
+            }
+            let inner = if has_inner {
+                rounded_coverage(px, py, inner_x0, inner_y0, inner_x1, inner_y1, inner_radius)
+            } else {
+                0.0
+            };
+            paint_fill_and_outline_pixel(
+                pixels,
+                surface_width,
+                selection,
+                Point::new(px, py),
+                fill_color,
+                outline_color,
+                outer,
+                inner,
+            );
+        }
+    }
 }
 
 /// Paint a filled ellipse with `fill_color` and an outline with
-/// `outline_color` of `stroke_width` pixels.
+/// `outline_color` of `stroke_width` pixels in a single pass.
+///
+/// When `stroke_width` consumes the entire interior (`inner_x <= 0` or
+/// `inner_y <= 0`), the whole ellipse is painted with `outline_color`.
 pub fn paint_ellipse_with_outline(
     surface: &mut Surface,
     selection: Option<&Selection>,
@@ -813,18 +879,73 @@ pub fn paint_ellipse_with_outline(
     outline_color: Rgba8,
     stroke_width: f32,
 ) {
-    paint_ellipse(surface, selection, rect, fill_color, ShapeOptions::filled());
-    paint_ellipse(
-        surface,
-        selection,
-        rect,
-        outline_color,
-        ShapeOptions::outline(stroke_width),
-    );
+    if rect.is_empty() || surface.is_empty() || (fill_color.a == 0 && outline_color.a == 0) {
+        return;
+    }
+    let inset = sanitize_stroke_width(stroke_width);
+    let Some(clip) = rect.intersect(surface.bounds()) else {
+        return;
+    };
+    let center_x = rect.x as f32 + rect.width as f32 / 2.0;
+    let center_y = rect.y as f32 + rect.height as f32 / 2.0;
+    let radius_x = (rect.width as f32 / 2.0).max(1e-6);
+    let radius_y = (rect.height as f32 / 2.0).max(1e-6);
+    let inner_x = radius_x - inset;
+    let inner_y = radius_y - inset;
+    let inner_radii = (inner_x > 0.0 && inner_y > 0.0).then_some((inner_x, inner_y));
+
+    const SAMPLES: u32 = 4;
+    let inv_samples = 1.0 / (SAMPLES * SAMPLES) as f32;
+    let surface_width = surface.width();
+    let pixels = surface.pixels_mut();
+    for py in clip.y..clip.bottom() {
+        for px in clip.x..clip.right() {
+            let mut outer_hits = 0u32;
+            let mut inner_hits = 0u32;
+            for sample_y in 0..SAMPLES {
+                for sample_x in 0..SAMPLES {
+                    let fx = px as f32 + (sample_x as f32 + 0.5) / SAMPLES as f32;
+                    let fy = py as f32 + (sample_y as f32 + 0.5) / SAMPLES as f32;
+                    let dx = (fx - center_x) / radius_x;
+                    let dy = (fy - center_y) / radius_y;
+                    if dx * dx + dy * dy > 1.0 {
+                        continue;
+                    }
+                    outer_hits += 1;
+                    if let Some((ix, iy)) = inner_radii {
+                        let idx = (fx - center_x) / ix;
+                        let idy = (fy - center_y) / iy;
+                        if idx * idx + idy * idy <= 1.0 {
+                            inner_hits += 1;
+                        }
+                    }
+                }
+            }
+            if outer_hits == 0 {
+                continue;
+            }
+            let outer_cov = outer_hits as f32 * inv_samples;
+            let inner_cov = inner_hits as f32 * inv_samples;
+            paint_fill_and_outline_pixel(
+                pixels,
+                surface_width,
+                selection,
+                Point::new(px, py),
+                fill_color,
+                outline_color,
+                outer_cov,
+                inner_cov,
+            );
+        }
+    }
 }
 
 /// Paint a filled freeform polygon with `fill_color` and stroke its edges with
-/// `outline_color` of `stroke_width` pixels.
+/// `outline_color` of `stroke_width` pixels in a single pass.
+///
+/// Combines the polygon interior coverage and closed-edge SDF coverage so
+/// semi-transparent `outline_color` never blends over `fill_color` and vertices
+/// never double-blend.
 pub fn paint_polygon_shape_with_outline(
     surface: &mut Surface,
     selection: Option<&Selection>,
@@ -833,17 +954,110 @@ pub fn paint_polygon_shape_with_outline(
     outline_color: Rgba8,
     stroke_width: f32,
 ) -> Option<Rect> {
-    let fill_dirty =
-        paint_polygon_shape(surface, selection, points, fill_color, true, stroke_width);
-    let outline_dirty = paint_polygon_shape(
-        surface,
-        selection,
-        points,
-        outline_color,
-        false,
-        stroke_width,
-    );
-    union_dirty(fill_dirty, outline_dirty)
+    if points.len() < 3 || surface.is_empty() || (fill_color.a == 0 && outline_color.a == 0) {
+        return None;
+    }
+    let width = sanitize_stroke_width(stroke_width);
+    let half = width / 2.0;
+    let reach = f64::from(half) + 1.0;
+    let fill_mask = Selection::from_polygon(surface.width(), surface.height(), points);
+
+    let max_surface_x = i64::from(surface.width()) - 1;
+    let max_surface_y = i64::from(surface.height()) - 1;
+
+    let mut min_x = i64::MAX;
+    let mut max_x = i64::MIN;
+    let mut min_y = i64::MAX;
+    let mut max_y = i64::MIN;
+    for p in points {
+        let px = f64::from(p.x) + 0.5;
+        let py = f64::from(p.y) + 0.5;
+        min_x = min_x.min((px - reach).floor() as i64);
+        max_x = max_x.max((px + reach).ceil() as i64);
+        min_y = min_y.min((py - reach).floor() as i64);
+        max_y = max_y.max((py + reach).ceil() as i64);
+    }
+    if let Some(bounds) = fill_mask.bounds() {
+        min_x = min_x.min(i64::from(bounds.x));
+        max_x = max_x.max(i64::from(bounds.right()) - 1);
+        min_y = min_y.min(i64::from(bounds.y));
+        max_y = max_y.max(i64::from(bounds.bottom()) - 1);
+    }
+    let x0 = min_x.max(0);
+    let x1 = max_x.min(max_surface_x);
+    let y0 = min_y.max(0);
+    let y1 = max_y.min(max_surface_y);
+    if x1 < x0 || y1 < y0 {
+        return None;
+    }
+
+    let clip_w = (x1 - x0 + 1) as usize;
+    let clip_h = (y1 - y0 + 1) as usize;
+    let mut stroke_buf = vec![0.0_f32; clip_w * clip_h];
+
+    for index in 0..points.len() {
+        let a = points[index];
+        let b = points[(index + 1) % points.len()];
+        let start_x = a.x as f32 + 0.5;
+        let start_y = a.y as f32 + 0.5;
+        let end_x = b.x as f32 + 0.5;
+        let end_y = b.y as f32 + 0.5;
+        let sx0 = ((f64::from(start_x.min(end_x)) - reach).floor() as i64).max(x0);
+        let sx1 = ((f64::from(start_x.max(end_x)) + reach).ceil() as i64).min(x1);
+        let sy0 = ((f64::from(start_y.min(end_y)) - reach).floor() as i64).max(y0);
+        let sy1 = ((f64::from(start_y.max(end_y)) + reach).ceil() as i64).min(y1);
+        if sx1 < sx0 || sy1 < sy0 {
+            continue;
+        }
+        for py in sy0..=sy1 {
+            let row = (py - y0) as usize * clip_w;
+            let center_y = py as f32 + 0.5;
+            for px in sx0..=sx1 {
+                let center_x = px as f32 + 0.5;
+                let distance =
+                    distance_to_segment(center_x, center_y, start_x, start_y, end_x, end_y);
+                let cov = (half + 0.5 - distance).clamp(0.0, 1.0);
+                let idx = row + (px - x0) as usize;
+                if cov > stroke_buf[idx] {
+                    stroke_buf[idx] = cov;
+                }
+            }
+        }
+    }
+
+    let surface_width = surface.width();
+    let pixels = surface.pixels_mut();
+    let mut dirty: Option<Rect> = None;
+    for py in y0..=y1 {
+        let row = (py - y0) as usize * clip_w;
+        for px in x0..=x1 {
+            let point = Point::new(px as i32, py as i32);
+            let fill_cov = f32::from(fill_mask.coverage(point)) / 255.0;
+            let stroke_cov = stroke_buf[row + (px - x0) as usize];
+            let outer = fill_cov.max(stroke_cov);
+            if outer <= 0.0 {
+                continue;
+            }
+            let inner = (outer - stroke_cov).clamp(0.0, outer);
+            if paint_fill_and_outline_pixel(
+                pixels,
+                surface_width,
+                selection,
+                point,
+                fill_color,
+                outline_color,
+                outer,
+                inner,
+            ) {
+                let pixel = Rect::new(point.x, point.y, 1, 1);
+                dirty = Some(match dirty {
+                    Some(acc) => acc.union(pixel).unwrap_or(acc),
+                    None => pixel,
+                });
+            }
+        }
+    }
+    dirty
 }
 
 /// Composite disjoint fill (`inner`) and outline (`outer - inner`) area
@@ -1291,6 +1505,113 @@ pub fn arrowhead_triangle(
         (base_y - py * half_width).round() as i32,
     );
     Some([tip, wing_a, wing_b])
+}
+
+/// Trim a polyline's ends back along its arc length so a line shaft meets
+/// arrowhead bases cleanly without overlapping hollow arrowhead interiors or
+/// double-blending semi-transparent paint inside the arrowhead.
+///
+/// - When `arrowhead == ArrowheadStyle::None` or `points.len() < 2`, returns
+///   `points.to_vec()`.
+/// - Computes arrowhead length
+///   `L = (sanitize_stroke_width(stroke_width) * 3.2 + 8.0) * size_scale.clamp(0.5, 3.0)`
+///   and trims by `0.92 * L` from the end (for [`ArrowheadStyle::End`] and
+///   [`ArrowheadStyle::Both`]) and from the start (for [`ArrowheadStyle::Both`]),
+///   clamping so the polyline never collapses below a minimal segment.
+pub fn trim_polyline_for_arrowheads(
+    points: &[Point],
+    stroke_width: f32,
+    arrowhead: ArrowheadStyle,
+    size_scale: f32,
+) -> Vec<Point> {
+    if arrowhead == ArrowheadStyle::None || points.len() < 2 {
+        return points.to_vec();
+    }
+
+    let mut seg_lens = Vec::with_capacity(points.len() - 1);
+    let mut total_len = 0.0_f64;
+    for pair in points.windows(2) {
+        let dx = f64::from(pair[1].x) - f64::from(pair[0].x);
+        let dy = f64::from(pair[1].y) - f64::from(pair[0].y);
+        let len = dx.hypot(dy);
+        seg_lens.push(len);
+        total_len += len;
+    }
+    if !total_len.is_finite() || total_len <= 1e-6 {
+        return points.to_vec();
+    }
+
+    let width = f64::from(sanitize_stroke_width(stroke_width));
+    let scale = if size_scale.is_finite() {
+        f64::from(size_scale.clamp(0.5, 3.0))
+    } else {
+        1.0
+    };
+    let length = (width * 3.2 + 8.0) * scale;
+    let trim = length * 0.92;
+    let min_remain = 1.0_f64.min(total_len);
+
+    let (start_dist, end_dist) = match arrowhead {
+        ArrowheadStyle::None => (0.0, total_len),
+        ArrowheadStyle::End => {
+            let trim_end = trim.min((total_len - min_remain).max(0.0));
+            (0.0, (total_len - trim_end).max(min_remain.min(total_len)))
+        }
+        ArrowheadStyle::Both => {
+            let max_each = ((total_len - min_remain) * 0.5).max(0.0);
+            let t = trim.min(max_each);
+            (t, (total_len - t).max(t))
+        }
+    };
+
+    let round_i32 =
+        |v: f64| -> i32 { v.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32 };
+    let point_at = |dist: f64| -> Point {
+        if dist <= 0.0 {
+            return points[0];
+        }
+        let mut acc = 0.0_f64;
+        for (idx, &len) in seg_lens.iter().enumerate() {
+            if len > 0.0 && acc + len >= dist {
+                let t = ((dist - acc) / len).clamp(0.0, 1.0);
+                let a = points[idx];
+                let b = points[idx + 1];
+                let x = f64::from(a.x) + (f64::from(b.x) - f64::from(a.x)) * t;
+                let y = f64::from(a.y) + (f64::from(b.y) - f64::from(a.y)) * t;
+                return Point::new(round_i32(x), round_i32(y));
+            }
+            acc += len;
+        }
+        *points.last().unwrap()
+    };
+
+    let start_pt = if start_dist <= 0.0 {
+        points[0]
+    } else {
+        point_at(start_dist)
+    };
+    let end_pt = if end_dist >= total_len {
+        *points.last().unwrap()
+    } else {
+        point_at(end_dist)
+    };
+
+    let mut out = Vec::with_capacity(points.len());
+    out.push(start_pt);
+    let mut acc = 0.0_f64;
+    for (idx, &len) in seg_lens.iter().enumerate() {
+        acc += len;
+        if idx + 1 < points.len() - 1 && acc > start_dist + 1e-6 && acc < end_dist - 1e-6 {
+            let pt = points[idx + 1];
+            if out.last() != Some(&pt) {
+                out.push(pt);
+            }
+        }
+    }
+    if out.last() != Some(&end_pt) || out.len() < 2 {
+        out.push(end_pt);
+    }
+    out
 }
 
 /// Paint line arrowheads at `to` (for [`ArrowheadStyle::End`] and
@@ -3199,5 +3520,237 @@ mod tests {
             let json = serde_json::to_string(&mode).unwrap();
             assert_eq!(serde_json::from_str::<PathAngleMode>(&json).unwrap(), mode);
         }
+    }
+
+    #[test]
+    fn semi_transparent_polygon_outline_does_not_double_blend_at_vertices() {
+        let mut surface = Surface::transparent(32, 32);
+        let poly = [
+            Point::new(6, 6),
+            Point::new(26, 6),
+            Point::new(26, 26),
+            Point::new(6, 26),
+        ];
+        let color = Rgba8::new(255, 0, 0, 128);
+        let dirty = paint_polygon_shape(&mut surface, None, &poly, color, false, 3.0);
+        assert!(dirty.is_some());
+        for &vertex in &poly {
+            assert_eq!(
+                alpha_at(&surface, vertex.x, vertex.y),
+                128,
+                "vertex {vertex:?} must not double-blend"
+            );
+        }
+        assert_eq!(alpha_at(&surface, 16, 6), 128, "edge midpoint");
+        assert_eq!(alpha_at(&surface, 16, 16), 0, "interior stays empty");
+    }
+
+    #[test]
+    fn semi_transparent_shapes_with_outline_separate_fill_and_outline_single_pass() {
+        let fill = Rgba8::new(255, 0, 0, 128);
+        let outline = Rgba8::new(0, 0, 255, 128);
+
+        // Rect: interior is pure fill (a=128), border is pure outline (a=128, r=0).
+        let mut rect_s = Surface::transparent(24, 24);
+        paint_rect_with_outline(
+            &mut rect_s,
+            None,
+            Rect::new(2, 2, 20, 20),
+            fill,
+            outline,
+            3.0,
+        );
+        assert_eq!(rect_s.get(Point::new(12, 12)), Some(fill));
+        assert_eq!(rect_s.get(Point::new(3, 3)), Some(outline));
+        assert_eq!(rect_s.get(Point::new(2, 12)), Some(outline));
+
+        // Thick rect outline consumes interior cleanly -> solid outline, zero fill bleed.
+        let mut thick_rect = Surface::transparent(16, 16);
+        paint_rect_with_outline(
+            &mut thick_rect,
+            None,
+            Rect::new(2, 2, 8, 8),
+            fill,
+            outline,
+            20.0,
+        );
+        assert_eq!(thick_rect.get(Point::new(6, 6)), Some(outline));
+        assert!(thick_rect.pixels().iter().all(|p| p.r == 0));
+
+        // Rounded rect: border is pure outline (a=128, r=0), outer AA fringe has zero fill bleed.
+        let mut rrect_s = Surface::transparent(28, 28);
+        paint_rounded_rect_with_outline(
+            &mut rrect_s,
+            None,
+            Rect::new(2, 2, 24, 24),
+            fill,
+            outline,
+            3.0,
+            6.0,
+        );
+        assert_eq!(rrect_s.get(Point::new(14, 14)), Some(fill));
+        assert_eq!(rrect_s.get(Point::new(2, 14)), Some(outline));
+        for px in rrect_s.pixels() {
+            assert!(
+                px.a <= 128,
+                "single-pass rounded rect must never double-blend alpha: {px:?}"
+            );
+        }
+
+        // Ellipse: interior is pure fill (a=128), rim is pure outline (a=128, r=0).
+        let mut ellipse_s = Surface::transparent(28, 28);
+        paint_ellipse_with_outline(
+            &mut ellipse_s,
+            None,
+            Rect::new(2, 2, 24, 24),
+            fill,
+            outline,
+            4.0,
+        );
+        assert_eq!(ellipse_s.get(Point::new(14, 14)), Some(fill));
+        assert_eq!(ellipse_s.get(Point::new(4, 14)), Some(outline));
+        for px in ellipse_s.pixels() {
+            assert!(
+                px.a <= 128,
+                "single-pass ellipse must never double-blend alpha: {px:?}"
+            );
+        }
+
+        // Thick ellipse FilledAndOutline paints solid outline_color instead of dropping outline!
+        let mut thick_ellipse = Surface::transparent(16, 16);
+        paint_ellipse_with_outline(
+            &mut thick_ellipse,
+            None,
+            Rect::new(2, 2, 10, 10),
+            fill,
+            outline,
+            20.0,
+        );
+        assert_eq!(thick_ellipse.get(Point::new(7, 7)), Some(outline));
+        assert!(
+            thick_ellipse.pixels().iter().all(|p| p.r == 0),
+            "thick ellipse outline must not drop outline or leak fill color"
+        );
+
+        // Polygon with outline: interior pure fill, edges and vertices pure outline (a=128, r=0).
+        let mut poly_s = Surface::transparent(32, 32);
+        let poly = [
+            Point::new(6, 6),
+            Point::new(26, 6),
+            Point::new(26, 26),
+            Point::new(6, 26),
+        ];
+        let dirty = paint_polygon_shape_with_outline(&mut poly_s, None, &poly, fill, outline, 3.0);
+        assert!(dirty.is_some());
+        assert_eq!(poly_s.get(Point::new(16, 16)), Some(fill));
+        assert_eq!(poly_s.get(Point::new(6, 16)), Some(outline));
+        for &vertex in &poly {
+            assert_eq!(
+                poly_s.get(vertex),
+                Some(outline),
+                "polygon vertex {vertex:?} must not double-blend or blend over fill"
+            );
+        }
+        for px in poly_s.pixels() {
+            assert!(
+                px.a <= 128,
+                "single-pass polygon with outline must never exceed alpha 128: {px:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn semi_transparent_curve_shape_does_not_double_blend_at_joints() {
+        let mut surface = Surface::transparent(48, 32);
+        let color = Rgba8::new(0, 180, 255, 128);
+        let dirty = paint_curve_shape(
+            &mut surface,
+            None,
+            Point::new(4, 16),
+            Point::new(44, 16),
+            0.8,
+            color,
+            5.0,
+        );
+        assert!(dirty.is_some());
+        for px in surface.pixels() {
+            assert!(
+                px.a <= 128,
+                "single-pass curve must not double-blend segment joints: {px:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn trim_polyline_for_arrowheads_trims_cleanly_for_hollow_arrowheads() {
+        let line = [Point::new(10, 32), Point::new(80, 32)];
+        // None leaves polyline untouched.
+        assert_eq!(
+            trim_polyline_for_arrowheads(&line, 4.0, ArrowheadStyle::None, 1.0),
+            line.to_vec()
+        );
+        // End trims only the tail end back by 0.92 * L (L = 4*3.2 + 8 = 20.8, trim = 19.136).
+        let trimmed_end = trim_polyline_for_arrowheads(&line, 4.0, ArrowheadStyle::End, 1.0);
+        assert_eq!(trimmed_end.len(), 2);
+        assert_eq!(trimmed_end[0], line[0]);
+        assert!(
+            trimmed_end[1].x <= 62 && trimmed_end[1].x >= 59,
+            "expected end x around 61, got {:?}",
+            trimmed_end[1]
+        );
+        // Both trims both start and end symmetrically.
+        let trimmed_both = trim_polyline_for_arrowheads(&line, 4.0, ArrowheadStyle::Both, 1.0);
+        assert_eq!(trimmed_both.len(), 2);
+        assert!(
+            trimmed_both[0].x >= 28 && trimmed_both[0].x <= 31,
+            "expected start x around 29, got {:?}",
+            trimmed_both[0]
+        );
+        assert!(
+            trimmed_both[1].x <= 62 && trimmed_both[1].x >= 59,
+            "expected end x around 61, got {:?}",
+            trimmed_both[1]
+        );
+
+        // Short polyline never collapses below 2 points.
+        let short = [Point::new(10, 10), Point::new(16, 10)];
+        let short_end = trim_polyline_for_arrowheads(&short, 4.0, ArrowheadStyle::End, 1.0);
+        assert_eq!(short_end.len(), 2);
+        assert_eq!(short_end[0], short[0]);
+        let short_both = trim_polyline_for_arrowheads(&short, 4.0, ArrowheadStyle::Both, 1.0);
+        assert_eq!(short_both.len(), 2);
+
+        // Painting trimmed outline shaft + outline arrowhead leaves hollow arrowhead interior clear!
+        let mut s = Surface::transparent(96, 64);
+        let sw = 6.0;
+        let shaft = trim_polyline_for_arrowheads(&line, sw, ArrowheadStyle::End, 1.0);
+        paint_polyline_styled(
+            &mut s,
+            None,
+            &shaft,
+            Rgba8::WHITE,
+            Rgba8::WHITE,
+            ShapeStyle::Outline,
+            sw,
+        );
+        paint_line_arrowheads(
+            &mut s,
+            None,
+            line[0],
+            line[1],
+            Rgba8::WHITE,
+            Some(Rgba8::WHITE),
+            ShapeStyle::Outline,
+            sw,
+            ArrowheadStyle::End,
+            1.0,
+        );
+        // Arrowhead L = 6*3.2 + 8 = 27.2, base at x ≈ 53, tip at x = 80.
+        // Interior of hollow arrowhead around (65, 32) must stay transparent (no shaft rails inside).
+        assert_eq!(
+            alpha_at(&s, 65, 32),
+            0,
+            "hollow arrowhead interior must not contain shaft rails"
+        );
     }
 }

@@ -6,8 +6,9 @@ use vpaint_core::brush::{BrushKind, BrushSettings, paint_line, stamp};
 use vpaint_core::geom::{Point, Rect};
 use vpaint_core::gradient::{GradientKind, GradientOptions, paint_gradient};
 use vpaint_core::shapes::{
-    CURVE_MAX_SEGMENTS, CURVE_MIN_SEGMENTS, ShapeOptions, paint_curve_shape, paint_ellipse,
-    paint_line_shape, paint_line_shape_dirty, paint_polygon_shape, paint_rect, paint_rounded_rect,
+    CURVE_MAX_SEGMENTS, CURVE_MIN_SEGMENTS, ShapeOptions, ShapeStyle, paint_curve_shape,
+    paint_ellipse, paint_line_shape, paint_polygon_shape, paint_polyline_styled, paint_rect,
+    paint_rounded_rect,
 };
 use vpaint_core::{
     BlendMode, MagicWandOptions, Rgba8, Selection, Surface, apply_masked, blend_over,
@@ -246,9 +247,15 @@ fn op_curve(surface: &mut Surface, idx: usize, val: &Value) -> Result<(), String
         pts
     };
 
-    for pair in sampled.windows(2) {
-        let _ = paint_line_shape_dirty(surface, None, pair[0], pair[1], color, width);
-    }
+    let _ = paint_polyline_styled(
+        surface,
+        None,
+        &sampled,
+        color,
+        color,
+        ShapeStyle::Filled,
+        width,
+    );
     Ok(())
 }
 

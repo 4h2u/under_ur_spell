@@ -113,6 +113,68 @@ pub fn healing_line(
     settings: &BrushSettings,
     strength: f32,
 ) -> Option<Rect> {
+    healing_line_impl(
+        surface,
+        selection,
+        source,
+        source_origin,
+        from,
+        to,
+        settings,
+        strength,
+        false,
+    )
+}
+
+/// Like [`healing_line`], but skips stamping `from` when `from != to` so
+/// consecutive drag segments never double-stamp the shared joint.
+#[allow(clippy::too_many_arguments)]
+pub fn healing_line_continue(
+    surface: &mut Surface,
+    selection: Option<&Selection>,
+    source: &Surface,
+    source_origin: Point,
+    from: Point,
+    to: Point,
+    settings: &BrushSettings,
+    strength: f32,
+) -> Option<Rect> {
+    healing_line_impl(
+        surface,
+        selection,
+        source,
+        source_origin,
+        from,
+        to,
+        settings,
+        strength,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn healing_line_impl(
+    surface: &mut Surface,
+    selection: Option<&Selection>,
+    source: &Surface,
+    source_origin: Point,
+    from: Point,
+    to: Point,
+    settings: &BrushSettings,
+    strength: f32,
+    skip_first: bool,
+) -> Option<Rect> {
+    if from == to {
+        return healing_stamp(
+            surface,
+            selection,
+            source,
+            source_origin,
+            from,
+            settings,
+            strength,
+        );
+    }
     let dx = i64::from(to.x) - i64::from(from.x);
     let dy = i64::from(to.y) - i64::from(from.y);
     let distance = (dx as f32).hypot(dy as f32);
@@ -120,8 +182,9 @@ pub fn healing_line(
     let steps = (distance / step).ceil().clamp(1.0, 100_000.0) as usize;
     let offset_x = i64::from(source_origin.x) - i64::from(from.x);
     let offset_y = i64::from(source_origin.y) - i64::from(from.y);
+    let start_index = if skip_first { 1 } else { 0 };
     let mut dirty: Option<Rect> = None;
-    for index in 0..=steps {
+    for index in start_index..=steps {
         let t = index as f32 / steps as f32;
         let point = Point::new(
             (from.x as f32 + dx as f32 * t).round() as i32,
@@ -331,6 +394,31 @@ pub fn spot_healing_line(
     settings: &BrushSettings,
     strength: f32,
 ) -> Option<Rect> {
+    spot_healing_line_impl(surface, selection, from, to, settings, strength, false)
+}
+
+/// Like [`spot_healing_line`], but skips stamping `from` when `from != to` so
+/// consecutive drag segments never double-stamp the shared joint.
+pub fn spot_healing_line_continue(
+    surface: &mut Surface,
+    selection: Option<&Selection>,
+    from: Point,
+    to: Point,
+    settings: &BrushSettings,
+    strength: f32,
+) -> Option<Rect> {
+    spot_healing_line_impl(surface, selection, from, to, settings, strength, true)
+}
+
+fn spot_healing_line_impl(
+    surface: &mut Surface,
+    selection: Option<&Selection>,
+    from: Point,
+    to: Point,
+    settings: &BrushSettings,
+    strength: f32,
+    skip_first: bool,
+) -> Option<Rect> {
     if surface.is_empty() {
         return None;
     }
@@ -343,8 +431,9 @@ pub fn spot_healing_line(
     let sanitized = settings.sanitized();
     let step = f64::from((sanitized.radius * sanitized.spacing).max(1.0));
     let steps = (distance / step).ceil().clamp(1.0, 100_000.0) as usize;
+    let start_index = if skip_first { 1 } else { 0 };
     let mut dirty: Option<Rect> = None;
-    for index in 0..=steps {
+    for index in start_index..=steps {
         let t = index as f64 / steps as f64;
         let point = Point::new(
             (f64::from(from.x) + dx as f64 * t).round() as i32,
@@ -589,5 +678,82 @@ mod tests {
                 "pixel ({x}, 12) should be healed toward blue, got {p:?}"
             );
         }
+    }
+
+    #[test]
+    fn healing_line_single_click_stamps_exactly_once_and_continue_skips_joint() {
+        let source = Surface::new(16, 8, Rgba8::opaque(200, 0, 0));
+        let settings = BrushSettings {
+            radius: 1.0,
+            hardness: 1.0,
+            opacity: 1.0,
+            spacing: 1.0,
+            ..BrushSettings::default()
+        };
+
+        // Single click (from == to) must match healing_stamp exactly (not double-stamp).
+        let mut via_stamp = Surface::new(16, 8, Rgba8::opaque(0, 200, 0));
+        healing_stamp(
+            &mut via_stamp,
+            None,
+            &source,
+            Point::new(4, 4),
+            Point::new(4, 4),
+            &settings,
+            0.5,
+        );
+        let mut via_line = Surface::new(16, 8, Rgba8::opaque(0, 200, 0));
+        healing_line(
+            &mut via_line,
+            None,
+            &source,
+            Point::new(4, 4),
+            Point::new(4, 4),
+            Point::new(4, 4),
+            &settings,
+            0.5,
+        );
+        assert_eq!(via_line, via_stamp);
+        assert_eq!(
+            via_line.get(Point::new(4, 4)),
+            Some(Rgba8::opaque(100, 100, 0))
+        );
+
+        // Chained healing_line + healing_line_continue matches a single stroke.
+        let p0 = Point::new(2, 4);
+        let p1 = Point::new(6, 4);
+        let p2 = Point::new(10, 4);
+        let mut single = Surface::new(16, 8, Rgba8::opaque(0, 200, 0));
+        healing_line(&mut single, None, &source, p0, p0, p2, &settings, 0.5);
+
+        let mut chained = Surface::new(16, 8, Rgba8::opaque(0, 200, 0));
+        healing_line(&mut chained, None, &source, p0, p0, p1, &settings, 0.5);
+        healing_line_continue(&mut chained, None, &source, p1, p1, p2, &settings, 0.5);
+        assert_eq!(chained, single);
+
+        // Chained spot_healing_line + spot_healing_line_continue matches a single stroke.
+        let make_blemish = || {
+            let mut s = Surface::new(24, 16, Rgba8::BLUE);
+            for x in 6..=14 {
+                s.set(Point::new(x, 8), Rgba8::RED);
+            }
+            s
+        };
+        let sp0 = Point::new(6, 8);
+        let sp1 = Point::new(10, 8);
+        let sp2 = Point::new(14, 8);
+        let spot_settings = BrushSettings {
+            radius: 2.0,
+            hardness: 1.0,
+            opacity: 1.0,
+            spacing: 1.0,
+            ..BrushSettings::default()
+        };
+        let mut spot_single = make_blemish();
+        spot_healing_line(&mut spot_single, None, sp0, sp2, &spot_settings, 0.5);
+        let mut spot_chained = make_blemish();
+        spot_healing_line(&mut spot_chained, None, sp0, sp1, &spot_settings, 0.5);
+        spot_healing_line_continue(&mut spot_chained, None, sp1, sp2, &spot_settings, 0.5);
+        assert_eq!(spot_chained, spot_single);
     }
 }

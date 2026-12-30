@@ -573,6 +573,32 @@ fn default_path_arrowhead_size() -> f32 {
 fn default_path_stroke_width() -> f32 {
     2.0
 }
+fn default_freeform_smoothness() -> f32 {
+    0.5
+}
+fn default_curve_arrowhead_size() -> f32 {
+    1.0
+}
+fn default_poly_lasso_smoothness() -> f32 {
+    0.5
+}
+fn default_blur_brush_strength() -> f32 {
+    vpaint_core::DEFAULT_FILTER_STRENGTH
+}
+fn default_sharpen_brush_strength() -> f32 {
+    vpaint_core::DEFAULT_FILTER_STRENGTH
+}
+pub(crate) const DEFAULT_SMUDGE_STRENGTH: f32 = 96.0 / 255.0;
+fn default_smudge_strength() -> f32 {
+    DEFAULT_SMUDGE_STRENGTH
+}
+fn default_pencil_size() -> u32 {
+    1
+}
+pub(crate) const DEFAULT_PATH_FONT_FAMILY: &str = "DejaVu Sans";
+fn default_path_font_family() -> String {
+    DEFAULT_PATH_FONT_FAMILY.to_owned()
+}
 
 /// Automatically update installed AI runtime/model packs in the background.
 pub(crate) const DEFAULT_AI_AUTO_UPDATE: bool = true;
@@ -687,6 +713,42 @@ pub(crate) struct PersistedSettings {
     pub(crate) symmetry_mode: SymmetryMode,
     #[serde(default = "default_symmetry_radial_segments")]
     pub(crate) symmetry_radial_segments: u8,
+    #[serde(default)]
+    pub(crate) freeform_line_mode: PathLineMode,
+    #[serde(default = "default_freeform_smoothness")]
+    pub(crate) freeform_smoothness: f32,
+    #[serde(default)]
+    pub(crate) freeform_angle_mode: PathAngleMode,
+    #[serde(default)]
+    pub(crate) curve_arrowhead: ArrowheadStyle,
+    #[serde(default = "default_curve_arrowhead_size")]
+    pub(crate) curve_arrowhead_size: f32,
+    #[serde(default)]
+    pub(crate) poly_lasso_line_mode: PathLineMode,
+    #[serde(default = "default_poly_lasso_smoothness")]
+    pub(crate) poly_lasso_smoothness: f32,
+    #[serde(default)]
+    pub(crate) poly_lasso_angle_mode: PathAngleMode,
+    #[serde(default)]
+    pub(crate) ai_zone_lasso_mode: LassoMode,
+    #[serde(default)]
+    pub(crate) healing_aligned: bool,
+    #[serde(default)]
+    pub(crate) healing_sample_all_layers: bool,
+    #[serde(default = "default_blur_brush_strength")]
+    pub(crate) blur_brush_strength: f32,
+    #[serde(default = "default_sharpen_brush_strength")]
+    pub(crate) sharpen_brush_strength: f32,
+    #[serde(default = "default_smudge_strength")]
+    pub(crate) smudge_strength: f32,
+    #[serde(default = "default_pencil_size")]
+    pub(crate) pencil_size: u32,
+    #[serde(default = "default_path_font_family")]
+    pub(crate) path_font_family: String,
+    #[serde(default)]
+    pub(crate) path_bold: bool,
+    #[serde(default)]
+    pub(crate) path_italic: bool,
     /// Undo-Limit (1..=256).
     pub(crate) undo_limit: usize,
     /// Show the transparency checkerboard on the canvas.
@@ -853,6 +915,24 @@ impl Default for PersistedSettings {
             polygon_inner_ratio: default_polygon_inner_ratio(),
             symmetry_mode: SymmetryMode::Off,
             symmetry_radial_segments: default_symmetry_radial_segments(),
+            freeform_line_mode: PathLineMode::Straight,
+            freeform_smoothness: default_freeform_smoothness(),
+            freeform_angle_mode: PathAngleMode::Free,
+            curve_arrowhead: ArrowheadStyle::None,
+            curve_arrowhead_size: default_curve_arrowhead_size(),
+            poly_lasso_line_mode: PathLineMode::Straight,
+            poly_lasso_smoothness: default_poly_lasso_smoothness(),
+            poly_lasso_angle_mode: PathAngleMode::Free,
+            ai_zone_lasso_mode: LassoMode::Freehand,
+            healing_aligned: false,
+            healing_sample_all_layers: false,
+            blur_brush_strength: default_blur_brush_strength(),
+            sharpen_brush_strength: default_sharpen_brush_strength(),
+            smudge_strength: default_smudge_strength(),
+            pencil_size: default_pencil_size(),
+            path_font_family: default_path_font_family(),
+            path_bold: false,
+            path_italic: false,
             undo_limit: DEFAULT_UNDO_LIMIT,
             checkerboard: DEFAULT_CHECKERBOARD,
             checker_size: DEFAULT_CHECKER_SIZE,
@@ -962,6 +1042,41 @@ impl PersistedSettings {
             defaults.polygon_inner_ratio,
         );
         self.symmetry_radial_segments = self.symmetry_radial_segments.clamp(2, 16);
+        self.freeform_smoothness = clamp_or(
+            self.freeform_smoothness,
+            0.0,
+            1.0,
+            defaults.freeform_smoothness,
+        );
+        self.curve_arrowhead_size = clamp_or(
+            self.curve_arrowhead_size,
+            0.5,
+            3.0,
+            defaults.curve_arrowhead_size,
+        );
+        self.poly_lasso_smoothness = clamp_or(
+            self.poly_lasso_smoothness,
+            0.0,
+            1.0,
+            defaults.poly_lasso_smoothness,
+        );
+        self.blur_brush_strength = clamp_or(
+            self.blur_brush_strength,
+            0.05,
+            1.0,
+            defaults.blur_brush_strength,
+        );
+        self.sharpen_brush_strength = clamp_or(
+            self.sharpen_brush_strength,
+            0.05,
+            1.0,
+            defaults.sharpen_brush_strength,
+        );
+        self.smudge_strength = clamp_or(self.smudge_strength, 0.05, 1.0, defaults.smudge_strength);
+        self.pencil_size = self.pencil_size.clamp(1, 32);
+        if self.path_font_family.trim().is_empty() {
+            self.path_font_family = defaults.path_font_family;
+        }
         self.liquify_options.radius = clamp_or(
             self.liquify_options.radius,
             1.0,
@@ -2444,6 +2559,162 @@ mod tests {
         assert_eq!(non_finite.path_smoothness, 0.5);
         assert_eq!(non_finite.path_arrowhead_size, 1.0);
         assert_eq!(non_finite.path_stroke_width, 2.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave2_tool_settings_roundtrip_legacy_fallback_and_clamping() {
+        let dir = temp_dir("wave2-tool-settings");
+        let path = dir.join("settings.json");
+
+        let custom = PersistedSettings {
+            freeform_line_mode: PathLineMode::Smooth,
+            freeform_smoothness: 0.72,
+            freeform_angle_mode: PathAngleMode::Snap45,
+            curve_arrowhead: ArrowheadStyle::Both,
+            curve_arrowhead_size: 2.1,
+            poly_lasso_line_mode: PathLineMode::Smooth,
+            poly_lasso_smoothness: 0.65,
+            poly_lasso_angle_mode: PathAngleMode::Orthogonal,
+            ai_zone_lasso_mode: LassoMode::Polygonal,
+            healing_aligned: true,
+            healing_sample_all_layers: true,
+            blur_brush_strength: 0.35,
+            sharpen_brush_strength: 0.6,
+            smudge_strength: 0.75,
+            pencil_size: 6,
+            path_font_family: "Liberation Sans".to_owned(),
+            path_bold: true,
+            path_italic: true,
+            ..PersistedSettings::default()
+        };
+        save_to(&path, &custom).expect("save custom wave2 settings");
+        let loaded = load_from(&path);
+        assert_eq!(loaded.freeform_line_mode, PathLineMode::Smooth);
+        assert_eq!(loaded.freeform_smoothness, 0.72);
+        assert_eq!(loaded.freeform_angle_mode, PathAngleMode::Snap45);
+        assert_eq!(loaded.curve_arrowhead, ArrowheadStyle::Both);
+        assert_eq!(loaded.curve_arrowhead_size, 2.1);
+        assert_eq!(loaded.poly_lasso_line_mode, PathLineMode::Smooth);
+        assert_eq!(loaded.poly_lasso_smoothness, 0.65);
+        assert_eq!(loaded.poly_lasso_angle_mode, PathAngleMode::Orthogonal);
+        assert_eq!(loaded.ai_zone_lasso_mode, LassoMode::Polygonal);
+        assert!(loaded.healing_aligned);
+        assert!(loaded.healing_sample_all_layers);
+        assert_eq!(loaded.blur_brush_strength, 0.35);
+        assert_eq!(loaded.sharpen_brush_strength, 0.6);
+        assert_eq!(loaded.smudge_strength, 0.75);
+        assert_eq!(loaded.pencil_size, 6);
+        assert_eq!(loaded.path_font_family, "Liberation Sans");
+        assert!(loaded.path_bold);
+        assert!(loaded.path_italic);
+
+        // Legacy JSON missing all 18 new keys must deserialize cleanly to defaults.
+        let mut legacy_json = serde_json::to_value(PersistedSettings::default()).unwrap();
+        let obj = legacy_json.as_object_mut().unwrap();
+        for key in [
+            "freeform_line_mode",
+            "freeform_smoothness",
+            "freeform_angle_mode",
+            "curve_arrowhead",
+            "curve_arrowhead_size",
+            "poly_lasso_line_mode",
+            "poly_lasso_smoothness",
+            "poly_lasso_angle_mode",
+            "ai_zone_lasso_mode",
+            "healing_aligned",
+            "healing_sample_all_layers",
+            "blur_brush_strength",
+            "sharpen_brush_strength",
+            "smudge_strength",
+            "pencil_size",
+            "path_font_family",
+            "path_bold",
+            "path_italic",
+        ] {
+            obj.remove(key);
+        }
+        let legacy: PersistedSettings = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(legacy, PersistedSettings::default());
+        assert_eq!(legacy.freeform_line_mode, PathLineMode::Straight);
+        assert_eq!(legacy.freeform_smoothness, 0.5);
+        assert_eq!(legacy.freeform_angle_mode, PathAngleMode::Free);
+        assert_eq!(legacy.curve_arrowhead, ArrowheadStyle::None);
+        assert_eq!(legacy.curve_arrowhead_size, 1.0);
+        assert_eq!(legacy.poly_lasso_line_mode, PathLineMode::Straight);
+        assert_eq!(legacy.poly_lasso_smoothness, 0.5);
+        assert_eq!(legacy.poly_lasso_angle_mode, PathAngleMode::Free);
+        assert_eq!(legacy.ai_zone_lasso_mode, LassoMode::Freehand);
+        assert!(!legacy.healing_aligned);
+        assert!(!legacy.healing_sample_all_layers);
+        assert_eq!(legacy.blur_brush_strength, 1.0);
+        assert_eq!(legacy.sharpen_brush_strength, 1.0);
+        assert_eq!(legacy.smudge_strength, DEFAULT_SMUDGE_STRENGTH);
+        assert_eq!(legacy.pencil_size, 1);
+        assert_eq!(legacy.path_font_family, DEFAULT_PATH_FONT_FAMILY);
+        assert!(!legacy.path_bold);
+        assert!(!legacy.path_italic);
+
+        // Low clamping.
+        let low = PersistedSettings {
+            freeform_smoothness: -1.0,
+            curve_arrowhead_size: 0.0,
+            poly_lasso_smoothness: -0.25,
+            blur_brush_strength: 0.0,
+            sharpen_brush_strength: -5.0,
+            smudge_strength: 0.01,
+            pencil_size: 0,
+            path_font_family: "   ".to_owned(),
+            ..PersistedSettings::default()
+        }
+        .sanitized();
+        assert_eq!(low.freeform_smoothness, 0.0);
+        assert_eq!(low.curve_arrowhead_size, 0.5);
+        assert_eq!(low.poly_lasso_smoothness, 0.0);
+        assert_eq!(low.blur_brush_strength, 0.05);
+        assert_eq!(low.sharpen_brush_strength, 0.05);
+        assert_eq!(low.smudge_strength, 0.05);
+        assert_eq!(low.pencil_size, 1);
+        assert_eq!(low.path_font_family, DEFAULT_PATH_FONT_FAMILY);
+
+        // High clamping.
+        let high = PersistedSettings {
+            freeform_smoothness: 5.0,
+            curve_arrowhead_size: 12.0,
+            poly_lasso_smoothness: 2.5,
+            blur_brush_strength: 4.0,
+            sharpen_brush_strength: 3.0,
+            smudge_strength: 2.0,
+            pencil_size: 99,
+            ..PersistedSettings::default()
+        }
+        .sanitized();
+        assert_eq!(high.freeform_smoothness, 1.0);
+        assert_eq!(high.curve_arrowhead_size, 3.0);
+        assert_eq!(high.poly_lasso_smoothness, 1.0);
+        assert_eq!(high.blur_brush_strength, 1.0);
+        assert_eq!(high.sharpen_brush_strength, 1.0);
+        assert_eq!(high.smudge_strength, 1.0);
+        assert_eq!(high.pencil_size, 32);
+
+        // Non-finite fallback.
+        let non_finite = PersistedSettings {
+            freeform_smoothness: f32::NAN,
+            curve_arrowhead_size: f32::INFINITY,
+            poly_lasso_smoothness: f32::NEG_INFINITY,
+            blur_brush_strength: f32::NAN,
+            sharpen_brush_strength: f32::INFINITY,
+            smudge_strength: f32::NEG_INFINITY,
+            ..PersistedSettings::default()
+        }
+        .sanitized();
+        assert_eq!(non_finite.freeform_smoothness, 0.5);
+        assert_eq!(non_finite.curve_arrowhead_size, 1.0);
+        assert_eq!(non_finite.poly_lasso_smoothness, 0.5);
+        assert_eq!(non_finite.blur_brush_strength, 1.0);
+        assert_eq!(non_finite.sharpen_brush_strength, 1.0);
+        assert_eq!(non_finite.smudge_strength, DEFAULT_SMUDGE_STRENGTH);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

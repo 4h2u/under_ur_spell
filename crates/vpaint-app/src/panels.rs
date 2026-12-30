@@ -3480,8 +3480,32 @@ impl super::app::EditorApp {
             | Tool::Recolor => {
                 let supports_dynamics = !matches!(self.tool, Tool::CloneStamp | Tool::Recolor);
                 self.brush_section(ui, supports_dynamics);
-                if self.tool == Tool::Brush {
-                    self.symmetry_section(ui);
+                if self.tool == Tool::BlurBrush {
+                    ui.separator();
+                    crate::theme::note_slider(ui.ctx());
+                    ui.add(
+                        egui::Slider::new(&mut self.blur_brush_strength, 0.05..=1.0)
+                            .text("Strength")
+                            .fixed_decimals(2),
+                    );
+                }
+                if self.tool == Tool::SharpenBrush {
+                    ui.separator();
+                    crate::theme::note_slider(ui.ctx());
+                    ui.add(
+                        egui::Slider::new(&mut self.sharpen_brush_strength, 0.05..=1.0)
+                            .text("Strength")
+                            .fixed_decimals(2),
+                    );
+                }
+                if self.tool == Tool::Smudge {
+                    ui.separator();
+                    crate::theme::note_slider(ui.ctx());
+                    ui.add(
+                        egui::Slider::new(&mut self.smudge_strength, 0.05..=1.0)
+                            .text("Strength")
+                            .fixed_decimals(2),
+                    );
                 }
                 if self.tool == Tool::Recolor {
                     ui.separator();
@@ -3506,6 +3530,17 @@ impl super::app::EditorApp {
                             .text("Exposure")
                             .fixed_decimals(2),
                     );
+                }
+                if matches!(
+                    self.tool,
+                    Tool::Brush
+                        | Tool::Smudge
+                        | Tool::BlurBrush
+                        | Tool::SharpenBrush
+                        | Tool::Dodge
+                        | Tool::Burn
+                ) {
+                    self.symmetry_section(ui);
                 }
                 if self.tool == Tool::CloneStamp {
                     ui.checkbox(&mut self.clone_aligned, "Aligned")
@@ -3580,6 +3615,14 @@ impl super::app::EditorApp {
                 );
                 match self.healing_mode {
                     crate::settings::HealingMode::Manual => {
+                        ui.checkbox(&mut self.healing_aligned, "Aligned")
+                            .on_hover_text(
+                                "Keep the source-to-target offset locked across strokes. Uncheck to restart from the source anchor on each stroke.",
+                            );
+                        ui.checkbox(&mut self.healing_sample_all_layers, "Sample all layers")
+                            .on_hover_text(
+                                "Sample pixels from the composited image instead of only the active layer.",
+                            );
                         ui.label("Alt+click sets the source, dragging repairs matching areas.");
                     }
                     crate::settings::HealingMode::Spot => {
@@ -3607,6 +3650,7 @@ impl super::app::EditorApp {
                         .text("Strength")
                         .fixed_decimals(2),
                 );
+                self.symmetry_section(ui);
             }
             Tool::Gradient => self.gradient_section(ui),
             Tool::RectangleShape
@@ -3617,7 +3661,16 @@ impl super::app::EditorApp {
             | Tool::FreeformShape
             | Tool::RoundedRect => self.shape_section(ui),
             Tool::Pencil => {
-                ui.label("1-px line in the primary color.");
+                crate::theme::note_slider(ui.ctx());
+                ui.add(
+                    egui::Slider::new(&mut self.pencil_size, 1..=32)
+                        .text("Size")
+                        .integer()
+                        .suffix(" px"),
+                );
+                ui.label(
+                    "Left-click/drag paints primary color; right-click/drag paints secondary color.",
+                );
                 self.symmetry_section(ui);
             }
             Tool::RectSelect | Tool::EllipseSelect | Tool::LassoSelect | Tool::MagicWand => {
@@ -3627,7 +3680,7 @@ impl super::app::EditorApp {
             Tool::Fill => {
                 ui.label("Click fills matching pixels with the primary color.");
                 crate::theme::note_slider(ui.ctx());
-                ui.add(egui::Slider::new(&mut self.fill_tolerance, 0..=255).text("Threshold"));
+                ui.add(egui::Slider::new(&mut self.fill_tolerance, 0..=255).text("Tolerance"));
                 ui.label("0 = exact seed color. Higher values accept similar RGB/A colors (maximum channel difference).");
                 ui.checkbox(&mut self.fill_contiguous, "Contiguous")
                     .on_hover_text(
@@ -3639,7 +3692,7 @@ impl super::app::EditorApp {
                     );
                 ui.checkbox(&mut self.fill_aggressive, "Aggressive fill")
                     .on_hover_text(
-                        "Force every pixel in the selection — or the whole layer, if nothing is selected — to the primary color. Ignores threshold and partial blending.",
+                        "Force every pixel in the selection — or the whole layer, if nothing is selected — to the primary color. Ignores tolerance and partial blending.",
                     );
             }
             Tool::Eyedropper => {
@@ -3751,6 +3804,7 @@ impl super::app::EditorApp {
                 ui.label("Draw the sandbox region Live MCP is allowed to edit.");
                 ui.horizontal(|ui| {
                     ui.label("Shape:");
+                    let old_shape = self.ai_zone_shape;
                     crate::theme::selectable_value(
                         ui,
                         &mut self.ai_zone_shape,
@@ -3769,7 +3823,66 @@ impl super::app::EditorApp {
                         crate::app::AiZoneShape::Lasso,
                         "Lasso",
                     );
+                    if old_shape == crate::app::AiZoneShape::Lasso
+                        && self.ai_zone_shape != crate::app::AiZoneShape::Lasso
+                    {
+                        self.discard_ai_zone_poly();
+                    }
                 });
+                if self.ai_zone_shape == crate::app::AiZoneShape::Lasso {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Lasso mode:");
+                        let old_mode = self.ai_zone_lasso_mode;
+                        for candidate in crate::settings::LassoMode::ALL {
+                            crate::theme::selectable_value(
+                                ui,
+                                &mut self.ai_zone_lasso_mode,
+                                candidate,
+                                candidate.label(),
+                            );
+                        }
+                        if old_mode == crate::settings::LassoMode::Polygonal
+                            && self.ai_zone_lasso_mode != crate::settings::LassoMode::Polygonal
+                        {
+                            self.discard_ai_zone_poly();
+                        }
+                    });
+                    if self.ai_zone_lasso_mode == crate::settings::LassoMode::Polygonal {
+                        ui.label(format!("Points: {}", self.ai_zone_poly_points.len()));
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add_enabled(
+                                    self.ai_zone_poly_points.len() >= 3,
+                                    crate::theme::CornerButton::new("Close (Enter)"),
+                                )
+                                .clicked()
+                            {
+                                self.close_ai_zone_poly(self.ai_zone_combine);
+                            }
+                            if ui
+                                .add_enabled(
+                                    !self.ai_zone_poly_points.is_empty(),
+                                    crate::theme::CornerButton::new("Undo point"),
+                                )
+                                .clicked()
+                            {
+                                self.undo_last_ai_zone_poly_point();
+                            }
+                            if ui
+                                .add_enabled(
+                                    !self.ai_zone_poly_points.is_empty(),
+                                    crate::theme::CornerButton::new("Discard (Esc)"),
+                                )
+                                .clicked()
+                            {
+                                self.discard_ai_zone_poly();
+                            }
+                        });
+                        ui.label(
+                            "Click adds points · click first point or double-click/Enter closes · right-click/Backspace removes last.",
+                        );
+                    }
+                }
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Mode:");
                     crate::theme::selectable_value(
@@ -3954,8 +4067,28 @@ impl super::app::EditorApp {
                 ui.add(
                     egui::Slider::new(&mut self.path_offset, -256.0..=256.0).text("Text offset"),
                 );
+                ui.horizontal(|ui| {
+                    ui.label("Font:");
+                    let families = crate::text::system_families();
+                    egui::ComboBox::from_id_salt("vpaint_path_font_family")
+                        .selected_text(self.path_font_family.clone())
+                        .show_ui(ui, |ui| {
+                            for family in &families {
+                                crate::theme::selectable_value(
+                                    ui,
+                                    &mut self.path_font_family,
+                                    family.clone(),
+                                    family,
+                                );
+                            }
+                        });
+                });
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.path_bold, "Bold");
+                    ui.checkbox(&mut self.path_italic, "Italic");
+                });
                 if !self.path_text.is_empty() {
-                    ui.label("Preview follows the path. Commit uses DejaVu Sans.");
+                    ui.label("Preview follows the path.");
                 }
                 if ui
                     .add_enabled(
@@ -4121,12 +4254,48 @@ impl super::app::EditorApp {
     }
 
     fn text_tool_section(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Font:");
+            let families = crate::text::system_families();
+            egui::ComboBox::from_id_salt("vpaint_text_sidebar_family")
+                .selected_text(self.text_params.family.clone())
+                .show_ui(ui, |ui| {
+                    for family in &families {
+                        crate::theme::selectable_value(
+                            ui,
+                            &mut self.text_params.family,
+                            family.clone(),
+                            family,
+                        );
+                    }
+                });
+        });
         ui.add(
             egui::DragValue::new(&mut self.text_params.size)
                 .range(crate::text::MIN_TEXT_SIZE..=crate::text::MAX_TEXT_SIZE)
                 .speed(1.0)
                 .prefix("Size "),
         );
+        ui.horizontal(|ui| {
+            ui.label("Color:");
+            let mut rgb = [
+                self.text_params.color.r,
+                self.text_params.color.g,
+                self.text_params.color.b,
+            ];
+            if ui.color_edit_button_srgb(&mut rgb).changed() {
+                let alpha = self.text_params.color.a;
+                self.text_params.color = vpaint_core::Rgba8::new(rgb[0], rgb[1], rgb[2], alpha);
+            }
+        });
+        let mut alpha = u32::from(self.text_params.color.a);
+        crate::theme::note_slider(ui.ctx());
+        if ui
+            .add(egui::Slider::new(&mut alpha, 0..=255).text("Alpha"))
+            .changed()
+        {
+            self.text_params.color = self.text_params.color.with_alpha(alpha as u8);
+        }
         ui.horizontal(|ui| {
             ui.checkbox(&mut self.text_params.bold, "Bold");
             ui.checkbox(&mut self.text_params.italic, "Italic");
@@ -4962,10 +5131,11 @@ impl super::app::EditorApp {
                             Some(vpaint_core::Rgba8::new(rgb[0], rgb[1], rgb[2], color.a));
                         self.refresh_recolor_preview();
                     }
+                    let current = self.recolor_target.unwrap_or(color);
                     ui.label(
                         egui::RichText::new(format!(
                             "RGBA({},{},{},{})",
-                            color.r, color.g, color.b, color.a
+                            current.r, current.g, current.b, current.a
                         ))
                         .monospace(),
                     );
@@ -4975,6 +5145,17 @@ impl super::app::EditorApp {
                 }
             }
         });
+        if let Some(color) = self.recolor_target {
+            let mut alpha = u32::from(color.a);
+            crate::theme::note_slider(ui.ctx());
+            if ui
+                .add(egui::Slider::new(&mut alpha, 0..=255).text("Alpha"))
+                .changed()
+            {
+                self.recolor_target = Some(color.with_alpha(alpha as u8));
+                self.refresh_recolor_preview();
+            }
+        }
         ui.label(
             "Click samples the target color, dragging replaces matching pixels with the primary color (alpha stays).",
         );
@@ -5093,6 +5274,25 @@ impl super::app::EditorApp {
             ui.label(
                 "0 = straight; positive/negative values bend toward the respective normal side.",
             );
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Arrowhead:");
+                for style in vpaint_core::ArrowheadStyle::ALL {
+                    crate::theme::selectable_value(
+                        ui,
+                        &mut self.curve_arrowhead,
+                        style,
+                        style.label(),
+                    );
+                }
+            });
+            if self.curve_arrowhead != vpaint_core::ArrowheadStyle::None {
+                crate::theme::note_slider(ui.ctx());
+                ui.add(
+                    egui::Slider::new(&mut self.curve_arrowhead_size, 0.5..=3.0)
+                        .text("Arrow size")
+                        .fixed_decimals(2),
+                );
+            }
         }
 
         if self.tool == Tool::LineShape {
@@ -5144,11 +5344,44 @@ impl super::app::EditorApp {
 
         if self.tool == Tool::FreeformShape {
             ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Line:");
+                for mode in vpaint_core::PathLineMode::ALL {
+                    crate::theme::selectable_value(
+                        ui,
+                        &mut self.freeform_line_mode,
+                        mode,
+                        mode.label(),
+                    );
+                }
+            });
+            if self.freeform_line_mode == vpaint_core::PathLineMode::Smooth {
+                crate::theme::note_slider(ui.ctx());
+                ui.add(
+                    egui::Slider::new(&mut self.freeform_smoothness, 0.0..=1.0)
+                        .text("Smoothness")
+                        .fixed_decimals(2),
+                );
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Angle:");
+                for mode in vpaint_core::PathAngleMode::ALL {
+                    crate::theme::selectable_value(
+                        ui,
+                        &mut self.freeform_angle_mode,
+                        mode,
+                        mode.label(),
+                    )
+                    .on_hover_text(
+                        "Free allows any non-orthogonal angle (hold Shift for 45° snap).",
+                    );
+                }
+            });
             ui.label(format!(
-                "Freeform: {} point(s) — click adds, double-click/Enter closes.",
+                "Freeform: {} point(s) — click adds, click first/double-click/Enter closes, right-click/Backspace undoes.",
                 self.freeform_points.len()
             ));
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(
                         self.freeform_points.len() >= 3,
@@ -5157,6 +5390,15 @@ impl super::app::EditorApp {
                     .clicked()
                 {
                     self.close_freeform_shape();
+                }
+                if ui
+                    .add_enabled(
+                        !self.freeform_points.is_empty(),
+                        crate::theme::CornerButton::new("Undo last point"),
+                    )
+                    .clicked()
+                {
+                    self.undo_last_freeform_point();
                 }
                 if ui
                     .add_enabled(
@@ -5191,6 +5433,39 @@ impl super::app::EditorApp {
                 }
             });
             if self.lasso_mode == crate::settings::LassoMode::Polygonal {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Line:");
+                    for mode in vpaint_core::PathLineMode::ALL {
+                        crate::theme::selectable_value(
+                            ui,
+                            &mut self.poly_lasso_line_mode,
+                            mode,
+                            mode.label(),
+                        );
+                    }
+                });
+                if self.poly_lasso_line_mode == vpaint_core::PathLineMode::Smooth {
+                    crate::theme::note_slider(ui.ctx());
+                    ui.add(
+                        egui::Slider::new(&mut self.poly_lasso_smoothness, 0.0..=1.0)
+                            .text("Smoothness")
+                            .fixed_decimals(2),
+                    );
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Angle:");
+                    for mode in vpaint_core::PathAngleMode::ALL {
+                        crate::theme::selectable_value(
+                            ui,
+                            &mut self.poly_lasso_angle_mode,
+                            mode,
+                            mode.label(),
+                        )
+                        .on_hover_text(
+                            "Snap segment angles to 90° or 45° increments (Shift stays reserved for Add selection).",
+                        );
+                    }
+                });
                 ui.label(format!("Points: {}", self.poly_lasso_points.len()));
                 ui.horizontal_wrapped(|ui| {
                     if ui
@@ -9475,16 +9750,31 @@ mod tests {
         // Exercise alternate tool modes & symmetry variants.
         app.tool = Tool::LassoSelect;
         app.lasso_mode = crate::settings::LassoMode::Polygonal;
+        app.poly_lasso_line_mode = vpaint_core::PathLineMode::Smooth;
+        app.poly_lasso_angle_mode = vpaint_core::PathAngleMode::Snap45;
         app.add_poly_lasso_point(vpaint_core::geom::Point::new(4, 4));
         app.add_poly_lasso_point(vpaint_core::geom::Point::new(20, 4));
         app.add_poly_lasso_point(vpaint_core::geom::Point::new(12, 20));
         render(&mut app);
+
+        app.tool = Tool::AiZone;
+        app.ai_zone_shape = crate::app::AiZoneShape::Lasso;
+        app.ai_zone_lasso_mode = crate::settings::LassoMode::Polygonal;
+        app.add_ai_zone_poly_point(vpaint_core::geom::Point::new(8, 8));
+        app.add_ai_zone_poly_point(vpaint_core::geom::Point::new(32, 8));
+        app.add_ai_zone_poly_point(vpaint_core::geom::Point::new(20, 32));
+        render(&mut app);
+        app.discard_ai_zone_poly();
 
         app.tool = Tool::Eraser;
         app.eraser_mode = crate::settings::EraserMode::MagicFlood;
         render(&mut app);
 
         app.tool = Tool::Healing;
+        app.healing_mode = crate::settings::HealingMode::Manual;
+        app.healing_aligned = false;
+        app.healing_sample_all_layers = true;
+        render(&mut app);
         app.healing_mode = crate::settings::HealingMode::Spot;
         render(&mut app);
 
@@ -9492,17 +9782,53 @@ mod tests {
         app.line_arrowhead = vpaint_core::ArrowheadStyle::Both;
         render(&mut app);
 
+        app.tool = Tool::CurveShape;
+        app.curve_arrowhead = vpaint_core::ArrowheadStyle::Both;
+        app.curve_arrowhead_size = 1.5;
+        render(&mut app);
+
+        app.tool = Tool::FreeformShape;
+        app.freeform_line_mode = vpaint_core::PathLineMode::Smooth;
+        app.freeform_angle_mode = vpaint_core::PathAngleMode::Orthogonal;
+        app.add_freeform_point(vpaint_core::geom::Point::new(10, 10));
+        app.add_freeform_point(vpaint_core::geom::Point::new(30, 10));
+        app.add_freeform_point(vpaint_core::geom::Point::new(20, 30));
+        render(&mut app);
+        app.discard_freeform_shape();
+
         app.tool = Tool::PolygonShape;
         app.polygon_sides = 7;
         app.polygon_inner_ratio = 0.45;
         render(&mut app);
 
-        app.tool = Tool::Brush;
         app.symmetry_mode = vpaint_core::SymmetryMode::Radial;
         app.symmetry_radial_segments = 6;
+        for sym_tool in [
+            Tool::Brush,
+            Tool::Smudge,
+            Tool::BlurBrush,
+            Tool::SharpenBrush,
+            Tool::Dodge,
+            Tool::Burn,
+            Tool::Sponge,
+            Tool::Pencil,
+        ] {
+            app.tool = sym_tool;
+            render(&mut app);
+        }
+
+        app.tool = Tool::Recolor;
+        app.recolor_target = Some(vpaint_core::Rgba8::new(120, 60, 200, 180));
+        render(&mut app);
+
+        app.tool = Tool::Text;
+        app.text_params.color = vpaint_core::Rgba8::new(40, 180, 90, 200);
         render(&mut app);
 
         app.tool = Tool::Path;
+        app.path_text = "Curved".to_owned();
+        app.path_bold = true;
+        app.path_italic = true;
         app.add_path_point(vpaint_core::geom::Point::new(6, 6));
         app.add_path_point(vpaint_core::geom::Point::new(24, 18));
         app.add_path_point(vpaint_core::geom::Point::new(48, 8));

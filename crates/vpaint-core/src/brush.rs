@@ -288,12 +288,39 @@ pub fn paint_pencil_line(
     from: Point,
     to: Point,
 ) -> Option<Rect> {
+    paint_pencil_line_sized(surface, selection, color, from, to, 1, false)
+}
+
+/// Paint a crisp, un-antialiased Bresenham pencil stroke of `size`×`size` pixel
+/// blocks (`size` clamped to `1..=32`, centered on each Bresenham pixel).
+///
+/// When `skip_first && from != to`, pixels already covered by the `from` block
+/// are skipped so consecutive drag segments never double-blend at joints.
+pub fn paint_pencil_line_sized(
+    surface: &mut Surface,
+    selection: Option<&Selection>,
+    color: Rgba8,
+    from: Point,
+    to: Point,
+    size: u32,
+    skip_first: bool,
+) -> Option<Rect> {
     if surface.is_empty() || color.a == 0 {
         return None;
     }
+    let size = size.clamp(1, 32);
     let width = surface.width() as i64;
     let height = surface.height() as i64;
-    let (from, to) = clip_pencil_segment(from, to, width, height)?;
+    let orig_from = from;
+    let (from, to) = if size == 1 {
+        clip_pencil_segment_bounds(from, to, 0, width - 1, 0, height - 1)?
+    } else {
+        let pad = i64::from(size);
+        clip_pencil_segment_bounds(from, to, -pad, width - 1 + pad, -pad, height - 1 + pad)?
+    };
+    let half = i64::from(size / 2);
+    let size_i64 = i64::from(size);
+    let mut prev_center: Option<Point> = (skip_first && orig_from != to).then_some(orig_from);
     let mut dirty: Option<Rect> = None;
     let mut x = from.x;
     let mut y = from.y;
@@ -303,18 +330,47 @@ pub fn paint_pencil_line(
     let step_y = if from.y < to.y { 1 } else { -1 };
     let mut error = dx + dy;
     loop {
-        let point = Point::new(x, y);
-        let selection_coverage =
-            selection.map_or(1.0, |mask| f32::from(mask.coverage(point)) / 255.0);
-        if selection_coverage > 0.0
-            && surface.blend_pixel(point, color, BlendMode::Normal, selection_coverage)
-        {
-            let pixel = Rect::new(x, y, 1, 1);
-            dirty = Some(match dirty {
-                Some(acc) => acc.union(pixel).unwrap_or(acc),
-                None => pixel,
-            });
+        let center = Point::new(x, y);
+        let cx = i64::from(x);
+        let cy = i64::from(y);
+        let prev_box = prev_center.map(|prev| {
+            let px0 = i64::from(prev.x) - half;
+            let py0 = i64::from(prev.y) - half;
+            (px0, px0 + size_i64, py0, py0 + size_i64)
+        });
+        for oy in -half..(-half + size_i64) {
+            let py = cy + oy;
+            if py < 0 || py >= height {
+                continue;
+            }
+            for ox in -half..(-half + size_i64) {
+                let px = cx + ox;
+                if px < 0 || px >= width {
+                    continue;
+                }
+                if let Some((bx0, bx1, by0, by1)) = prev_box
+                    && px >= bx0
+                    && px < bx1
+                    && py >= by0
+                    && py < by1
+                {
+                    continue;
+                }
+                let point = Point::new(px as i32, py as i32);
+                let selection_coverage =
+                    selection.map_or(1.0, |mask| f32::from(mask.coverage(point)) / 255.0);
+                if selection_coverage > 0.0
+                    && surface.blend_pixel(point, color, BlendMode::Normal, selection_coverage)
+                {
+                    let pixel = Rect::new(point.x, point.y, 1, 1);
+                    dirty = Some(match dirty {
+                        Some(acc) => acc.union(pixel).unwrap_or(acc),
+                        None => pixel,
+                    });
+                }
+            }
         }
+        prev_center = Some(center);
         if x == to.x && y == to.y {
             break;
         }
@@ -331,16 +387,23 @@ pub fn paint_pencil_line(
     dirty
 }
 
-/// Clip a pixel-center segment to `[0, width-1] x [0, height-1]`.
+/// Clip a pixel-center segment to `[min_x, max_x] x [min_y, max_y]`.
 ///
 /// Returns the rounded/clamped integer endpoints, or `None` when the segment is
-/// completely outside the surface. Fully in-bounds input is returned unchanged
+/// completely outside the bounds. Fully in-bounds input is returned unchanged
 /// (so the Bresenham result for visible lines is exact).
-fn clip_pencil_segment(from: Point, to: Point, width: i64, height: i64) -> Option<(Point, Point)> {
-    let max_x = width - 1;
-    let max_y = height - 1;
+fn clip_pencil_segment_bounds(
+    from: Point,
+    to: Point,
+    min_x: i64,
+    max_x: i64,
+    min_y: i64,
+    max_y: i64,
+) -> Option<(Point, Point)> {
     let inside = |point: Point| {
-        point.x >= 0 && point.y >= 0 && i64::from(point.x) <= max_x && i64::from(point.y) <= max_y
+        let px = i64::from(point.x);
+        let py = i64::from(point.y);
+        px >= min_x && px <= max_x && py >= min_y && py <= max_y
     };
     if inside(from) && inside(to) {
         return Some((from, to));
@@ -373,9 +436,9 @@ fn clip_pencil_segment(from: Point, to: Point, width: i64, height: i64) -> Optio
         }
         true
     };
-    if !clip(-dx, x0)
+    if !clip(-dx, x0 - min_x as f64)
         || !clip(dx, max_x as f64 - x0)
-        || !clip(-dy, y0)
+        || !clip(-dy, y0 - min_y as f64)
         || !clip(dy, max_y as f64 - y0)
         || t0 > t1
     {
@@ -383,8 +446,8 @@ fn clip_pencil_segment(from: Point, to: Point, width: i64, height: i64) -> Optio
     }
     let point_at = |t: f64| {
         Point::new(
-            (x0 + dx * t).round().clamp(0.0, max_x as f64) as i32,
-            (y0 + dy * t).round().clamp(0.0, max_y as f64) as i32,
+            (x0 + dx * t).round().clamp(min_x as f64, max_x as f64) as i32,
+            (y0 + dy * t).round().clamp(min_y as f64, max_y as f64) as i32,
         )
     };
     Some((point_at(t0), point_at(t1)))
@@ -402,7 +465,7 @@ pub fn paint_line(
     from: Point,
     to: Point,
 ) {
-    let _ = paint_line_impl(surface, selection, color, settings, kind, from, to);
+    let _ = paint_line_impl(surface, selection, color, settings, kind, from, to, false);
 }
 
 /// Like [`paint_line`], but returns the union of the touched pixels.
@@ -415,9 +478,24 @@ pub fn paint_line_dirty(
     from: Point,
     to: Point,
 ) -> Option<Rect> {
-    paint_line_impl(surface, selection, color, settings, kind, from, to)
+    paint_line_impl(surface, selection, color, settings, kind, from, to, false)
 }
 
+/// Like [`paint_line_dirty`], but skips stamping `from` when `from != to` so
+/// consecutive drag segments never double-stamp the shared joint.
+pub fn paint_line_dirty_continue(
+    surface: &mut Surface,
+    selection: Option<&Selection>,
+    color: Rgba8,
+    settings: &BrushSettings,
+    kind: BrushKind,
+    from: Point,
+    to: Point,
+) -> Option<Rect> {
+    paint_line_impl(surface, selection, color, settings, kind, from, to, true)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn paint_line_impl(
     surface: &mut Surface,
     selection: Option<&Selection>,
@@ -426,6 +504,7 @@ fn paint_line_impl(
     kind: BrushKind,
     from: Point,
     to: Point,
+    skip_first: bool,
 ) -> Option<Rect> {
     if surface.is_empty() {
         return None;
@@ -450,7 +529,11 @@ fn paint_line_impl(
         0
     };
 
-    let mut dirty = stamp_impl(surface, selection, color, &settings, kind, from);
+    let mut dirty = if skip_first && from != to {
+        None
+    } else {
+        stamp_impl(surface, selection, color, &settings, kind, from)
+    };
     for i in 1..=steps {
         let t = i as f64 / steps as f64;
         let p = Point::new(
@@ -469,6 +552,13 @@ fn paint_line_impl(
 
 /// Default exposure for dodge and burn filter strokes.
 pub const DEFAULT_TONAL_EXPOSURE: f32 = 0.5;
+
+/// Default per-dab filter strength for blur and sharpen filter strokes.
+pub const DEFAULT_FILTER_STRENGTH: f32 = 1.0;
+
+fn default_filter_strength() -> f32 {
+    DEFAULT_FILTER_STRENGTH
+}
 
 /// Tonal range targeted by dodge and burn filter brushes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -514,12 +604,16 @@ impl std::fmt::Display for TonalRange {
     }
 }
 
-/// Options controlling dodge/burn tonal range and exposure for filter brushes.
+/// Options controlling dodge/burn tonal range, exposure, and blur/sharpen
+/// strength for filter brushes.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FilterBrushOptions {
     pub tonal_range: TonalRange,
     /// Strength in `[0.0, 1.0]` (default `0.5`).
     pub exposure: f32,
+    /// Per-dab strength in `[0.05, 1.0]` for Blur and Sharpen brushes (default `1.0`).
+    #[serde(default = "default_filter_strength")]
+    pub filter_strength: f32,
 }
 
 impl Default for FilterBrushOptions {
@@ -527,21 +621,29 @@ impl Default for FilterBrushOptions {
         Self {
             tonal_range: TonalRange::default(),
             exposure: DEFAULT_TONAL_EXPOSURE,
+            filter_strength: DEFAULT_FILTER_STRENGTH,
         }
     }
 }
 
 impl FilterBrushOptions {
-    /// Clamp `exposure` into `[0.0, 1.0]`; NaN falls back to [`DEFAULT_TONAL_EXPOSURE`].
+    /// Clamp `exposure` into `[0.0, 1.0]` and `filter_strength` into `[0.05, 1.0]`;
+    /// NaN falls back to [`DEFAULT_TONAL_EXPOSURE`] / [`DEFAULT_FILTER_STRENGTH`].
     pub fn sanitized(self) -> Self {
         let exposure = if self.exposure.is_nan() {
             DEFAULT_TONAL_EXPOSURE
         } else {
             self.exposure.clamp(0.0, 1.0)
         };
+        let filter_strength = if self.filter_strength.is_nan() {
+            DEFAULT_FILTER_STRENGTH
+        } else {
+            self.filter_strength.clamp(0.05, 1.0)
+        };
         Self {
             tonal_range: self.tonal_range,
             exposure,
+            filter_strength,
         }
     }
 }
@@ -852,8 +954,16 @@ fn filter_target(
     }
 }
 
-fn walk_stamps(from: Point, to: Point, settings: &BrushSettings, mut visit: impl FnMut(Point)) {
-    visit(from);
+fn walk_stamps_ex(
+    from: Point,
+    to: Point,
+    settings: &BrushSettings,
+    skip_first: bool,
+    mut visit: impl FnMut(Point),
+) {
+    if !(skip_first && from != to) {
+        visit(from);
+    }
     let dx = f64::from(to.x) - f64::from(from.x);
     let dy = f64::from(to.y) - f64::from(from.y);
     let distance = dx.hypot(dy);
@@ -908,13 +1018,45 @@ pub fn paint_smudge_line(
     to: Point,
     carry: &mut SmudgeCarry,
 ) -> Option<Rect> {
+    paint_smudge_line_ex(
+        surface,
+        selection,
+        settings,
+        carry,
+        from,
+        to,
+        96.0 / 255.0,
+        false,
+    )
+}
+
+/// Smear `carry` along the segment with configurable carry pickup/smear
+/// `strength` (`0.05..=1.0`; non-finite defaults to `96.0 / 255.0`) and
+/// optional `skip_first` to avoid double-stamping `from` when `from != to`.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_smudge_line_ex(
+    surface: &mut Surface,
+    selection: Option<&Selection>,
+    settings: &BrushSettings,
+    carry: &mut SmudgeCarry,
+    from: Point,
+    to: Point,
+    strength: f32,
+    skip_first: bool,
+) -> Option<Rect> {
     if surface.is_empty() {
         return None;
     }
     let settings = settings.sanitized();
     let geometry = DabGeometry::new(&settings);
+    let strength = if strength.is_finite() {
+        strength.clamp(0.05, 1.0)
+    } else {
+        96.0 / 255.0
+    };
+    let pickup = coverage_byte(strength);
     let mut dirty: Option<Rect> = None;
-    walk_stamps(from, to, &settings, |center| {
+    walk_stamps_ex(from, to, &settings, skip_first, |center| {
         let Some(pixel) = surface.get(center) else {
             return;
         };
@@ -950,7 +1092,7 @@ pub fn paint_smudge_line(
                 wrote = true;
             }
         }
-        carry.color = mix_rgba(carry.color, pixel, 96);
+        carry.color = mix_rgba(carry.color, pixel, pickup);
         if wrote {
             dirty = Some(match dirty {
                 Some(acc) => acc.union(clip).unwrap_or(acc),
@@ -984,9 +1126,10 @@ pub fn paint_filter_line(
     )
 }
 
-/// Blur, sharpen, dodge or burn along the segment with explicit tonal-range
-/// and exposure options. Alpha stays put for dodge and burn. A flat colour is
-/// an identity for blur and sharpen. Pixels outside the radius stay unchanged.
+/// Blur, sharpen, dodge or burn along the segment with explicit tonal-range,
+/// exposure, and filter-strength options. Alpha stays put for dodge and burn.
+/// A flat colour is an identity for blur and sharpen. Pixels outside the
+/// radius stay unchanged.
 pub fn paint_filter_line_with_options(
     surface: &mut Surface,
     selection: Option<&Selection>,
@@ -996,13 +1139,49 @@ pub fn paint_filter_line_with_options(
     from: Point,
     to: Point,
 ) -> Option<Rect> {
+    paint_filter_line_impl(
+        surface, selection, settings, filter, options, from, to, false,
+    )
+}
+
+/// Like [`paint_filter_line_with_options`], but skips stamping `from` when
+/// `from != to` so consecutive drag segments never double-stamp the joint.
+pub fn paint_filter_line_continue(
+    surface: &mut Surface,
+    selection: Option<&Selection>,
+    settings: &BrushSettings,
+    filter: FilterBrush,
+    options: FilterBrushOptions,
+    from: Point,
+    to: Point,
+) -> Option<Rect> {
+    paint_filter_line_impl(
+        surface, selection, settings, filter, options, from, to, true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_filter_line_impl(
+    surface: &mut Surface,
+    selection: Option<&Selection>,
+    settings: &BrushSettings,
+    filter: FilterBrush,
+    options: FilterBrushOptions,
+    from: Point,
+    to: Point,
+    skip_first: bool,
+) -> Option<Rect> {
     if surface.is_empty() {
         return None;
     }
     let settings = settings.sanitized();
     let options = options.sanitized();
+    let filter_scale = match filter {
+        FilterBrush::Blur | FilterBrush::Sharpen => options.filter_strength,
+        _ => 1.0,
+    };
     let mut dirty: Option<Rect> = None;
-    walk_stamps(from, to, &settings, |center| {
+    walk_stamps_ex(from, to, &settings, skip_first, |center| {
         let Some((geometry, bounds, patch)) = stamp_patch(surface, &settings, center) else {
             return;
         };
@@ -1024,6 +1203,7 @@ pub fn paint_filter_line_with_options(
                 if let Some(mask) = selection {
                     coverage *= f32::from(mask.coverage(point)) / 255.0;
                 }
+                coverage *= filter_scale;
                 let t = coverage_byte(coverage);
                 if t == 0 {
                     continue;
@@ -1765,20 +1945,29 @@ mod tests {
         let opts = FilterBrushOptions {
             tonal_range: TonalRange::Highlights,
             exposure: 0.75,
+            ..FilterBrushOptions::default()
         };
         let json = serde_json::to_string(&opts).unwrap();
         assert_eq!(
             serde_json::from_str::<FilterBrushOptions>(&json).unwrap(),
             opts
         );
+        // Missing `filter_strength` deserializes to default 1.0.
+        let legacy: FilterBrushOptions =
+            serde_json::from_str("{\"tonal_range\":\"midtones\",\"exposure\":0.5}").unwrap();
+        assert_eq!(legacy.filter_strength, DEFAULT_FILTER_STRENGTH);
         assert_eq!(
             FilterBrushOptions {
                 tonal_range: TonalRange::Shadows,
                 exposure: f32::NAN,
+                filter_strength: f32::NAN,
             }
-            .sanitized()
-            .exposure,
-            DEFAULT_TONAL_EXPOSURE
+            .sanitized(),
+            FilterBrushOptions {
+                tonal_range: TonalRange::Shadows,
+                exposure: DEFAULT_TONAL_EXPOSURE,
+                filter_strength: DEFAULT_FILTER_STRENGTH,
+            }
         );
     }
 
@@ -1794,6 +1983,7 @@ mod tests {
             let opts = FilterBrushOptions {
                 tonal_range: range,
                 exposure: 0.5,
+                ..FilterBrushOptions::default()
             };
             paint_filter_line_with_options(
                 &mut surface,
@@ -1854,6 +2044,7 @@ mod tests {
             let opts = FilterBrushOptions {
                 tonal_range: TonalRange::Midtones,
                 exposure,
+                ..FilterBrushOptions::default()
             };
             paint_filter_line_with_options(
                 &mut surface,
@@ -1917,6 +2108,7 @@ mod tests {
             FilterBrushOptions {
                 tonal_range: TonalRange::Midtones,
                 exposure: 0.5,
+                ..FilterBrushOptions::default()
             },
             center,
             center,
@@ -1940,6 +2132,7 @@ mod tests {
             FilterBrushOptions {
                 tonal_range: TonalRange::Midtones,
                 exposure: 1.0,
+                ..FilterBrushOptions::default()
             },
             center,
             center,
@@ -1959,6 +2152,7 @@ mod tests {
             FilterBrushOptions {
                 tonal_range: TonalRange::Midtones,
                 exposure: 0.5,
+                ..FilterBrushOptions::default()
             },
             center,
             center,
@@ -2035,5 +2229,345 @@ mod tests {
             4,
         );
         assert_eq!(extreme.len(), 4);
+    }
+
+    #[test]
+    fn paint_line_dirty_continue_avoids_joint_double_stamping() {
+        let settings = BrushSettings {
+            radius: 2.0,
+            hardness: 1.0,
+            opacity: 0.4,
+            spacing: 1.0,
+            ..BrushSettings::default()
+        };
+        let color = Rgba8::new(255, 0, 0, 255);
+        let p0 = Point::new(4, 10);
+        let p1 = Point::new(14, 10);
+        let p2 = Point::new(24, 10);
+
+        let mut single = Surface::transparent(32, 20);
+        paint_line_dirty(
+            &mut single,
+            None,
+            color,
+            &settings,
+            BrushKind::Paint,
+            p0,
+            p2,
+        );
+
+        let mut chained = Surface::transparent(32, 20);
+        paint_line_dirty(
+            &mut chained,
+            None,
+            color,
+            &settings,
+            BrushKind::Paint,
+            p0,
+            p1,
+        );
+        paint_line_dirty_continue(
+            &mut chained,
+            None,
+            color,
+            &settings,
+            BrushKind::Paint,
+            p1,
+            p2,
+        );
+
+        assert_eq!(
+            alpha_at(&chained, p1.x, p1.y),
+            alpha_at(&single, p1.x, p1.y),
+            "chained stroke must not double-stamp the joint"
+        );
+        assert_eq!(chained, single);
+    }
+
+    #[test]
+    fn filter_strength_scales_blur_and_sharpen_and_continue_skips_joint() {
+        let settings = BrushSettings {
+            radius: 2.0,
+            hardness: 1.0,
+            opacity: 1.0,
+            spacing: 1.0,
+            ..BrushSettings::default()
+        };
+        let center = Point::new(4, 4);
+
+        // Checker-like contrast at center: bright pixel surrounded by dark pixels.
+        let make_contrast = || {
+            let mut s = Surface::new(10, 10, Rgba8::opaque(40, 40, 40));
+            s.set(center, Rgba8::opaque(200, 200, 200));
+            s
+        };
+
+        // Blur with low strength moves center less than full strength.
+        let mut blur_low = make_contrast();
+        paint_filter_line_with_options(
+            &mut blur_low,
+            None,
+            &settings,
+            FilterBrush::Blur,
+            FilterBrushOptions {
+                filter_strength: 0.25,
+                ..FilterBrushOptions::default()
+            },
+            center,
+            center,
+        );
+        let mut blur_high = make_contrast();
+        paint_filter_line_with_options(
+            &mut blur_high,
+            None,
+            &settings,
+            FilterBrush::Blur,
+            FilterBrushOptions {
+                filter_strength: 1.0,
+                ..FilterBrushOptions::default()
+            },
+            center,
+            center,
+        );
+        let low_r = blur_low.get(center).unwrap().r;
+        let high_r = blur_high.get(center).unwrap().r;
+        assert!(
+            low_r < 200 && high_r < low_r,
+            "blur strength should scale effect: 200 -> low={low_r} -> high={high_r}"
+        );
+
+        // Sharpen with low strength moves center less than full strength.
+        let make_edge = || {
+            let mut s = Surface::new(10, 10, Rgba8::opaque(100, 100, 100));
+            s.set(center, Rgba8::opaque(130, 130, 130));
+            s
+        };
+        let mut sharp_low = make_edge();
+        paint_filter_line_with_options(
+            &mut sharp_low,
+            None,
+            &settings,
+            FilterBrush::Sharpen,
+            FilterBrushOptions {
+                filter_strength: 0.25,
+                ..FilterBrushOptions::default()
+            },
+            center,
+            center,
+        );
+        let mut sharp_high = make_edge();
+        paint_filter_line_with_options(
+            &mut sharp_high,
+            None,
+            &settings,
+            FilterBrush::Sharpen,
+            FilterBrushOptions {
+                filter_strength: 1.0,
+                ..FilterBrushOptions::default()
+            },
+            center,
+            center,
+        );
+        let slow_r = sharp_low.get(center).unwrap().r;
+        let shigh_r = sharp_high.get(center).unwrap().r;
+        assert!(
+            slow_r > 130 && shigh_r > slow_r,
+            "sharpen strength should scale effect: 130 -> low={slow_r} -> high={shigh_r}"
+        );
+
+        // paint_filter_line_continue chained across 2 segments matches a single stroke.
+        let p0 = Point::new(2, 4);
+        let p1 = Point::new(6, 4);
+        let p2 = Point::new(10, 4);
+        let opts = FilterBrushOptions {
+            tonal_range: TonalRange::Midtones,
+            exposure: 0.4,
+            filter_strength: 0.5,
+        };
+        let mut single = Surface::new(14, 9, Rgba8::opaque(100, 100, 100));
+        paint_filter_line_with_options(
+            &mut single,
+            None,
+            &settings,
+            FilterBrush::Dodge,
+            opts,
+            p0,
+            p2,
+        );
+        let mut chained = Surface::new(14, 9, Rgba8::opaque(100, 100, 100));
+        paint_filter_line_with_options(
+            &mut chained,
+            None,
+            &settings,
+            FilterBrush::Dodge,
+            opts,
+            p0,
+            p1,
+        );
+        paint_filter_line_continue(
+            &mut chained,
+            None,
+            &settings,
+            FilterBrush::Dodge,
+            opts,
+            p1,
+            p2,
+        );
+        assert_eq!(chained, single);
+    }
+
+    #[test]
+    fn smudge_line_ex_scales_strength_and_skips_joint() {
+        let settings = BrushSettings {
+            radius: 1.0,
+            hardness: 1.0,
+            opacity: 0.6,
+            spacing: 1.0,
+            ..BrushSettings::default()
+        };
+        let make_surface = || {
+            let mut s = Surface::new(16, 8, Rgba8::BLUE);
+            s.set(Point::new(2, 4), Rgba8::RED);
+            s
+        };
+
+        let mut low_s = make_surface();
+        let mut low_carry = SmudgeCarry::default();
+        paint_smudge_line_ex(
+            &mut low_s,
+            None,
+            &settings,
+            &mut low_carry,
+            Point::new(2, 4),
+            Point::new(8, 4),
+            0.1,
+            false,
+        );
+
+        let mut high_s = make_surface();
+        let mut high_carry = SmudgeCarry::default();
+        paint_smudge_line_ex(
+            &mut high_s,
+            None,
+            &settings,
+            &mut high_carry,
+            Point::new(2, 4),
+            Point::new(8, 4),
+            0.9,
+            false,
+        );
+
+        // Higher pickup strength picks up more of the underlying blue along the stroke.
+        assert!(
+            high_carry.color.b > low_carry.color.b,
+            "expected higher pickup strength to blend more underlying color into carry: low={:?}, high={:?}",
+            low_carry.color,
+            high_carry.color
+        );
+
+        // Chained smudge with skip_first matches single stroke.
+        let mut single = make_surface();
+        let mut single_carry = SmudgeCarry::default();
+        paint_smudge_line_ex(
+            &mut single,
+            None,
+            &settings,
+            &mut single_carry,
+            Point::new(2, 4),
+            Point::new(8, 4),
+            0.5,
+            false,
+        );
+        let mut chained = make_surface();
+        let mut chained_carry = SmudgeCarry::default();
+        paint_smudge_line_ex(
+            &mut chained,
+            None,
+            &settings,
+            &mut chained_carry,
+            Point::new(2, 4),
+            Point::new(5, 4),
+            0.5,
+            false,
+        );
+        paint_smudge_line_ex(
+            &mut chained,
+            None,
+            &settings,
+            &mut chained_carry,
+            Point::new(5, 4),
+            Point::new(8, 4),
+            0.5,
+            true,
+        );
+        assert_eq!(chained, single);
+        assert_eq!(chained_carry, single_carry);
+    }
+
+    #[test]
+    fn pencil_line_sized_paints_crisp_blocks_and_skips_joint() {
+        // Single click with size=3 paints exact 3x3 block centered on (5, 5).
+        let mut dot = Surface::transparent(12, 12);
+        let dirty = paint_pencil_line_sized(
+            &mut dot,
+            None,
+            Rgba8::RED,
+            Point::new(5, 5),
+            Point::new(5, 5),
+            3,
+            false,
+        );
+        assert_eq!(dirty, Some(Rect::new(4, 4, 3, 3)));
+        for y in 0..12 {
+            for x in 0..12 {
+                let inside = (4..=6).contains(&x) && (4..=6).contains(&y);
+                assert_eq!(
+                    dot.get(Point::new(x, y)),
+                    Some(if inside {
+                        Rgba8::RED
+                    } else {
+                        Rgba8::TRANSPARENT
+                    }),
+                    "({x},{y})"
+                );
+            }
+        }
+
+        // Semi-transparent chained stroke with skip_first has uniform alpha (no joint double-blend).
+        let semi = Rgba8::new(0, 200, 100, 128);
+        let mut single = Surface::transparent(24, 12);
+        paint_pencil_line_sized(
+            &mut single,
+            None,
+            semi,
+            Point::new(4, 6),
+            Point::new(16, 6),
+            3,
+            false,
+        );
+        let mut chained = Surface::transparent(24, 12);
+        paint_pencil_line_sized(
+            &mut chained,
+            None,
+            semi,
+            Point::new(4, 6),
+            Point::new(10, 6),
+            3,
+            false,
+        );
+        paint_pencil_line_sized(
+            &mut chained,
+            None,
+            semi,
+            Point::new(10, 6),
+            Point::new(16, 6),
+            3,
+            true,
+        );
+        assert_eq!(chained, single);
+        // Every painted pixel has exact single-pass alpha 128 (crisp, un-antialiased).
+        for px in chained.pixels() {
+            assert!(px.a == 0 || px.a == 128, "unexpected pixel alpha: {px:?}");
+        }
     }
 }
