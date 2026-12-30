@@ -1515,6 +1515,29 @@ impl Document {
         &mut self.layers[top]
     }
 
+    /// Split-borrow the active layer mutably alongside the optional selection
+    /// immutably without cloning the selection mask.
+    pub fn active_layer_and_selection_mut(&mut self) -> (&mut Layer, Option<&Selection>) {
+        let top = self.active_path.first().copied().unwrap_or(0);
+        let child = self.active_path.get(1).copied();
+        let layer = if let Some(child) = child
+            && self.layers.get(top).is_some_and(Layer::is_group)
+            && child < self.layers[top].children.len()
+        {
+            &mut self.layers[top].children[child]
+        } else {
+            &mut self.layers[top]
+        };
+        (layer, self.selection.as_ref())
+    }
+
+    /// Split-borrow the active layer's surface mutably alongside the optional
+    /// selection immutably without cloning the selection mask.
+    pub fn active_layer_surface_and_selection_mut(&mut self) -> (&mut Surface, Option<&Selection>) {
+        let (layer, selection) = self.active_layer_and_selection_mut();
+        (&mut layer.surface, selection)
+    }
+
     pub fn selection(&self) -> Option<&Selection> {
         self.selection.as_ref()
     }

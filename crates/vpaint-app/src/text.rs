@@ -88,8 +88,8 @@ pub(crate) enum FamilyFallback {
 /// through fontdue reliably. Every other name is included only when fontdue
 /// can rasterize a basic Latin glyph, so a selected family cannot silently
 /// paint nothing or fall back to DejaVu while still appearing chosen.
-pub(crate) fn system_families() -> Vec<String> {
-    validated_families().clone()
+pub(crate) fn system_families() -> &'static [String] {
+    validated_families().as_slice()
 }
 
 fn validated_families() -> &'static Vec<String> {
@@ -1357,7 +1357,7 @@ mod tests {
         // Faces that parse but rasterize empty (Cantarell VF under release
         // fontdue) are omitted by `validated_families`. Listed names must paint
         // and must not be a silent DejaVu swap.
-        for family in &families {
+        for family in families {
             let mut surface = Surface::new(64, 32, Rgba8::WHITE);
             assert!(
                 render_text_with_family(

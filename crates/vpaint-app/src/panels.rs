@@ -4074,7 +4074,7 @@ impl super::app::EditorApp {
                     egui::ComboBox::from_id_salt("vpaint_path_font_family")
                         .selected_text(self.path_font_family.clone())
                         .show_ui(ui, |ui| {
-                            for family in &families {
+                            for family in families {
                                 crate::theme::selectable_value(
                                     ui,
                                     &mut self.path_font_family,
@@ -4261,7 +4261,7 @@ impl super::app::EditorApp {
             egui::ComboBox::from_id_salt("vpaint_text_sidebar_family")
                 .selected_text(self.text_params.family.clone())
                 .show_ui(ui, |ui| {
-                    for family in &families {
+                    for family in families {
                         crate::theme::selectable_value(
                             ui,
                             &mut self.text_params.family,
@@ -8094,7 +8094,7 @@ impl super::app::EditorApp {
                         .selected_text(self.text_params.family.clone())
                         .width(240.0)
                         .show_ui(ui, |ui| {
-                            for family in &families {
+                            for family in families {
                                 crate::theme::selectable_value(
                                     ui,
                                     &mut self.text_params.family,

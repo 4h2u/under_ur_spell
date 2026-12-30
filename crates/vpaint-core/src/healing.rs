@@ -21,10 +21,11 @@ pub fn healing_stamp(
     settings: &BrushSettings,
     strength: f32,
 ) -> Option<Rect> {
+    let geometry = DabGeometry::new(settings);
     let offset_x = i64::from(source_origin.x) - i64::from(target.x);
     let offset_y = i64::from(source_origin.y) - i64::from(target.y);
     healing_stamp_offset(
-        surface, selection, source, offset_x, offset_y, target, settings, strength,
+        surface, selection, source, offset_x, offset_y, target, &geometry, strength,
     )
 }
 
@@ -36,13 +37,12 @@ fn healing_stamp_offset(
     offset_x: i64,
     offset_y: i64,
     target: Point,
-    settings: &BrushSettings,
+    geometry: &DabGeometry,
     strength: f32,
 ) -> Option<Rect> {
     if surface.is_empty() || source.is_empty() {
         return None;
     }
-    let geometry = DabGeometry::new(settings);
     let strength = if strength.is_finite() {
         strength.clamp(0.0, 1.0)
     } else {
@@ -51,8 +51,12 @@ fn healing_stamp_offset(
     let clip = geometry.bounds(target).intersect(surface.bounds())?;
     let width = surface.width() as usize;
     let pixels = surface.pixels_mut();
-    let mut dirty: Option<Rect> = None;
+    let mut dirty_min_x = i32::MAX;
+    let mut dirty_max_x = i32::MIN;
+    let mut dirty_min_y = i32::MAX;
+    let mut dirty_max_y = i32::MIN;
     for y in clip.y..clip.bottom() {
+        let row_offset = y as usize * width;
         for x in clip.x..clip.right() {
             let point = Point::new(x, y);
             let Some(coverage) = geometry.coverage(target, point) else {
@@ -68,7 +72,6 @@ fn healing_stamp_offset(
                 }
                 None => 1.0,
             };
-            let original = pixels[y as usize * width + x as usize];
             let source_x = i64::from(x) + offset_x;
             let source_y = i64::from(y) + offset_y;
             if source_x < i32::MIN as i64
@@ -81,6 +84,8 @@ fn healing_stamp_offset(
             let Some(sample) = source.get(Point::new(source_x as i32, source_y as i32)) else {
                 continue;
             };
+            let idx = row_offset + x as usize;
+            let original = pixels[idx];
             let amount = (coverage * strength * selection_cov).clamp(0.0, 1.0);
             let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * amount).round() as u8;
             let updated = Rgba8::new(
@@ -90,16 +95,24 @@ fn healing_stamp_offset(
                 original.a,
             );
             if updated != original {
-                pixels[y as usize * width + x as usize] = updated;
-                let rect = Rect::new(x, y, 1, 1);
-                dirty = Some(match dirty {
-                    Some(current) => current.union(rect).unwrap_or(current),
-                    None => rect,
-                });
+                pixels[idx] = updated;
+                dirty_min_x = dirty_min_x.min(x);
+                dirty_max_x = dirty_max_x.max(x);
+                dirty_min_y = dirty_min_y.min(y);
+                dirty_max_y = dirty_max_y.max(y);
             }
         }
     }
-    dirty
+    if dirty_min_x <= dirty_max_x && dirty_min_y <= dirty_max_y {
+        Some(Rect::new(
+            dirty_min_x,
+            dirty_min_y,
+            (dirty_max_x - dirty_min_x + 1) as u32,
+            (dirty_max_y - dirty_min_y + 1) as u32,
+        ))
+    } else {
+        None
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -164,21 +177,19 @@ fn healing_line_impl(
     strength: f32,
     skip_first: bool,
 ) -> Option<Rect> {
+    let geometry = DabGeometry::new(settings);
     if from == to {
-        return healing_stamp(
-            surface,
-            selection,
-            source,
-            source_origin,
-            from,
-            settings,
-            strength,
+        let offset_x = i64::from(source_origin.x) - i64::from(from.x);
+        let offset_y = i64::from(source_origin.y) - i64::from(from.y);
+        return healing_stamp_offset(
+            surface, selection, source, offset_x, offset_y, from, &geometry, strength,
         );
     }
     let dx = i64::from(to.x) - i64::from(from.x);
     let dy = i64::from(to.y) - i64::from(from.y);
     let distance = (dx as f32).hypot(dy as f32);
-    let step = (settings.sanitized().radius * settings.sanitized().spacing).max(1.0);
+    let sanitized = settings.sanitized();
+    let step = (sanitized.radius * sanitized.spacing).max(1.0);
     let steps = (distance / step).ceil().clamp(1.0, 100_000.0) as usize;
     let offset_x = i64::from(source_origin.x) - i64::from(from.x);
     let offset_y = i64::from(source_origin.y) - i64::from(from.y);
@@ -191,7 +202,7 @@ fn healing_line_impl(
             (from.y as f32 + dy as f32 * t).round() as i32,
         );
         if let Some(rect) = healing_stamp_offset(
-            surface, selection, source, offset_x, offset_y, point, settings, strength,
+            surface, selection, source, offset_x, offset_y, point, &geometry, strength,
         ) {
             dirty = Some(match dirty {
                 Some(current) => current.union(rect).unwrap_or(current),
@@ -288,10 +299,20 @@ pub fn spot_healing_stamp(
     settings: &BrushSettings,
     strength: f32,
 ) -> Option<Rect> {
+    let geometry = DabGeometry::new(settings);
+    spot_healing_stamp_with_geometry(surface, selection, target, &geometry, strength)
+}
+
+fn spot_healing_stamp_with_geometry(
+    surface: &mut Surface,
+    selection: Option<&Selection>,
+    target: Point,
+    geometry: &DabGeometry,
+    strength: f32,
+) -> Option<Rect> {
     if surface.is_empty() {
         return None;
     }
-    let geometry = DabGeometry::new(settings);
     let strength = if strength.is_finite() {
         strength.clamp(0.0, 1.0)
     } else {
@@ -305,12 +326,22 @@ pub fn spot_healing_stamp(
     let ring_r = radius + 2.0;
     let pad = (f64::from(ring_r) + f64::from(radius) * 0.35 + 2.0).ceil() as i64;
     let snapshot = SpotSnapshot::capture(surface, target, pad)?;
+    let ring_offsets: [(f32, f32); 8] =
+        std::array::from_fn(|i| (SPOT_RING_DIRS[i].0 * ring_r, SPOT_RING_DIRS[i].1 * ring_r));
 
     let width = surface.width() as usize;
     let pixels = surface.pixels_mut();
-    let mut dirty: Option<Rect> = None;
+    let target_x_f64 = f64::from(target.x);
+    let target_y_f64 = f64::from(target.y);
+    let mut dirty_min_x = i32::MAX;
+    let mut dirty_max_x = i32::MIN;
+    let mut dirty_min_y = i32::MAX;
+    let mut dirty_max_y = i32::MIN;
 
     for y in clip.y..clip.bottom() {
+        let row_offset = y as usize * width;
+        let ly = (i64::from(y) - i64::from(target.y)) as f32;
+        let ly_scaled = ly * 0.35;
         for x in clip.x..clip.right() {
             let point = Point::new(x, y);
             let Some(coverage) = geometry.coverage(target, point) else {
@@ -327,25 +358,25 @@ pub fn spot_healing_stamp(
                 None => 1.0,
             };
             let lx = (i64::from(x) - i64::from(target.x)) as f32;
-            let ly = (i64::from(y) - i64::from(target.y)) as f32;
+            let lx_scaled = lx * 0.35;
 
             let mut sum_r = 0.0_f32;
             let mut sum_g = 0.0_f32;
             let mut sum_b = 0.0_f32;
             let mut sum_w = 0.0_f32;
 
-            for &(dx, dy) in &SPOT_RING_DIRS {
-                let rx = dx * ring_r;
-                let ry = dy * ring_r;
-                let sx = (f64::from(target.x) + f64::from(rx + lx * 0.35)).round() as i64;
-                let sy = (f64::from(target.y) + f64::from(ry + ly * 0.35)).round() as i64;
+            for &(rx, ry) in &ring_offsets {
+                let sx = (target_x_f64 + f64::from(rx + lx_scaled)).round() as i64;
+                let sy = (target_y_f64 + f64::from(ry + ly_scaled)).round() as i64;
                 let Some(sample) = snapshot.get(sx, sy) else {
                     continue;
                 };
                 if sample.a == 0 {
                     continue;
                 }
-                let dist = (rx - lx).hypot(ry - ly).max(1.0);
+                let ddx = rx - lx;
+                let ddy = ry - ly;
+                let dist = (ddx * ddx + ddy * ddy).sqrt().max(1.0);
                 let w = 1.0 / dist;
                 sum_r += f32::from(sample.r) * w;
                 sum_g += f32::from(sample.g) * w;
@@ -359,7 +390,8 @@ pub fn spot_healing_stamp(
             let sample_r = (sum_r / sum_w).clamp(0.0, 255.0);
             let sample_g = (sum_g / sum_w).clamp(0.0, 255.0);
             let sample_b = (sum_b / sum_w).clamp(0.0, 255.0);
-            let original = pixels[y as usize * width + x as usize];
+            let idx = row_offset + x as usize;
+            let original = pixels[idx];
             let amount = (coverage * strength * selection_cov).clamp(0.0, 1.0);
             let mix = |a: u8, b: f32| {
                 (f32::from(a) + (b - f32::from(a)) * amount)
@@ -373,16 +405,24 @@ pub fn spot_healing_stamp(
                 original.a,
             );
             if updated != original {
-                pixels[y as usize * width + x as usize] = updated;
-                let rect = Rect::new(x, y, 1, 1);
-                dirty = Some(match dirty {
-                    Some(current) => current.union(rect).unwrap_or(current),
-                    None => rect,
-                });
+                pixels[idx] = updated;
+                dirty_min_x = dirty_min_x.min(x);
+                dirty_max_x = dirty_max_x.max(x);
+                dirty_min_y = dirty_min_y.min(y);
+                dirty_max_y = dirty_max_y.max(y);
             }
         }
     }
-    dirty
+    if dirty_min_x <= dirty_max_x && dirty_min_y <= dirty_max_y {
+        Some(Rect::new(
+            dirty_min_x,
+            dirty_min_y,
+            (dirty_max_x - dirty_min_x + 1) as u32,
+            (dirty_max_y - dirty_min_y + 1) as u32,
+        ))
+    } else {
+        None
+    }
 }
 
 /// Apply automatic spot healing along the stroke segment from `from` to `to`.
@@ -422,8 +462,9 @@ fn spot_healing_line_impl(
     if surface.is_empty() {
         return None;
     }
+    let geometry = DabGeometry::new(settings);
     if from == to {
-        return spot_healing_stamp(surface, selection, from, settings, strength);
+        return spot_healing_stamp_with_geometry(surface, selection, from, &geometry, strength);
     }
     let dx = i64::from(to.x) - i64::from(from.x);
     let dy = i64::from(to.y) - i64::from(from.y);
@@ -439,7 +480,9 @@ fn spot_healing_line_impl(
             (f64::from(from.x) + dx as f64 * t).round() as i32,
             (f64::from(from.y) + dy as f64 * t).round() as i32,
         );
-        if let Some(rect) = spot_healing_stamp(surface, selection, point, settings, strength) {
+        if let Some(rect) =
+            spot_healing_stamp_with_geometry(surface, selection, point, &geometry, strength)
+        {
             dirty = Some(match dirty {
                 Some(current) => current.union(rect).unwrap_or(current),
                 None => rect,

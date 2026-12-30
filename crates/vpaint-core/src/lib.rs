@@ -58,6 +58,7 @@ pub use brush::{
     paint_filter_line, paint_filter_line_continue, paint_filter_line_with_options, paint_line,
     paint_line_dirty, paint_line_dirty_continue, paint_pencil_line, paint_pencil_line_sized,
     paint_smudge_line, paint_smudge_line_ex, stamp, stamp_dirty, symmetry_points,
+    symmetry_segment_pairs,
 };
 pub use clone_stamp::{clone_line, clone_stamp, clone_stamp_line_continue};
 pub use color::Rgba8;

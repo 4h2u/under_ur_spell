@@ -13,6 +13,52 @@ fn midpoint(a: egui::Pos2, b: egui::Pos2) -> egui::Pos2 {
     egui::pos2((a.x + b.x) / 2.0, (a.y + b.y) / 2.0)
 }
 
+/// Liang–Barsky line clipping against an axis-aligned rectangle.
+fn clip_segment_to_rect(
+    p0: egui::Pos2,
+    p1: egui::Pos2,
+    rect: egui::Rect,
+) -> Option<(egui::Pos2, egui::Pos2)> {
+    let dx = p1.x - p0.x;
+    let dy = p1.y - p0.y;
+    let mut t0 = 0.0_f32;
+    let mut t1 = 1.0_f32;
+    let tests = [
+        (-dx, p0.x - rect.min.x),
+        (dx, rect.max.x - p0.x),
+        (-dy, p0.y - rect.min.y),
+        (dy, rect.max.y - p0.y),
+    ];
+    for (p, q) in tests {
+        if p.abs() <= 1e-6 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return None;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return None;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    Some((
+        egui::pos2(p0.x + t0 * dx, p0.y + t0 * dy),
+        egui::pos2(p0.x + t1 * dx, p0.y + t1 * dy),
+    ))
+}
+
 fn draw_dashed_segment(
     painter: &egui::Painter,
     p0: egui::Pos2,
@@ -21,17 +67,26 @@ fn draw_dashed_segment(
     gap: f32,
     stroke: egui::Stroke,
 ) {
-    let delta = p1 - p0;
+    let clip = painter.clip_rect().expand(stroke.width + 2.0);
+    let Some((c0, c1)) = clip_segment_to_rect(p0, p1, clip) else {
+        return;
+    };
+    let delta = c1 - c0;
     let len = delta.length();
     if !len.is_finite() || len <= 0.5 || dash <= 0.0 {
         return;
     }
     let dir = delta / len;
     let step = dash + gap.max(0.0);
-    let mut t = 0.0_f32;
+    // Preserve dash phase relative to the original p0 so dashes don't swim on pan/zoom.
+    let start_offset = (c0 - p0).dot(dir).max(0.0);
+    let mut t = -(start_offset % step);
     while t < len {
-        let end = (t + dash).min(len);
-        painter.line_segment([p0 + dir * t, p0 + dir * end], stroke);
+        let seg_start = t.max(0.0);
+        let seg_end = (t + dash).min(len);
+        if seg_end > seg_start {
+            painter.line_segment([c0 + dir * seg_start, c0 + dir * seg_end], stroke);
+        }
         t += step;
     }
 }
@@ -3520,17 +3575,12 @@ impl EditorApp {
             return;
         }
         let accent = self.accent_color();
-        let closed_committed = self.path_closed && self.path_points.len() >= 3;
-        let committed_sampled = vpaint_core::sample_path_points(
-            &self.path_points,
-            self.path_line_mode,
-            self.path_smoothness,
-            closed_committed,
-        );
-
+        let has_cursor_segment = self
+            .path_cursor
+            .is_some_and(|cursor| self.path_points.last() != Some(&cursor));
         let mut preview_ctrl = self.path_points.clone();
         if let Some(cursor) = self.path_cursor
-            && preview_ctrl.last() != Some(&cursor)
+            && has_cursor_segment
         {
             preview_ctrl.push(cursor);
         }
@@ -3680,26 +3730,41 @@ impl EditorApp {
         }
 
         // Live preview of optional text along the committed sampled path (matching commit_path).
-        if !self.path_text.is_empty() && committed_sampled.len() >= 2 {
-            let color = egui::Color32::from_rgba_unmultiplied(
-                self.color.r,
-                self.color.g,
-                self.color.b,
-                235,
-            );
-            let font = egui::FontId::proportional((self.path_text_size * self.zoom).max(1.0));
-            for (ch, doc_position) in crate::text::polyline_char_anchors(
-                &committed_sampled,
-                &self.path_text,
-                self.path_offset,
-            ) {
-                painter.text(
-                    self.doc_to_screen(doc_position),
-                    egui::Align2::LEFT_BOTTOM,
-                    ch.to_string(),
-                    font.clone(),
-                    color,
+        if !self.path_text.is_empty() && self.path_points.len() >= 2 {
+            let committed_owned;
+            let committed_sampled: &[Point] = if has_cursor_segment {
+                let closed_committed = self.path_closed && self.path_points.len() >= 3;
+                committed_owned = vpaint_core::sample_path_points(
+                    &self.path_points,
+                    self.path_line_mode,
+                    self.path_smoothness,
+                    closed_committed,
                 );
+                &committed_owned
+            } else {
+                &preview_sampled
+            };
+            if committed_sampled.len() >= 2 {
+                let color = egui::Color32::from_rgba_unmultiplied(
+                    self.color.r,
+                    self.color.g,
+                    self.color.b,
+                    235,
+                );
+                let font = egui::FontId::proportional((self.path_text_size * self.zoom).max(1.0));
+                for (ch, doc_position) in crate::text::polyline_char_anchors(
+                    committed_sampled,
+                    &self.path_text,
+                    self.path_offset,
+                ) {
+                    painter.text(
+                        self.doc_to_screen(doc_position),
+                        egui::Align2::LEFT_BOTTOM,
+                        ch.to_string(),
+                        font.clone(),
+                        color,
+                    );
+                }
             }
         }
 
@@ -4682,17 +4747,33 @@ impl EditorApp {
                 }
             }
             Tool::Eyedropper => {
+                let last_id = egui::Id::new("vpaint_eyedropper_last");
+                if response.drag_stopped_by(primary) || response.drag_stopped_by(secondary) {
+                    ctx.data_mut(|d| d.remove_temp::<(Point, bool)>(last_id));
+                }
                 if point_inside {
-                    if response.clicked_by(primary)
-                        || response.drag_started_by(primary)
-                        || response.dragged_by(primary)
-                    {
+                    let primary_click =
+                        response.clicked_by(primary) || response.drag_started_by(primary);
+                    let secondary_click =
+                        response.clicked_by(secondary) || response.drag_started_by(secondary);
+                    if primary_click {
                         self.pick_color_at_target(doc_point, false);
-                    } else if response.clicked_by(secondary)
-                        || response.drag_started_by(secondary)
-                        || response.dragged_by(secondary)
-                    {
+                        ctx.data_mut(|d| d.insert_temp(last_id, (doc_point, false)));
+                    } else if response.dragged_by(primary) {
+                        let prev = ctx.data(|d| d.get_temp::<(Point, bool)>(last_id));
+                        if prev != Some((doc_point, false)) {
+                            self.pick_color_at_target(doc_point, false);
+                            ctx.data_mut(|d| d.insert_temp(last_id, (doc_point, false)));
+                        }
+                    } else if secondary_click {
                         self.pick_color_at_target(doc_point, true);
+                        ctx.data_mut(|d| d.insert_temp(last_id, (doc_point, true)));
+                    } else if response.dragged_by(secondary) {
+                        let prev = ctx.data(|d| d.get_temp::<(Point, bool)>(last_id));
+                        if prev != Some((doc_point, true)) {
+                            self.pick_color_at_target(doc_point, true);
+                            ctx.data_mut(|d| d.insert_temp(last_id, (doc_point, true)));
+                        }
                     }
                 }
             }

@@ -347,17 +347,10 @@ impl PasteTransform {
         )
     }
 
-    pub(crate) fn with_original_selection(
-        content: Surface,
+    pub(crate) fn mask_from_selection(
+        content: &Surface,
         selection: &vpaint_core::Selection,
-        layer_base: Surface,
-        layer_path: Vec<usize>,
-        at: Point,
-        previous_tool: Tool,
-        previous_dirty: bool,
-        history_undo_len: usize,
-        original_selection: Option<vpaint_core::Selection>,
-    ) -> Self {
+    ) -> Surface {
         let bounds = selection.bounds().unwrap_or(vpaint_core::geom::Rect::new(
             0,
             0,
@@ -374,6 +367,21 @@ impl PasteTransform {
                 );
             }
         }
+        mask
+    }
+
+    pub(crate) fn with_original_selection(
+        content: Surface,
+        selection: &vpaint_core::Selection,
+        layer_base: Surface,
+        layer_path: Vec<usize>,
+        at: Point,
+        previous_tool: Tool,
+        previous_dirty: bool,
+        history_undo_len: usize,
+        original_selection: Option<vpaint_core::Selection>,
+    ) -> Self {
+        let mask = Self::mask_from_selection(&content, selection);
         let initial_bounds = vpaint_core::Rect::new(at.x, at.y, content.width(), content.height());
         let base_uniform = layer_base
             .pixels()
@@ -867,6 +875,14 @@ pub(crate) struct LiveEffectPreview {
     pub(crate) base: Document,
     pub(crate) last_spec: EffectSpec,
     pub(crate) last_update: std::time::Instant,
+}
+
+/// Live gradient drag preview: snapshots only the active layer surface.
+pub(crate) struct GradientPreview {
+    pub(crate) active_path: Vec<usize>,
+    pub(crate) base_surface: vpaint_core::Surface,
+    pub(crate) last_update: std::time::Instant,
+    pub(crate) last_endpoints: Option<(Point, Point)>,
 }
 
 /// Minimum gap between two live-preview updates.
@@ -2612,6 +2628,7 @@ pub(crate) struct EditorApp {
     saved_settings: PersistedSettings,
     pub(crate) settings_dirty: bool,
     last_settings_save: Instant,
+    last_settings_check: Instant,
 
     pub(crate) zoom: f32,
     /// Screen offset of the document origin relative to `canvas_rect.min`.
@@ -2688,6 +2705,8 @@ pub(crate) struct EditorApp {
     pub(crate) favorite_effects: Vec<crate::effect_menu::EffectMenuId>,
     /// Active live preview (canvas) with the base document.
     pub(crate) live_effect_preview: Option<LiveEffectPreview>,
+    /// Active live gradient drag preview (snapshots only the active layer surface).
+    pub(crate) gradient_preview: Option<GradientPreview>,
     /// “Layer properties” and “Image information” dialogs.
     pub(crate) show_layer_properties_dialog: bool,
     pub(crate) layer_properties: LayerPropertiesState,
@@ -3388,6 +3407,7 @@ impl EditorApp {
             saved_settings: settings.clone(),
             settings_dirty: false,
             last_settings_save: Instant::now(),
+            last_settings_check: Instant::now(),
             zoom: 1.0,
             offset: egui::Vec2::ZERO,
             scroll_hold: None,
@@ -3442,6 +3462,7 @@ impl EditorApp {
             recent_effects,
             favorite_effects,
             live_effect_preview: None,
+            gradient_preview: None,
             show_layer_properties_dialog: false,
             layer_properties: LayerPropertiesState::default(),
             show_image_info_dialog: false,
@@ -4381,15 +4402,28 @@ impl EditorApp {
 
     /// Writes changed settings in a batch (max about once per second).
     fn persist_settings_if_needed(&mut self) {
+        let now = Instant::now();
+        if self.settings_dirty {
+            if now.duration_since(self.last_settings_save) < Duration::from_secs(1) {
+                return;
+            }
+        } else if now.duration_since(self.last_settings_check) < Duration::from_millis(500) {
+            return;
+        } else {
+            self.last_settings_check = now;
+        }
         let current = self.current_settings();
         if current != self.saved_settings {
             self.settings_dirty = true;
         }
-        if self.settings_dirty && self.last_settings_save.elapsed() >= Duration::from_secs(1) {
+        if self.settings_dirty
+            && now.duration_since(self.last_settings_save) >= Duration::from_secs(1)
+        {
             crate::settings::save_in(&current, self.portable_root());
             self.saved_settings = current;
             self.settings_dirty = false;
-            self.last_settings_save = Instant::now();
+            self.last_settings_save = now;
+            self.last_settings_check = now;
         }
     }
 
@@ -4959,6 +4993,7 @@ impl EditorApp {
             self.doc = preview.base;
             self.fit_pending = old_size != (self.doc.width(), self.doc.height());
             self.gpu_dirty = true;
+            self.clear_partial_upload();
             self.effect_preview.clear();
         }
     }
@@ -4966,11 +5001,12 @@ impl EditorApp {
     /// Central hook after drawing: without an open effect dialog a
     /// leftover live preview is reset (Esc/window close).
     pub(crate) fn finish_live_effect_preview(&mut self) {
-        if !self.any_effect_dialog_open()
-            && !matches!(self.drag, Some(DragState::Gradient { .. }))
-            && self.live_effect_preview.is_some()
-        {
+        if !self.any_effect_dialog_open() && self.live_effect_preview.is_some() {
             self.discard_live_effect_preview();
+        }
+        if !matches!(self.drag, Some(DragState::Gradient { .. })) && self.gradient_preview.is_some()
+        {
+            self.cancel_gradient_preview();
         }
     }
 
@@ -6641,7 +6677,12 @@ impl eframe::App for EditorApp {
             let interactive_drag = self.stroke.is_some()
                 || self.clone_stroke.is_some()
                 || self.recolor_stroke.is_some()
-                || matches!(self.drag, Some(DragState::Move { .. }));
+                || self.pencil_last.is_some()
+                || self.paste_drag.is_some()
+                || matches!(
+                    self.drag,
+                    Some(DragState::Move { .. } | DragState::Gradient { .. })
+                );
             let now = Instant::now();
             let due = !interactive_drag
                 || self
@@ -9567,10 +9608,11 @@ mod tests {
         });
         app.preview_gradient_drag(Point::new(0, 0), Point::new(10, 0));
         app.finish_live_effect_preview();
-        assert!(app.live_effect_preview.is_some());
+        assert!(app.gradient_preview.is_some());
+        assert!(app.live_effect_preview.is_none());
         app.drag = None;
         app.finish_live_effect_preview();
-        assert!(app.live_effect_preview.is_none());
+        assert!(app.gradient_preview.is_none());
     }
 
     #[test]

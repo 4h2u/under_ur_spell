@@ -60,31 +60,69 @@ fn liquify_falloff(distance: f32, radius: f32, hardness: f32) -> f32 {
     u * u * (3.0 - 2.0 * u)
 }
 
-fn sample(surface: &Surface, x: f32, y: f32) -> Rgba8 {
-    let x0 = x.floor() as i32;
-    let y0 = y.floor() as i32;
-    let fx = x - x0 as f32;
-    let fy = y - y0 as f32;
-    let get = |px, py| {
-        surface
-            .get(Point::new(px, py))
-            .unwrap_or(Rgba8::TRANSPARENT)
-    };
-    let a = get(x0, y0);
-    let b = get(x0 + 1, y0);
-    let c = get(x0, y0 + 1);
-    let d = get(x0 + 1, y0 + 1);
-    let channel = |select: fn(Rgba8) -> u8| {
-        let top = select(a) as f32 * (1.0 - fx) + select(b) as f32 * fx;
-        let bottom = select(c) as f32 * (1.0 - fx) + select(d) as f32 * fx;
-        (top * (1.0 - fy) + bottom * fy).round().clamp(0.0, 255.0) as u8
-    };
-    Rgba8::new(
-        channel(|p| p.r),
-        channel(|p| p.g),
-        channel(|p| p.b),
-        channel(|p| p.a),
-    )
+#[inline]
+fn sample_patch(
+    patch: &[Rgba8],
+    patch_x: i32,
+    patch_y: i32,
+    patch_w: usize,
+    patch_h: usize,
+    x: f32,
+    y: f32,
+) -> Rgba8 {
+    let max_lx = (patch_w - 1) as f32;
+    let max_ly = (patch_h - 1) as f32;
+    let lx = (x - patch_x as f32).clamp(0.0, max_lx);
+    let ly = (y - patch_y as f32).clamp(0.0, max_ly);
+    let x0 = lx.floor() as usize;
+    let y0 = ly.floor() as usize;
+    let x1 = (x0 + 1).min(patch_w - 1);
+    let y1 = (y0 + 1).min(patch_h - 1);
+    let fx = lx - x0 as f32;
+    let fy = ly - y0 as f32;
+
+    let row0 = y0 * patch_w;
+    let row1 = y1 * patch_w;
+    let p00 = patch[row0 + x0];
+    let p10 = patch[row0 + x1];
+    let p01 = patch[row1 + x0];
+    let p11 = patch[row1 + x1];
+
+    let inv_fx = 1.0 - fx;
+    let inv_fy = 1.0 - fy;
+    let wa00 = inv_fx * inv_fy * f32::from(p00.a);
+    let wa10 = fx * inv_fy * f32::from(p10.a);
+    let wa01 = inv_fx * fy * f32::from(p01.a);
+    let wa11 = fx * fy * f32::from(p11.a);
+
+    let a = wa00 + wa10 + wa01 + wa11;
+    let a_u8 = a.round().clamp(0.0, 255.0) as u8;
+    if a_u8 == 0 {
+        return Rgba8::TRANSPARENT;
+    }
+    let inv_a = 1.0 / a;
+    let r = ((f32::from(p00.r) * wa00
+        + f32::from(p10.r) * wa10
+        + f32::from(p01.r) * wa01
+        + f32::from(p11.r) * wa11)
+        * inv_a)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    let g = ((f32::from(p00.g) * wa00
+        + f32::from(p10.g) * wa10
+        + f32::from(p01.g) * wa01
+        + f32::from(p11.g) * wa11)
+        * inv_a)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    let b = ((f32::from(p00.b) * wa00
+        + f32::from(p10.b) * wa10
+        + f32::from(p01.b) * wa01
+        + f32::from(p11.b) * wa11)
+        * inv_a)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    Rgba8::new(r, g, b, a_u8)
 }
 
 pub fn liquify_dab(
@@ -95,6 +133,7 @@ pub fn liquify_dab(
     mode: LiquifyMode,
     options: LiquifyOptions,
 ) -> Option<Rect> {
+    let mut scratch = Vec::new();
     liquify_dab_f32(
         surface,
         selection,
@@ -104,6 +143,7 @@ pub fn liquify_dab(
         delta.y as f32,
         mode,
         options,
+        &mut scratch,
     )
 }
 
@@ -117,6 +157,7 @@ fn liquify_dab_f32(
     delta_y: f32,
     mode: LiquifyMode,
     options: LiquifyOptions,
+    scratch: &mut Vec<Rgba8>,
 ) -> Option<Rect> {
     if surface.is_empty()
         || options.radius.is_nan()
@@ -141,11 +182,9 @@ fn liquify_dab_f32(
     let extent = (radius * 2.0).ceil() as i64 + 1;
     let left = center_x.floor() as i64 - radius.ceil() as i64;
     let top = center_y.floor() as i64 - radius.ceil() as i64;
-    if left >= surface.width() as i64
-        || top >= surface.height() as i64
-        || left + extent <= 0
-        || top + extent <= 0
-    {
+    let surf_w = surface.width();
+    let surf_h = surface.height();
+    if left >= surf_w as i64 || top >= surf_h as i64 || left + extent <= 0 || top + extent <= 0 {
         return None;
     }
     let bounds = Rect::new(
@@ -155,23 +194,68 @@ fn liquify_dab_f32(
         extent as u32,
     )
     .intersect(surface.bounds())?;
-    let original = surface.clone();
+
+    // Compute the tight source patch needed for this dab and copy only that
+    // local region into the reusable scratch buffer.
+    let pad_f = match mode {
+        LiquifyMode::Push => {
+            (delta_x.abs() * strength)
+                .ceil()
+                .max((delta_y.abs() * strength).ceil())
+                + 2.0
+        }
+        LiquifyMode::Pinch => (radius * strength).ceil() + 2.0,
+        LiquifyMode::Twirl => 2.0,
+    };
+    let max_pad = f64::from(surf_w.max(surf_h)) + 2.0;
+    let pad = f64::from(pad_f).min(max_pad) as i64;
+    let patch_x0 = (i64::from(bounds.x) - pad).max(0) as i32;
+    let patch_y0 = (i64::from(bounds.y) - pad).max(0) as i32;
+    let patch_x1 = (i64::from(bounds.right()) + pad).min(i64::from(surf_w)) as i32;
+    let patch_y1 = (i64::from(bounds.bottom()) + pad).min(i64::from(surf_h)) as i32;
+    let patch_w = (patch_x1 - patch_x0) as usize;
+    let patch_h = (patch_y1 - patch_y0) as usize;
+    let surf_w_usize = surf_w as usize;
+
+    scratch.clear();
+    scratch.reserve(patch_w * patch_h);
+    {
+        let src_pixels = surface.pixels();
+        for py in patch_y0..patch_y1 {
+            let row = py as usize * surf_w_usize;
+            scratch
+                .extend_from_slice(&src_pixels[row + patch_x0 as usize..row + patch_x1 as usize]);
+        }
+    }
+
+    let radius_sq = radius * radius;
+    let inner = radius * hardness;
+    let inner_sq = inner * inner;
+    let (full_twirl_sin, full_twirl_cos) = if mode == LiquifyMode::Twirl {
+        (strength * 1.5).sin_cos()
+    } else {
+        (0.0, 1.0)
+    };
+    let no_selection = selection.is_none();
+
+    let dst_pixels = surface.pixels_mut();
     let mut min_x = i32::MAX;
     let mut max_x = i32::MIN;
     let mut min_y = i32::MAX;
     let mut max_y = i32::MIN;
     for y in bounds.y..bounds.bottom() {
+        let dy = y as f32 - center_y;
+        let dy_sq = dy * dy;
+        let row_offset = y as usize * surf_w_usize;
         for x in bounds.x..bounds.right() {
             let dx = x as f32 - center_x;
-            let dy = y as f32 - center_y;
-            let distance = dx.hypot(dy);
-            if distance > radius {
+            let dist_sq = dx * dx + dy_sq;
+            if dist_sq > radius_sq {
                 continue;
             }
-            let point = Point::new(x, y);
             let sel_scale = match selection {
                 Some(mask) => {
-                    let cov = mask.coverage(point);
+                    let cov = mask.coverage(Point::new(x, y));
                     if cov == 0 {
                         continue;
                     }
@@ -179,7 +263,12 @@ fn liquify_dab_f32(
                 }
                 None => 1.0,
             };
-            let falloff = liquify_falloff(distance, radius, hardness) * sel_scale;
+            let is_full_inner = dist_sq <= inner_sq;
+            let falloff = if is_full_inner {
+                sel_scale
+            } else {
+                liquify_falloff(dist_sq.sqrt(), radius, hardness) * sel_scale
+            };
             if falloff <= 0.0 {
                 continue;
             }
@@ -189,8 +278,11 @@ fn liquify_dab_f32(
                     y as f32 - delta_y * strength * falloff,
                 ),
                 LiquifyMode::Twirl => {
-                    let angle = strength * falloff * 1.5;
-                    let (sin, cos) = angle.sin_cos();
+                    let (sin, cos) = if no_selection && is_full_inner {
+                        (full_twirl_sin, full_twirl_cos)
+                    } else {
+                        (strength * falloff * 1.5).sin_cos()
+                    };
                     (
                         center_x + dx * cos - dy * sin,
                         center_y + dx * sin + dy * cos,
@@ -201,7 +293,8 @@ fn liquify_dab_f32(
                     (center_x + dx * factor, center_y + dy * factor)
                 }
             };
-            surface.set(point, sample(&original, sx, sy));
+            dst_pixels[row_offset + x as usize] =
+                sample_patch(scratch, patch_x0, patch_y0, patch_w, patch_h, sx, sy);
             min_x = min_x.min(x);
             max_x = max_x.max(x);
             min_y = min_y.min(y);
@@ -245,6 +338,7 @@ pub fn liquify_line(
     if strength == 0.0 {
         return None;
     }
+    let mut scratch = Vec::new();
     let dx = f64::from(to.x) - f64::from(from.x);
     let dy = f64::from(to.y) - f64::from(from.y);
     let distance = dx.hypot(dy);
@@ -260,6 +354,7 @@ pub fn liquify_line(
                 0.0,
                 mode,
                 options,
+                &mut scratch,
             ),
         };
     }
@@ -276,9 +371,17 @@ pub fn liquify_line(
             LiquifyMode::Push => (step_dx, step_dy),
             LiquifyMode::Twirl | LiquifyMode::Pinch => (0.0, 0.0),
         };
-        if let Some(rect) =
-            liquify_dab_f32(surface, selection, cx, cy, dab_dx, dab_dy, mode, options)
-        {
+        if let Some(rect) = liquify_dab_f32(
+            surface,
+            selection,
+            cx,
+            cy,
+            dab_dx,
+            dab_dy,
+            mode,
+            options,
+            &mut scratch,
+        ) {
             dirty = Some(match dirty {
                 Some(current) => current.union(rect).unwrap_or(current),
                 None => rect,
@@ -571,6 +674,65 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<LiquifyOptions>(&json).unwrap(),
             options
+        );
+    }
+
+    #[test]
+    fn liquify_premultiplied_alpha_no_dark_fringe_and_edge_clamp() {
+        // Place opaque pure white next to transparent black; pushing by a
+        // fractional offset must interpolate to pure white at partial alpha
+        // (r=g=b=255), never a darkened gray fringe.
+        let mut surface = Surface::transparent(16, 16);
+        for y in 0..16 {
+            for x in 0..8 {
+                surface.set(Point::new(x, y), Rgba8::WHITE);
+            }
+        }
+        let dirty = liquify_dab(
+            &mut surface,
+            None,
+            Point::new(8, 8),
+            Point::new(1, 0),
+            LiquifyMode::Push,
+            LiquifyOptions {
+                radius: 6.0,
+                strength: 0.5,
+                hardness: 1.0,
+            },
+        );
+        assert!(dirty.is_some());
+        // Pixel (8, 8) samples x = 7.5 (midpoint between white (7,8) and transparent (8,8)).
+        let edge = surface.get(Point::new(8, 8)).unwrap();
+        assert!(
+            edge.a > 100 && edge.a < 160,
+            "expected ~50% alpha at boundary, got {edge:?}"
+        );
+        assert_eq!(
+            (edge.r, edge.g, edge.b),
+            (255, 255, 255),
+            "premultiplied bilinear must not introduce dark fringe: {edge:?}"
+        );
+
+        // Pushing from the left edge must clamp-to-edge (preserving white)
+        // instead of pulling OOB black transparent.
+        let mut edge_surf = Surface::new(12, 12, Rgba8::WHITE);
+        let dirty_edge = liquify_line(
+            &mut edge_surf,
+            None,
+            Point::new(0, 6),
+            Point::new(4, 6),
+            LiquifyMode::Push,
+            LiquifyOptions {
+                radius: 4.0,
+                strength: 1.0,
+                hardness: 1.0,
+            },
+        );
+        assert!(dirty_edge.is_some());
+        assert_eq!(
+            edge_surf.get(Point::new(0, 6)),
+            Some(Rgba8::WHITE),
+            "clamp-to-edge must preserve border color instead of pulling OOB transparent"
         );
     }
 }

@@ -260,7 +260,11 @@ fn rounded_coverage(px: i32, py: i32, x0: f32, y0: f32, x1: f32, y1: f32, radius
     let radius = radius.min(hx).min(hy).max(0.0);
     let dx = (px as f32 + 0.5 - (x0 + x1) * 0.5).abs() - (hx - radius);
     let dy = (py as f32 + 0.5 - (y0 + y1) * 0.5).abs() - (hy - radius);
-    let outside = dx.max(0.0).hypot(dy.max(0.0));
+    let outside = if dx > 0.0 && dy > 0.0 {
+        (dx * dx + dy * dy).sqrt()
+    } else {
+        dx.max(dy).max(0.0)
+    };
     let inside = dx.max(dy).min(0.0);
     (0.5 - (outside + inside - radius)).clamp(0.0, 1.0)
 }
@@ -568,6 +572,96 @@ fn paint_line_shape_dirty_style(
     dirty
 }
 
+/// Squared distance from point `(px, py)` to the segment starting at `(ax, ay)`
+/// with precomputed direction `(vx, vy)` and inverse squared length `inv_len_sq`
+/// (`0.0` for degenerate zero-length segments).
+#[inline]
+fn distance_to_segment_sq(
+    px: f32,
+    py: f32,
+    ax: f32,
+    ay: f32,
+    vx: f32,
+    vy: f32,
+    inv_len_sq: f32,
+) -> f32 {
+    let rx = px - ax;
+    let ry = py - ay;
+    if inv_len_sq == 0.0 {
+        return rx * rx + ry * ry;
+    }
+    let t = ((rx * vx + ry * vy) * inv_len_sq).clamp(0.0, 1.0);
+    let dx = rx - t * vx;
+    let dy = ry - t * vy;
+    dx * dx + dy * dy
+}
+
+/// Rasterise an implicitly closed polygon into a tight `bounds`-sized mask
+/// (`0` or `255`) using the exact same even-odd scanline rule as
+/// [`Selection::from_polygon`], without allocating a full-canvas buffer.
+fn rasterize_polygon_local(points: &[Point], bounds: Rect) -> Vec<u8> {
+    let bw = bounds.width as usize;
+    let bh = bounds.height as usize;
+    let mut mask = vec![0u8; bw * bh];
+    if points.len() < 3 || bw == 0 || bh == 0 {
+        return mask;
+    }
+    let mut edges = Vec::with_capacity(points.len());
+    for i in 0..points.len() {
+        let a = points[i];
+        let b = points[(i + 1) % points.len()];
+        if a.y == b.y {
+            continue;
+        }
+        edges.push((
+            f64::from(a.x),
+            f64::from(a.y),
+            f64::from(b.x),
+            f64::from(b.y),
+        ));
+    }
+    if edges.is_empty() {
+        return mask;
+    }
+    let min_y = points.iter().map(|p| p.y).min().unwrap_or(0);
+    let max_y = points.iter().map(|p| p.y).max().unwrap_or(0);
+    let y_start = min_y.max(bounds.y);
+    let y_end = max_y.min(bounds.bottom().saturating_sub(1));
+    if y_end < y_start {
+        return mask;
+    }
+    let bx0 = f64::from(bounds.x);
+    let bx1 = f64::from(bounds.right());
+    let mut crossings: Vec<f64> = Vec::with_capacity(edges.len());
+    for y in y_start..=y_end {
+        let sample_y = f64::from(y) + 0.5;
+        crossings.clear();
+        for &(ax, ay, bx, by) in &edges {
+            // Half-open rule: counts each vertex exactly once per row.
+            if (ay <= sample_y) != (by <= sample_y) {
+                let x = ax + (sample_y - ay) / (by - ay) * (bx - ax);
+                if x.is_finite() {
+                    crossings.push(x);
+                }
+            }
+        }
+        if crossings.len() < 2 {
+            continue;
+        }
+        crossings.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let row = (y - bounds.y) as usize * bw;
+        for pair in crossings.as_chunks::<2>().0 {
+            // Pixel x is covered when its center x+0.5 lies in [x0, x1).
+            let start = ((pair[0] - 0.5).ceil()).clamp(bx0, bx1) as i64 - i64::from(bounds.x);
+            let end = ((pair[1] - 0.5).ceil()).clamp(bx0, bx1) as i64 - i64::from(bounds.x);
+            if start < end {
+                mask[row + start as usize..row + end as usize].fill(255);
+            }
+        }
+    }
+    mask
+}
+
 /// Paint a freeform polygon (freeform-shape tool).
 ///
 /// `points` are pixel-center vertices of an implicitly closed polygon. With
@@ -594,36 +688,70 @@ pub fn paint_polygon_shape(
         return None;
     }
     if fill {
-        let mask = Selection::from_polygon(surface.width(), surface.height(), points);
-        let bounds = mask.bounds()?;
-        let clip = bounds.intersect(surface.bounds())?;
+        let mut min_x = i64::MAX;
+        let mut max_x = i64::MIN;
+        let mut min_y = i64::MAX;
+        let mut max_y = i64::MIN;
+        for p in points {
+            min_x = min_x.min(i64::from(p.x));
+            max_x = max_x.max(i64::from(p.x));
+            min_y = min_y.min(i64::from(p.y));
+            max_y = max_y.max(i64::from(p.y));
+        }
+        let x0 = min_x.max(0);
+        let x1 = max_x.min(i64::from(surface.width()) - 1);
+        let y0 = min_y.max(0);
+        let y1 = max_y.min(i64::from(surface.height()) - 1);
+        if x1 < x0 || y1 < y0 {
+            return None;
+        }
+        let clip = Rect::new(
+            x0 as i32,
+            y0 as i32,
+            (x1 - x0 + 1) as u32,
+            (y1 - y0 + 1) as u32,
+        );
+        let mask = rasterize_polygon_local(points, clip);
+        let clip_w = clip.width as usize;
         let surface_width = surface.width();
         let pixels = surface.pixels_mut();
-        let mut dirty: Option<Rect> = None;
+        let mut dirty_min_x = i32::MAX;
+        let mut dirty_max_x = i32::MIN;
+        let mut dirty_min_y = i32::MAX;
+        let mut dirty_max_y = i32::MIN;
         for py in clip.y..clip.bottom() {
+            let row = (py - clip.y) as usize * clip_w;
             for px in clip.x..clip.right() {
-                let point = Point::new(px, py);
-                let mask_coverage = f32::from(mask.coverage(point)) / 255.0;
-                if mask_coverage <= 0.0 {
+                let cov_byte = mask[row + (px - clip.x) as usize];
+                if cov_byte == 0 {
                     continue;
                 }
+                let point = Point::new(px, py);
                 if paint_pixel_slice(
                     pixels,
                     surface_width,
                     selection,
                     point,
                     color,
-                    mask_coverage,
+                    f32::from(cov_byte) / 255.0,
                 ) {
-                    let pixel = Rect::new(px, py, 1, 1);
-                    dirty = Some(match dirty {
-                        Some(acc) => acc.union(pixel).unwrap_or(acc),
-                        None => pixel,
-                    });
+                    dirty_min_x = dirty_min_x.min(px);
+                    dirty_max_x = dirty_max_x.max(px);
+                    dirty_min_y = dirty_min_y.min(py);
+                    dirty_max_y = dirty_max_y.max(py);
                 }
             }
         }
-        dirty
+        if dirty_min_x <= dirty_max_x && dirty_min_y <= dirty_max_y {
+            Some(Rect::new(
+                dirty_min_x,
+                dirty_min_y,
+                (dirty_max_x - dirty_min_x + 1) as u32,
+                (dirty_max_y - dirty_min_y + 1) as u32,
+            ))
+        } else {
+            None
+        }
     } else {
         let mut closed = Vec::with_capacity(points.len() + 1);
         closed.extend_from_slice(points);
@@ -890,42 +1018,127 @@ pub fn paint_ellipse_with_outline(
     let center_y = rect.y as f32 + rect.height as f32 / 2.0;
     let radius_x = (rect.width as f32 / 2.0).max(1e-6);
     let radius_y = (rect.height as f32 / 2.0).max(1e-6);
+    let inv_rx = 1.0 / radius_x;
+    let inv_ry = 1.0 / radius_y;
     let inner_x = radius_x - inset;
     let inner_y = radius_y - inset;
-    let inner_radii = (inner_x > 0.0 && inner_y > 0.0).then_some((inner_x, inner_y));
+    let inv_inner = (inner_x > 0.0 && inner_y > 0.0).then_some((1.0 / inner_x, 1.0 / inner_y));
 
-    const SAMPLES: u32 = 4;
+    const SAMPLES: usize = 4;
+    const OFFSETS: [f32; SAMPLES] = [0.125, 0.375, 0.625, 0.875];
     let inv_samples = 1.0 / (SAMPLES * SAMPLES) as f32;
     let surface_width = surface.width();
     let pixels = surface.pixels_mut();
     for py in clip.y..clip.bottom() {
-        for px in clip.x..clip.right() {
-            let mut outer_hits = 0u32;
-            let mut inner_hits = 0u32;
-            for sample_y in 0..SAMPLES {
-                for sample_x in 0..SAMPLES {
-                    let fx = px as f32 + (sample_x as f32 + 0.5) / SAMPLES as f32;
-                    let fy = py as f32 + (sample_y as f32 + 0.5) / SAMPLES as f32;
-                    let dx = (fx - center_x) / radius_x;
-                    let dy = (fy - center_y) / radius_y;
-                    if dx * dx + dy * dy > 1.0 {
-                        continue;
-                    }
-                    outer_hits += 1;
-                    if let Some((ix, iy)) = inner_radii {
-                        let idx = (fx - center_x) / ix;
-                        let idy = (fy - center_y) / iy;
-                        if idx * idx + idy * idy <= 1.0 {
-                            inner_hits += 1;
-                        }
-                    }
-                }
+        let py0 = py as f32;
+        let py1 = py0 + 1.0;
+        let dy0 = (py0 - center_y) * inv_ry;
+        let dy1 = (py1 - center_y) * inv_ry;
+        let dy0_sq = dy0 * dy0;
+        let dy1_sq = dy1 * dy1;
+        let min_dy_sq = if py0 < center_y && center_y < py1 {
+            0.0
+        } else {
+            dy0_sq.min(dy1_sq)
+        };
+        let max_dy_sq = dy0_sq.max(dy1_sq);
+        let max_idy_sq = inv_inner.map(|(_, inv_iy)| {
+            let idy0 = (py0 - center_y) * inv_iy;
+            let idy1 = (py1 - center_y) * inv_iy;
+            (idy0 * idy0).max(idy1 * idy1)
+        });
+
+        let mut sample_dy_sq = [0.0f32; SAMPLES];
+        let mut sample_idy_sq = [0.0f32; SAMPLES];
+        for s in 0..SAMPLES {
+            let fy = py0 + OFFSETS[s];
+            let dy = (fy - center_y) * inv_ry;
+            sample_dy_sq[s] = dy * dy;
+            if let Some((_, inv_iy)) = inv_inner {
+                let idy = (fy - center_y) * inv_iy;
+                sample_idy_sq[s] = idy * idy;
             }
-            if outer_hits == 0 {
+        }
+
+        for px in clip.x..clip.right() {
+            let px0 = px as f32;
+            let px1 = px0 + 1.0;
+            let dx0 = (px0 - center_x) * inv_rx;
+            let dx1 = (px1 - center_x) * inv_rx;
+            let dx0_sq = dx0 * dx0;
+            let dx1_sq = dx1 * dx1;
+            let min_dx_sq = if px0 < center_x && center_x < px1 {
+                0.0
+            } else {
+                dx0_sq.min(dx1_sq)
+            };
+            if min_dx_sq + min_dy_sq > 1.0 {
                 continue;
             }
-            let outer_cov = outer_hits as f32 * inv_samples;
-            let inner_cov = inner_hits as f32 * inv_samples;
+
+            let (outer_cov, inner_cov) =
+                if let (Some((inv_ix, _)), Some(max_idy_sq)) = (inv_inner, max_idy_sq) {
+                    let idx0 = (px0 - center_x) * inv_ix;
+                    let idx1 = (px1 - center_x) * inv_ix;
+                    let max_idx_sq = (idx0 * idx0).max(idx1 * idx1);
+                    if max_idx_sq + max_idy_sq <= 1.0 {
+                        (1.0, 1.0)
+                    } else {
+                        let mut sample_dx_sq = [0.0f32; SAMPLES];
+                        let mut sample_idx_sq = [0.0f32; SAMPLES];
+                        for s in 0..SAMPLES {
+                            let fx = px0 + OFFSETS[s];
+                            let dx = (fx - center_x) * inv_rx;
+                            sample_dx_sq[s] = dx * dx;
+                            let idx = (fx - center_x) * inv_ix;
+                            sample_idx_sq[s] = idx * idx;
+                        }
+                        let mut outer_hits = 0u32;
+                        let mut inner_hits = 0u32;
+                        for sy in 0..SAMPLES {
+                            let dy_sq = sample_dy_sq[sy];
+                            let idy_sq = sample_idy_sq[sy];
+                            for sx in 0..SAMPLES {
+                                if sample_dx_sq[sx] + dy_sq > 1.0 {
+                                    continue;
+                                }
+                                outer_hits += 1;
+                                if sample_idx_sq[sx] + idy_sq <= 1.0 {
+                                    inner_hits += 1;
+                                }
+                            }
+                        }
+                        if outer_hits == 0 {
+                            continue;
+                        }
+                        (
+                            outer_hits as f32 * inv_samples,
+                            inner_hits as f32 * inv_samples,
+                        )
+                    }
+                } else if dx0_sq.max(dx1_sq) + max_dy_sq <= 1.0 {
+                    (1.0, 0.0)
+                } else {
+                    let mut sample_dx_sq = [0.0f32; SAMPLES];
+                    for s in 0..SAMPLES {
+                        let fx = px0 + OFFSETS[s];
+                        let dx = (fx - center_x) * inv_rx;
+                        sample_dx_sq[s] = dx * dx;
+                    }
+                    let mut outer_hits = 0u32;
+                    for &dy_sq in &sample_dy_sq {
+                        for &dx_sq in &sample_dx_sq {
+                            if dx_sq + dy_sq <= 1.0 {
+                                outer_hits += 1;
+                            }
+                        }
+                    }
+                    if outer_hits == 0 {
+                        continue;
+                    }
+                    (outer_hits as f32 * inv_samples, 0.0)
+                };
+
             paint_fill_and_outline_pixel(
                 pixels,
                 surface_width,
@@ -960,7 +1173,6 @@ pub fn paint_polygon_shape_with_outline(
     let width = sanitize_stroke_width(stroke_width);
     let half = width / 2.0;
     let reach = f64::from(half) + 1.0;
-    let fill_mask = Selection::from_polygon(surface.width(), surface.height(), points);
 
     let max_surface_x = i64::from(surface.width()) - 1;
     let max_surface_y = i64::from(surface.height()) - 1;
@@ -977,12 +1189,6 @@ pub fn paint_polygon_shape_with_outline(
         min_y = min_y.min((py - reach).floor() as i64);
         max_y = max_y.max((py + reach).ceil() as i64);
     }
-    if let Some(bounds) = fill_mask.bounds() {
-        min_x = min_x.min(i64::from(bounds.x));
-        max_x = max_x.max(i64::from(bounds.right()) - 1);
-        min_y = min_y.min(i64::from(bounds.y));
-        max_y = max_y.max(i64::from(bounds.bottom()) - 1);
-    }
     let x0 = min_x.max(0);
     let x1 = max_x.min(max_surface_x);
     let y0 = min_y.max(0);
@@ -993,7 +1199,9 @@ pub fn paint_polygon_shape_with_outline(
 
     let clip_w = (x1 - x0 + 1) as usize;
     let clip_h = (y1 - y0 + 1) as usize;
-    let mut stroke_buf = vec![0.0_f32; clip_w * clip_h];
+    let clip = Rect::new(x0 as i32, y0 as i32, clip_w as u32, clip_h as u32);
+    let fill_mask = rasterize_polygon_local(points, clip);
+    let mut min_dist_sq = vec![f32::INFINITY; clip_w * clip_h];
 
     for index in 0..points.len() {
         let a = points[index];
@@ -1009,36 +1217,55 @@ pub fn paint_polygon_shape_with_outline(
         if sx1 < sx0 || sy1 < sy0 {
             continue;
         }
+        let vx = end_x - start_x;
+        let vy = end_y - start_y;
+        let len_sq = vx * vx + vy * vy;
+        let inv_len_sq = if len_sq <= f32::EPSILON {
+            0.0
+        } else {
+            1.0 / len_sq
+        };
         for py in sy0..=sy1 {
             let row = (py - y0) as usize * clip_w;
             let center_y = py as f32 + 0.5;
             for px in sx0..=sx1 {
                 let center_x = px as f32 + 0.5;
-                let distance =
-                    distance_to_segment(center_x, center_y, start_x, start_y, end_x, end_y);
-                let cov = (half + 0.5 - distance).clamp(0.0, 1.0);
+                let d_sq = distance_to_segment_sq(
+                    center_x, center_y, start_x, start_y, vx, vy, inv_len_sq,
+                );
                 let idx = row + (px - x0) as usize;
-                if cov > stroke_buf[idx] {
-                    stroke_buf[idx] = cov;
+                if d_sq < min_dist_sq[idx] {
+                    min_dist_sq[idx] = d_sq;
                 }
             }
         }
     }
 
+    let max_stroke_dist = half + 0.5;
+    let max_stroke_dist_sq = max_stroke_dist * max_stroke_dist;
     let surface_width = surface.width();
     let pixels = surface.pixels_mut();
-    let mut dirty: Option<Rect> = None;
+    let mut dirty_min_x = i32::MAX;
+    let mut dirty_max_x = i32::MIN;
+    let mut dirty_min_y = i32::MAX;
+    let mut dirty_max_y = i32::MIN;
     for py in y0..=y1 {
         let row = (py - y0) as usize * clip_w;
         for px in x0..=x1 {
-            let point = Point::new(px as i32, py as i32);
-            let fill_cov = f32::from(fill_mask.coverage(point)) / 255.0;
-            let stroke_cov = stroke_buf[row + (px - x0) as usize];
+            let idx = row + (px - x0) as usize;
+            let fill_cov = f32::from(fill_mask[idx]) / 255.0;
+            let d_sq = min_dist_sq[idx];
+            let stroke_cov = if d_sq < max_stroke_dist_sq {
+                (max_stroke_dist - d_sq.sqrt()).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             let outer = fill_cov.max(stroke_cov);
             if outer <= 0.0 {
                 continue;
             }
             let inner = (outer - stroke_cov).clamp(0.0, outer);
+            let point = Point::new(px as i32, py as i32);
             if paint_fill_and_outline_pixel(
                 pixels,
                 surface_width,
@@ -1049,15 +1276,23 @@ pub fn paint_polygon_shape_with_outline(
                 outer,
                 inner,
             ) {
-                let pixel = Rect::new(point.x, point.y, 1, 1);
-                dirty = Some(match dirty {
-                    Some(acc) => acc.union(pixel).unwrap_or(acc),
-                    None => pixel,
-                });
+                dirty_min_x = dirty_min_x.min(point.x);
+                dirty_max_x = dirty_max_x.max(point.x);
+                dirty_min_y = dirty_min_y.min(point.y);
+                dirty_max_y = dirty_max_y.max(point.y);
             }
         }
     }
-    dirty
+    if dirty_min_x <= dirty_max_x && dirty_min_y <= dirty_max_y {
+        Some(Rect::new(
+            dirty_min_x,
+            dirty_min_y,
+            (dirty_max_x - dirty_min_x + 1) as u32,
+            (dirty_max_y - dirty_min_y + 1) as u32,
+        ))
+    } else {
+        None
+    }
 }
 
 /// Composite disjoint fill (`inner`) and outline (`outer - inner`) area
@@ -1263,12 +1498,7 @@ pub fn paint_polyline_styled(
     let clip_w = (x1 - x0 + 1) as usize;
     let clip_h = (y1 - y0 + 1) as usize;
     let needs_inner = style != ShapeStyle::Filled && width > 2.0;
-    let mut outer_buf = vec![0.0_f32; clip_w * clip_h];
-    let mut inner_buf = if needs_inner {
-        vec![0.0_f32; clip_w * clip_h]
-    } else {
-        Vec::new()
-    };
+    let mut min_dist_sq = vec![f32::INFINITY; clip_w * clip_h];
 
     for pair in points.windows(2) {
         let start_x = pair[0].x as f32 + 0.5;
@@ -1282,40 +1512,56 @@ pub fn paint_polyline_styled(
         if sx1 < sx0 || sy1 < sy0 {
             continue;
         }
+        let vx = end_x - start_x;
+        let vy = end_y - start_y;
+        let len_sq = vx * vx + vy * vy;
+        let inv_len_sq = if len_sq <= f32::EPSILON {
+            0.0
+        } else {
+            1.0 / len_sq
+        };
         for py in sy0..=sy1 {
             let row = (py - y0) as usize * clip_w;
             let center_y = py as f32 + 0.5;
             for px in sx0..=sx1 {
                 let center_x = px as f32 + 0.5;
-                let distance =
-                    distance_to_segment(center_x, center_y, start_x, start_y, end_x, end_y);
-                let outer = (half + 0.5 - distance).clamp(0.0, 1.0);
+                let d_sq = distance_to_segment_sq(
+                    center_x, center_y, start_x, start_y, vx, vy, inv_len_sq,
+                );
                 let idx = row + (px - x0) as usize;
-                if outer > outer_buf[idx] {
-                    outer_buf[idx] = outer;
-                }
-                if needs_inner {
-                    let inner = (half - 1.0 + 0.5 - distance).clamp(0.0, 1.0);
-                    if inner > inner_buf[idx] {
-                        inner_buf[idx] = inner;
-                    }
+                if d_sq < min_dist_sq[idx] {
+                    min_dist_sq[idx] = d_sq;
                 }
             }
         }
     }
 
+    let max_dist = half + 0.5;
+    let max_dist_sq = max_dist * max_dist;
     let surface_width = surface.width();
     let pixels = surface.pixels_mut();
-    let mut dirty: Option<Rect> = None;
+    let mut dirty_min_x = i32::MAX;
+    let mut dirty_max_x = i32::MIN;
+    let mut dirty_min_y = i32::MAX;
+    let mut dirty_max_y = i32::MIN;
     for py in y0..=y1 {
         let row = (py - y0) as usize * clip_w;
         for px in x0..=x1 {
             let idx = row + (px - x0) as usize;
-            let outer = outer_buf[idx];
+            let d_sq = min_dist_sq[idx];
+            if d_sq >= max_dist_sq {
+                continue;
+            }
+            let dist = d_sq.sqrt();
+            let outer = (max_dist - dist).clamp(0.0, 1.0);
             if outer <= 0.0 {
                 continue;
             }
-            let inner = if needs_inner { inner_buf[idx] } else { 0.0 };
+            let inner = if needs_inner {
+                (half - 0.5 - dist).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             let point = Point::new(px as i32, py as i32);
             let painted = match style {
                 ShapeStyle::Filled => {
@@ -1337,15 +1583,23 @@ pub fn paint_polyline_styled(
                 ),
             };
             if painted {
-                let pixel = Rect::new(point.x, point.y, 1, 1);
-                dirty = Some(match dirty {
-                    Some(acc) => acc.union(pixel).unwrap_or(acc),
-                    None => pixel,
-                });
+                dirty_min_x = dirty_min_x.min(point.x);
+                dirty_max_x = dirty_max_x.max(point.x);
+                dirty_min_y = dirty_min_y.min(point.y);
+                dirty_max_y = dirty_max_y.max(point.y);
             }
         }
     }
-    dirty
+    if dirty_min_x <= dirty_max_x && dirty_min_y <= dirty_max_y {
+        Some(Rect::new(
+            dirty_min_x,
+            dirty_min_y,
+            (dirty_max_x - dirty_min_x + 1) as u32,
+            (dirty_max_y - dirty_min_y + 1) as u32,
+        ))
+    } else {
+        None
+    }
 }
 
 /// Paint a styled quadratic Bézier curve from `from` to `to`.
@@ -1828,7 +2082,11 @@ pub fn sample_path_points(
         return straight();
     }
 
-    let tangent_scale = f64::from(smoothness);
+    let blend = if smoothness <= 0.5 {
+        f64::from(smoothness) * 2.0
+    } else {
+        1.0 + (f64::from(smoothness) - 0.5) * 0.8
+    };
     let span_count = if closed { n } else { n - 1 };
     let mut out = Vec::with_capacity(span_count * 16 + 1);
     out.push(ctrl[0]);
@@ -1859,16 +2117,28 @@ pub fn sample_path_points(
             as_f64(ctrl[i + 2])
         };
 
-        let m1x = tangent_scale * (x2 - x0);
-        let m1y = tangent_scale * (y2 - y0);
-        let m2x = tangent_scale * (x3 - x1);
-        let m2y = tangent_scale * (y3 - y1);
+        // Centripetal Catmull-Rom (alpha = 0.5): knot spacing dt = |p_{i+1} - p_i|^0.5.
+        let chord_x = x2 - x1;
+        let chord_y = y2 - y1;
+        let chord_len = chord_x.hypot(chord_y);
+        let dt0 = (x1 - x0).hypot(y1 - y0).sqrt().max(1e-4);
+        let dt1 = chord_len.sqrt().max(1e-4);
+        let dt2 = (x3 - x2).hypot(y3 - y2).sqrt().max(1e-4);
 
-        let chord_len = (x2 - x1).hypot(y2 - y1);
+        let m1_cr_x = dt1 * ((x1 - x0) / dt0 - (x2 - x0) / (dt0 + dt1) + chord_x / dt1);
+        let m1_cr_y = dt1 * ((y1 - y0) / dt0 - (y2 - y0) / (dt0 + dt1) + chord_y / dt1);
+        let m2_cr_x = dt1 * (chord_x / dt1 - (x3 - x1) / (dt1 + dt2) + (x3 - x2) / dt2);
+        let m2_cr_y = dt1 * (chord_y / dt1 - (y3 - y1) / (dt1 + dt2) + (y3 - y2) / dt2);
+
+        let m1x = chord_x + (m1_cr_x - chord_x) * blend;
+        let m1y = chord_y + (m1_cr_y - chord_y) * blend;
+        let m2x = chord_x + (m2_cr_x - chord_x) * blend;
+        let m2y = chord_y + (m2_cr_y - chord_y) * blend;
+
         let steps = if chord_len.is_finite() {
-            (chord_len / 3.0).ceil().clamp(8.0, 64.0) as usize
+            (chord_len / 3.0).ceil().clamp(8.0, 256.0) as usize
         } else {
-            64
+            256
         };
 
         for step in 1..=steps {
@@ -3752,5 +4022,31 @@ mod tests {
             0,
             "hollow arrowhead interior must not contain shaft rails"
         );
+    }
+
+    #[test]
+    fn sample_path_points_centripetal_no_overshoot_on_uneven_points() {
+        let uneven = [
+            Point::new(0, 0),
+            Point::new(10, 0),
+            Point::new(12, 0),
+            Point::new(112, 0),
+        ];
+        for smoothness in [0.25_f32, 0.5, 1.0] {
+            let sampled = sample_path_points(&uneven, PathLineMode::Smooth, smoothness, false);
+            assert_eq!(sampled.first(), Some(&uneven[0]));
+            assert_eq!(sampled.last(), Some(&uneven[3]));
+            for pair in sampled.windows(2) {
+                assert!(
+                    pair[1].x >= pair[0].x,
+                    "centripetal Catmull-Rom (smoothness={smoothness}) must not shoot backwards: {pair:?} in {sampled:?}"
+                );
+                assert_eq!(pair[1].y, 0);
+            }
+            assert!(
+                sampled.iter().all(|p| p.x >= 0 && p.x <= 112),
+                "centripetal Catmull-Rom (smoothness={smoothness}) must not overshoot [0, 112]: {sampled:?}"
+            );
+        }
     }
 }

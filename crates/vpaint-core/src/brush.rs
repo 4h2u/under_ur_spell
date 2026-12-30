@@ -321,7 +321,39 @@ pub fn paint_pencil_line_sized(
     let half = i64::from(size / 2);
     let size_i64 = i64::from(size);
     let mut prev_center: Option<Point> = (skip_first && orig_from != to).then_some(orig_from);
-    let mut dirty: Option<Rect> = None;
+    let surf_w = surface.width() as usize;
+    let pixels = surface.pixels_mut();
+    let opaque_unselected = color.a == 255 && selection.is_none();
+    let mut dirty_min_x = i32::MAX;
+    let mut dirty_max_x = i32::MIN;
+    let mut dirty_min_y = i32::MAX;
+    let mut dirty_max_y = i32::MIN;
+
+    let mut paint_one = |px: i64, py: i64| {
+        if px < 0 || px >= width || py < 0 || py >= height {
+            return;
+        }
+        let idx = py as usize * surf_w + px as usize;
+        if opaque_unselected {
+            pixels[idx] = color;
+        } else {
+            let point = Point::new(px as i32, py as i32);
+            let selection_coverage =
+                selection.map_or(1.0, |mask| f32::from(mask.coverage(point)) / 255.0);
+            if selection_coverage <= 0.0 {
+                return;
+            }
+            pixels[idx] =
+                crate::blend::blend_over(pixels[idx], color, BlendMode::Normal, selection_coverage);
+        }
+        let xi = px as i32;
+        let yi = py as i32;
+        dirty_min_x = dirty_min_x.min(xi);
+        dirty_max_x = dirty_max_x.max(xi);
+        dirty_min_y = dirty_min_y.min(yi);
+        dirty_max_y = dirty_max_y.max(yi);
+    };
+
     let mut x = from.x;
     let mut y = from.y;
     let dx = (to.x - from.x).abs();
@@ -333,43 +365,77 @@ pub fn paint_pencil_line_sized(
         let center = Point::new(x, y);
         let cx = i64::from(x);
         let cy = i64::from(y);
-        let prev_box = prev_center.map(|prev| {
-            let px0 = i64::from(prev.x) - half;
-            let py0 = i64::from(prev.y) - half;
-            (px0, px0 + size_i64, py0, py0 + size_i64)
-        });
-        for oy in -half..(-half + size_i64) {
-            let py = cy + oy;
-            if py < 0 || py >= height {
-                continue;
+        let x0 = cx - half;
+        let x1 = x0 + size_i64;
+        let y0 = cy - half;
+        let y1 = y0 + size_i64;
+
+        match prev_center {
+            Some(prev) => {
+                let ddx = cx - i64::from(prev.x);
+                let ddy = cy - i64::from(prev.y);
+                if ddx == 0 && ddy == 0 {
+                    // Identical to previous stamp; nothing newly exposed.
+                } else if ddx.abs() <= 1 && ddy.abs() <= 1 {
+                    // 1-px Bresenham step: only paint the newly exposed 1-px
+                    // column and/or 1-px row.
+                    let col_x = if ddx > 0 {
+                        Some(x1 - 1)
+                    } else if ddx < 0 {
+                        Some(x0)
+                    } else {
+                        None
+                    };
+                    if let Some(px) = col_x
+                        && px >= 0
+                        && px < width
+                    {
+                        for py in y0.max(0)..y1.min(height) {
+                            paint_one(px, py);
+                        }
+                    }
+                    let row_y = if ddy > 0 {
+                        Some(y1 - 1)
+                    } else if ddy < 0 {
+                        Some(y0)
+                    } else {
+                        None
+                    };
+                    if let Some(py) = row_y
+                        && py >= 0
+                        && py < height
+                    {
+                        for px in x0.max(0)..x1.min(width) {
+                            if Some(px) == col_x {
+                                continue;
+                            }
+                            paint_one(px, py);
+                        }
+                    }
+                } else {
+                    let bx0 = i64::from(prev.x) - half;
+                    let bx1 = bx0 + size_i64;
+                    let by0 = i64::from(prev.y) - half;
+                    let by1 = by0 + size_i64;
+                    for py in y0.max(0)..y1.min(height) {
+                        for px in x0.max(0)..x1.min(width) {
+                            if px >= bx0 && px < bx1 && py >= by0 && py < by1 {
+                                continue;
+                            }
+                            paint_one(px, py);
+                        }
+                    }
+                }
             }
-            for ox in -half..(-half + size_i64) {
-                let px = cx + ox;
-                if px < 0 || px >= width {
-                    continue;
-                }
-                if let Some((bx0, bx1, by0, by1)) = prev_box
-                    && px >= bx0
-                    && px < bx1
-                    && py >= by0
-                    && py < by1
-                {
-                    continue;
-                }
-                let point = Point::new(px as i32, py as i32);
-                let selection_coverage =
-                    selection.map_or(1.0, |mask| f32::from(mask.coverage(point)) / 255.0);
-                if selection_coverage > 0.0
-                    && surface.blend_pixel(point, color, BlendMode::Normal, selection_coverage)
-                {
-                    let pixel = Rect::new(point.x, point.y, 1, 1);
-                    dirty = Some(match dirty {
-                        Some(acc) => acc.union(pixel).unwrap_or(acc),
-                        None => pixel,
-                    });
+            None => {
+                for py in y0.max(0)..y1.min(height) {
+                    for px in x0.max(0)..x1.min(width) {
+                        paint_one(px, py);
+                    }
                 }
             }
         }
+
         prev_center = Some(center);
         if x == to.x && y == to.y {
             break;
@@ -384,7 +450,16 @@ pub fn paint_pencil_line_sized(
             y += step_y;
         }
     }
-    dirty
+    if dirty_min_x <= dirty_max_x && dirty_min_y <= dirty_max_y {
+        Some(Rect::new(
+            dirty_min_x,
+            dirty_min_y,
+            (dirty_max_x - dirty_min_x + 1) as u32,
+            (dirty_max_y - dirty_min_y + 1) as u32,
+        ))
+    } else {
+        None
+    }
 }
 
 /// Clip a pixel-center segment to `[min_x, max_x] x [min_y, max_y]`.
@@ -591,9 +666,12 @@ impl TonalRange {
             0.5
         };
         match self {
-            Self::Shadows => (1.0 - lum).powf(1.5),
+            Self::Shadows => {
+                let inv = 1.0 - lum;
+                inv * inv.sqrt()
+            }
             Self::Midtones => 0.35 + 0.65 * (1.0 - (2.0 * lum - 1.0).abs()),
-            Self::Highlights => lum.powf(1.5),
+            Self::Highlights => lum * lum.sqrt(),
         }
     }
 }
@@ -764,6 +842,27 @@ pub fn symmetry_points(
     }
 }
 
+/// Expand a stroke segment `(from, to)` into symmetric segment pairs around
+/// `axis`, deduplicating identical `(f, t)` pairs while preserving order
+/// (index 0 is always the primary `(from, to)` segment).
+pub fn symmetry_segment_pairs(
+    from: Point,
+    to: Point,
+    axis: Point,
+    mode: SymmetryMode,
+    radial_segments: u8,
+) -> Vec<(Point, Point)> {
+    let froms = symmetry_points(from, axis, mode, radial_segments);
+    let tos = symmetry_points(to, axis, mode, radial_segments);
+    let mut pairs = Vec::with_capacity(froms.len());
+    for pair in froms.into_iter().zip(tos) {
+        if !pairs.contains(&pair) {
+            pairs.push(pair);
+        }
+    }
+    pairs
+}
+
 /// Local filter applied by a brush stamp.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FilterBrush {
@@ -792,7 +891,7 @@ impl Default for SmudgeCarry {
 
 fn mix_u8(dst: u8, src: u8, t: u8) -> u8 {
     let t = u16::from(t);
-    ((u16::from(dst) * (255 - t) + u16::from(src) * t) / 255) as u8
+    ((u16::from(dst) * (255 - t) + u16::from(src) * t + 127) / 255) as u8
 }
 
 fn mix_rgba(dst: Rgba8, src: Rgba8, t: u8) -> Rgba8 {
@@ -906,16 +1005,9 @@ fn pixel_luminance(color: Rgba8) -> f32 {
     (0.299 * f32::from(color.r) + 0.587 * f32::from(color.g) + 0.114 * f32::from(color.b)) / 255.0
 }
 
-fn filter_target(
-    filter: FilterBrush,
-    options: FilterBrushOptions,
-    patch: &Patch,
-    point: Point,
-    source: Rgba8,
-) -> Rgba8 {
+#[inline]
+fn filter_pointwise(filter: FilterBrush, options: FilterBrushOptions, source: Rgba8) -> Rgba8 {
     match filter {
-        FilterBrush::Blur => blur_at(patch, point).unwrap_or(source),
-        FilterBrush::Sharpen => sharpen_at(patch, point).unwrap_or(source),
         FilterBrush::Dodge => {
             let strength = options.exposure * options.tonal_range.weight(pixel_luminance(source));
             let t = coverage_byte(strength);
@@ -942,15 +1034,47 @@ fn filter_target(
             let b = f32::from(source.b);
             let lum = 0.299 * r + 0.587 * g + 0.114 * b;
             let s = options.exposure.clamp(0.0, 1.0);
-            let adjust = |c: f32| -> u8 {
-                let value = match mode {
-                    SpongeMode::Desaturate => c + (lum - c) * s,
-                    SpongeMode::Saturate => lum + (c - lum) * (1.0 + s),
-                };
-                value.round().clamp(0.0, 255.0) as u8
-            };
-            Rgba8::new(adjust(r), adjust(g), adjust(b), source.a)
+            match mode {
+                SpongeMode::Desaturate => {
+                    let adjust =
+                        |c: f32| -> u8 { (c + (lum - c) * s).round().clamp(0.0, 255.0) as u8 };
+                    Rgba8::new(adjust(r), adjust(g), adjust(b), source.a)
+                }
+                SpongeMode::Saturate => {
+                    // Cap saturation boost proportionally so channels stay within
+                    // [0, 255] without hue shift from uneven channel clipping.
+                    let mut f_max = 1.0 + s;
+                    for c in [r, g, b] {
+                        let diff = c - lum;
+                        if diff > 1e-4 {
+                            f_max = f_max.min((255.0 - lum) / diff);
+                        } else if diff < -1e-4 {
+                            f_max = f_max.min(lum / -diff);
+                        }
+                    }
+                    let factor = f_max.max(1.0);
+                    let adjust = |c: f32| -> u8 {
+                        (lum + (c - lum) * factor).round().clamp(0.0, 255.0) as u8
+                    };
+                    Rgba8::new(adjust(r), adjust(g), adjust(b), source.a)
+                }
+            }
         }
+        FilterBrush::Blur | FilterBrush::Sharpen => source,
+    }
+}
+
+fn filter_target(
+    filter: FilterBrush,
+    options: FilterBrushOptions,
+    patch: &Patch,
+    point: Point,
+    source: Rgba8,
+) -> Rgba8 {
+    match filter {
+        FilterBrush::Blur => blur_at(patch, point).unwrap_or(source),
+        FilterBrush::Sharpen => sharpen_at(patch, point).unwrap_or(source),
+        _ => filter_pointwise(filter, options, source),
     }
 }
 
@@ -1075,9 +1199,9 @@ pub fn paint_smudge_line_ex(
         let pixels = surface.pixels_mut();
         let mut wrote = false;
         for py in clip.y..clip.bottom() {
+            let row_offset = py as usize * width;
             for px in clip.x..clip.right() {
                 let point = Point::new(px, py);
-                let dst = pixels[py as usize * width + px as usize];
                 let Some(mut coverage) = geometry.coverage(center, point) else {
                     continue;
                 };
@@ -1088,7 +1212,9 @@ pub fn paint_smudge_line_ex(
                 if t == 0 {
                     continue;
                 }
-                pixels[py as usize * width + px as usize] = mix_rgba(dst, carry.color, t);
+                let idx = row_offset + px as usize;
+                let dst = pixels[idx];
+                pixels[idx] = mix_rgba(dst, carry.color, t);
                 wrote = true;
             }
         }
@@ -1176,12 +1302,58 @@ fn paint_filter_line_impl(
     }
     let settings = settings.sanitized();
     let options = options.sanitized();
+    let is_pointwise = matches!(
+        filter,
+        FilterBrush::Dodge | FilterBrush::Burn | FilterBrush::Sponge(_)
+    );
+    let geometry = DabGeometry::new(&settings);
     let filter_scale = match filter {
         FilterBrush::Blur | FilterBrush::Sharpen => options.filter_strength,
         _ => 1.0,
     };
     let mut dirty: Option<Rect> = None;
     walk_stamps_ex(from, to, &settings, skip_first, |center| {
+        if is_pointwise {
+            let bounds = geometry.bounds(center);
+            if bounds.is_empty() {
+                return;
+            }
+            let Some(clip) = bounds.intersect(surface.bounds()) else {
+                return;
+            };
+            let width = surface.width() as usize;
+            let pixels = surface.pixels_mut();
+            let mut wrote = false;
+            for py in clip.y..clip.bottom() {
+                let row_offset = py as usize * width;
+                for px in clip.x..clip.right() {
+                    let point = Point::new(px, py);
+                    let Some(mut coverage) = geometry.coverage(center, point) else {
+                        continue;
+                    };
+                    if let Some(mask) = selection {
+                        coverage *= f32::from(mask.coverage(point)) / 255.0;
+                    }
+                    let t = coverage_byte(coverage);
+                    if t == 0 {
+                        continue;
+                    }
+                    let idx = row_offset + px as usize;
+                    let source = pixels[idx];
+                    let target = filter_pointwise(filter, options, source);
+                    pixels[idx] = mix_rgba(source, target, t);
+                    wrote = true;
+                }
+            }
+            if wrote {
+                dirty = Some(match dirty {
+                    Some(acc) => acc.union(clip).unwrap_or(acc),
+                    None => clip,
+                });
+            }
+            return;
+        }
+
         let Some((geometry, bounds, patch)) = stamp_patch(surface, &settings, center) else {
             return;
         };
@@ -1192,11 +1364,9 @@ fn paint_filter_line_impl(
         let pixels = surface.pixels_mut();
         let mut wrote = false;
         for py in clip.y..clip.bottom() {
+            let row_offset = py as usize * width;
             for px in clip.x..clip.right() {
                 let point = Point::new(px, py);
-                let Some(source) = patch.get(point) else {
-                    continue;
-                };
                 let Some(mut coverage) = geometry.coverage(center, point) else {
                     continue;
                 };
@@ -1208,8 +1378,11 @@ fn paint_filter_line_impl(
                 if t == 0 {
                     continue;
                 }
+                let Some(source) = patch.get(point) else {
+                    continue;
+                };
                 let target = filter_target(filter, options, &patch, point, source);
-                pixels[py as usize * width + px as usize] = mix_rgba(source, target, t);
+                pixels[row_offset + px as usize] = mix_rgba(source, target, t);
                 wrote = true;
             }
         }
