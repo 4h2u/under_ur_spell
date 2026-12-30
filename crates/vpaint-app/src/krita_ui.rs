@@ -107,6 +107,12 @@ pub(crate) struct KritaSuiteState {
     pub(crate) assistants_snap: bool,
     pub(crate) stroke_origin_doc: Option<(f32, f32)>,
     pub(crate) manga: MangaStudioState,
+    pub(crate) show_layer_styles: bool,
+    pub(crate) layer_style_cfg: vpaint_core::LayerStyleConfig,
+    pub(crate) show_vector_docker: bool,
+    pub(crate) vector_layer: vpaint_core::VectorLayer,
+    pub(crate) selected_vector_idx: usize,
+    pub(crate) vector_svg_export_path: String,
 }
 
 fn surface_to_color_image(surface: &Surface, grayscale: bool) -> egui::ColorImage {
@@ -135,6 +141,8 @@ impl EditorApp {
         self.show_advanced_transform_dialog(ctx);
         self.show_drawing_assistants_docker(ctx);
         self.show_manga_studio_docker(ctx);
+        self.show_layer_styles_dialog(ctx);
+        self.show_vector_layer_docker(ctx);
     }
 
     pub(crate) fn add_reference_surface(&mut self, name: impl Into<String>, surface: Surface) {
@@ -888,6 +896,262 @@ impl EditorApp {
                     }
                 }
             }
+        }
+    }
+
+    fn show_layer_styles_dialog(&mut self, ctx: &egui::Context) {
+        if !self.krita_suite.show_layer_styles {
+            return;
+        }
+        let mut open = true;
+        let mut apply_now = false;
+        let accent = self.accent_color();
+        egui::Window::new("Layer Styles (Drop Shadow / Stroke / Glow / Overlay)")
+            .id(egui::Id::new("vpaint_layer_styles_dialog"))
+            .open(&mut open)
+            .default_width(320.0)
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .stroke(egui::Stroke::new(1.5_f32, accent)),
+            )
+            .show(ctx, |ui| {
+                let cfg = &mut self.krita_suite.layer_style_cfg;
+                ui.checkbox(&mut cfg.drop_shadow.enabled, "Drop Shadow");
+                if cfg.drop_shadow.enabled {
+                    ui.add(egui::Slider::new(&mut cfg.drop_shadow.offset_x, -40..=40).text("Offset X"));
+                    ui.add(egui::Slider::new(&mut cfg.drop_shadow.offset_y, -40..=40).text("Offset Y"));
+                    ui.add(egui::Slider::new(&mut cfg.drop_shadow.radius, 0..=24).text("Blur Radius"));
+                    ui.add(
+                        egui::Slider::new(&mut cfg.drop_shadow.opacity, 0.05..=1.0)
+                            .text("Opacity")
+                            .fixed_decimals(2),
+                    );
+                }
+                ui.separator();
+                ui.checkbox(&mut cfg.stroke.enabled, "Outer Stroke");
+                if cfg.stroke.enabled {
+                    ui.add(egui::Slider::new(&mut cfg.stroke.width, 1..=20).text("Width (px)"));
+                    if crate::theme::small_button(ui, "Use Primary Color for Stroke").clicked() {
+                        cfg.stroke.color = self.color;
+                    }
+                }
+                ui.separator();
+                ui.checkbox(&mut cfg.outer_glow.enabled, "Outer Glow");
+                if cfg.outer_glow.enabled {
+                    ui.add(egui::Slider::new(&mut cfg.outer_glow.radius, 1..=24).text("Glow Radius"));
+                    ui.add(
+                        egui::Slider::new(&mut cfg.outer_glow.opacity, 0.05..=1.0)
+                            .text("Opacity")
+                            .fixed_decimals(2),
+                    );
+                    if crate::theme::small_button(ui, "Use Primary Color for Glow").clicked() {
+                        cfg.outer_glow.color = self.color;
+                    }
+                }
+                ui.separator();
+                ui.checkbox(&mut cfg.color_overlay.enabled, "Color Overlay");
+                if cfg.color_overlay.enabled {
+                    ui.add(
+                        egui::Slider::new(&mut cfg.color_overlay.opacity, 0.05..=1.0)
+                            .text("Opacity")
+                            .fixed_decimals(2),
+                    );
+                    if crate::theme::small_button(ui, "Use Primary Color for Overlay").clicked() {
+                        cfg.color_overlay.color = self.color;
+                    }
+                }
+                ui.separator();
+                if crate::theme::button(ui, "Apply Layer Styles to Active Layer").clicked() {
+                    apply_now = true;
+                }
+            });
+        if apply_now && !self.doc.active_layer().is_group() {
+            let src = self.doc.active_layer().surface.clone();
+            let styled = vpaint_core::apply_layer_styles(&src, &self.krita_suite.layer_style_cfg);
+            self.record_before_labeled("Layer: Apply Layer Styles");
+            self.doc.active_layer_mut().surface = styled;
+            self.dirty = true;
+            self.gpu_dirty = true;
+            self.status = "Layer Styles applied".to_owned();
+            open = false;
+        }
+        if !open {
+            self.krita_suite.show_layer_styles = false;
+        }
+    }
+
+    fn show_vector_layer_docker(&mut self, ctx: &egui::Context) {
+        if !self.krita_suite.show_vector_docker {
+            return;
+        }
+        let mut open = true;
+        let mut rasterize_to_layer = false;
+        let accent = self.accent_color();
+        let w = self.doc.width().max(1) as f32;
+        let h = self.doc.height().max(1) as f32;
+        let primary = self.color;
+        let secondary = self.color2;
+
+        egui::Window::new("Vector Layer Studio")
+            .id(egui::Id::new("vpaint_vector_layer_docker"))
+            .open(&mut open)
+            .default_width(330.0)
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .stroke(egui::Stroke::new(1.5_f32, accent)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if crate::theme::small_button(ui, "+ Rect").clicked() {
+                        let n = self.krita_suite.vector_layer.objects.len() + 1;
+                        self.krita_suite.vector_layer.objects.push(vpaint_core::VectorObject {
+                            name: format!("Rect {n}"),
+                            kind: vpaint_core::VectorObjectKind::Rect {
+                                x: w * 0.25,
+                                y: h * 0.25,
+                                width: w * 0.5,
+                                height: h * 0.35,
+                                corner_radius: 8.0,
+                            },
+                            fill: Some(primary),
+                            stroke: Some(secondary),
+                            stroke_width: 3.0,
+                            visible: true,
+                        });
+                        self.krita_suite.selected_vector_idx =
+                            self.krita_suite.vector_layer.objects.len().saturating_sub(1);
+                    }
+                    if crate::theme::small_button(ui, "+ Ellipse").clicked() {
+                        let n = self.krita_suite.vector_layer.objects.len() + 1;
+                        self.krita_suite.vector_layer.objects.push(vpaint_core::VectorObject {
+                            name: format!("Ellipse {n}"),
+                            kind: vpaint_core::VectorObjectKind::Ellipse {
+                                cx: w * 0.5,
+                                cy: h * 0.5,
+                                rx: w * 0.22,
+                                ry: h * 0.18,
+                            },
+                            fill: Some(primary),
+                            stroke: Some(secondary),
+                            stroke_width: 3.0,
+                            visible: true,
+                        });
+                        self.krita_suite.selected_vector_idx =
+                            self.krita_suite.vector_layer.objects.len().saturating_sub(1);
+                    }
+                    if crate::theme::small_button(ui, "+ Line").clicked() {
+                        let n = self.krita_suite.vector_layer.objects.len() + 1;
+                        self.krita_suite.vector_layer.objects.push(vpaint_core::VectorObject {
+                            name: format!("Line {n}"),
+                            kind: vpaint_core::VectorObjectKind::Line {
+                                x0: w * 0.15,
+                                y0: h * 0.5,
+                                x1: w * 0.85,
+                                y1: h * 0.5,
+                            },
+                            fill: None,
+                            stroke: Some(primary),
+                            stroke_width: 4.0,
+                            visible: true,
+                        });
+                        self.krita_suite.selected_vector_idx =
+                            self.krita_suite.vector_layer.objects.len().saturating_sub(1);
+                    }
+                });
+                ui.separator();
+                let mut remove_idx = None;
+                for i in 0..self.krita_suite.vector_layer.objects.len() {
+                    let obj = &mut self.krita_suite.vector_layer.objects[i];
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut obj.visible, "");
+                        let sel = i == self.krita_suite.selected_vector_idx;
+                        if ui
+                            .selectable_label(sel, format!("{} ({})", obj.name, obj.label()))
+                            .clicked()
+                        {
+                            self.krita_suite.selected_vector_idx = i;
+                        }
+                        if crate::theme::small_button(ui, "✕").clicked() {
+                            remove_idx = Some(i);
+                        }
+                    });
+                }
+                if let Some(i) = remove_idx {
+                    self.krita_suite.vector_layer.objects.remove(i);
+                    self.krita_suite.selected_vector_idx =
+                        self.krita_suite.selected_vector_idx.saturating_sub(1);
+                }
+                if let Some(obj) = self
+                    .krita_suite
+                    .vector_layer
+                    .objects
+                    .get_mut(self.krita_suite.selected_vector_idx)
+                {
+                    ui.separator();
+                    ui.strong(format!("Edit: {}", obj.name));
+                    ui.add(
+                        egui::Slider::new(&mut obj.stroke_width, 1.0..=32.0)
+                            .text("Stroke width")
+                            .fixed_decimals(1),
+                    );
+                    ui.horizontal(|ui| {
+                        if crate::theme::small_button(ui, "←").clicked() {
+                            obj.translate(-10.0, 0.0);
+                        }
+                        if crate::theme::small_button(ui, "→").clicked() {
+                            obj.translate(10.0, 0.0);
+                        }
+                        if crate::theme::small_button(ui, "↑").clicked() {
+                            obj.translate(0.0, -10.0);
+                        }
+                        if crate::theme::small_button(ui, "↓").clicked() {
+                            obj.translate(0.0, 10.0);
+                        }
+                        if crate::theme::small_button(ui, "Fill=Primary").clicked() {
+                            obj.fill = Some(primary);
+                        }
+                    });
+                }
+                ui.separator();
+                if crate::theme::button(ui, "Rasterize Vector Objects to New Layer").clicked() {
+                    rasterize_to_layer = true;
+                }
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.krita_suite.vector_svg_export_path)
+                            .hint_text("export.svg path…")
+                            .desired_width(180.0),
+                    );
+                    if crate::theme::small_button(ui, "Export SVG").clicked() {
+                        let path = self.krita_suite.vector_svg_export_path.trim();
+                        if !path.is_empty() {
+                            let svg = self
+                                .krita_suite
+                                .vector_layer
+                                .to_svg(self.doc.width(), self.doc.height());
+                            match std::fs::write(path, svg) {
+                                Ok(()) => self.status = format!("Exported SVG to {path}"),
+                                Err(e) => self.status = format!("SVG export failed: {e}"),
+                            }
+                        }
+                    }
+                });
+            });
+
+        if rasterize_to_layer && !self.krita_suite.vector_layer.objects.is_empty() {
+            let surf = self
+                .krita_suite
+                .vector_layer
+                .rasterize(self.doc.width(), self.doc.height());
+            self.record_before_labeled("Vector: Rasterize Layer");
+            let idx = self.doc.add_layer("Vector Layer".to_owned());
+            self.doc.layers_mut()[idx].surface = surf;
+            self.dirty = true;
+            self.gpu_dirty = true;
+            self.status = "Vector layer rasterized".to_owned();
+        }
+        if !open {
+            self.krita_suite.show_vector_docker = false;
         }
     }
 }

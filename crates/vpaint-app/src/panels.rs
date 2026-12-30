@@ -1102,6 +1102,14 @@ impl super::app::EditorApp {
                             &mut self.krita_suite.manga.open,
                             "Manga & Comic Studio (漫画)",
                         );
+                        ui.checkbox(
+                            &mut self.krita_suite.show_layer_styles,
+                            "Layer Styles (Shadow / Stroke / Glow)…",
+                        );
+                        ui.checkbox(
+                            &mut self.krita_suite.show_vector_docker,
+                            "Vector Layer Studio (SVG)",
+                        );
                         if crate::theme::button(ui, "Advanced Transform (Perspective / Warp / Cage)…").clicked() {
                             self.krita_suite.transform.open = true;
                             ui.close_menu();

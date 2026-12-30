@@ -29,6 +29,7 @@ pub mod gradient;
 pub mod healing;
 pub mod history;
 pub mod layer;
+pub mod layer_styles;
 pub mod lineart;
 pub mod liquify;
 pub mod manga;
@@ -41,6 +42,7 @@ pub mod shapes;
 pub mod surface;
 pub mod tool;
 pub mod transform;
+pub mod vector_layer;
 
 pub use ai_framework::{
     AiPayload, BackendCaps, BackendKind, CacheKey, CacheStats, EffectCache, JobId, JobPhase,
@@ -188,9 +190,14 @@ pub use manga::{
     MangaPanelTemplate, ScreentoneKind, SpeechBubbleStyle, render_manga_panels, render_screentone,
     render_speech_bubble,
 };
+pub use layer_styles::{
+    ColorOverlayStyle, DropShadowStyle, LayerStyleConfig, OuterGlowStyle, StrokeStyle,
+    apply_layer_styles,
+};
 pub use transform::{
     cage_transform, perspective_transform, solve_homography, warp_mesh_transform,
 };
+pub use vector_layer::{VectorLayer, VectorObject, VectorObjectKind};
 
 #[cfg(test)]
 mod api_contract {
