@@ -2214,7 +2214,7 @@ pub fn stamp_v2_dirty(
     );
     let tex_strength = v2.texture_strength.clamp(0.0, 1.0);
     let tex_oms = 1.0 - tex_strength;
-    let inner = settings.hardness;
+    let inner = crate::brush_engine::wet_edges_effective_inner(settings.hardness, v2.wet_edges);
     let inv_edge = 1.0 / (1.0 - inner).max(0.001);
     let inner_sq = inner * inner;
     let ly_bristle_scale = radius * 1.4;
@@ -2247,7 +2247,7 @@ pub fn stamp_v2_dirty(
                     if d2 > 1.0 {
                         continue;
                     }
-                    if d2 <= inner_sq && !v2.wet_edges {
+                    if d2 <= inner_sq {
                         0.0
                     } else {
                         d2.sqrt()
@@ -2306,15 +2306,16 @@ pub fn stamp_v2_dirty(
                     r
                 }
             };
-            let mut falloff = if norm_dist <= inner {
+            let falloff = if norm_dist <= inner {
                 1.0
             } else {
                 1.0 - ((norm_dist - inner) * inv_edge).clamp(0.0, 1.0)
             };
-            if v2.wet_edges {
-                let rim = ((norm_dist - 0.65) * (1.0 / 0.35)).clamp(0.0, 1.0);
-                falloff = (falloff * (0.55 + 0.75 * rim)).clamp(0.0, 1.0);
-            }
+            let mut falloff = if v2.wet_edges {
+                crate::brush_engine::eval_wet_edges_transfer(falloff, 0.99)
+            } else {
+                falloff
+            };
             if let Some(ref ptex) = prepared_tex {
                 let tex = ptex.sample_value(px, py);
                 if crate::brush_engine::texture_uses_height_map(v2.texture) {
@@ -4511,6 +4512,98 @@ mod tests {
             0,
             "r=16.5 dab collided with cached r=33.0 tip mask!"
         );
+    }
+
+    #[test]
+    fn wet_edges_forms_continuous_outer_rim_across_hardness_flow_and_spacing() {
+        // Verify that wet_edges creates a genuine darker outer watercolor rim
+        // and translucent watery interior across:
+        // - Soft brushes (hardness=0.23, previously had ZERO rim!)
+        // - Hard brushes (hardness=1.0, needs meniscus gradient)
+        // - Low/medium Flow (flow=0.50, must not mistake centerline for rim)
+        // - Dense Spacing=0.01 (must not wash out interior or leave internal seams)
+        for (label, hardness, flow, spacing) in [
+            ("soft_flow1_std", 0.23_f32, 1.0_f32, 0.25_f32),
+            ("hard_flow1_std", 1.00_f32, 1.0_f32, 0.25_f32),
+            ("soft_flow50_std", 0.23_f32, 0.50_f32, 0.25_f32),
+            ("soft_flow1_dense", 0.23_f32, 1.0_f32, 0.01_f32),
+        ] {
+            let mut surface = Surface::transparent(220, 100);
+            let mut acc = StrokeOpacityAccumulator::new(220, 100);
+            let mut cache = BrushRenderCache::new();
+            let mut carry = 0.0_f32;
+            let settings = BrushSettings {
+                radius: 24.0,
+                hardness,
+                opacity: 1.0,
+                spacing,
+                flow,
+                airbrush: false,
+                dynamics_size: false,
+                dynamics_opacity: false,
+            };
+            let v2 = BrushEngineV2Options {
+                wet_edges: true,
+                ..BrushEngineV2Options::default()
+            };
+            paint_brush_segments_batched(
+                &mut surface,
+                None,
+                Rgba8::BLUE,
+                &settings,
+                &v2,
+                BrushKind::Paint,
+                &[(Point::new(40, 50), Point::new(40, 50))],
+                settings.radius,
+                false,
+                1,
+                Some(&mut acc),
+                None,
+                Some(&mut carry),
+                &mut cache,
+            );
+            for s in 1..=7 {
+                let from = Point::new(40 + (s - 1) * 20, 50);
+                let to = Point::new(40 + s * 20, 50);
+                paint_brush_segments_batched(
+                    &mut surface,
+                    None,
+                    Rgba8::BLUE,
+                    &settings,
+                    &v2,
+                    BrushKind::Paint,
+                    &[(from, to)],
+                    settings.radius,
+                    true,
+                    1 + s as u32,
+                    Some(&mut acc),
+                    None,
+                    Some(&mut carry),
+                    &mut cache,
+                );
+            }
+            let center_a = surface.get(Point::new(110, 50)).unwrap().a;
+            let mut rim_max_a = 0u8;
+            for dy in 10..=23 {
+                rim_max_a = rim_max_a.max(surface.get(Point::new(110, 50 + dy)).unwrap().a);
+            }
+            assert!(
+                rim_max_a > center_a.saturating_add(30),
+                "{label}: wet_edges must have a clearly darker outer rim than translucent interior: rim={rim_max_a}, center={center_a}"
+            );
+            // Interior must stay smooth along the stroke (no internal fish-scale rings!).
+            let mut interior_min = 255u8;
+            let mut interior_max = 0u8;
+            for x in 60..=155 {
+                let a = surface.get(Point::new(x, 50)).unwrap().a;
+                interior_min = interior_min.min(a);
+                interior_max = interior_max.max(a);
+            }
+            assert!(
+                interior_max - interior_min <= 22,
+                "{label}: wet_edges interior must be smooth with no fish-scale seams: min={interior_min}, max={interior_max}"
+            );
+        }
     }
 
     #[test]

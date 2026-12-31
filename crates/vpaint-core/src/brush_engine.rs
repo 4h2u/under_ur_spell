@@ -145,6 +145,53 @@ pub(crate) fn eval_height_map_transfer(load: f32, height: f32, strength: f32) ->
     ((eff_load - valley) / denom).clamp(0.0, 1.0)
 }
 
+/// Effective inner flat-zone hardness when `wet_edges` is enabled.
+/// Clamping hard brushes (`hardness > 0.68`) ensures even `Hardness = 1.0`
+/// retains a smooth perimeter meniscus gradient where watercolor pigment pools.
+#[inline(always)]
+pub(crate) fn wet_edges_effective_inner(inner: f32, wet_edges: bool) -> f32 {
+    if wet_edges {
+        inner.min(0.68)
+    } else {
+        inner
+    }
+}
+
+/// Stroke-level watercolor wet-edges meniscus transfer.
+///
+/// Maps the smooth accumulated stroke coverage `load` (normalized by the
+/// stroke's single-pass target `ref_load`) so pigment pools along the outer
+/// perimeter (`u ≈ 0.34`, rich dark rim) while the interior (`u >= 0.78`)
+/// settles into a translucent watery wash (~54% of pass load). Works at every
+/// `Hardness`, `Flow`, and `Spacing` with zero internal fish-scale dab rings.
+#[inline(always)]
+pub(crate) fn eval_wet_edges_transfer(load: f32, ref_load: f32) -> f32 {
+    if load <= 0.0 {
+        return 0.0;
+    }
+    const RIM_PEAK_U: f32 = 0.34;
+    const INTERIOR_U: f32 = 0.78;
+    const RIM_GAIN: f32 = 1.18;
+    const INTERIOR_LEVEL: f32 = 0.54;
+
+    let ref_l = ref_load.clamp(0.05, 0.99);
+    let u = (load / ref_l).clamp(0.0, 1.0);
+    let profile = if u < RIM_PEAK_U {
+        let t = u * (1.0 / RIM_PEAK_U);
+        let rise = t * t * (3.0 - 2.0 * t);
+        rise * RIM_GAIN
+    } else if u < INTERIOR_U {
+        let d = (u - RIM_PEAK_U) * (1.0 / (INTERIOR_U - RIM_PEAK_U));
+        let fall = d * d * (3.0 - 2.0 * d);
+        RIM_GAIN + (INTERIOR_LEVEL - RIM_GAIN) * fall
+    } else {
+        INTERIOR_LEVEL
+    };
+    let base = (profile * ref_l).min(1.0);
+    let excess = ((load - ref_l) / (1.0 - ref_l).max(0.08)).clamp(0.0, 1.0);
+    (base + excess * 0.22 * ref_l).clamp(0.0, 1.0)
+}
+
 /// Pre-hoisted procedural texture evaluator: computes trig, inverse scale,
 /// thresholds, and 256-entry `pow` LUT ONCE per texture configuration instead of
 /// per pixel.
@@ -676,7 +723,6 @@ struct TipMaskKey {
     aspect_q: u16,
     angle_q: u16,
     hardness_q: u16,
-    wet_edges: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -696,7 +742,6 @@ impl PreparedTipMask {
         sin_a: f32,
         cos_a: f32,
         inner: f32,
-        wet_edges: bool,
     ) -> Self {
         let reach = (radius.ceil() as i32).max(1);
         let side = (2 * reach + 1) as usize;
@@ -728,7 +773,7 @@ impl PreparedTipMask {
                         let d2 = lx * lx + ly * ly;
                         if d2 > 1.0 {
                             2.0
-                        } else if d2 <= inner_sq && !wet_edges {
+                        } else if d2 <= inner_sq {
                             0.0
                         } else {
                             d2.sqrt()
@@ -753,15 +798,11 @@ impl PreparedTipMask {
                     BrushTipShape::Bristle | BrushTipShape::Spray => 2.0,
                 };
                 if norm_dist <= 1.0 {
-                    let mut falloff = if norm_dist <= inner {
+                    let falloff = if norm_dist <= inner {
                         1.0
                     } else {
                         1.0 - ((norm_dist - inner) * inv_edge).clamp(0.0, 1.0)
                     };
-                    if wet_edges {
-                        let rim = ((norm_dist - 0.65) * (1.0 / 0.35)).clamp(0.0, 1.0);
-                        falloff = (falloff * (0.55 + 0.75 * rim)).clamp(0.0, 1.0);
-                    }
                     let v = (falloff * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
                     if v > 0 {
                         *dst = v;
@@ -815,7 +856,6 @@ impl BrushTipCache {
         aspect: f32,
         angle_rad: f32,
         inner: f32,
-        wet_edges: bool,
     ) -> Option<usize> {
         if matches!(tip_shape, BrushTipShape::Bristle | BrushTipShape::Spray)
             || radius > MAX_CACHED_TIP_RADIUS
@@ -849,13 +889,12 @@ impl BrushTipCache {
             aspect_q: (aspect * 200.0).round() as u16,
             angle_q,
             hardness_q: (inner * 255.0).round() as u16,
-            wet_edges,
         };
         if let Some(idx) = self.masks.iter().position(|m| m.key == key) {
             return Some(idx);
         }
         let (sin_a, cos_a) = q_angle.sin_cos();
-        let mask = PreparedTipMask::build(key, q_radius, aspect, sin_a, cos_a, inner, wet_edges);
+        let mask = PreparedTipMask::build(key, q_radius, aspect, sin_a, cos_a, inner);
         let bytes = mask.data.len() + mask.row_spans.len() * 4;
         self.total_bytes += bytes;
         self.masks.push(mask);
@@ -1383,7 +1422,6 @@ fn eval_analytical_falloff(
     plain_round: bool,
     inner: f32,
     inv_edge: f32,
-    wet_edges: bool,
     px: i32,
     py: i32,
 ) -> f32 {
@@ -1407,7 +1445,7 @@ fn eval_analytical_falloff(
                 if d2 > 1.0 {
                     return 0.0;
                 }
-                if d2 <= inner * inner && !wet_edges {
+                if d2 <= inner * inner {
                     return 1.0;
                 }
                 d2.sqrt()
@@ -1472,16 +1510,11 @@ fn eval_analytical_falloff(
             }
         }
     };
-    let mut falloff = if norm_dist <= inner {
+    if norm_dist <= inner {
         1.0
     } else {
         1.0 - ((norm_dist - inner) * inv_edge).clamp(0.0, 1.0)
-    };
-    if wet_edges {
-        let rim = ((norm_dist - 0.65) * (1.0 / 0.35)).clamp(0.0, 1.0);
-        falloff = (falloff * (0.55 + 0.75 * rim)).clamp(0.0, 1.0);
     }
-    falloff
 }
 
 /// Generate variable-step arc-length dabs for one segment `(from -> to)`.
@@ -1499,7 +1532,6 @@ fn emit_segment_dabs(
     follow_stroke_angle: bool,
     aspect: f32,
     inner: f32,
-    wet_edges: bool,
     tip_shape: BrushTipShape,
     plain_round: bool,
     stroke_nonce: u32,
@@ -1542,7 +1574,7 @@ fn emit_segment_dabs(
         let cx = sx.round() as i32;
         let cy = sy.round() as i32;
         let tip_mask_idx = tip_cache
-            .get_or_build(tip_shape, radius, aspect, angle, inner, wet_edges)
+            .get_or_build(tip_shape, radius, aspect, angle, inner)
             .map_or(EMPTY_SLOT, |i| i as u32);
         let eff_reach = if tip_mask_idx != EMPTY_SLOT {
             tip_cache.masks[tip_mask_idx as usize].reach
@@ -1710,9 +1742,9 @@ pub fn paint_brush_segments_batched(
     };
     let base_angle_rad = v2.angle_deg.to_radians();
     let scatter_factor = v2.scatter.clamp(0.0, 4.0);
-    let inner = settings.hardness;
-    let inv_edge = 1.0 / (1.0 - inner).max(0.001);
     let wet_edges = !plain_round && v2.wet_edges;
+    let inner = wet_edges_effective_inner(settings.hardness, wet_edges);
+    let inv_edge = 1.0 / (1.0 - inner).max(0.001);
     let has_texture = !plain_round && v2.texture != BrushTextureKind::None && v2.texture_strength > 0.0;
     let min_step = if plain_round && accumulator.is_none() { 1.0 } else { 0.5 };
 
@@ -1738,7 +1770,6 @@ pub fn paint_brush_segments_batched(
             v2.follow_stroke_angle,
             aspect,
             inner,
-            wet_edges,
             tip_shape,
             plain_round,
             stroke_nonce,
@@ -1874,14 +1905,14 @@ pub fn paint_brush_segments_batched(
     // a crisp `pass_flow` click dot in `applied_cov`, while seeding `acc.accum`
     // with only `0.18 * (1 - inner)` of a pass so dragging merges into the
     // body with ZERO dark start dot, ZERO overshoot ring, and ZERO 1px blink.
-    let start_display_flow = if user_flow >= 0.999 {
+    let start_display_flow = if user_flow >= 0.999 && !wet_edges {
         1.0
     } else if settings.airbrush {
         (1.0 - (1.0 - pass_flow).powf(0.35)).clamp(0.01, 1.0)
     } else {
         pass_flow
     };
-    let start_accum_flow = if settings.airbrush {
+    let start_accum_flow = if settings.airbrush || wet_edges {
         start_display_flow
     } else {
         let seed_frac = 0.28 * (1.0 - inner);
@@ -1935,6 +1966,7 @@ pub fn paint_brush_segments_batched(
     };
     let tex_oms = 1.0 - tex_strength;
     let use_height_map = has_texture && texture_uses_height_map(v2.texture);
+    let wet_ref_load = pass_flow.clamp(0.05, 0.99);
     let max_op_u16 = (max_opacity * 65_535.0 + 0.5).clamp(0.0, 65_535.0) as u16;
     let use_accum = accumulator.is_some();
 
@@ -1983,12 +2015,17 @@ pub fn paint_brush_segments_batched(
         let mut max_y = i32::MIN;
 
         let eval_tex_cov_u16 = |load: f32, tex_u8: u8| -> u16 {
-            let deposit = if tex_tile.is_none() {
-                load
-            } else if use_height_map {
-                eval_height_map_transfer(load, f32::from(tex_u8) * INV_255, tex_strength)
+            let eff_load = if wet_edges {
+                eval_wet_edges_transfer(load, wet_ref_load)
             } else {
-                load * (tex_oms + tex_strength * (f32::from(tex_u8) * INV_255))
+                load
+            };
+            let deposit = if tex_tile.is_none() {
+                eff_load
+            } else if use_height_map {
+                eval_height_map_transfer(eff_load, f32::from(tex_u8) * INV_255, tex_strength)
+            } else {
+                eff_load * (tex_oms + tex_strength * (f32::from(tex_u8) * INV_255))
             };
             (deposit * max_opacity * 65_535.0 + 0.5).clamp(0.0, 65_535.0) as u16
         };
@@ -2042,7 +2079,7 @@ pub fn paint_brush_segments_batched(
                                 Some(tt) => tt[tidx],
                                 None => 255,
                             };
-                            let eff_max_op_u16 = if tex_tile.is_none() {
+                            let eff_max_op_u16 = if tex_tile.is_none() && !wet_edges {
                                 max_op_u16
                             } else {
                                 eval_tex_cov_u16(1.0, tex_u8)
@@ -2051,7 +2088,11 @@ pub fn paint_brush_segments_batched(
                                 continue;
                             }
                             let saturated = acc.accum[tidx] == u16::MAX
-                                && acc.applied_cov[tidx] >= eff_max_op_u16;
+                                && if wet_edges {
+                                    acc.applied_cov[tidx] == eff_max_op_u16
+                                } else {
+                                    acc.applied_cov[tidx] >= eff_max_op_u16
+                                };
                             if saturated && (fp_tile.is_none() || (fp_word & bit) != 0) {
                                 continue;
                             }
@@ -2104,7 +2145,12 @@ pub fn paint_brush_segments_batched(
                             if cand_cov > 0 && fp_tile.is_some() {
                                 fp_word |= bit;
                             }
-                            if cand_cov > acc.applied_cov[tidx] {
+                            let should_update = if wet_edges {
+                                cand_cov != acc.applied_cov[tidx]
+                            } else {
+                                cand_cov > acc.applied_cov[tidx]
+                            };
+                            if should_update {
                                 acc.applied_cov[tidx] = cand_cov;
                                 changed_word |= bit;
                                 any_changed = true;
@@ -2148,7 +2194,7 @@ pub fn paint_brush_segments_batched(
                                 Some(tt) => tt[tidx],
                                 None => 255,
                             };
-                            let eff_max_op_u16 = if tex_tile.is_none() {
+                            let eff_max_op_u16 = if tex_tile.is_none() && !wet_edges {
                                 max_op_u16
                             } else {
                                 eval_tex_cov_u16(1.0, tex_u8)
@@ -2157,7 +2203,11 @@ pub fn paint_brush_segments_batched(
                                 continue;
                             }
                             let saturated = acc.accum[tidx] == u16::MAX
-                                && acc.applied_cov[tidx] >= eff_max_op_u16;
+                                && if wet_edges {
+                                    acc.applied_cov[tidx] == eff_max_op_u16
+                                } else {
+                                    acc.applied_cov[tidx] >= eff_max_op_u16
+                                };
                             if saturated && (fp_tile.is_none() || (fp_word & bit) != 0) {
                                 continue;
                             }
@@ -2177,7 +2227,6 @@ pub fn paint_brush_segments_batched(
                                 plain_round,
                                 inner,
                                 inv_edge,
-                                wet_edges,
                                 px,
                                 py,
                             );
@@ -2219,7 +2268,12 @@ pub fn paint_brush_segments_batched(
                             if cand_cov > 0 && fp_tile.is_some() {
                                 fp_word |= bit;
                             }
-                            if cand_cov > acc.applied_cov[tidx] {
+                            let should_update = if wet_edges {
+                                cand_cov != acc.applied_cov[tidx]
+                            } else {
+                                cand_cov > acc.applied_cov[tidx]
+                            };
+                            if should_update {
                                 acc.applied_cov[tidx] = cand_cov;
                                 changed_word |= bit;
                                 any_changed = true;
@@ -2393,7 +2447,6 @@ pub fn paint_brush_segments_batched(
                                 plain_round,
                                 inner,
                                 inv_edge,
-                                wet_edges,
                                 px,
                                 py,
                             );
@@ -2441,6 +2494,9 @@ pub fn paint_brush_segments_batched(
                         let px = tile_x0 + lx as i32;
                         let tidx = tile_row + lx;
                         let mut cov = f32::from(local_cov[tidx]) * INV_65535;
+                        if wet_edges {
+                            cov = eval_wet_edges_transfer(cov, direct_pass_cov).min(max_opacity);
+                        }
                         if let Some(tt) = tex_tile {
                             let h = f32::from(tt[tidx]) * INV_255;
                             cov = if use_height_map {

@@ -1048,6 +1048,7 @@ impl EditorApp {
         let has_texture = self.brush_v2.texture != vpaint_core::BrushTextureKind::None
             && self.brush_v2.texture_strength > 0.0;
         self.stroke_opacity_acc = if has_texture
+            || self.brush_v2.wet_edges
             || (!sanitized_brush.airbrush
                 && (sanitized_brush.opacity < 0.999
                     || sanitized_brush.flow < 0.999
@@ -17608,6 +17609,90 @@ mod tests {
 
         vpaint_io::save_image(&app.doc, std::path::Path::new(&out_path))
             .expect("save visual audit PNG");
+    }
+
+    #[test]
+    #[ignore = "Renders visual audit PNG of watercolor wet_edges across hardness, flow, spacing, glazing, and texture"]
+    fn render_wet_edges_visual_audit() {
+        let out_path = std::env::var("WET_EDGES_AUDIT_OUT").unwrap_or_else(|_| {
+            std::env::temp_dir()
+                .join("vpaint_wet_edges_audit.png")
+                .to_string_lossy()
+                .into_owned()
+        });
+        let mut app = crate::app::EditorApp::test_new(Document::new(900, 620));
+        app.doc.active_layer_mut().surface.fill(Rgba8::WHITE);
+        app.zoom = 1.0;
+
+        let cases: &[(&str, f32, f32, f32, vpaint_core::BrushTextureKind, Rgba8)] = &[
+            ("soft_flow1", 0.23, 1.0, 0.25, vpaint_core::BrushTextureKind::None, Rgba8::new(28, 95, 165, 255)),
+            ("hard_flow1", 1.00, 1.0, 0.25, vpaint_core::BrushTextureKind::None, Rgba8::new(175, 45, 70, 255)),
+            ("mid_flow50", 0.40, 0.50, 0.25, vpaint_core::BrushTextureKind::None, Rgba8::new(35, 130, 90, 255)),
+            ("dense_s001", 0.23, 1.0, 0.01, vpaint_core::BrushTextureKind::None, Rgba8::new(120, 60, 165, 255)),
+            ("wc_granul", 0.50, 0.90, 0.20, vpaint_core::BrushTextureKind::WatercolorBloom, Rgba8::new(22, 115, 130, 255)),
+        ];
+        for (i, &(_, hardness, flow, spacing, tex, col)) in cases.iter().enumerate() {
+            let y = 75 + (i as i32) * 110;
+            app.brush = vpaint_core::BrushSettings {
+                radius: 28.0,
+                hardness,
+                opacity: 1.0,
+                spacing,
+                flow,
+                airbrush: false,
+                dynamics_size: false,
+                dynamics_opacity: false,
+            };
+            app.brush_v2 = vpaint_core::BrushEngineV2Options {
+                tip_shape: vpaint_core::BrushTipShape::Round,
+                wet_edges: true,
+                texture: tex,
+                texture_scale: 8.0,
+                texture_strength: vpaint_core::BrushEngineV2Options::default().texture_strength,
+                texture_params: vpaint_core::BrushTextureParams::defaults_for(tex),
+                ..vpaint_core::BrushEngineV2Options::default()
+            };
+            // 1. Single click drop on the left.
+            app.begin_paint(Point::new(65, y), BrushKind::Paint, col);
+            app.end_stroke();
+            // 2. Smooth dragged stroke across the middle.
+            app.begin_paint(Point::new(145, y), BrushKind::Paint, col);
+            for s in 1..=16 {
+                let x = 145 + s * 22;
+                let dy = ((s as f32 * 0.45).sin() * 14.0).round() as i32;
+                app.continue_paint(Point::new(x, y + dy));
+            }
+            app.end_stroke();
+            // 3. Overlapping 2nd watercolor glaze stroke crossing the first!
+            app.begin_paint(Point::new(320, y - 34), BrushKind::Paint, col);
+            for s in 1..=5 {
+                app.continue_paint(Point::new(320 + s * 8, y - 34 + s * 14));
+            }
+            app.end_stroke();
+            // 4. Right side: live preview dab swatch via stamp_v2_dirty.
+            let _ = vpaint_core::stamp_v2_dirty(
+                &mut app.doc.active_layer_mut().surface,
+                None,
+                col,
+                &app.brush,
+                &app.brush_v2,
+                BrushKind::Paint,
+                Point::new(600, y),
+                0.0,
+                42,
+            );
+            // 5. Far right: overlapping self-loop in ONE single stroke (must merge into one puddle!).
+            app.begin_paint(Point::new(710, y), BrushKind::Paint, col);
+            for step in 1..=24 {
+                let a = step as f32 * (std::f32::consts::TAU / 24.0);
+                let px = 760 + (a.cos() * 48.0).round() as i32;
+                let py = y + (a.sin() * 24.0).round() as i32;
+                app.continue_paint(Point::new(px, py));
+            }
+            app.end_stroke();
+        }
+        vpaint_io::save_image(&app.doc, std::path::Path::new(&out_path))
+            .expect("save wet edges audit PNG");
     }
 }
 
