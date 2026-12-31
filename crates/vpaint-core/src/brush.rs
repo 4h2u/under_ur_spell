@@ -1930,74 +1930,75 @@ impl BrushTextureParams {
         match kind {
             BrushTextureKind::None => {}
             BrushTextureKind::NoiseSpeckle => {
-                p.density = 0.55;
-                p.contrast = 1.25;
-                p.jitter = 0.25;
+                p.density = 0.52;
+                p.contrast = 1.45;
+                p.jitter = 0.30;
             }
             BrushTextureKind::CanvasWeave => {
-                p.density = 0.55;
+                p.density = 0.58;
                 p.angle_deg = 0.0;
                 p.secondary_mix = 0.5;
-                p.contrast = 1.1;
+                p.contrast = 1.35;
             }
             BrushTextureKind::PaperGrain => {
-                p.density = 0.5;
-                p.contrast = 1.2;
-                p.secondary_mix = 0.4;
+                p.density = 0.54;
+                p.contrast = 1.35;
+                p.secondary_mix = 0.45;
             }
             BrushTextureKind::Hatching => {
                 p.angle_deg = 45.0;
-                p.density = 0.45;
-                p.secondary_mix = 0.65;
-                p.contrast = 1.5;
+                p.density = 0.38;
+                p.secondary_mix = 0.72;
+                p.jitter = 0.25;
+                p.contrast = 1.65;
             }
             BrushTextureKind::HalftoneDots => {
                 p.angle_deg = 45.0;
-                p.density = 0.55;
-                p.contrast = 2.0;
+                p.density = 0.52;
+                p.contrast = 2.1;
                 p.jitter = 0.0;
             }
             BrushTextureKind::Charcoal => {
-                p.angle_deg = 15.0;
-                p.density = 0.52;
-                p.contrast = 1.55;
-                p.jitter = 0.6;
+                p.angle_deg = 8.0;
+                p.density = 0.55;
+                p.contrast = 1.50;
+                p.jitter = 0.55;
             }
             BrushTextureKind::Stipple => {
-                p.density = 0.5;
-                p.jitter = 0.55;
-                p.contrast = 1.8;
+                p.density = 0.55;
+                p.jitter = 0.65;
+                p.contrast = 1.9;
             }
             BrushTextureKind::WatercolorBloom => {
-                p.density = 0.55;
-                p.contrast = 1.3;
-                p.jitter = 0.5;
-                p.secondary_mix = 0.45;
+                p.density = 0.52;
+                p.contrast = 1.40;
+                p.jitter = 0.55;
+                p.secondary_mix = 0.50;
             }
             BrushTextureKind::WoodGrain => {
                 p.angle_deg = 0.0;
-                p.density = 0.5;
-                p.jitter = 0.45;
-                p.contrast = 1.25;
+                p.density = 0.52;
+                p.jitter = 0.50;
+                p.contrast = 1.35;
             }
             BrushTextureKind::ChalkDry => {
                 p.angle_deg = 0.0;
-                p.density = 0.5;
-                p.jitter = 0.65;
-                p.contrast = 1.45;
+                p.density = 0.52;
+                p.jitter = 0.60;
+                p.contrast = 1.55;
             }
             BrushTextureKind::Splatter => {
-                p.density = 0.48;
-                p.jitter = 0.7;
-                p.secondary_mix = 0.4;
-                p.contrast = 1.9;
+                p.density = 0.55;
+                p.jitter = 0.70;
+                p.secondary_mix = 0.50;
+                p.contrast = 1.95;
             }
             BrushTextureKind::LinenCross => {
                 p.angle_deg = 0.0;
-                p.density = 0.55;
+                p.density = 0.58;
                 p.secondary_mix = 0.5;
-                p.jitter = 0.2;
-                p.contrast = 1.2;
+                p.jitter = 0.25;
+                p.contrast = 1.40;
             }
         }
         p
@@ -2087,7 +2088,7 @@ impl Default for BrushEngineV2Options {
             scatter: 0.0,
             texture: BrushTextureKind::None,
             texture_scale: 8.0,
-            texture_strength: 0.6,
+            texture_strength: 0.88,
             texture_params: BrushTextureParams::default(),
             wet_edges: false,
             size_curve: BrushDynamicsCurve::default(),
@@ -2316,7 +2317,15 @@ pub fn stamp_v2_dirty(
             }
             if let Some(ref ptex) = prepared_tex {
                 let tex = ptex.sample_value(px, py);
-                falloff *= tex_oms + tex_strength * tex;
+                if crate::brush_engine::texture_uses_height_map(v2.texture) {
+                    falloff = crate::brush_engine::eval_height_map_transfer(
+                        falloff,
+                        tex,
+                        tex_strength,
+                    );
+                } else {
+                    falloff *= tex_oms + tex_strength * tex;
+                }
             }
             let mut cov = (falloff * opacity).min(1.0);
             if sel_u8 != 255 {
@@ -4297,6 +4306,210 @@ mod tests {
         assert!(
             max_a.saturating_sub(min_a) >= 80,
             "dense textured stroke interior washed out to flat solid fill: min_a={min_a}, max_a={max_a}"
+        );
+    }
+
+    #[test]
+    fn flow_is_perceptual_and_spacing_independent_across_slider_range() {
+        let measure_stroke = |flow: f32, spacing: f32| -> (u8, u8, u8) {
+            let settings = BrushSettings {
+                radius: 22.0,
+                hardness: 0.23,
+                opacity: 1.0,
+                spacing,
+                flow,
+                airbrush: false,
+                dynamics_size: false,
+                dynamics_opacity: false,
+            };
+            let v2 = BrushEngineV2Options::default();
+            let mut surface = Surface::transparent(180, 80);
+            let mut acc = StrokeOpacityAccumulator::new(180, 80);
+            let mut cache = BrushRenderCache::new();
+            let mut carry = 0.0_f32;
+            // Start dab at (30, 40) followed by smooth drag to (150, 40).
+            paint_brush_segments_batched(
+                &mut surface,
+                None,
+                Rgba8::BLUE,
+                &settings,
+                &v2,
+                BrushKind::Paint,
+                &[(Point::new(30, 40), Point::new(30, 40))],
+                settings.radius,
+                false,
+                1,
+                Some(&mut acc),
+                None,
+                Some(&mut carry),
+                &mut cache,
+            );
+            for s in 1..=6 {
+                let from = Point::new(30 + (s - 1) * 20, 40);
+                let to = Point::new(30 + s * 20, 40);
+                paint_brush_segments_batched(
+                    &mut surface,
+                    None,
+                    Rgba8::BLUE,
+                    &settings,
+                    &v2,
+                    BrushKind::Paint,
+                    &[(from, to)],
+                    settings.radius,
+                    true,
+                    1 + s as u32,
+                    Some(&mut acc),
+                    None,
+                    Some(&mut carry),
+                    &mut cache,
+                );
+            }
+            let start_a = surface.get(Point::new(30, 40)).unwrap().a;
+            let mid_a = surface.get(Point::new(90, 40)).unwrap().a;
+            // Soft outer edge 18 px off centerline (r = 22, hardness = 0.23 -> ~82% of radius).
+            let edge_a = surface.get(Point::new(90, 40 + 18)).unwrap().a;
+            (start_a, mid_a, edge_a)
+        };
+
+        // 1. Flow steps 0.15 < 0.50 < 1.00 are cleanly separated even at Spacing=0.01.
+        let (_, mid_15, _) = measure_stroke(0.15, 0.01);
+        let (start_50_dense, mid_50_dense, edge_50_dense) = measure_stroke(0.50, 0.01);
+        let (_, mid_100_dense, edge_100_dense) = measure_stroke(1.00, 0.01);
+        assert!(
+            mid_15 < 55 && mid_50_dense > mid_15 + 45 && mid_50_dense < 160 && mid_100_dense >= 250,
+            "Flow ramp at Spacing=0.01 must be perceptual & well-separated: 0.15={mid_15}, 0.50={mid_50_dense}, 1.00={mid_100_dense}"
+        );
+
+        // 2. Spacing=0.25 and Spacing=0.01 produce consistent Flow=0.50 opacity AND soft edges.
+        let (_, mid_50_std, edge_50_std) = measure_stroke(0.50, 0.25);
+        assert!(
+            mid_50_dense.abs_diff(mid_50_std) <= 18,
+            "Flow=0.50 should match across Spacing=0.01 ({mid_50_dense}) and Spacing=0.25 ({mid_50_std})"
+        );
+        assert!(
+            edge_50_dense < mid_50_dense / 2 && edge_50_std < mid_50_std / 2,
+            "soft edges must stay soft at Spacing=0.01: dense_edge={edge_50_dense}/{mid_50_dense}, std_edge={edge_50_std}/{mid_50_std}"
+        );
+        assert!(
+            edge_100_dense < 170,
+            "Hardness=0.23 at Flow=1.0, Spacing=0.01 must stay genuinely soft, got edge={edge_100_dense}"
+        );
+
+        // 3. No dark start dot at pixel 0 when dragging at Flow=0.50.
+        assert!(
+            start_50_dense <= mid_50_dense.saturating_add(16),
+            "stroke start must not leave a dark dot: start={start_50_dense}, mid={mid_50_dense}"
+        );
+    }
+
+    #[test]
+    fn tip_cache_radii_across_32px_boundary_never_collide_into_2x_balls() {
+        // Regression test for BrushTipCache key collision where r <= 32 was
+        // quantized as (r * 4) while r > 32 was quantized as (r * 2), causing
+        // r = 25 (key 100) to fetch the cached r = 50 (key 100) mask and pop
+        // giant 2x-radius balls mid-stroke whenever dynamics_size crossed 32 px.
+        let mut surface = Surface::new(260, 140, Rgba8::TRANSPARENT);
+        let mut cache = BrushRenderCache::new();
+        let v2 = BrushEngineV2Options::default();
+
+        // First stamp a large r=50 dab at x=60 (populates TipMaskCache for r=50).
+        let big = BrushSettings {
+            radius: 50.0,
+            hardness: 0.5,
+            opacity: 1.0,
+            spacing: 0.25,
+            flow: 1.0,
+            ..BrushSettings::default()
+        };
+        paint_brush_segments_batched(
+            &mut surface,
+            None,
+            Rgba8::RED,
+            &big,
+            &v2,
+            BrushKind::Paint,
+            &[(Point::new(60, 70), Point::new(60, 70))],
+            50.0,
+            false,
+            1,
+            None,
+            None,
+            None,
+            &mut cache,
+        );
+
+        // Next stamp a r=25 dab at x=190 using the SAME cache. Must NEVER hit
+        // the r=50 mask!
+        let half = BrushSettings {
+            radius: 25.0,
+            ..big
+        };
+        paint_brush_segments_batched(
+            &mut surface,
+            None,
+            Rgba8::RED,
+            &half,
+            &v2,
+            BrushKind::Paint,
+            &[(Point::new(190, 70), Point::new(190, 70))],
+            25.0,
+            false,
+            2,
+            None,
+            None,
+            None,
+            &mut cache,
+        );
+
+        // Center of r=25 dab is painted, while y = 70 + 30 (outside r=25, inside r=50)
+        // MUST remain completely transparent!
+        assert!(surface.get(Point::new(190, 70)).unwrap().a > 240);
+        assert_eq!(
+            surface.get(Point::new(190, 70 + 30)).unwrap().a,
+            0,
+            "r=25 dab collided with cached r=50 tip mask!"
+        );
+        // Also verify r=16.5 vs r=33.0 (exact 32 px boundary).
+        let mut s2 = Surface::new(260, 140, Rgba8::TRANSPARENT);
+        let r33 = BrushSettings { radius: 33.0, ..big };
+        let r16_5 = BrushSettings { radius: 16.5, ..big };
+        paint_brush_segments_batched(
+            &mut s2,
+            None,
+            Rgba8::BLUE,
+            &r33,
+            &v2,
+            BrushKind::Paint,
+            &[(Point::new(60, 70), Point::new(60, 70))],
+            33.0,
+            false,
+            3,
+            None,
+            None,
+            None,
+            &mut cache,
+        );
+        paint_brush_segments_batched(
+            &mut s2,
+            None,
+            Rgba8::BLUE,
+            &r16_5,
+            &v2,
+            BrushKind::Paint,
+            &[(Point::new(190, 70), Point::new(190, 70))],
+            16.5,
+            false,
+            4,
+            None,
+            None,
+            None,
+            &mut cache,
+        );
+        assert!(s2.get(Point::new(190, 70)).unwrap().a > 240);
+        assert_eq!(
+            s2.get(Point::new(190, 70 + 20)).unwrap().a,
+            0,
+            "r=16.5 dab collided with cached r=33.0 tip mask!"
         );
     }
 

@@ -93,8 +93,9 @@ fn value_noise_2d(x: f32, y: f32, seed: u32) -> f32 {
     let iy = y.floor() as i32;
     let fx = x - ix as f32;
     let fy = y - iy as f32;
-    let ux = fx * fx * (3.0 - 2.0 * fx);
-    let uy = fy * fy * (3.0 - 2.0 * fy);
+    // Quintic C2 smoothstep eliminates bilinear diamond/grid artifacts.
+    let ux = fx * fx * fx * (fx * (fx * 6.0 - 15.0) + 10.0);
+    let uy = fy * fy * fy * (fy * (fy * 6.0 - 15.0) + 10.0);
     let n00 = hash_unit(ix, iy, seed);
     let n10 = hash_unit(ix + 1, iy, seed);
     let n01 = hash_unit(ix, iy + 1, seed);
@@ -102,6 +103,46 @@ fn value_noise_2d(x: f32, y: f32, seed: u32) -> f32 {
     let a = n00 + (n10 - n00) * ux;
     let b = n01 + (n11 - n01) * ux;
     a + (b - a) * uy
+}
+
+/// 3-octave golden-angle rotated fBm normalized to span the full `[0.0, 1.0]`
+/// dynamic range without axis-aligned grid pillows.
+#[inline(always)]
+fn fbm3_rotated(u: f32, v: f32, seed: u32) -> f32 {
+    let n0 = value_noise_2d(u, v, seed);
+    let u1 = (u * 0.8 - v * 0.6) * 2.07;
+    let v1 = (u * 0.6 + v * 0.8) * 2.07;
+    let n1 = value_noise_2d(u1, v1, seed.wrapping_add(31));
+    let u2 = (u1 * 0.8 - v1 * 0.6) * 2.11;
+    let v2 = (u1 * 0.6 + v1 * 0.8) * 2.11;
+    let n2 = value_noise_2d(u2, v2, seed.wrapping_add(67));
+    let raw = n0 * 0.50 + n1 * 0.32 + n2 * 0.18;
+    ((raw - 0.22) * (1.0 / 0.56)).clamp(0.0, 1.0)
+}
+
+/// True for dry-media paper-tooth textures that transfer pigment via a paper
+/// height-map (`Charcoal`, `ChalkDry`, `PaperGrain`) so light passes and soft
+/// brush edges catch crisp paper peaks while leaving deep valleys open.
+#[inline(always)]
+pub(crate) fn texture_uses_height_map(kind: BrushTextureKind) -> bool {
+    matches!(
+        kind,
+        BrushTextureKind::Charcoal | BrushTextureKind::ChalkDry | BrushTextureKind::PaperGrain
+    )
+}
+
+/// Dry-media paper-tooth height transfer (`load`, `height`, `strength` in `[0, 1]`).
+/// Uses a gentle tooth-pickup curve so light Flow passes lay down crisp sketchy
+/// ridges on paper peaks while heavy passes build velvety tone with open pores.
+#[inline(always)]
+pub(crate) fn eval_height_map_transfer(load: f32, height: f32, strength: f32) -> f32 {
+    if load <= 0.0 {
+        return 0.0;
+    }
+    let eff_load = load.powf(0.80);
+    let valley = (1.0 - height) * strength * 0.90;
+    let denom = (1.0 - valley * 0.68).max(0.16);
+    ((eff_load - valley) / denom).clamp(0.0, 1.0)
 }
 
 /// Pre-hoisted procedural texture evaluator: computes trig, inverse scale,
@@ -114,17 +155,13 @@ pub(crate) struct PreparedBrushTexture {
     sin_s: f32,
     seed: u32,
     density: f32,
-    inv_density: f32,
     jitter: f32,
     sec: f32,
     contrast: f32,
     invert: bool,
-    strength: f32,
-    one_minus_strength: f32,
     // Pre-hoisted texture-specific constants:
     cut: f32,
     inv_noise_denom: f32,
-    inv_charcoal_denom: f32,
     halftone_r: f32,
     halftone_r_minus_soft: f32,
     halftone_inv_soft: f32,
@@ -136,7 +173,7 @@ impl PreparedBrushTexture {
         kind: BrushTextureKind,
         scale: f32,
         params: &BrushTextureParams,
-        strength: f32,
+        _strength: f32,
     ) -> Self {
         let s = scale.clamp(1.0, 64.0);
         let inv_s = 1.0 / s;
@@ -145,14 +182,15 @@ impl PreparedBrushTexture {
         let jitter = params.jitter.clamp(0.0, 1.0);
         let sec = params.secondary_mix.clamp(0.0, 1.0);
         let contrast = params.contrast.clamp(0.2, 3.0);
-        let strength = strength.clamp(0.0, 1.0);
         let cut = 1.0 - density;
-        let halftone_r = 0.12 + density * 0.42;
-        let halftone_soft = (0.18 / contrast.max(0.2)).clamp(0.02, 0.35);
+        let halftone_r = 0.14 + density * 0.38;
+        let halftone_soft = (0.14 / contrast.max(0.2)).clamp(0.02, 0.30);
 
         let pow_exp = match kind {
-            BrushTextureKind::CanvasWeave | BrushTextureKind::LinenCross => 1.5 - density,
-            BrushTextureKind::WoodGrain => 1.4 - density * 0.9,
+            BrushTextureKind::CanvasWeave | BrushTextureKind::LinenCross => {
+                (1.65 - density * 0.95).clamp(0.45, 2.0)
+            }
+            BrushTextureKind::WoodGrain => (2.6 - density * 1.4).clamp(0.6, 3.0),
             _ => 1.0,
         };
         let mut pow_lut = [0.0_f32; 256];
@@ -173,16 +211,12 @@ impl PreparedBrushTexture {
             sin_s: sin_a * inv_s,
             seed: params.seed.wrapping_mul(1013).wrapping_add(17),
             density,
-            inv_density: 1.0 / density,
             jitter,
             sec,
             contrast,
             invert: params.invert,
-            strength,
-            one_minus_strength: 1.0 - strength,
             cut,
-            inv_noise_denom: 1.0 / (1.0 - cut * 0.55).max(0.05),
-            inv_charcoal_denom: 1.0 / (1.0 - cut * 0.45).max(0.05),
+            inv_noise_denom: 1.0 / (1.0 - cut * 0.65).max(0.08),
             halftone_r,
             halftone_r_minus_soft: halftone_r - halftone_soft,
             halftone_inv_soft: 1.0 / halftone_soft,
@@ -202,49 +236,79 @@ impl PreparedBrushTexture {
         if self.invert { 1.0 - out } else { out }
     }
 
+    /// Smooth interlocking over-under woven fabric height (zero cell-border seams).
+    #[inline(always)]
+    fn eval_woven_fabric(&self, u: f32, v: f32, slub: f32) -> f32 {
+        let su = (u * std::f32::consts::PI).sin();
+        let sv = (v * std::f32::consts::PI).sin();
+        let tx = self.pow_fast(su.abs());
+        let ty = self.pow_fast(sv.abs());
+        // `su * sv` changes sign cleanly ONLY where `tx == 0` or `ty == 0`, so
+        // alternating over/under threads interlock with zero blocky seams!
+        let warp_over = (su * sv) >= 0.0;
+        let warp_w = 0.65 + (1.0 - self.sec) * 0.35;
+        let weft_w = 0.65 + self.sec * 0.35;
+        let (over_t, under_t) = if warp_over {
+            (tx * warp_w, ty * weft_w)
+        } else {
+            (ty * weft_w, tx * warp_w)
+        };
+        // Over-thread arches brightly on top, under-thread dips cleanly beneath,
+        // and the corner gap where both threads approach zero opens to 0.0 pore!
+        let woven = over_t.max(under_t * 0.42);
+        // Subtle weave-crossing shadow dip along the over-thread edge.
+        let arch = 0.72 + 0.28 * (if warp_over { sv.abs() } else { su.abs() });
+        (woven * arch + slub).clamp(0.0, 1.0)
+    }
+
     #[inline(always)]
     fn eval_raw_uv(&self, px: i32, py: i32, u: f32, v: f32) -> f32 {
         let seed = self.seed;
         match self.kind {
             BrushTextureKind::None => 1.0,
             BrushTextureKind::NoiseSpeckle => {
+                // Crisp full-range stippled mineral/film grain.
                 let fine = hash_unit(px, py, seed.wrapping_add(97));
-                let coarse = value_noise_2d(u * 2.0, v * 2.0, seed.wrapping_add(131));
-                let w_coarse = self.jitter * 0.7;
+                let coarse = fbm3_rotated(u * 2.2, v * 2.2, seed.wrapping_add(131));
+                let w_coarse = self.jitter * 0.55;
                 let mixed = fine * (1.0 - w_coarse) + coarse * w_coarse;
-                ((mixed - self.cut * 0.75) * self.inv_noise_denom).clamp(0.0, 1.0)
+                ((mixed - self.cut * 0.65) * self.inv_noise_denom).clamp(0.0, 1.0)
             }
             BrushTextureKind::CanvasWeave => {
-                let wx = self.pow_fast((u * std::f32::consts::TAU).sin().abs());
-                let wy = self.pow_fast((v * std::f32::consts::TAU).sin().abs());
-                let w_x = wx * (1.0 - self.sec * 0.5);
-                let w_y = wy * (0.5 + self.sec * 0.5);
-                (0.2 + 0.8 * w_x.max(w_y)).clamp(0.0, 1.0)
+                // Primed artist canvas: clear woven warp/weft pillows with crisp corner pores.
+                let slub = (value_noise_2d(u * 0.4, v * 0.4, seed.wrapping_add(47)) - 0.5) * 0.12;
+                self.eval_woven_fabric(u * 0.9, v * 0.9, slub)
             }
             BrushTextureKind::PaperGrain => {
-                let n1 = value_noise_2d(u, v, seed.wrapping_add(11));
-                let n2 = value_noise_2d(u * 3.1, v * 3.1, seed.wrapping_add(37));
+                // Cold-press watercolor paper: crisp fine isotropic hills & dimpled pits.
+                let hills = fbm3_rotated(u * 2.2, v * 2.2, seed.wrapping_add(11));
+                let pits = 1.0 - (value_noise_2d(u * 4.4, v * 4.4, seed.wrapping_add(37)) - 0.5).abs() * 2.0;
                 let micro = hash_unit(px, py, seed.wrapping_add(59));
-                let grain = n1 * (1.0 - self.sec * 0.55)
-                    + n2 * (self.sec * 0.35)
-                    + micro * (self.sec * 0.20);
-                let lift = (self.density - 0.5) * 0.6;
+                let grain = hills * (0.68 - self.sec * 0.25)
+                    + pits * (0.20 + self.sec * 0.15)
+                    + micro * (0.12 + self.sec * 0.10);
+                let lift = (self.density - 0.5) * 0.55;
                 (grain + lift).clamp(0.0, 1.0)
             }
             BrushTextureKind::Hatching => {
-                let d1 = (u * std::f32::consts::PI).sin().abs();
-                let d2 = (v * std::f32::consts::PI).sin().abs();
-                let line1 = if d1 < self.density {
-                    1.0 - (d1 * self.inv_density) * 0.4
-                } else {
-                    0.08
-                };
-                let line2 = if d2 < self.density {
-                    1.0 - (d2 * self.inv_density) * 0.4
-                } else {
-                    0.08
-                };
-                line1.max(line2 * self.sec).clamp(0.0, 1.0)
+                // Hand-drawn ink cross-hatching with organic wobble & clean open paper gaps.
+                let wob1 = (value_noise_2d(u * 0.25, v * 0.35, seed.wrapping_add(19)) - 0.5)
+                    * 0.35
+                    * self.jitter;
+                let wob2 = (value_noise_2d(u * 0.35 + 5.1, v * 0.25 - 2.3, seed.wrapping_add(29))
+                    - 0.5)
+                    * 0.35
+                    * self.jitter;
+                let d1 = ((u + wob1) * std::f32::consts::PI).sin().abs();
+                let d2 = ((v + wob2) * std::f32::consts::PI).sin().abs();
+                let width = (self.density * 0.55).clamp(0.06, 0.72);
+                let aa = (width * 0.28).max(0.03);
+                let line1 = (1.0 - ((d1 - (width - aa)) / aa).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                let line2 = (1.0 - ((d2 - (width - aa)) / aa).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                // Slight ink nib pressure variation along each hatch stroke.
+                let ink_var =
+                    0.82 + 0.18 * value_noise_2d(u * 0.5, v * 0.5, seed.wrapping_add(43));
+                (line1.max(line2 * self.sec) * ink_var).clamp(0.0, 1.0)
             }
             BrushTextureKind::HalftoneDots => {
                 let ix = u.floor() as i32;
@@ -266,125 +330,172 @@ impl PreparedBrushTexture {
                 }
             }
             BrushTextureKind::Charcoal => {
-                let tooth = value_noise_2d(u * 0.65, v * 2.4, seed.wrapping_add(71));
+                // Authentic charcoal on textured laid/cold-press paper:
+                // isotropic granular paper tooth + crisp micro carbon grit +
+                // subtle laid-paper ribs (NO stretched diagonal zebra camo!).
+                let tooth = fbm3_rotated(u * 2.4, v * 2.4, seed.wrapping_add(71));
+                let micro_tooth = value_noise_2d(u * 5.8, v * 5.8, seed.wrapping_add(103));
                 let grit = hash_unit(px, py, seed.wrapping_add(89));
-                let streaks = value_noise_2d(u * 0.25, v * 4.0, seed.wrapping_add(103));
-                let tooth_mix = tooth * (0.65 - self.jitter * 0.25)
-                    + streaks * (0.20 + self.jitter * 0.20)
-                    + grit * (0.15 + self.jitter * 0.25);
-                ((tooth_mix - self.cut * 0.65) * self.inv_charcoal_denom).clamp(0.0, 1.0)
+                // Subtle laid-paper rib undulating gently with the tooth.
+                let rib = ((v * 1.15 + (tooth - 0.5) * 0.65) * std::f32::consts::TAU).sin() * 0.5
+                    + 0.5;
+                let j = self.jitter;
+                let w_tooth = 0.48 - j * 0.10;
+                let w_micro = 0.24 + j * 0.06;
+                let w_grit = 0.16 + j * 0.10;
+                let w_rib = 0.12 - j * 0.06;
+                let raw = tooth * w_tooth + micro_tooth * w_micro + grit * w_grit + rib * w_rib;
+                let shift = (self.density - 0.5) * 0.55;
+                ((raw + shift - 0.14) * (1.0 / 0.72)).clamp(0.0, 1.0)
             }
             BrushTextureKind::Stipple => {
-                let ix = u.floor() as i32;
-                let iy = v.floor() as i32;
-                let fu = u - ix as f32;
-                let fv = v - iy as f32;
-                let cx = 0.15 + hash_unit(ix, iy, seed.wrapping_add(151)) * 0.70;
-                let cy = 0.15 + hash_unit(ix, iy, seed.wrapping_add(173)) * 0.70;
-                let dx = fu - cx;
-                let dy = fv - cy;
-                let size_var =
-                    1.0 - self.jitter * 0.65 * hash_unit(ix, iy, seed.wrapping_add(197));
-                let r = (0.10 + self.density * 0.36) * size_var;
-                let outer = r * 0.7 + (r * 0.35).max(0.03);
-                let dist_sq = dx * dx + dy * dy;
-                if dist_sq >= outer * outer {
-                    0.0
-                } else {
-                    let dist = dist_sq.sqrt();
-                    (1.0 - ((dist - r * 0.7) / (r * 0.35).max(0.03)).clamp(0.0, 1.0))
-                        .clamp(0.0, 1.0)
-                }
+                // Two-layer jittered organic pen stippling on clean open paper.
+                let eval_layer = |su: f32, sv: f32, lseed: u32, r_scale: f32| -> f32 {
+                    let ix = su.floor() as i32;
+                    let iy = sv.floor() as i32;
+                    let fu = su - ix as f32;
+                    let fv = sv - iy as f32;
+                    let cx = 0.18 + hash_unit(ix, iy, lseed.wrapping_add(151)) * 0.64;
+                    let cy = 0.18 + hash_unit(ix, iy, lseed.wrapping_add(173)) * 0.64;
+                    let dx = fu - cx;
+                    let dy = fv - cy;
+                    let size_var =
+                        1.0 - self.jitter * 0.55 * hash_unit(ix, iy, lseed.wrapping_add(197));
+                    let r = (0.12 + self.density * 0.28) * size_var * r_scale;
+                    let edge = (r * 0.30).max(0.03);
+                    let outer = r * 0.75 + edge;
+                    let dist_sq = dx * dx + dy * dy;
+                    if dist_sq >= outer * outer {
+                        0.0
+                    } else {
+                        let dist = dist_sq.sqrt();
+                        (1.0 - ((dist - r * 0.75) / edge).clamp(0.0, 1.0)).clamp(0.0, 1.0)
+                    }
+                };
+                let d1 = eval_layer(u * 1.15, v * 1.15, seed, 1.0);
+                let d2 = eval_layer(
+                    u * 1.55 + 3.7,
+                    v * 1.55 - 2.1,
+                    seed.wrapping_add(509),
+                    0.78,
+                );
+                d1.max(d2)
             }
             BrushTextureKind::WatercolorBloom => {
-                let wx = (value_noise_2d(u * 0.8, v * 0.8, seed.wrapping_add(211)) - 0.5)
-                    * 1.8
+                // Organic pigment granulation with rotated fBm warping (zero diamond
+                // bilinear artifacts) + dark mineral-settling caustics + fine flecks.
+                let wx = (fbm3_rotated(u * 0.75, v * 0.75, seed.wrapping_add(211)) - 0.5)
+                    * 1.9
                     * self.jitter;
-                let wy =
-                    (value_noise_2d(u * 0.8 + 7.3, v * 0.8 - 3.1, seed.wrapping_add(223)) - 0.5)
-                        * 1.8
-                        * self.jitter;
+                let wy = (fbm3_rotated(u * 0.75 + 7.3, v * 0.75 - 3.1, seed.wrapping_add(223))
+                    - 0.5)
+                    * 1.9
+                    * self.jitter;
                 let uw = u + wx;
                 let vw = v + wy;
-                let base = value_noise_2d(uw, vw, seed.wrapping_add(239));
-                let detail = value_noise_2d(uw * 2.5, vw * 2.5, seed.wrapping_add(251));
-                let combined = base * (1.0 - self.sec * 0.45) + detail * (self.sec * 0.45);
-                let ridge = 1.0 - ((combined - self.density).abs() * 1.8).clamp(0.0, 0.75);
-                (combined * 0.55 + ridge * 0.45).clamp(0.0, 1.0)
+                let wash = fbm3_rotated(uw * 1.05, vw * 1.05, seed.wrapping_add(239));
+                let sediment = value_noise_2d(uw * 3.8, vw * 3.8, seed.wrapping_add(251));
+                let combined = wash * (1.0 - self.sec * 0.42) + sediment * (self.sec * 0.42);
+                // Caustic rim pooling along pigment-density contour.
+                let rim = 1.0 - ((combined - self.density).abs() * 2.4).clamp(0.0, 1.0);
+                let fleck = hash_unit(px, py, seed.wrapping_add(263));
+                (combined * 0.52 + rim * 0.36 + fleck * 0.12).clamp(0.0, 1.0)
             }
             BrushTextureKind::WoodGrain => {
-                let warp = (value_noise_2d(u * 0.35, v * 0.35, seed.wrapping_add(271)) - 0.5)
-                    * 3.5
+                // Authentic organic wood grain: asymmetric latewood rings + fine
+                // longitudinal vessel fibers (not hypnotic zebra sine stripes).
+                let warp = (fbm3_rotated(u * 0.25, v * 0.35, seed.wrapping_add(271)) - 0.5)
+                    * 2.8
                     * self.jitter;
-                let rings = ((v * 1.6 + warp) * std::f32::consts::TAU).sin() * 0.5 + 0.5;
-                let fiber = value_noise_2d(u * 0.2, v * 3.0, seed.wrapping_add(283));
-                (self.pow_fast(rings) * 0.8 + fiber * 0.2).clamp(0.0, 1.0)
+                let phase = (v * 1.05 + warp).rem_euclid(1.0);
+                // Asymmetric sawtooth-like ring profile: gradual earlywood, crisp dark latewood.
+                let ring_wave = if phase < 0.78 {
+                    phase * (1.0 / 0.78)
+                } else {
+                    1.0 - (phase - 0.78) * (1.0 / 0.22)
+                };
+                let rings = self.pow_fast(ring_wave);
+                let fiber = fbm3_rotated(u * 0.45, v * 5.2, seed.wrapping_add(283));
+                let pores = hash_unit(px, py, seed.wrapping_add(293));
+                (rings * 0.62 + fiber * 0.28 + pores * 0.10).clamp(0.0, 1.0)
             }
             BrushTextureKind::ChalkDry => {
-                let band = value_noise_2d(u * 0.2, v * 3.2, seed.wrapping_add(307));
-                let break_n = value_noise_2d(u * 1.8, v * 1.8, seed.wrapping_add(317));
+                // Chunky dry pastel/chalk skips over bumpy tooth + powdery crumb dust.
+                let skip = fbm3_rotated(u * 0.95, v * 2.3, seed.wrapping_add(307));
+                let crumb = fbm3_rotated(u * 3.4, v * 3.4, seed.wrapping_add(317));
                 let dust = hash_unit(px, py, seed.wrapping_add(331));
-                let chalk = band * (1.0 - self.jitter * 0.4)
-                    + break_n * (self.jitter * 0.35)
-                    + dust * 0.25;
-                ((chalk - self.cut * 0.65) * self.inv_charcoal_denom).clamp(0.0, 1.0)
+                let j = self.jitter;
+                let chalk = skip * (0.50 - j * 0.12)
+                    + crumb * (0.30 + j * 0.08)
+                    + dust * (0.20 + j * 0.04);
+                let shift = (self.density - 0.5) * 0.55;
+                ((chalk + shift - 0.15) * (1.0 / 0.70)).clamp(0.0, 1.0)
             }
             BrushTextureKind::Splatter => {
-                let su = u * 0.65;
-                let sv = v * 0.65;
-                let ix = su.floor() as i32;
-                let iy = sv.floor() as i32;
-                let present = hash_unit(ix, iy, seed.wrapping_add(353));
-                let blob = if present <= self.density {
-                    let cx = 0.2 + hash_unit(ix, iy, seed.wrapping_add(367)) * 0.6;
-                    let cy = 0.2 + hash_unit(ix, iy, seed.wrapping_add(379)) * 0.6;
-                    let dx = (su - ix as f32) - cx;
-                    let dy = (sv - iy as f32) - cy;
-                    let r = (0.12 + 0.32 * self.density)
-                        * (1.0 - 0.65 * self.jitter * hash_unit(ix, iy, seed.wrapping_add(389)));
-                    let edge = (r * 0.25).max(0.02);
-                    let max_r = (r * 0.8 + edge) * (1.0 + 0.22 * self.jitter);
-                    let dist_sq = dx * dx + dy * dy;
-                    if dist_sq >= max_r * max_r {
-                        0.0
-                    } else if dist_sq <= 1e-12 {
-                        1.0
-                    } else {
-                        // Algebraic triple-angle sin(3*atan2(dy, dx) + phase): zero atan2f.
-                        let d = dist_sq.sqrt();
-                        let inv_d = 1.0 / d;
-                        let ux = dx * inv_d;
-                        let uy = dy * inv_d;
-                        let cos3 = ux * (ux * ux - 3.0 * uy * uy);
-                        let sin3 = uy * (3.0 * ux * ux - uy * uy);
-                        let (sin_p, cos_p) = (present * 6.28).sin_cos();
-                        let wob = (1.0 + 0.22 * self.jitter * (sin3 * cos_p + cos3 * sin_p))
-                            .max(0.4);
-                        let dist = d / wob;
-                        (1.0 - ((dist - r * 0.8) / edge).clamp(0.0, 1.0)).clamp(0.0, 1.0)
+                // 3×3 cell-neighborhood organic ink droplets (never clipped at cell seams!)
+                // plus crisp satellite micro-mist on clean open paper.
+                let su = u * 0.62;
+                let sv = v * 0.62;
+                let ix0 = su.floor() as i32;
+                let iy0 = sv.floor() as i32;
+                let mut blob = 0.0_f32;
+                for dy_c in -1..=1 {
+                    let iy = iy0 + dy_c;
+                    for dx_c in -1..=1 {
+                        let ix = ix0 + dx_c;
+                        let present = hash_unit(ix, iy, seed.wrapping_add(353));
+                        if present > self.density {
+                            continue;
+                        }
+                        let cx = ix as f32 + 0.15 + hash_unit(ix, iy, seed.wrapping_add(367)) * 0.70;
+                        let cy = iy as f32 + 0.15 + hash_unit(ix, iy, seed.wrapping_add(379)) * 0.70;
+                        let dx = su - cx;
+                        let dy = sv - cy;
+                        let size_r = hash_unit(ix, iy, seed.wrapping_add(389));
+                        // Power-distributed drop sizes: occasional bold splashes + small drops.
+                        let r = (0.10 + 0.42 * self.density * (0.35 + 0.65 * size_r * size_r))
+                            * (1.0 - 0.45 * self.jitter * (1.0 - size_r));
+                        let edge = (r * 0.20).max(0.02);
+                        let max_r = (r * 0.85 + edge) * (1.0 + 0.26 * self.jitter);
+                        let dist_sq = dx * dx + dy * dy;
+                        if dist_sq >= max_r * max_r {
+                            continue;
+                        }
+                        let cov = if dist_sq <= 1e-12 {
+                            1.0
+                        } else {
+                            let d = dist_sq.sqrt();
+                            let inv_d = 1.0 / d;
+                            let ux = dx * inv_d;
+                            let uy = dy * inv_d;
+                            let cos3 = ux * (ux * ux - 3.0 * uy * uy);
+                            let sin3 = uy * (3.0 * ux * ux - uy * uy);
+                            let (sin_p, cos_p) = (present * std::f32::consts::TAU).sin_cos();
+                            let wob = (1.0 + 0.26 * self.jitter * (sin3 * cos_p + cos3 * sin_p))
+                                .max(0.4);
+                            let dist = d / wob;
+                            (1.0 - ((dist - r * 0.85) / edge).clamp(0.0, 1.0)).clamp(0.0, 1.0)
+                        };
+                        if cov > blob {
+                            blob = cov;
+                        }
                     }
-                } else {
-                    0.0
-                };
+                }
                 let mist_h = hash_unit(px, py, seed.wrapping_add(401));
-                let mist = if mist_h > 1.0 - self.sec * self.density * 0.35 {
-                    0.85
-                } else {
-                    0.0
-                };
+                let mist_thresh = 1.0 - self.sec * self.density * 0.14;
+                let mist = if mist_h > mist_thresh { 0.90 } else { 0.0 };
                 blob.max(mist)
             }
             BrushTextureKind::LinenCross => {
+                // Fine woven Belgian linen: smooth high-frequency interlocking threads
+                // with gentle organic slub wobble (zero blocky checker seams!).
                 let w_j = (value_noise_2d(u * 0.5, v * 0.5, seed.wrapping_add(419)) - 0.5)
-                    * 0.4
+                    * 0.28
                     * self.jitter;
-                let ux = ((u + w_j) * std::f32::consts::TAU).sin() * 0.5 + 0.5;
-                let vy = ((v - w_j) * std::f32::consts::TAU).sin() * 0.5 + 0.5;
-                let checker = (((u.floor() as i32 + v.floor() as i32) & 1) == 0) as u8;
-                let primary = if checker == 0 { ux } else { vy };
-                let secondary = if checker == 0 { vy } else { ux };
-                let weave = primary * (0.55 + (1.0 - self.sec) * 0.35) + secondary * (self.sec * 0.45);
-                self.pow_fast(weave).clamp(0.0, 1.0)
+                let slub = (value_noise_2d(u * 0.3, v * 1.4, seed.wrapping_add(433)) - 0.5)
+                    * 0.22
+                    * self.jitter;
+                self.eval_woven_fabric((u + w_j) * 1.45, (v - w_j) * 1.45, slub)
             }
         }
     }
@@ -402,93 +513,33 @@ impl PreparedBrushTexture {
         self.apply_contrast(self.eval_raw_uv(px, py, u, v))
     }
 
-    /// Fill one 64×64 canvas-locked tile with quantized `((1 - strength) + strength * tex) * 255`.
-    /// Dispatches texture kind outside the inner loop and scanline-steps `(u, v)`.
+    /// Fill one 64×64 canvas-locked tile with quantized raw contrast-adjusted
+    /// texture height `[0..255]` (independent of `texture_strength` so tweaking
+    /// Strength reuses the cached tiles and supports dry-media height transfer).
     fn fill_tile_64(&self, tx: i32, ty: i32, out: &mut [u8; TILE_PIXELS]) {
+        if self.kind == BrushTextureKind::None {
+            out.fill(255);
+            return;
+        }
         let x0 = tx << TILE_SHIFT;
         let y0 = ty << TILE_SHIFT;
         let cos_s = self.cos_s;
         let sin_s = self.sin_s;
-        let oms = self.one_minus_strength;
-        let strg = self.strength;
 
-        macro_rules! fill_loop {
-            ($eval:expr) => {{
-                for ly in 0..TILE_SIZE {
-                    let py = y0 + ly as i32;
-                    let fy = py as f32;
-                    let fx0 = x0 as f32;
-                    let mut u = fx0 * cos_s + fy * sin_s;
-                    let mut v = -fx0 * sin_s + fy * cos_s;
-                    let row = &mut out[ly * TILE_SIZE..(ly + 1) * TILE_SIZE];
-                    for (lx, dst) in row.iter_mut().enumerate() {
-                        let px = x0 + lx as i32;
-                        let raw = $eval(px, py, u, v);
-                        let tex = self.apply_contrast(raw);
-                        let factor = oms + strg * tex;
-                        *dst = (factor * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-                        u += cos_s;
-                        v -= sin_s;
-                    }
-                }
-            }};
-        }
-
-        // Specialize outer match so LLVM keeps each 64×64 fill loop branch-free on `kind`.
-        match self.kind {
-            BrushTextureKind::None => out.fill(255),
-            BrushTextureKind::Charcoal => fill_loop!(|px, py, u, v| {
-                let tooth = value_noise_2d(u * 0.65, v * 2.4, self.seed.wrapping_add(71));
-                let grit = hash_unit(px, py, self.seed.wrapping_add(89));
-                let streaks = value_noise_2d(u * 0.25, v * 4.0, self.seed.wrapping_add(103));
-                let tooth_mix = tooth * (0.65 - self.jitter * 0.25)
-                    + streaks * (0.20 + self.jitter * 0.20)
-                    + grit * (0.15 + self.jitter * 0.25);
-                ((tooth_mix - self.cut * 0.65) * self.inv_charcoal_denom).clamp(0.0, 1.0)
-            }),
-            BrushTextureKind::NoiseSpeckle => fill_loop!(|px, py, u, v| {
-                let fine = hash_unit(px, py, self.seed.wrapping_add(97));
-                let coarse = value_noise_2d(u * 2.0, v * 2.0, self.seed.wrapping_add(131));
-                let w_coarse = self.jitter * 0.7;
-                let mixed = fine * (1.0 - w_coarse) + coarse * w_coarse;
-                ((mixed - self.cut * 0.75) * self.inv_noise_denom).clamp(0.0, 1.0)
-            }),
-            BrushTextureKind::PaperGrain => fill_loop!(|px, py, u, v| {
-                let n1 = value_noise_2d(u, v, self.seed.wrapping_add(11));
-                let n2 = value_noise_2d(u * 3.1, v * 3.1, self.seed.wrapping_add(37));
-                let micro = hash_unit(px, py, self.seed.wrapping_add(59));
-                let grain = n1 * (1.0 - self.sec * 0.55)
-                    + n2 * (self.sec * 0.35)
-                    + micro * (self.sec * 0.20);
-                (grain + (self.density - 0.5) * 0.6).clamp(0.0, 1.0)
-            }),
-            BrushTextureKind::ChalkDry => fill_loop!(|px, py, u, v| {
-                let band = value_noise_2d(u * 0.2, v * 3.2, self.seed.wrapping_add(307));
-                let break_n = value_noise_2d(u * 1.8, v * 1.8, self.seed.wrapping_add(317));
-                let dust = hash_unit(px, py, self.seed.wrapping_add(331));
-                let chalk = band * (1.0 - self.jitter * 0.4)
-                    + break_n * (self.jitter * 0.35)
-                    + dust * 0.25;
-                ((chalk - self.cut * 0.65) * self.inv_charcoal_denom).clamp(0.0, 1.0)
-            }),
-            BrushTextureKind::WatercolorBloom => fill_loop!(|_px, _py, u, v| {
-                let wx = (value_noise_2d(u * 0.8, v * 0.8, self.seed.wrapping_add(211)) - 0.5)
-                    * 1.8
-                    * self.jitter;
-                let wy =
-                    (value_noise_2d(u * 0.8 + 7.3, v * 0.8 - 3.1, self.seed.wrapping_add(223))
-                        - 0.5)
-                        * 1.8
-                        * self.jitter;
-                let uw = u + wx;
-                let vw = v + wy;
-                let base = value_noise_2d(uw, vw, self.seed.wrapping_add(239));
-                let detail = value_noise_2d(uw * 2.5, vw * 2.5, self.seed.wrapping_add(251));
-                let combined = base * (1.0 - self.sec * 0.45) + detail * (self.sec * 0.45);
-                let ridge = 1.0 - ((combined - self.density).abs() * 1.8).clamp(0.0, 0.75);
-                (combined * 0.55 + ridge * 0.45).clamp(0.0, 1.0)
-            }),
-            _ => fill_loop!(|px, py, u, v| self.eval_raw_uv(px, py, u, v)),
+        for ly in 0..TILE_SIZE {
+            let py = y0 + ly as i32;
+            let fy = py as f32;
+            let fx0 = x0 as f32;
+            let mut u = fx0 * cos_s + fy * sin_s;
+            let mut v = -fx0 * sin_s + fy * cos_s;
+            let row = &mut out[ly * TILE_SIZE..(ly + 1) * TILE_SIZE];
+            for (lx, dst) in row.iter_mut().enumerate() {
+                let px = x0 + lx as i32;
+                let tex = self.apply_contrast(self.eval_raw_uv(px, py, u, v));
+                *dst = (tex * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                u += cos_s;
+                v -= sin_s;
+            }
         }
     }
 }
@@ -499,7 +550,6 @@ struct TextureCacheKey {
     height: u32,
     kind: BrushTextureKind,
     scale_bits: u32,
-    strength_bits: u32,
     contrast_bits: u32,
     density_bits: u32,
     angle_bits: u32,
@@ -516,7 +566,6 @@ impl TextureCacheKey {
             height,
             kind: v2.texture,
             scale_bits: v2.texture_scale.to_bits(),
-            strength_bits: v2.texture_strength.to_bits(),
             contrast_bits: v2.texture_params.contrast.to_bits(),
             density_bits: v2.texture_params.density.to_bits(),
             angle_bits: v2.texture_params.angle_deg.to_bits(),
@@ -531,9 +580,9 @@ impl TextureCacheKey {
 /// Persistent canvas-locked sparse 64×64 procedural texture tile cache.
 ///
 /// Each touched 64×64 tile is evaluated ONCE (in parallel across cores) and
-/// stored as 4 KB of quantized `u8` modulation factors, turning overlapping dab
-/// texture lookups into single-byte L1 reads across the entire stroke and across
-/// consecutive strokes using the same texture settings.
+/// stored as 4 KB of quantized `u8` height/pattern values, turning overlapping
+/// dab texture lookups into single-byte L1 reads across the entire stroke and
+/// across consecutive strokes using the same texture settings.
 #[derive(Clone, Debug, Default)]
 pub struct BrushTextureCache {
     key: Option<TextureCacheKey>,
@@ -773,16 +822,15 @@ impl BrushTipCache {
         {
             return None;
         }
+        // Quantize in 0.25 px steps up to r = 32 px and 0.5 px steps above,
+        // ALWAYS encoding `radius_q` in uniform 0.25 px units so radii <= 32
+        // and > 32 (e.g. r=25 vs r=50) can NEVER collide in `TipMaskKey`!
         let radius_q = if radius <= 32.0 {
             (radius * 4.0).round() as u32
         } else {
-            (radius * 2.0).round() as u32
+            ((radius * 2.0).round() as u32) * 2
         };
-        let q_radius = if radius <= 32.0 {
-            (radius_q as f32 * 0.25).max(MIN_RADIUS)
-        } else {
-            (radius_q as f32 * 0.5).max(MIN_RADIUS)
-        };
+        let q_radius = (radius_q as f32 * 0.25).max(MIN_RADIUS);
         let rotation_invariant = tip_shape == BrushTipShape::Round && (aspect - 1.0).abs() < 1e-3;
         let angle_q = if rotation_invariant {
             0
@@ -1804,13 +1852,89 @@ pub fn paint_brush_segments_batched(
     let sel_mask = selection
         .and_then(|s| (s.width() == surf_w_u32 && s.height() == surf_h_u32).then(|| s.mask()));
     let src_blend = NormalBlendSrc::new(color);
-    let flow = settings.flow.clamp(0.01, 1.0);
+    let user_flow = settings.flow.clamp(0.01, 1.0);
     let max_opacity = settings.opacity.clamp(0.0, 1.0);
-    let direct_opacity = (max_opacity * flow).clamp(0.0, 1.0);
-    let flow_inv255 = flow * INV_255;
-    let max_op_inv255 = max_opacity * INV_255;
+    let any_moving = segments.iter().any(|(a, b)| a != b);
+    let is_airbrush_tick = !any_moving && skip_first;
+    let r_avg = ((r_from + r_to) * 0.5).max(MIN_RADIUS);
+    let step_eff = (r_avg * settings.spacing).max(min_step);
+    // Integrated linear-falloff chord overlap across a round dab: R * (1 + hardness) / step.
+    let n_eff = if any_moving {
+        ((r_avg * (1.0 + inner)) / step_eff).max(1.0)
+    } else {
+        1.0
+    };
+    let is_start_click = !any_moving && !is_airbrush_tick;
+    let pass_flow = if user_flow >= 0.999 && inner >= 0.999 {
+        1.0
+    } else {
+        (user_flow.powf(1.25) * 0.99).clamp(0.005, 0.99)
+    };
+    // On mouse-down (`is_start_click`), non-airbrush strokes immediately show
+    // a crisp `pass_flow` click dot in `applied_cov`, while seeding `acc.accum`
+    // with only `0.18 * (1 - inner)` of a pass so dragging merges into the
+    // body with ZERO dark start dot, ZERO overshoot ring, and ZERO 1px blink.
+    let start_display_flow = if user_flow >= 0.999 {
+        1.0
+    } else if settings.airbrush {
+        (1.0 - (1.0 - pass_flow).powf(0.35)).clamp(0.01, 1.0)
+    } else {
+        pass_flow
+    };
+    let start_accum_flow = if settings.airbrush {
+        start_display_flow
+    } else {
+        let seed_frac = 0.28 * (1.0 - inner);
+        if seed_frac <= 1e-4 {
+            0.0
+        } else if pass_flow >= 1.0 {
+            1.0
+        } else {
+            (1.0 - (1.0 - pass_flow).powf(seed_frac)).clamp(0.0, 1.0)
+        }
+    };
+    let accum_dab_flow = if is_start_click {
+        start_accum_flow
+    } else if is_airbrush_tick {
+        (user_flow * 0.22).clamp(0.01, 1.0)
+    } else if pass_flow >= 1.0 || n_eff <= 1.05 {
+        pass_flow
+    } else {
+        (1.0 - (1.0 - pass_flow).powf(1.0 / n_eff)).clamp(0.0005, 1.0)
+    };
+    let display_dab_flow = if is_start_click {
+        start_display_flow
+    } else {
+        0.0
+    };
+    let direct_pass_cov = (max_opacity * pass_flow).clamp(0.0, 1.0);
+    let start_direct_cov = if user_flow >= 0.999 && !settings.airbrush {
+        max_opacity
+    } else if settings.airbrush {
+        (1.0 - (1.0 - direct_pass_cov).powf(0.35)).clamp(0.01, 1.0)
+    } else {
+        direct_pass_cov
+    };
+    let direct_opacity = if is_start_click {
+        start_direct_cov
+    } else if is_airbrush_tick {
+        (max_opacity * user_flow * 0.22).clamp(0.005, 1.0)
+    } else if direct_pass_cov >= 1.0 || n_eff <= 1.05 {
+        direct_pass_cov
+    } else {
+        (1.0 - (1.0 - direct_pass_cov).powf(1.0 / n_eff)).clamp(0.0005, 1.0)
+    };
+
+    let flow_inv255 = accum_dab_flow * INV_255;
+    let disp_inv255 = display_dab_flow * INV_255;
     let direct_inv255 = direct_opacity * INV_255;
-    let direct_inv65025 = direct_opacity * (INV_255 * INV_255);
+    let tex_strength = if has_texture {
+        v2.texture_strength.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let tex_oms = 1.0 - tex_strength;
+    let use_height_map = has_texture && texture_uses_height_map(v2.texture);
     let max_op_u16 = (max_opacity * 65_535.0 + 0.5).clamp(0.0, 65_535.0) as u16;
     let use_accum = accumulator.is_some();
 
@@ -1858,13 +1982,21 @@ pub fn paint_brush_segments_batched(
         let mut min_y = i32::MAX;
         let mut max_y = i32::MIN;
 
+        let eval_tex_cov_u16 = |load: f32, tex_u8: u8| -> u16 {
+            let deposit = if tex_tile.is_none() {
+                load
+            } else if use_height_map {
+                eval_height_map_transfer(load, f32::from(tex_u8) * INV_255, tex_strength)
+            } else {
+                load * (tex_oms + tex_strength * (f32::from(tex_u8) * INV_255))
+            };
+            (deposit * max_opacity * 65_535.0 + 0.5).clamp(0.0, 65_535.0) as u16
+        };
+
         if let Some(acc) = accum_tile.as_deref_mut() {
             // Accumulator mode: accumulate ALL overlapping dabs in L1 cache first,
-            // then blend against `acc.before` ONCE per modified pixel!
-            // When a procedural paper/grain texture is active, it acts as a
-            // canvas-locked coverage ceiling (`max_opacity * tex_mod`) so dense
-            // overlapping dabs (even Spacing=0.01) preserve crisp interior texture
-            // instead of washing out to flat solid fill.
+            // then apply texture height-map / pattern ceiling and blend against
+            // `acc.before` ONCE per modified pixel!
             let mut changed_mask = [0u64; TILE_SIZE];
             let mut any_changed = false;
 
@@ -1907,21 +2039,17 @@ pub fn paint_brush_segments_batched(
                             let tidx = tile_row + lx;
                             let bit = 1u64 << lx;
                             let tex_u8 = match tex_tile {
-                                Some(tt) => {
-                                    let t = tt[tidx];
-                                    if t == 0 {
-                                        continue;
-                                    }
-                                    t
-                                }
+                                Some(tt) => tt[tidx],
                                 None => 255,
                             };
-                            let eff_max_op_u16 = if tex_u8 == 255 {
+                            let eff_max_op_u16 = if tex_tile.is_none() {
                                 max_op_u16
                             } else {
-                                ((u32::from(max_op_u16) * u32::from(tex_u8) + 127) / 255) as u16
+                                eval_tex_cov_u16(1.0, tex_u8)
                             };
-                            // Early saturation skip when pixel already hit paper-grain ceiling.
+                            if eff_max_op_u16 == 0 {
+                                continue;
+                            }
                             let saturated = acc.accum[tidx] == u16::MAX
                                 && acc.applied_cov[tidx] >= eff_max_op_u16;
                             if saturated && (fp_tile.is_none() || (fp_word & bit) != 0) {
@@ -1941,34 +2069,41 @@ pub fn paint_brush_segments_batched(
                             if sel_u8 == 0 {
                                 continue;
                             }
-                            let mut dab_cov = f32::from(tip_u8) * flow_inv255;
-                            if sel_u8 != 255 {
-                                dab_cov *= f32::from(sel_u8) * INV_255;
-                            }
-                            if dab_cov <= 0.0 {
+                            let sel_scale = if sel_u8 == 255 {
+                                1.0
+                            } else {
+                                f32::from(sel_u8) * INV_255
+                            };
+                            let dab_cov = f32::from(tip_u8) * flow_inv255 * sel_scale;
+                            let disp_cov = f32::from(tip_u8) * disp_inv255 * sel_scale;
+                            if dab_cov <= 0.0 && disp_cov <= 0.0 {
                                 continue;
                             }
-                            if fp_tile.is_some() {
-                                fp_word |= bit;
-                            }
                             if saturated {
+                                if fp_tile.is_some() {
+                                    fp_word |= bit;
+                                }
                                 continue;
                             }
                             let prev_acc = acc.accum[tidx];
-                            let inv_prev = 65_535.0_f32 - f32::from(prev_acc);
-                            let mut new_acc =
-                                (65_535.0_f32 - inv_prev * (1.0 - dab_cov)).clamp(0.0, 65_535.0)
+                            let new_acc = if dab_cov > 0.0 {
+                                let inv_prev = 65_535.0_f32 - f32::from(prev_acc);
+                                let mut na = (65_535.0_f32 - inv_prev * (1.0 - dab_cov))
+                                    .clamp(0.0, 65_535.0)
                                     as u16;
-                            if new_acc == prev_acc && prev_acc < u16::MAX {
-                                new_acc = prev_acc + 1;
-                            }
-                            acc.accum[tidx] = new_acc;
-                            let cand_cov = if tex_u8 == 255 {
-                                (f32::from(new_acc) * max_opacity + 0.5).min(65_535.0) as u16
+                                if na == prev_acc && prev_acc < u16::MAX {
+                                    na = prev_acc + 1;
+                                }
+                                acc.accum[tidx] = na;
+                                na
                             } else {
-                                (f32::from(new_acc) * max_op_inv255 * f32::from(tex_u8) + 0.5)
-                                    .min(65_535.0) as u16
+                                prev_acc
                             };
+                            let load = (f32::from(new_acc) * INV_65535).max(disp_cov);
+                            let cand_cov = eval_tex_cov_u16(load, tex_u8);
+                            if cand_cov > 0 && fp_tile.is_some() {
+                                fp_word |= bit;
+                            }
                             if cand_cov > acc.applied_cov[tidx] {
                                 acc.applied_cov[tidx] = cand_cov;
                                 changed_word |= bit;
@@ -2010,20 +2145,17 @@ pub fn paint_brush_segments_batched(
                             let tidx = tile_row + lx;
                             let bit = 1u64 << lx;
                             let tex_u8 = match tex_tile {
-                                Some(tt) => {
-                                    let t = tt[tidx];
-                                    if t == 0 {
-                                        continue;
-                                    }
-                                    t
-                                }
+                                Some(tt) => tt[tidx],
                                 None => 255,
                             };
-                            let eff_max_op_u16 = if tex_u8 == 255 {
+                            let eff_max_op_u16 = if tex_tile.is_none() {
                                 max_op_u16
                             } else {
-                                ((u32::from(max_op_u16) * u32::from(tex_u8) + 127) / 255) as u16
+                                eval_tex_cov_u16(1.0, tex_u8)
                             };
+                            if eff_max_op_u16 == 0 {
+                                continue;
+                            }
                             let saturated = acc.accum[tidx] == u16::MAX
                                 && acc.applied_cov[tidx] >= eff_max_op_u16;
                             if saturated && (fp_tile.is_none() || (fp_word & bit) != 0) {
@@ -2052,34 +2184,41 @@ pub fn paint_brush_segments_batched(
                             if falloff <= 0.0 {
                                 continue;
                             }
-                            let mut dab_cov = (falloff * flow).min(1.0);
-                            if sel_u8 != 255 {
-                                dab_cov *= f32::from(sel_u8) * INV_255;
-                            }
-                            if dab_cov <= 0.0 {
+                            let sel_scale = if sel_u8 == 255 {
+                                1.0
+                            } else {
+                                f32::from(sel_u8) * INV_255
+                            };
+                            let dab_cov = (falloff * accum_dab_flow).min(1.0) * sel_scale;
+                            let disp_cov = (falloff * display_dab_flow).min(1.0) * sel_scale;
+                            if dab_cov <= 0.0 && disp_cov <= 0.0 {
                                 continue;
                             }
-                            if fp_tile.is_some() {
-                                fp_word |= bit;
-                            }
                             if saturated {
+                                if fp_tile.is_some() {
+                                    fp_word |= bit;
+                                }
                                 continue;
                             }
                             let prev_acc = acc.accum[tidx];
-                            let inv_prev = 65_535.0_f32 - f32::from(prev_acc);
-                            let mut new_acc =
-                                (65_535.0_f32 - inv_prev * (1.0 - dab_cov)).clamp(0.0, 65_535.0)
+                            let new_acc = if dab_cov > 0.0 {
+                                let inv_prev = 65_535.0_f32 - f32::from(prev_acc);
+                                let mut na = (65_535.0_f32 - inv_prev * (1.0 - dab_cov))
+                                    .clamp(0.0, 65_535.0)
                                     as u16;
-                            if new_acc == prev_acc && prev_acc < u16::MAX {
-                                new_acc = prev_acc + 1;
-                            }
-                            acc.accum[tidx] = new_acc;
-                            let cand_cov = if tex_u8 == 255 {
-                                (f32::from(new_acc) * max_opacity + 0.5).min(65_535.0) as u16
+                                if na == prev_acc && prev_acc < u16::MAX {
+                                    na = prev_acc + 1;
+                                }
+                                acc.accum[tidx] = na;
+                                na
                             } else {
-                                (f32::from(new_acc) * max_op_inv255 * f32::from(tex_u8) + 0.5)
-                                    .min(65_535.0) as u16
+                                prev_acc
                             };
+                            let load = (f32::from(new_acc) * INV_65535).max(disp_cov);
+                            let cand_cov = eval_tex_cov_u16(load, tex_u8);
+                            if cand_cov > 0 && fp_tile.is_some() {
+                                fp_word |= bit;
+                            }
                             if cand_cov > acc.applied_cov[tidx] {
                                 acc.applied_cov[tidx] = cand_cov;
                                 changed_word |= bit;
@@ -2131,10 +2270,15 @@ pub fn paint_brush_segments_batched(
                 }
             }
         } else {
-            // Direct mode (airbrush or opacity == 1.0): stamp all overlapping dabs
-            // sequentially inside this tile while its 64×64 pixels stay hot in L1!
-            let full_opaque_paint =
-                kind == BrushKind::Paint && color.a == 255 && direct_opacity >= 0.9999;
+            // Direct mode (airbrush / standalone line API):
+            // Accumulate all overlapping dabs in this tile into a lossless 8 KB
+            // stack-local `u16` coverage tile first (exact Porter-Duff SrcOver
+            // identity, zero 8-bit rounding stall at Spacing=0.01 & low Flow),
+            // then blend against `dst_ptr` ONCE per modified pixel!
+            let mut local_cov = [0u16; TILE_PIXELS];
+            let mut changed_mask = [0u64; TILE_SIZE];
+            let mut any_changed = false;
+
             for &dab_idx in dab_slice {
                 let dab = &dabs[dab_idx as usize];
                 let y_start = dab.clip.y.max(tile_y0);
@@ -2167,77 +2311,44 @@ pub fn paint_brush_segments_batched(
                         let mask_row_off = mask_y * mask.side;
                         let mask_x_off = (x_start - mask_origin_x) as usize;
                         let mask_slice = &mask.data[mask_row_off + mask_x_off..];
-                        let mut fp_word = fp_tile.as_deref().map_or(0u64, |ft| ft[ly]);
-                        let mut row_touched = false;
+                        let mut changed_word = changed_mask[ly];
 
                         for (i, px) in (x_start..x_end).enumerate() {
+                            let lx = (px as usize) & TILE_MASK;
+                            let tidx = tile_row + lx;
+                            if local_cov[tidx] == u16::MAX {
+                                continue;
+                            }
                             let tip_u8 = mask_slice[i];
                             if tip_u8 == 0 {
                                 continue;
                             }
-                            let xu = px as usize;
                             let sel_u8 = match sel_row {
-                                Some(sr) => sr[xu],
+                                Some(sr) => sr[px as usize],
                                 None => 255,
                             };
                             if sel_u8 == 0 {
                                 continue;
                             }
-                            let lx = xu & TILE_MASK;
-                            let tidx = tile_row + lx;
-                            let px_ptr = unsafe { dst_ptr.ptr().add(row_off + xu) };
-                            let cur = unsafe { *px_ptr };
-                            if kind == BrushKind::Erase && cur.a == 0 {
-                                continue;
-                            }
-                            if full_opaque_paint
-                                && cur == color
-                                && (fp_tile.is_none() || (fp_word & (1u64 << lx)) != 0)
-                            {
-                                continue;
-                            }
-                            let mut cov = if let Some(tt) = tex_tile {
-                                let tex_u8 = tt[tidx];
-                                if tex_u8 == 0 {
-                                    continue;
-                                }
-                                f32::from(u16::from(tip_u8) * u16::from(tex_u8)) * direct_inv65025
-                            } else {
-                                f32::from(tip_u8) * direct_inv255
-                            };
+                            let mut cov = f32::from(tip_u8) * direct_inv255;
                             if sel_u8 != 255 {
                                 cov *= f32::from(sel_u8) * INV_255;
                             }
                             if cov <= 0.0 {
                                 continue;
                             }
-                            if fp_tile.is_some() {
-                                fp_word |= 1u64 << lx;
+                            let prev = local_cov[tidx];
+                            let inv_prev = 65_535.0_f32 - f32::from(prev);
+                            let mut next =
+                                (65_535.0_f32 - inv_prev * (1.0 - cov)).clamp(0.0, 65_535.0) as u16;
+                            if next == prev && prev < u16::MAX {
+                                next = prev + 1;
                             }
-                            let out = match kind {
-                                BrushKind::Paint => src_blend.blend_over(cur, cov),
-                                BrushKind::Erase => {
-                                    let a = (f32::from(cur.a) * (1.0 - cov) + 0.5)
-                                        .clamp(0.0, 255.0) as u8;
-                                    if a == 0 {
-                                        Rgba8::TRANSPARENT
-                                    } else {
-                                        Rgba8::new(cur.r, cur.g, cur.b, a)
-                                    }
-                                }
-                            };
-                            unsafe { *px_ptr = out };
-                            min_x = min_x.min(px);
-                            max_x = max_x.max(px);
-                            row_touched = true;
+                            local_cov[tidx] = next;
+                            changed_word |= 1u64 << lx;
+                            any_changed = true;
                         }
-                        if row_touched {
-                            min_y = min_y.min(py);
-                            max_y = max_y.max(py);
-                        }
-                        if let Some(ft) = fp_tile.as_deref_mut() {
-                            ft[ly] = fp_word;
-                        }
+                        changed_mask[ly] = changed_word;
                     }
                 } else {
                     for py in y_start..y_end {
@@ -2261,26 +2372,22 @@ pub fn paint_brush_segments_batched(
                         let tile_row = ly * TILE_SIZE;
                         let row_off = py as usize * surf_w;
                         let sel_row = sel_mask.map(|m| &m[row_off..]);
-                        let mut fp_word = fp_tile.as_deref().map_or(0u64, |ft| ft[ly]);
-                        let mut row_touched = false;
+                        let mut changed_word = changed_mask[ly];
 
                         for px in x_start..x_end {
-                            let xu = px as usize;
+                            let lx = (px as usize) & TILE_MASK;
+                            let tidx = tile_row + lx;
+                            if local_cov[tidx] == u16::MAX {
+                                continue;
+                            }
                             let sel_u8 = match sel_row {
-                                Some(sr) => sr[xu],
+                                Some(sr) => sr[px as usize],
                                 None => 255,
                             };
                             if sel_u8 == 0 {
                                 continue;
                             }
-                            let lx = xu & TILE_MASK;
-                            let tidx = tile_row + lx;
-                            let px_ptr = unsafe { dst_ptr.ptr().add(row_off + xu) };
-                            let cur = unsafe { *px_ptr };
-                            if kind == BrushKind::Erase && cur.a == 0 {
-                                continue;
-                            }
-                            let mut falloff = eval_analytical_falloff(
+                            let falloff = eval_analytical_falloff(
                                 dab,
                                 tip_shape,
                                 plain_round,
@@ -2293,13 +2400,6 @@ pub fn paint_brush_segments_batched(
                             if falloff <= 0.0 {
                                 continue;
                             }
-                            if let Some(tt) = tex_tile {
-                                let tex_u8 = tt[tidx];
-                                if tex_u8 == 0 {
-                                    continue;
-                                }
-                                falloff *= f32::from(tex_u8) * INV_255;
-                            }
                             let mut cov = (falloff * direct_opacity).min(1.0);
                             if sel_u8 != 255 {
                                 cov *= f32::from(sel_u8) * INV_255;
@@ -2307,33 +2407,82 @@ pub fn paint_brush_segments_batched(
                             if cov <= 0.0 {
                                 continue;
                             }
-                            if fp_tile.is_some() {
-                                fp_word |= 1u64 << lx;
+                            let prev = local_cov[tidx];
+                            let inv_prev = 65_535.0_f32 - f32::from(prev);
+                            let mut next =
+                                (65_535.0_f32 - inv_prev * (1.0 - cov)).clamp(0.0, 65_535.0) as u16;
+                            if next == prev && prev < u16::MAX {
+                                next = prev + 1;
                             }
-                            let out = match kind {
-                                BrushKind::Paint => src_blend.blend_over(cur, cov),
-                                BrushKind::Erase => {
-                                    let a = (f32::from(cur.a) * (1.0 - cov) + 0.5)
-                                        .clamp(0.0, 255.0) as u8;
-                                    if a == 0 {
-                                        Rgba8::TRANSPARENT
-                                    } else {
-                                        Rgba8::new(cur.r, cur.g, cur.b, a)
-                                    }
-                                }
+                            local_cov[tidx] = next;
+                            changed_word |= 1u64 << lx;
+                            any_changed = true;
+                        }
+                        changed_mask[ly] = changed_word;
+                    }
+                }
+            }
+
+            if any_changed {
+                let max_ly = (tile_y1 - tile_y0) as usize;
+                for ly in 0..max_ly {
+                    let mut word = changed_mask[ly];
+                    if word == 0 {
+                        continue;
+                    }
+                    let py = tile_y0 + ly as i32;
+                    let row_off = py as usize * surf_w;
+                    let tile_row = ly * TILE_SIZE;
+                    let mut fp_word = fp_tile.as_deref().map_or(0u64, |ft| ft[ly]);
+                    let mut row_touched = false;
+                    while word != 0 {
+                        let lx = word.trailing_zeros() as usize;
+                        word &= word - 1;
+                        let px = tile_x0 + lx as i32;
+                        let tidx = tile_row + lx;
+                        let mut cov = f32::from(local_cov[tidx]) * INV_65535;
+                        if let Some(tt) = tex_tile {
+                            let h = f32::from(tt[tidx]) * INV_255;
+                            cov = if use_height_map {
+                                eval_height_map_transfer(cov, h, tex_strength)
+                            } else {
+                                cov * (tex_oms + tex_strength * h)
                             };
-                            unsafe { *px_ptr = out };
-                            min_x = min_x.min(px);
-                            max_x = max_x.max(px);
-                            row_touched = true;
                         }
-                        if row_touched {
-                            min_y = min_y.min(py);
-                            max_y = max_y.max(py);
+                        if cov <= 0.0 {
+                            continue;
                         }
-                        if let Some(ft) = fp_tile.as_deref_mut() {
-                            ft[ly] = fp_word;
+                        let px_ptr = unsafe { dst_ptr.ptr().add(row_off + px as usize) };
+                        let cur = unsafe { *px_ptr };
+                        if kind == BrushKind::Erase && cur.a == 0 {
+                            continue;
                         }
+                        if fp_tile.is_some() {
+                            fp_word |= 1u64 << lx;
+                        }
+                        let out = match kind {
+                            BrushKind::Paint => src_blend.blend_over(cur, cov),
+                            BrushKind::Erase => {
+                                let a = (f32::from(cur.a) * (1.0 - cov) + 0.5).clamp(0.0, 255.0)
+                                    as u8;
+                                if a == 0 {
+                                    Rgba8::TRANSPARENT
+                                } else {
+                                    Rgba8::new(cur.r, cur.g, cur.b, a)
+                                }
+                            }
+                        };
+                        unsafe { *px_ptr = out };
+                        min_x = min_x.min(px);
+                        max_x = max_x.max(px);
+                        row_touched = true;
+                    }
+                    if row_touched {
+                        min_y = min_y.min(py);
+                        max_y = max_y.max(py);
+                    }
+                    if let Some(ft) = fp_tile.as_deref_mut() {
+                        ft[ly] = fp_word;
                     }
                 }
             }

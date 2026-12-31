@@ -849,23 +849,36 @@ pub(crate) fn snap_point_to_guides(point: Point, guides: &[crate::app::Guide], z
 /// Reference fast hand-sweep speed in screen pixels per second (`1.0` normalized speed).
 pub(crate) const MAX_DYNAMIC_SPEED_SCREEN_PX_PER_SEC: f32 = 1600.0;
 
-/// FPS- and zoom-independent per-stroke pointer speed tracker using true
-/// velocity (`screen_px / dt`) and an exponential moving average (EMA) filter.
+const SPEED_HISTORY_LEN: usize = 8;
+
+/// FPS- and zoom-independent per-stroke pointer speed tracker using an 80 ms
+/// sliding-window velocity estimator (`window_arc_length / window_dt`) and an
+/// asymmetric exponential moving average (fast attack when accelerating, slow
+/// release when decelerating) so touchpad bursts, frame hitches, and end-of-line
+/// deceleration never pop round balls into strokes.
 #[derive(Clone, Debug)]
 pub(crate) struct StrokeSpeedTracker {
     last_raw_doc: Point,
     last_time: std::time::Instant,
     smoothed_speed: f32,
     pub(crate) last_radius: f32,
+    /// Fixed-size ring buffer of recent `(doc_pos, timestamp)` samples.
+    history: [(Point, std::time::Instant); SPEED_HISTORY_LEN],
+    history_head: usize,
+    history_count: usize,
 }
 
 impl Default for StrokeSpeedTracker {
     fn default() -> Self {
+        let now = std::time::Instant::now();
         Self {
             last_raw_doc: Point::ZERO,
-            last_time: std::time::Instant::now(),
+            last_time: now,
             smoothed_speed: 0.0,
             last_radius: 1.0,
+            history: [(Point::ZERO, now); SPEED_HISTORY_LEN],
+            history_head: 0,
+            history_count: 0,
         }
     }
 }
@@ -876,6 +889,9 @@ impl StrokeSpeedTracker {
         self.last_time = now;
         self.smoothed_speed = 0.0;
         self.last_radius = initial_radius.max(0.5);
+        self.history = [(start_doc, now); SPEED_HISTORY_LEN];
+        self.history_head = 0;
+        self.history_count = 1;
     }
 
     /// Samples a raw (pre-stabilizer) pointer move in document pixels and
@@ -886,19 +902,52 @@ impl StrokeSpeedTracker {
         zoom: f32,
         now: std::time::Instant,
     ) -> f32 {
-        let dt = now
+        let step_dt = now
             .saturating_duration_since(self.last_time)
             .as_secs_f32()
             .clamp(0.002, 0.25);
-        let doc_dist = ((raw_doc.x - self.last_raw_doc.x) as f32)
-            .hypot((raw_doc.y - self.last_raw_doc.y) as f32);
-        let screen_dist = doc_dist * zoom.clamp(0.05, 64.0);
-        let raw_speed = (screen_dist / dt) / MAX_DYNAMIC_SPEED_SCREEN_PX_PER_SEC;
+
+        // Push current sample into ring buffer.
+        self.history_head = (self.history_head + 1) % SPEED_HISTORY_LEN;
+        self.history[self.history_head] = (raw_doc, now);
+        self.history_count = (self.history_count + 1).min(SPEED_HISTORY_LEN);
+
+        // Compute arc-length velocity over up to ~80 ms of history so 1-frame
+        // OS packet bursts / skipped frames cannot cause wild speed drops.
+        let mut total_doc_dist = 0.0_f32;
+        let mut oldest_time = now;
+        let mut cur_idx = self.history_head;
+        for _ in 1..self.history_count {
+            let prev_idx = (cur_idx + SPEED_HISTORY_LEN - 1) % SPEED_HISTORY_LEN;
+            let (p_cur, _) = self.history[cur_idx];
+            let (p_prev, t_prev) = self.history[prev_idx];
+            let seg = ((p_cur.x - p_prev.x) as f32).hypot((p_cur.y - p_prev.y) as f32);
+            let span = now.saturating_duration_since(t_prev).as_secs_f32();
+            if total_doc_dist > 0.0 && span > 0.085 {
+                break;
+            }
+            total_doc_dist += seg;
+            oldest_time = t_prev;
+            cur_idx = prev_idx;
+        }
+        let window_dt = now
+            .saturating_duration_since(oldest_time)
+            .as_secs_f32()
+            .clamp(0.002, 0.25);
+        let screen_dist = total_doc_dist * zoom.clamp(0.05, 64.0);
+        let raw_speed = (screen_dist / window_dt) / MAX_DYNAMIC_SPEED_SCREEN_PX_PER_SEC;
         let norm_speed = raw_speed.clamp(0.0, 1.0);
-        // Time-constant EMA (`tau = 65 ms`) with capped integration step keeps
-        // 60/144/240 Hz convergence identical while resisting single-frame OS hitches.
-        let ema_dt = dt.min(0.05);
-        let alpha = 1.0 - (-ema_dt / 0.065_f32).exp();
+
+        // Asymmetric EMA: snappy thinning when speeding up (`tau = 55 ms`),
+        // calm smooth recovery when slowing down (`tau = 200 ms`) so brief
+        // hesitations and end-of-stroke deceleration never pop a round ball.
+        let ema_dt = step_dt.min(0.05);
+        let tau = if norm_speed >= self.smoothed_speed {
+            0.055_f32
+        } else {
+            0.200_f32
+        };
+        let alpha = 1.0 - (-ema_dt / tau).exp();
         self.smoothed_speed = (self.smoothed_speed + (norm_speed - self.smoothed_speed) * alpha)
             .clamp(0.0, 1.0);
         self.last_raw_doc = raw_doc;
@@ -913,7 +962,7 @@ impl StrokeSpeedTracker {
             .saturating_duration_since(self.last_time)
             .as_secs_f32()
             .clamp(0.002, 0.25);
-        let decay = (-dt / 0.12_f32).exp();
+        let decay = (-dt / 0.16_f32).exp();
         self.smoothed_speed = (self.smoothed_speed * decay).clamp(0.0, 1.0);
         self.last_time = now;
         self.smoothed_speed

@@ -1049,7 +1049,10 @@ impl EditorApp {
             && self.brush_v2.texture_strength > 0.0;
         self.stroke_opacity_acc = if has_texture
             || (!sanitized_brush.airbrush
-                && (sanitized_brush.opacity < 0.999 || sanitized_brush.dynamics_opacity))
+                && (sanitized_brush.opacity < 0.999
+                    || sanitized_brush.flow < 0.999
+                    || sanitized_brush.dynamics_opacity
+                    || sanitized_brush.spacing < 0.15))
         {
             Some(vpaint_core::StrokeOpacityAccumulator::new(acc_w, acc_h))
         } else {
@@ -1199,15 +1202,16 @@ impl EditorApp {
             self.stroke_speed.smoothed_speed(),
         );
         if settings.dynamics_size && is_continuation {
-            // Geometric envelope theorem: two circles separated by `seg_dist`
-            // form a smooth bulge-free stroke only when `|r_to - r_from| < seg_dist`.
-            // Clamping radius slew to `0.50 * seg_dist` eliminates mid-stroke
-            // balls/beads on micro-slowdowns, frame hitches, and stationary ticks.
+            // Calligraphic geometric envelope limit: keeping border flare
+            // <= ~7° when swelling (`0.12 * ds`) and <= ~13° when thinning
+            // (`0.22 * ds`) makes round mid-stroke balls and end-of-stroke
+            // lollipops geometrically impossible at any zoom or polling rate.
             let seg_dist = ((to.x - from.x) as f32).hypot((to.y - from.y) as f32);
-            let max_delta = seg_dist * 0.50;
+            let max_grow = seg_dist * 0.12;
+            let max_shrink = seg_dist * 0.22;
             settings.radius = settings
                 .radius
-                .clamp((radius_from - max_delta).max(0.5), radius_from + max_delta);
+                .clamp((radius_from - max_shrink).max(0.5), radius_from + max_grow);
         }
         self.stroke_speed.last_radius = settings.radius;
         let seg_reach = ((radius_from.max(settings.radius) * (1.0 + v2.scatter)).ceil() as i32)
@@ -17447,6 +17451,163 @@ mod tests {
             255,
             "increasing recolor tolerance live must expand auto-selection"
         );
+    }
+
+    #[test]
+    #[ignore = "Renders visual audit PNG of all 12 brush textures, Flow ramp, and dynamics_size strokes"]
+    fn render_brush_visual_audit_sheet() {
+        let out_path = std::env::var("BRUSH_AUDIT_OUT").unwrap_or_else(|_| {
+            std::env::temp_dir()
+                .join("vpaint_brush_audit.png")
+                .to_string_lossy()
+                .into_owned()
+        });
+        let w = 1200u32;
+        let h = 1120u32;
+        let mut app = crate::app::EditorApp::test_new(Document::new(w, h));
+        app.doc.active_layer_mut().surface.fill(Rgba8::WHITE);
+        app.zoom = 1.0;
+
+        let color = Rgba8::new(45, 95, 78, 255);
+
+        // --- SECTION 1 (y = 20..560): All 12 brush textures (2 columns × 6 rows) ---
+        // Each row draws a dense Spacing=0.01 stroke (left) and a Spacing=0.25 stroke (right)
+        // with default texture settings + Opacity=1.0, Flow=0.93, Hardness=0.23.
+        let textures: Vec<vpaint_core::BrushTextureKind> = vpaint_core::BrushTextureKind::ALL
+            .into_iter()
+            .filter(|k| *k != vpaint_core::BrushTextureKind::None)
+            .collect();
+        for (idx, kind) in textures.iter().enumerate() {
+            let col = idx / 6;
+            let row = idx % 6;
+            let x0 = 50 + (col as i32) * 580;
+            let y = 65 + (row as i32) * 84;
+
+            app.brush = vpaint_core::BrushSettings {
+                radius: 26.0,
+                hardness: 0.23,
+                opacity: 1.0,
+                spacing: 0.01,
+                flow: 0.93,
+                airbrush: true,
+                dynamics_size: false,
+                dynamics_opacity: false,
+            };
+            app.brush_v2 = vpaint_core::BrushEngineV2Options {
+                tip_shape: vpaint_core::BrushTipShape::Round,
+                texture: *kind,
+                texture_scale: 8.0,
+                texture_strength: vpaint_core::BrushEngineV2Options::default().texture_strength,
+                texture_params: vpaint_core::BrushTextureParams::defaults_for(*kind),
+                ..vpaint_core::BrushEngineV2Options::default()
+            };
+            app.begin_paint(Point::new(x0, y), BrushKind::Paint, color);
+            for s in 1..=14 {
+                app.continue_paint(Point::new(x0 + s * 16, y));
+            }
+            app.end_stroke();
+
+            // Second stroke next to it at Flow = 0.45 so we see light-pass texture bite too.
+            app.brush.flow = 0.45;
+            app.brush.spacing = 0.20;
+            app.begin_paint(Point::new(x0 + 275, y), BrushKind::Paint, color);
+            for s in 1..=14 {
+                app.continue_paint(Point::new(x0 + 275 + s * 16, y));
+            }
+            app.end_stroke();
+        }
+
+        // --- SECTION 2 (y = 580..800): Flow ramp (0.05, 0.15, 0.30, 0.50, 0.75, 1.00) ---
+        // Top row: Spacing = 0.25 (plain soft round, single pass + vertical cross pass)
+        // Bottom row: Spacing = 0.01 (plain soft round, single pass + vertical cross pass)
+        let flows = [0.05_f32, 0.15, 0.30, 0.50, 0.75, 1.00];
+        for (row_idx, spacing) in [0.25_f32, 0.01_f32].into_iter().enumerate() {
+            let y = 630 + (row_idx as i32) * 95;
+            for (fi, &flow) in flows.iter().enumerate() {
+                let x0 = 60 + (fi as i32) * 185;
+                app.brush = vpaint_core::BrushSettings {
+                    radius: 22.0,
+                    hardness: 0.40,
+                    opacity: 1.0,
+                    spacing,
+                    flow,
+                    airbrush: false,
+                    dynamics_size: false,
+                    dynamics_opacity: false,
+                };
+                app.brush_v2 = vpaint_core::BrushEngineV2Options::default();
+                app.begin_paint(Point::new(x0, y), BrushKind::Paint, Rgba8::new(20, 40, 150, 255));
+                for s in 1..=7 {
+                    app.continue_paint(Point::new(x0 + s * 18, y));
+                }
+                app.end_stroke();
+                // Crossing 2nd pass in the middle to verify painterly Flow buildup!
+                let mid_x = x0 + 63;
+                app.begin_paint(
+                    Point::new(mid_x, y - 30),
+                    BrushKind::Paint,
+                    Rgba8::new(20, 40, 150, 255),
+                );
+                for s in 1..=4 {
+                    app.continue_paint(Point::new(mid_x, y - 30 + s * 15));
+                }
+                app.end_stroke();
+            }
+        }
+
+        // --- SECTION 3 (y = 830..1080): Dynamics: size by speed realistic shaky drags ---
+        // Line A (y = 900): Radius 45, Charcoal Tooth, Spacing 0.01, Airbrush ON,
+        // variable speed with 2 mid-stroke hesitations + slow lift at end (100% zoom).
+        // Line B (y = 1020): Same drag at zoom = 0.40 (4K zoomed out!) + Spacing 0.25, Plain Round.
+        for (line_idx, (zoom, spacing, tex)) in [
+            (1.0_f32, 0.01_f32, vpaint_core::BrushTextureKind::Charcoal),
+            (0.40_f32, 0.25_f32, vpaint_core::BrushTextureKind::None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let y = 900 + (line_idx as i32) * 120;
+            app.zoom = zoom;
+            app.brush = vpaint_core::BrushSettings {
+                radius: 45.0,
+                hardness: 0.23,
+                opacity: 1.0,
+                spacing,
+                flow: 0.93,
+                airbrush: true,
+                dynamics_size: true,
+                dynamics_opacity: false,
+            };
+            app.brush_v2 = vpaint_core::BrushEngineV2Options {
+                tip_shape: vpaint_core::BrushTipShape::Round,
+                texture: tex,
+                texture_scale: 8.0,
+                texture_strength: vpaint_core::BrushEngineV2Options::default().texture_strength,
+                texture_params: vpaint_core::BrushTextureParams::defaults_for(tex),
+                ..vpaint_core::BrushEngineV2Options::default()
+            };
+            // Simulated real-hand velocity profile (dx per 16ms frame):
+            // fast ramp -> hesitation #1 (4 frames slow) -> fast -> hesitation #2 -> fast -> slow end!
+            let dxs: &[i32] = &[
+                18, 28, 32, 30, 32, 34, 26, // fast start
+                6, 3, 4, 8,                 // hesitation #1
+                24, 34, 36, 34, 32, 30,     // fast middle
+                5, 2, 3, 5,                 // hesitation #2
+                28, 36, 38, 36, 34, 30, 26, // fast stretch
+                12, 6, 3, 2,                // deceleration before lift
+            ];
+            let mut x = 80i32;
+            app.begin_paint(Point::new(x, y), BrushKind::Paint, color);
+            for &dx in dxs {
+                std::thread::sleep(Duration::from_millis(16));
+                x += dx;
+                app.continue_paint(Point::new(x, y));
+            }
+            app.end_stroke();
+        }
+
+        vpaint_io::save_image(&app.doc, std::path::Path::new(&out_path))
+            .expect("save visual audit PNG");
     }
 }
 
