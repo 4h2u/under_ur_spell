@@ -499,7 +499,7 @@ impl super::app::EditorApp {
                             ui.close_menu();
                         }
                         ui.separator();
-                        if crate::theme::button(ui, "Beenden    Ctrl+W").clicked() {
+                        if crate::theme::button(ui, "Quit    Ctrl+Q").clicked() {
                             self.request_quit(ctx);
                             ui.close_menu();
                         }
@@ -867,7 +867,7 @@ impl super::app::EditorApp {
                             self.open_layer_transform_dialog();
                             ui.close_menu();
                         }
-                        if crate::theme::button(ui, "Eigenschaften…    F4").clicked() {
+                        if crate::theme::button(ui, "Properties…    F4").clicked() {
                             self.open_layer_properties_dialog();
                             ui.close_menu();
                         }
@@ -979,9 +979,9 @@ impl super::app::EditorApp {
                                 "Paint strokes, then propagate color. The layer changes only on Apply.",
                             )
                             .on_disabled_hover_text(if effect_dialog_open {
-                                "Schließe zuerst den aktiven Effekt-Dialog."
+                                "Close the active effect dialog first."
                             } else {
-                                "Benötigt eine aktive Bitmap-Ebene."
+                                "Requires an active bitmap layer."
                             })
                             .clicked()
                         {
@@ -1015,9 +1015,9 @@ impl super::app::EditorApp {
                                         crate::theme::CornerButton::new(label),
                                     )
                                     .on_disabled_hover_text(if effect_dialog_open {
-                                        "Schließe zuerst den aktiven Effekt-Dialog."
+                                        "Close the active effect dialog first."
                                     } else {
-                                        "Benötigt eine aktive Bitmap-Ebene."
+                                        "Requires an active bitmap layer."
                                     })
                                     .clicked()
                                 {
@@ -1050,9 +1050,9 @@ impl super::app::EditorApp {
                                 if ui
                                     .add_enabled(enabled, crate::theme::CornerButton::new(effect_name))
                                     .on_disabled_hover_text(if effect_dialog_open {
-                                        "Schließe zuerst den aktiven Effekt-Dialog."
+                                        "Close the active effect dialog first."
                                     } else {
-                                        "Benötigt eine aktive Bitmap-Ebene."
+                                        "Requires an active bitmap layer."
                                     })
                                     .clicked()
                                 {
@@ -7904,7 +7904,7 @@ impl super::app::EditorApp {
         let accent = self.accent_color();
         let mut frame = egui::Frame::window(&ctx.style());
         frame.stroke = egui::Stroke::new(1.5_f32, accent);
-        egui::Window::new("Datei überschreiben?")
+        egui::Window::new("Overwrite file?")
             .id(egui::Id::new("vpaint_overwrite_confirm_dialog"))
             .frame(frame)
             .collapsible(false)
@@ -7915,11 +7915,11 @@ impl super::app::EditorApp {
                 ui.set_min_width(420.0);
                 ui.label(
                     egui::RichText::new(format!(
-                        "Die Datei \"{filename}\" existiert bereits."
+                        "The file \"{filename}\" already exists."
                     ))
                     .strong(),
                 );
-                ui.label("Möchtest du die vorhandene Datei überschreiben?");
+                ui.label("Do you want to overwrite the existing file?");
                 ui.add_space(4.0);
                 ui.small(full_path);
                 ui.add_space(8.0);
@@ -7927,10 +7927,10 @@ impl super::app::EditorApp {
                     cancel = true;
                 }
                 ui.horizontal(|ui| {
-                    if crate::theme::button(ui, "Ja, überschreiben").clicked() {
+                    if crate::theme::button(ui, "Yes, overwrite").clicked() {
                         confirm = true;
                     }
-                    if crate::theme::button(ui, "Nein").clicked() {
+                    if crate::theme::button(ui, "No").clicked() {
                         cancel = true;
                     }
                 });
@@ -9832,7 +9832,7 @@ impl super::app::EditorApp {
                 egui::ScrollArea::vertical().max_height(460.0).show(ui, |ui| {
                     crate::theme::heading(ui, "Custom Hotkeys (Macro System)");
                     ui.label(
-                        "Eigene Hotkeys können über das Makro-Menü (View → Action Macro Recorder) erstellt und zugewiesen werden: Makro aufnehmen (Effekte inkl. Settings, Zeichnungen, Ebenen, Ansicht) und einen freien Hotkey binden.",
+                        "Create and assign custom hotkeys via the Macro menu (View → Action Macro Recorder): record any actions (effects with settings, drawings, layers, view toggles) and bind any free hotkey to replay them.",
                     );
                     ui.add_space(4.0);
                     if crate::theme::button(ui, "Open Action Macro Recorder…").clicked() {
@@ -9884,7 +9884,7 @@ impl super::app::EditorApp {
                     for (keys, action) in [
                         ("Alt+click (clone stamp)", "Set source"),
                         ("Drag middle mouse button", "Pan"),
-                        ("Mausrad", "Scroll/pan, Ctrl+mouse wheel = zoom"),
+                        ("Mouse wheel", "Scroll/pan, Ctrl+mouse wheel = zoom"),
                     ] {
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new(keys).monospace().strong());

@@ -1107,9 +1107,9 @@ impl EditorApp {
                                 .min_width(button_width),
                         )
                         .on_disabled_hover_text(if dialog_open {
-                            "Schließe zuerst den aktiven Effekt-Dialog."
+                            "Close the active effect dialog first."
                         } else {
-                            "Benötigt eine aktive Bitmap-Ebene."
+                            "Requires an active bitmap layer."
                         });
                     if effect_resp.clicked() {
                         self.invoke_effect_menu(id);
@@ -1211,9 +1211,9 @@ impl EditorApp {
                 crate::theme::CornerButton::new("Repeat Last Effect    Ctrl+F"),
             )
             .on_disabled_hover_text(if dialog_open {
-                "Schließe zuerst den aktiven Effekt-Dialog."
+                "Close the active effect dialog first."
             } else {
-                "Kein zuletzt verwendeter Effekt verfügbar."
+                "No recent effect available."
             })
             .clicked()
         {

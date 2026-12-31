@@ -907,7 +907,7 @@ impl EditorApp {
     }
 
     pub(crate) fn begin_paint(&mut self, p: Point, kind: BrushKind, color: Rgba8) {
-        if self.active_bitmap_layer_mut("Malen").is_none() {
+        if self.active_bitmap_layer_mut("Paint").is_none() {
             return;
         }
         self.record_before_labeled(crate::app::brush_history_label(kind));
@@ -947,7 +947,7 @@ impl EditorApp {
         }
         self.status = match kind {
             BrushKind::Paint => "Brush stroke".to_owned(),
-            BrushKind::Erase => "Radieren".to_owned(),
+            BrushKind::Erase => "Erasing".to_owned(),
         };
     }
 

@@ -6913,7 +6913,7 @@ pub(crate) const PAINTNET_MENU_SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+1..8", "Tab 1–8"),
     ("Ctrl+9", "Last tab"),
     ("Ctrl+Alt+S", "Save all tabs"),
-    ("Ctrl+Q", "Beenden"),
+    ("Ctrl+Q", "Quit"),
     ("Ctrl+Z", "Undo"),
     ("Ctrl+Y", "Redo"),
     ("Ctrl+X", "Cut"),
@@ -9122,7 +9122,7 @@ mod tests {
             Some("Previous tab")
         );
         assert_eq!(action("Ctrl+Alt+S"), Some("Save all tabs"));
-        assert_eq!(action("Ctrl+Q"), Some("Beenden"));
+        assert_eq!(action("Ctrl+Q"), Some("Quit"));
 
         // Zoom window helper.
         let mut app = EditorApp::test_new(Document::new(8, 8));

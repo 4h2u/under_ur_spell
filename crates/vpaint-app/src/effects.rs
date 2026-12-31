@@ -3257,7 +3257,7 @@ impl EditorApp {
             spec.label(),
             self.doc.active_index() + 1,
             if selection.is_some() {
-                " (maskiert)"
+                " (masked)"
             } else {
                 ""
             }
