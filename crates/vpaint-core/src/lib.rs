@@ -68,7 +68,7 @@ pub use ai_upscale::{
 pub use blend::{BlendMode, blend_channel, blend_over, blend_over_f32, greyout_pixel};
 pub use brush::{
     BrushDynamicsCurve, BrushEngineV2Options, BrushKind, BrushRenderCache, BrushSettings,
-    BrushTextureCache, BrushTextureKind, BrushTextureParams, BrushTipShape,
+    BrushTextureCache, BrushTextureKind, BrushTextureParams, BrushTipShape, BurntEdgesMode,
     DEFAULT_FILTER_STRENGTH, DEFAULT_TONAL_EXPOSURE, FilterBrush, FilterBrushOptions,
     MAX_BRUSH_RADIUS, SmudgeCarry, SpongeMode, StabilizerMode, StrokeFootprint,
     StrokeOpacityAccumulator, StrokeStabilizer, SymmetryMode, TonalRange,

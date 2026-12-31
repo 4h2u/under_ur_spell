@@ -1049,6 +1049,7 @@ impl EditorApp {
             && self.brush_v2.texture_strength > 0.0;
         self.stroke_opacity_acc = if has_texture
             || self.brush_v2.wet_edges
+            || self.brush_v2.burnt_edges > 0.001
             || sanitized_brush.airbrush
             || sanitized_brush.opacity < 0.999
             || sanitized_brush.flow < 0.999
@@ -17672,20 +17673,25 @@ mod tests {
         app.doc.active_layer_mut().surface.fill(Rgba8::WHITE);
         app.zoom = 1.0;
 
-        let cases: &[(&str, f32, f32, f32, vpaint_core::BrushTextureKind, Rgba8)] = &[
-            ("soft_flow1", 0.23, 1.0, 0.25, vpaint_core::BrushTextureKind::None, Rgba8::new(28, 95, 165, 255)),
-            ("hard_flow1", 1.00, 1.0, 0.25, vpaint_core::BrushTextureKind::None, Rgba8::new(175, 45, 70, 255)),
-            ("mid_flow50", 0.40, 0.50, 0.25, vpaint_core::BrushTextureKind::None, Rgba8::new(35, 130, 90, 255)),
-            ("black_soft", 0.23, 1.0, 0.01, vpaint_core::BrushTextureKind::None, Rgba8::BLACK),
-            ("wc_granul", 0.50, 0.90, 0.20, vpaint_core::BrushTextureKind::WatercolorBloom, Rgba8::new(22, 115, 130, 255)),
+        let cases: &[(f32, f32, bool, f32, f32, vpaint_core::BurntEdgesMode, vpaint_core::BrushTextureKind, Rgba8)] = &[
+            // Row 1: Wet edges ONLY (soft damp-paper bleed, zero dark outline)
+            (0.80, 1.0, true, 0.85, 0.00, vpaint_core::BurntEdgesMode::Multiply, vpaint_core::BrushTextureKind::None, Rgba8::new(45, 125, 195, 255)),
+            // Row 2: Burnt edges Multiply (rich darker pigment edge)
+            (0.50, 1.0, false, 0.00, 0.80, vpaint_core::BurntEdgesMode::Multiply, vpaint_core::BrushTextureKind::None, Rgba8::new(205, 85, 95, 255)),
+            // Row 3: Burnt edges Color Burn (vivid watercolor rim)
+            (0.45, 0.85, false, 0.00, 0.85, vpaint_core::BurntEdgesMode::ColorBurn, vpaint_core::BrushTextureKind::None, Rgba8::new(65, 165, 130, 255)),
+            // Row 4: Wet + Burnt edges (Multiply) with black ink on white
+            (0.30, 0.90, true, 0.55, 0.65, vpaint_core::BurntEdgesMode::Multiply, vpaint_core::BrushTextureKind::None, Rgba8::new(55, 55, 62, 255)),
+            // Row 5: Wet + Burnt + Watercolor Granulation
+            (0.50, 0.90, true, 0.60, 0.70, vpaint_core::BurntEdgesMode::Multiply, vpaint_core::BrushTextureKind::WatercolorBloom, Rgba8::new(35, 125, 145, 255)),
         ];
-        for (i, &(_, hardness, flow, spacing, tex, col)) in cases.iter().enumerate() {
+        for (i, &(hardness, flow, wet, wet_amt, burnt, mode, tex, col)) in cases.iter().enumerate() {
             let y = 75 + (i as i32) * 110;
             app.brush = vpaint_core::BrushSettings {
                 radius: 28.0,
                 hardness,
                 opacity: 1.0,
-                spacing,
+                spacing: 0.20,
                 flow,
                 airbrush: false,
                 dynamics_size: false,
@@ -17693,7 +17699,10 @@ mod tests {
             };
             app.brush_v2 = vpaint_core::BrushEngineV2Options {
                 tip_shape: vpaint_core::BrushTipShape::Round,
-                wet_edges: true,
+                wet_edges: wet,
+                wet_edges_amount: wet_amt,
+                burnt_edges: burnt,
+                burnt_edges_mode: mode,
                 texture: tex,
                 texture_scale: 8.0,
                 texture_strength: vpaint_core::BrushEngineV2Options::default().texture_strength,

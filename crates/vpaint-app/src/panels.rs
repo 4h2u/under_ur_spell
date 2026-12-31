@@ -5682,6 +5682,9 @@ impl super::app::EditorApp {
                 v2_for_preview.texture_params.seed.hash(&mut h);
                 v2_for_preview.texture_params.invert.hash(&mut h);
                 v2_for_preview.wet_edges.hash(&mut h);
+                v2_for_preview.wet_edges_amount.to_bits().hash(&mut h);
+                v2_for_preview.burnt_edges.to_bits().hash(&mut h);
+                (v2_for_preview.burnt_edges_mode as u8).hash(&mut h);
                 preview_color.r.hash(&mut h);
                 preview_color.g.hash(&mut h);
                 preview_color.b.hash(&mut h);
@@ -5977,7 +5980,42 @@ impl super::app::EditorApp {
                             .text("Scatter")
                             .fixed_decimals(2),
                     );
-                    ui.checkbox(&mut self.brush_v2.wet_edges, "Wet edges (watercolor)");
+                    ui.checkbox(&mut self.brush_v2.wet_edges, "Wet edges (soft bleed)");
+                    if self.brush_v2.wet_edges {
+                        ui.indent("vpaint_wet_edges_opts", |ui| {
+                            crate::theme::note_slider(ui.ctx());
+                            ui.add(
+                                egui::Slider::new(&mut self.brush_v2.wet_edges_amount, 0.0..=1.0)
+                                    .text("Bleed")
+                                    .fixed_decimals(2),
+                            );
+                        });
+                    }
+                    crate::theme::note_slider(ui.ctx());
+                    ui.add(
+                        egui::Slider::new(&mut self.brush_v2.burnt_edges, 0.0..=1.0)
+                            .text("Burnt edges")
+                            .fixed_decimals(2),
+                    );
+                    if self.brush_v2.burnt_edges > 0.001 {
+                        ui.indent("vpaint_burnt_edges_opts", |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("Mode");
+                                egui::ComboBox::from_id_salt("vpaint_burnt_edges_mode")
+                                    .selected_text(self.brush_v2.burnt_edges_mode.label())
+                                    .show_ui(ui, |ui| {
+                                        for mode in vpaint_core::BurntEdgesMode::ALL {
+                                            crate::theme::selectable_value(
+                                                ui,
+                                                &mut self.brush_v2.burnt_edges_mode,
+                                                mode,
+                                                mode.label(),
+                                            );
+                                        }
+                                    });
+                            });
+                        });
+                    }
                     ui.separator();
                     let prev_tex = self.brush_v2.texture;
                     ui.horizontal(|ui| {

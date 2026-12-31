@@ -2053,8 +2053,32 @@ impl BrushDynamicsCurve {
     }
 }
 
-/// Extended Krita-style brush engine options (tip shape, rotation, scatter,
-/// procedural grain texture, wet edges, and sensor curves).
+/// Blend mode used to darken/enrich stroke boundaries when Procreate-style
+/// `burnt_edges` is above `0.0`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BurntEdgesMode {
+    #[default]
+    Multiply,
+    ColorBurn,
+    Darken,
+    Normal,
+}
+
+impl BurntEdgesMode {
+    pub const ALL: [Self; 4] = [Self::Multiply, Self::ColorBurn, Self::Darken, Self::Normal];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Multiply => "Multiply",
+            Self::ColorBurn => "Color Burn",
+            Self::Darken => "Darken",
+            Self::Normal => "Normal",
+        }
+    }
+}
+
+/// Extended brush engine options (tip shape, rotation, scatter, procedural
+/// grain texture, Procreate-style wet/burnt edges, and sensor curves).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BrushEngineV2Options {
@@ -2072,10 +2096,23 @@ pub struct BrushEngineV2Options {
     pub texture_strength: f32,
     #[serde(default)]
     pub texture_params: BrushTextureParams,
-    /// Watercolor-style wet edge accumulation near the dab perimeter.
+    /// Procreate-style wet edges: softens and organically feathers the stroke boundary.
     pub wet_edges: bool,
+    /// Softness/bleed amount for `wet_edges` in `[0.0, 1.0]`.
+    #[serde(default = "default_wet_edges_amount")]
+    pub wet_edges_amount: f32,
+    /// Procreate-style burnt edges: darkens pigment along the stroke boundary `[0.0, 1.0]`.
+    #[serde(default)]
+    pub burnt_edges: f32,
+    /// Blend mode applied to the burnt edge rim color.
+    #[serde(default)]
+    pub burnt_edges_mode: BurntEdgesMode,
     pub size_curve: BrushDynamicsCurve,
     pub opacity_curve: BrushDynamicsCurve,
+}
+
+const fn default_wet_edges_amount() -> f32 {
+    0.65
 }
 
 impl Default for BrushEngineV2Options {
@@ -2091,6 +2128,9 @@ impl Default for BrushEngineV2Options {
             texture_strength: 0.88,
             texture_params: BrushTextureParams::default(),
             wet_edges: false,
+            wet_edges_amount: default_wet_edges_amount(),
+            burnt_edges: 0.0,
+            burnt_edges_mode: BurntEdgesMode::default(),
             size_curve: BrushDynamicsCurve::default(),
             opacity_curve: BrushDynamicsCurve::default(),
         }
@@ -2107,6 +2147,8 @@ impl BrushEngineV2Options {
         self.texture_scale = finite(self.texture_scale, def.texture_scale).clamp(1.0, 64.0);
         self.texture_strength = finite(self.texture_strength, def.texture_strength).clamp(0.0, 1.0);
         self.texture_params = self.texture_params.sanitized();
+        self.wet_edges_amount = finite(self.wet_edges_amount, def.wet_edges_amount).clamp(0.0, 1.0);
+        self.burnt_edges = finite(self.burnt_edges, def.burnt_edges).clamp(0.0, 1.0);
         self.size_curve.min_out =
             finite(self.size_curve.min_out, def.size_curve.min_out).clamp(0.0, 1.0);
         self.size_curve.max_out =
@@ -2128,6 +2170,7 @@ impl BrushEngineV2Options {
             && self.scatter <= 1e-3
             && self.texture == BrushTextureKind::None
             && !self.wet_edges
+            && self.burnt_edges <= 1e-3
     }
 }
 
@@ -2214,7 +2257,16 @@ pub fn stamp_v2_dirty(
     );
     let tex_strength = v2.texture_strength.clamp(0.0, 1.0);
     let tex_oms = 1.0 - tex_strength;
-    let inner = crate::brush_engine::wet_edges_effective_inner(settings.hardness, v2.wet_edges);
+    let wet_on = v2.wet_edges && v2.wet_edges_amount > 0.001;
+    let wet_amount = v2.wet_edges_amount.clamp(0.0, 1.0);
+    let burnt_amount = v2.burnt_edges.clamp(0.0, 1.0);
+    let has_burnt = burnt_amount > 0.001 && kind == BrushKind::Paint;
+    let inner = crate::brush_engine::wet_edges_effective_inner(
+        settings.hardness,
+        wet_on,
+        wet_amount,
+        has_burnt,
+    );
     let inv_edge = 1.0 / (1.0 - inner).max(0.001);
     let inner_sq = inner * inner;
     let ly_bristle_scale = radius * 1.4;
@@ -2311,10 +2363,15 @@ pub fn stamp_v2_dirty(
             } else {
                 1.0 - ((norm_dist - inner) * inv_edge).clamp(0.0, 1.0)
             };
-            let mut falloff = if v2.wet_edges {
-                crate::brush_engine::eval_wet_edges_transfer(falloff, 0.99, px, py, false)
+            let mut falloff = if wet_on {
+                crate::brush_engine::eval_wet_edges_soften(falloff, 0.99, wet_amount, px, py)
             } else {
                 falloff
+            };
+            let burn_factor = if has_burnt {
+                crate::brush_engine::eval_burnt_edges_factor(falloff, 0.99, burnt_amount, px, py)
+            } else {
+                0.0
             };
             if let Some(ref ptex) = prepared_tex {
                 let tex = ptex.sample_value(px, py);
@@ -2337,7 +2394,19 @@ pub fn stamp_v2_dirty(
             }
             let idx = row + xu;
             pixels[idx] = match kind {
-                BrushKind::Paint => src.blend_over(pixels[idx], cov),
+                BrushKind::Paint => {
+                    if has_burnt && burn_factor > 0.002 {
+                        let edge_col = crate::brush_engine::apply_burnt_edge_color(
+                            color,
+                            v2.burnt_edges_mode,
+                            burn_factor,
+                        );
+                        let edge_cov = (cov * (1.0 + 0.35 * burn_factor)).min(1.0);
+                        crate::blend::NormalBlendSrc::new(edge_col).blend_over(pixels[idx], edge_cov)
+                    } else {
+                        src.blend_over(pixels[idx], cov)
+                    }
+                }
                 BrushKind::Erase => {
                     let mut dst = pixels[idx];
                     dst.a = (f32::from(dst.a) * (1.0 - cov) + 0.5).clamp(0.0, 255.0) as u8;
@@ -4515,19 +4584,15 @@ mod tests {
     }
 
     #[test]
-    fn wet_edges_forms_continuous_outer_rim_across_hardness_flow_and_spacing() {
-        // Verify that wet_edges creates a genuine darker outer watercolor rim
-        // and translucent watery interior across:
-        // - Soft brushes (hardness=0.23, previously had ZERO rim!)
-        // - Hard brushes (hardness=1.0, needs meniscus gradient)
-        // - Low/medium Flow (flow=0.50, must not mistake centerline for rim)
-        // - Dense Spacing=0.01 (must not wash out interior or leave internal seams)
-        for (label, hardness, flow, spacing) in [
-            ("soft_flow1_std", 0.23_f32, 1.0_f32, 0.25_f32),
-            ("hard_flow1_std", 1.00_f32, 1.0_f32, 0.25_f32),
-            ("soft_flow50_std", 0.23_f32, 0.50_f32, 0.25_f32),
-            ("soft_flow1_dense", 0.23_f32, 1.0_f32, 0.01_f32),
-        ] {
+    fn procreate_wet_and_burnt_edges_behave_independently_and_smoothly() {
+        let run_stroke = |hardness: f32,
+                          flow: f32,
+                          spacing: f32,
+                          color: Rgba8,
+                          wet: bool,
+                          wet_amount: f32,
+                          burnt: f32,
+                          mode: BurntEdgesMode| {
             let mut surface = Surface::transparent(220, 100);
             let mut acc = StrokeOpacityAccumulator::new(220, 100);
             let mut cache = BrushRenderCache::new();
@@ -4543,13 +4608,16 @@ mod tests {
                 dynamics_opacity: false,
             };
             let v2 = BrushEngineV2Options {
-                wet_edges: true,
+                wet_edges: wet,
+                wet_edges_amount: wet_amount,
+                burnt_edges: burnt,
+                burnt_edges_mode: mode,
                 ..BrushEngineV2Options::default()
             };
             paint_brush_segments_batched(
                 &mut surface,
                 None,
-                Rgba8::BLUE,
+                color,
                 &settings,
                 &v2,
                 BrushKind::Paint,
@@ -4568,7 +4636,7 @@ mod tests {
                 paint_brush_segments_batched(
                     &mut surface,
                     None,
-                    Rgba8::BLUE,
+                    color,
                     &settings,
                     &v2,
                     BrushKind::Paint,
@@ -4582,28 +4650,75 @@ mod tests {
                     &mut cache,
                 );
             }
-            let center_a = surface.get(Point::new(110, 50)).unwrap().a;
-            let mut rim_max_a = 0u8;
-            for dy in 10..=23 {
-                rim_max_a = rim_max_a.max(surface.get(Point::new(110, 50 + dy)).unwrap().a);
+            surface
+        };
+
+        // 1. Wet edges ONLY softens/feathers the outer boundary with ZERO dark outline!
+        let base_color = Rgba8::new(80, 150, 210, 255);
+        let s_wet = run_stroke(
+            0.85,
+            1.0,
+            0.25,
+            base_color,
+            true,
+            0.85,
+            0.0,
+            BurntEdgesMode::Multiply,
+        );
+        let center_wet = s_wet.get(Point::new(110, 50)).unwrap();
+        let edge_wet = s_wet.get(Point::new(110, 50 + 19)).unwrap();
+        assert!(
+            edge_wet.a < center_wet.a && edge_wet.r == center_wet.r,
+            "wet_edges alone must only soften alpha without darkening RGB: center={center_wet:?}, edge={edge_wet:?}"
+        );
+
+        // 2. Burnt edges (Multiply) darkens pigment along the boundary while keeping the interior clean.
+        let s_burnt = run_stroke(
+            0.50,
+            1.0,
+            0.25,
+            base_color,
+            false,
+            0.65,
+            0.85,
+            BurntEdgesMode::Multiply,
+        );
+        let center_b = s_burnt.get(Point::new(110, 50)).unwrap();
+        let mut min_rim_luma = u16::MAX;
+        for dy in 12..=23 {
+            let p = s_burnt.get(Point::new(110, 50 + dy)).unwrap();
+            if p.a > 80 {
+                min_rim_luma = min_rim_luma.min(u16::from(p.r) + u16::from(p.g) + u16::from(p.b));
             }
-            assert!(
-                rim_max_a > center_a.saturating_add(12),
-                "{label}: wet_edges must have a subtle darker outer capillary rim than translucent interior: rim={rim_max_a}, center={center_a}"
-            );
-            // Interior must stay painterly & smooth (organic wash clouding, no harsh fish-scale seams).
-            let mut interior_min = 255u8;
-            let mut interior_max = 0u8;
-            for x in 60..=155 {
-                let a = surface.get(Point::new(x, 50)).unwrap().a;
-                interior_min = interior_min.min(a);
-                interior_max = interior_max.max(a);
-            }
-            assert!(
-                interior_max - interior_min <= 45,
-                "{label}: wet_edges interior must have only gentle wash variation without fish-scale seams: min={interior_min}, max={interior_max}"
-            );
         }
+        let center_luma = u16::from(center_b.r) + u16::from(center_b.g) + u16::from(center_b.b);
+        assert!(
+            min_rim_luma + 30 < center_luma,
+            "burnt_edges (Multiply) must darken pigment at the stroke boundary: rim_luma={min_rim_luma}, center_luma={center_luma}"
+        );
+
+        // 3. Burnt edges combined with wet_edges at dense Spacing=0.01 stays smooth inside.
+        let s_combo = run_stroke(
+            0.25,
+            0.90,
+            0.01,
+            base_color,
+            true,
+            0.60,
+            0.70,
+            BurntEdgesMode::ColorBurn,
+        );
+        let mut interior_min = 255u8;
+        let mut interior_max = 0u8;
+        for x in 65..=155 {
+            let a = s_combo.get(Point::new(x, 50)).unwrap().a;
+            interior_min = interior_min.min(a);
+            interior_max = interior_max.max(a);
+        }
+        assert!(
+            interior_max - interior_min <= 20,
+            "combined wet + burnt edges interior must stay smooth: min={interior_min}, max={interior_max}"
+        );
     }
 
     #[test]

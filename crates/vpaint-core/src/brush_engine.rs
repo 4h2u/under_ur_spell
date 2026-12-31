@@ -145,76 +145,119 @@ pub(crate) fn eval_height_map_transfer(load: f32, height: f32, strength: f32) ->
     ((eff_load - valley) / denom).clamp(0.0, 1.0)
 }
 
-/// Effective inner flat-zone hardness when `wet_edges` is enabled.
-/// Clamping hard brushes (`hardness > 0.76`) ensures even `Hardness = 1.0`
-/// retains a delicate perimeter meniscus gradient where watercolor pigment pools.
+/// Effective inner flat-zone hardness when Procreate-style `wet_edges` or
+/// `burnt_edges` is enabled. Gently clamps very hard brushes so the boundary
+/// retains a smooth transition zone for feathering or edge darkening.
 #[inline(always)]
-pub(crate) fn wet_edges_effective_inner(inner: f32, wet_edges: bool) -> f32 {
+pub(crate) fn wet_edges_effective_inner(
+    inner: f32,
+    wet_edges: bool,
+    wet_amount: f32,
+    has_burnt_edges: bool,
+) -> f32 {
     if wet_edges {
+        let max_inner = 0.85 - wet_amount.clamp(0.0, 1.0) * 0.45;
+        inner.min(max_inner)
+    } else if has_burnt_edges {
         inner.min(0.76)
     } else {
         inner
     }
 }
 
-/// Stroke-level organic watercolor wet-edges transfer.
-///
-/// Models real capillary pigment pooling ("coffee-ring" effect) on paper:
-/// - Soft feathered outer bleed (preserves brush softness instead of turning
-///   into a hard cartoon outline)
-/// - Delicate ~1.3× capillary pigment rim broken organically by canvas-locked
-///   paper fiber noise
-/// - Translucent watery interior (~72%) with subtle cloudy pigment settling
-/// - Zero start-cap circle artifact on non-airbrush strokes
+/// Procreate-style **Wet Edges**: softens and organically feathers the outer
+/// stroke boundary into damp paper with subtle canvas-locked grain — **never**
+/// adds a dark cartoon outline.
 #[inline(always)]
-pub(crate) fn eval_wet_edges_transfer(
+pub(crate) fn eval_wet_edges_soften(
     load: f32,
     ref_load: f32,
+    amount: f32,
     px: i32,
     py: i32,
-    allow_excess: bool,
 ) -> f32 {
-    if load <= 0.0 {
-        return 0.0;
+    if load <= 0.0 || amount <= 0.0 {
+        return load;
     }
-    const RIM_PEAK_U: f32 = 0.48;
-    const INTERIOR_U: f32 = 0.90;
-
     let ref_l = ref_load.clamp(0.05, 0.99);
     let u = (load / ref_l).clamp(0.0, 1.0);
-
-    // Canvas-locked two-scale capillary paper grain (macro wash clouds + fine fiber bleed).
+    // Soft organic bleed noise along the boundary (vanishes deep inside the stroke).
     let fx = px as f32;
     let fy = py as f32;
-    let macro_wash = value_noise_2d(fx * 0.045, fy * 0.045, 731);
-    let fine_grain = value_noise_2d(fx * 0.22, fy * 0.22, 1907);
-    let edge_warp = (macro_wash * 0.60 + fine_grain * 0.40 - 0.50) * 0.22;
-    let wash_mottle = (macro_wash - 0.50) * 0.14 + (fine_grain - 0.50) * 0.08;
-
-    let uw = (u + edge_warp * (u * (1.0 - u) * 3.2)).clamp(0.0, 1.0);
-    let rim_peak = (0.94 + (fine_grain - 0.50) * 0.14).clamp(0.84, 1.02);
-    let interior = (0.72 + wash_mottle).clamp(0.58, 0.84);
-
-    let profile = if uw < RIM_PEAK_U {
-        let t = uw * (1.0 / RIM_PEAK_U);
-        // Gentle feathered outer bleed (never a hard black vector outline).
-        t.powf(1.25) * rim_peak
-    } else if uw < INTERIOR_U {
-        let d = (uw - RIM_PEAK_U) * (1.0 / (INTERIOR_U - RIM_PEAK_U));
-        let fall = d * d * (3.0 - 2.0 * d);
-        rim_peak + (interior - rim_peak) * fall
+    let bleed_noise = value_noise_2d(fx * 0.08, fy * 0.08, 731) * 0.65
+        + value_noise_2d(fx * 0.25, fy * 0.25, 1907) * 0.35;
+    let amt = amount.clamp(0.0, 1.0);
+    let edge_zone = 4.0 * u * (1.0 - u);
+    let warp = (bleed_noise - 0.50) * 0.32 * amt * edge_zone;
+    let uw = (u + warp).clamp(0.0, 1.0);
+    // Smooth damp-paper feathering curve (concave soften near outer edge).
+    let gamma = 1.0 + amt * 1.15;
+    let softened = uw.powf(gamma);
+    if load > ref_l {
+        (load * (1.0 - amt * 0.08)).clamp(0.0, 1.0)
     } else {
-        interior
-    };
-
-    let base = (profile * ref_l).min(1.0);
-    if allow_excess {
-        let excess_start = (ref_l * 1.25).min(0.995);
-        let excess = ((load - excess_start) / (1.0 - excess_start).max(0.08)).clamp(0.0, 1.0);
-        (base + excess * 0.22 * ref_l).clamp(0.0, 1.0)
-    } else {
-        base.clamp(0.0, 1.0)
+        (softened * ref_l).clamp(0.0, 1.0)
     }
+}
+
+/// Procreate-style **Burnt Edges** rim factor in `[0.0, 1.0]`.
+/// Peaks smoothly along the stroke boundary transition (`u ≈ 0.38`) and fades
+/// cleanly to `0.0` deep inside the stroke and at the outermost feathered edge.
+#[inline(always)]
+pub(crate) fn eval_burnt_edges_factor(
+    load: f32,
+    ref_load: f32,
+    amount: f32,
+    px: i32,
+    py: i32,
+) -> f32 {
+    if load <= 0.0 || amount <= 0.0 {
+        return 0.0;
+    }
+    let ref_l = ref_load.clamp(0.05, 0.99);
+    let u = (load / ref_l).clamp(0.0, 1.0);
+    if u >= 0.96 {
+        return 0.0;
+    }
+    // Smooth asymmetric bell peaking at `u = 0.38`.
+    let band = if u < 0.38 {
+        let t = u * (1.0 / 0.38);
+        t * t * (3.0 - 2.0 * t)
+    } else {
+        let d = (u - 0.38) * (1.0 / (0.96 - 0.38));
+        let inv = 1.0 - d;
+        inv * inv * (3.0 - 2.0 * inv)
+    };
+    let grain = value_noise_2d(px as f32 * 0.14, py as f32 * 0.14, 2411);
+    let organic = 0.72 + 0.28 * grain;
+    (band * amount.clamp(0.0, 1.0) * organic).clamp(0.0, 1.0)
+}
+
+/// Compute burnt-edge darkened/enriched pigment color using the selected blend mode.
+#[inline(always)]
+pub(crate) fn apply_burnt_edge_color(
+    color: Rgba8,
+    mode: crate::brush::BurntEdgesMode,
+    burn: f32,
+) -> Rgba8 {
+    if burn <= 0.002 || matches!(mode, crate::brush::BurntEdgesMode::Normal) {
+        return color;
+    }
+    let b = burn.clamp(0.0, 1.0);
+    let ch = |v: u8| -> u8 {
+        let c = f32::from(v) * INV_255;
+        let target = match mode {
+            crate::brush::BurntEdgesMode::Multiply => c * c,
+            crate::brush::BurntEdgesMode::ColorBurn => {
+                (1.0 - (1.0 - c) / c.max(0.20)).clamp(0.0, 1.0)
+            }
+            crate::brush::BurntEdgesMode::Darken => c * 0.50,
+            crate::brush::BurntEdgesMode::Normal => c,
+        };
+        let out = c + (target - c) * b;
+        (out * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+    };
+    Rgba8::new(ch(color.r), ch(color.g), ch(color.b), color.a)
 }
 
 /// Pre-hoisted procedural texture evaluator: computes trig, inverse scale,
@@ -1767,8 +1810,13 @@ pub fn paint_brush_segments_batched(
     };
     let base_angle_rad = v2.angle_deg.to_radians();
     let scatter_factor = v2.scatter.clamp(0.0, 4.0);
-    let wet_edges = !plain_round && v2.wet_edges;
-    let inner = wet_edges_effective_inner(settings.hardness, wet_edges);
+    let wet_edges = !plain_round && v2.wet_edges && v2.wet_edges_amount > 0.001;
+    let wet_amount = v2.wet_edges_amount.clamp(0.0, 1.0);
+    let burnt_amount = if plain_round { 0.0 } else { v2.burnt_edges.clamp(0.0, 1.0) };
+    let has_burnt_edges = burnt_amount > 0.001 && kind == BrushKind::Paint;
+    let burnt_mode = v2.burnt_edges_mode;
+    let has_edge_fx = wet_edges || has_burnt_edges;
+    let inner = wet_edges_effective_inner(settings.hardness, wet_edges, wet_amount, has_burnt_edges);
     let inv_edge = 1.0 / (1.0 - inner).max(0.001);
     let has_texture = !plain_round && v2.texture != BrushTextureKind::None && v2.texture_strength > 0.0;
     let min_step = if plain_round && accumulator.is_none() { 1.0 } else { 0.5 };
@@ -1944,14 +1992,14 @@ pub fn paint_brush_segments_batched(
     // a crisp `pass_flow` click dot in `applied_cov`, while seeding `acc.accum`
     // with only `0.28 * (1 - inner)` of a pass so dragging merges into the
     // body with ZERO dark start dot, ZERO overshoot ring, and ZERO 1px blink.
-    let start_display_flow = if user_flow >= 0.999 && !wet_edges && !settings.airbrush {
+    let start_display_flow = if user_flow >= 0.999 && !has_edge_fx && !settings.airbrush {
         1.0
     } else if settings.airbrush {
         (1.0 - (1.0 - airbrush_pass_rate).powf(0.45)).clamp(0.015, 1.0)
     } else {
         pass_flow
     };
-    let start_accum_flow = if settings.airbrush || wet_edges {
+    let start_accum_flow = if settings.airbrush || has_edge_fx {
         start_display_flow
     } else {
         let seed_frac = 0.28 * (1.0 - inner);
@@ -2059,7 +2107,7 @@ pub fn paint_brush_segments_batched(
 
         let eval_tex_cov_u16 = |load: f32, tex_u8: u8, px: i32, py: i32| -> u16 {
             let eff_load = if wet_edges {
-                eval_wet_edges_transfer(load, wet_ref_load, px, py, settings.airbrush)
+                eval_wet_edges_soften(load, wet_ref_load, wet_amount, px, py)
             } else {
                 load
             };
@@ -2131,7 +2179,7 @@ pub fn paint_brush_segments_batched(
                                 continue;
                             }
                             let saturated = acc.accum[tidx] == u16::MAX
-                                && if wet_edges {
+                                && if has_burnt_edges {
                                     acc.applied_cov[tidx] == eff_max_op_u16
                                 } else {
                                     acc.applied_cov[tidx] >= eff_max_op_u16
@@ -2188,8 +2236,8 @@ pub fn paint_brush_segments_batched(
                             if cand_cov > 0 && fp_tile.is_some() {
                                 fp_word |= bit;
                             }
-                            let should_update = if wet_edges {
-                                cand_cov != acc.applied_cov[tidx]
+                            let should_update = if has_burnt_edges {
+                                cand_cov != acc.applied_cov[tidx] || new_acc != prev_acc
                             } else {
                                 cand_cov > acc.applied_cov[tidx]
                             };
@@ -2246,7 +2294,7 @@ pub fn paint_brush_segments_batched(
                                 continue;
                             }
                             let saturated = acc.accum[tidx] == u16::MAX
-                                && if wet_edges {
+                                && if has_burnt_edges {
                                     acc.applied_cov[tidx] == eff_max_op_u16
                                 } else {
                                     acc.applied_cov[tidx] >= eff_max_op_u16
@@ -2311,8 +2359,8 @@ pub fn paint_brush_segments_batched(
                             if cand_cov > 0 && fp_tile.is_some() {
                                 fp_word |= bit;
                             }
-                            let should_update = if wet_edges {
-                                cand_cov != acc.applied_cov[tidx]
+                            let should_update = if has_burnt_edges {
+                                cand_cov != acc.applied_cov[tidx] || new_acc != prev_acc
                             } else {
                                 cand_cov > acc.applied_cov[tidx]
                             };
@@ -2352,7 +2400,29 @@ pub fn paint_brush_segments_batched(
                         let tidx = tile_row + lx;
                         let cov = f32::from(acc.applied_cov[tidx]) * INV_65535;
                         let out = match kind {
-                            BrushKind::Paint => src_blend.blend_over(acc.before[tidx], cov),
+                            BrushKind::Paint => {
+                                if has_burnt_edges {
+                                    let raw_load = f32::from(acc.accum[tidx]) * INV_65535;
+                                    let burn = eval_burnt_edges_factor(
+                                        raw_load,
+                                        wet_ref_load,
+                                        burnt_amount,
+                                        px,
+                                        py,
+                                    );
+                                    if burn > 0.002 {
+                                        let edge_col =
+                                            apply_burnt_edge_color(color, burnt_mode, burn);
+                                        let edge_cov = (cov * (1.0 + 0.35 * burn)).min(eff_ceiling);
+                                        NormalBlendSrc::new(edge_col)
+                                            .blend_over(acc.before[tidx], edge_cov)
+                                    } else {
+                                        src_blend.blend_over(acc.before[tidx], cov)
+                                    }
+                                } else {
+                                    src_blend.blend_over(acc.before[tidx], cov)
+                                }
+                            }
                             BrushKind::Erase => {
                                 let mut dst = acc.before[tidx];
                                 dst.a = (f32::from(dst.a) * (1.0 - cov) + 0.5)
@@ -2536,17 +2606,13 @@ pub fn paint_brush_segments_batched(
                         word &= word - 1;
                         let px = tile_x0 + lx as i32;
                         let tidx = tile_row + lx;
-                        let mut cov = f32::from(local_cov[tidx]) * INV_65535;
-                        if wet_edges {
-                            cov = eval_wet_edges_transfer(
-                                cov,
-                                direct_pass_cov,
-                                px,
-                                py,
-                                settings.airbrush,
-                            )
-                            .min(eff_ceiling);
-                        }
+                        let raw_cov = f32::from(local_cov[tidx]) * INV_65535;
+                        let mut cov = if wet_edges {
+                            eval_wet_edges_soften(raw_cov, direct_pass_cov, wet_amount, px, py)
+                                .min(eff_ceiling)
+                        } else {
+                            raw_cov
+                        };
                         if let Some(tt) = tex_tile {
                             let h = f32::from(tt[tidx]) * INV_255;
                             cov = if use_height_map {
@@ -2567,7 +2633,27 @@ pub fn paint_brush_segments_batched(
                             fp_word |= 1u64 << lx;
                         }
                         let out = match kind {
-                            BrushKind::Paint => src_blend.blend_over(cur, cov),
+                            BrushKind::Paint => {
+                                if has_burnt_edges {
+                                    let burn = eval_burnt_edges_factor(
+                                        raw_cov,
+                                        direct_pass_cov,
+                                        burnt_amount,
+                                        px,
+                                        py,
+                                    );
+                                    if burn > 0.002 {
+                                        let edge_col =
+                                            apply_burnt_edge_color(color, burnt_mode, burn);
+                                        let edge_cov = (cov * (1.0 + 0.35 * burn)).min(eff_ceiling);
+                                        NormalBlendSrc::new(edge_col).blend_over(cur, edge_cov)
+                                    } else {
+                                        src_blend.blend_over(cur, cov)
+                                    }
+                                } else {
+                                    src_blend.blend_over(cur, cov)
+                                }
+                            }
                             BrushKind::Erase => {
                                 let a = (f32::from(cur.a) * (1.0 - cov) + 0.5).clamp(0.0, 255.0)
                                     as u8;
