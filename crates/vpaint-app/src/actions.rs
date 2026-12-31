@@ -933,29 +933,20 @@ impl EditorApp {
     fn prepare_auto_select_drawn(&mut self, _start_point: Option<Point>) {
         if !self.auto_select_drawn || self.edit_layer_mask || self.active_is_group() {
             self.draw_select_before = None;
+            self.draw_select_footprint = None;
             self.draw_select_prev_selection = None;
             return;
         }
-        match self.auto_select_drawn_mode {
-            crate::settings::AutoSelectDrawnMode::Replace => {
-                // Replace mode deletes the old selection so the user can draw
-                // freely anywhere (even starting on top of the previous stroke)
-                // and replaces the marquee with only the newly drawn pixels.
-                self.draw_select_prev_selection = None;
-                if self.doc.selection().is_some() {
-                    self.doc.clear_selection();
-                }
-            }
-            crate::settings::AutoSelectDrawnMode::Add => {
-                // Stash the existing selection and temporarily lift clipping so the
-                // user can draw freely anywhere and union the new pixels back in on finish.
-                self.draw_select_prev_selection = self.doc.selection().cloned();
-                if self.draw_select_prev_selection.is_some() {
-                    self.doc.clear_selection();
-                }
-            }
+        // Stash the previous selection in BOTH Replace and Add modes and
+        // temporarily lift clipping so the new stroke can draw freely anywhere.
+        // If the stroke turns out to be a no-op (e.g. Alpha Lock on transparent
+        // pixels or out-of-bounds), we restore the previous selection safely.
+        self.draw_select_prev_selection = self.doc.selection().cloned();
+        if self.draw_select_prev_selection.is_some() {
+            self.doc.clear_selection();
         }
         self.draw_select_before = Some(self.doc.active_layer().surface.clone());
+        self.draw_select_footprint = None;
     }
 
     fn apply_auto_select_result(
@@ -967,6 +958,10 @@ impl EditorApp {
             crate::settings::AutoSelectDrawnMode::Replace => {
                 if let Some(sel) = drawn_sel {
                     self.doc.set_selection(Some(sel));
+                    self.gpu_dirty = true;
+                } else if let Some(prev) = prev_sel {
+                    // No pixels were actually drawn: restore previous selection.
+                    self.doc.set_selection(Some(prev));
                     self.gpu_dirty = true;
                 }
             }
@@ -990,6 +985,7 @@ impl EditorApp {
 
     fn finalize_auto_select_drawn(&mut self) {
         let prev_sel = self.draw_select_prev_selection.take();
+        let mut footprint = self.draw_select_footprint.take();
         let Some(before) = self.draw_select_before.take() else {
             if let Some(prev) = prev_sel {
                 self.doc.set_selection(Some(prev));
@@ -1004,8 +1000,30 @@ impl EditorApp {
             }
             return;
         }
-        let drawn =
-            vpaint_core::Selection::from_surface_diff(&before, &self.doc.active_layer().surface);
+        let after = &self.doc.active_layer().surface;
+        let diff_sel = vpaint_core::Selection::from_surface_diff(&before, after);
+        let footprint_sel = footprint.as_mut().and_then(|fp| {
+            if self.doc.active_layer().alpha_lock
+                && fp.width() == before.width()
+                && fp.height() == before.height()
+            {
+                for (fp_px, &bp) in fp.pixels_mut().iter_mut().zip(before.pixels().iter()) {
+                    if bp.a == 0 {
+                        *fp_px = Rgba8::TRANSPARENT;
+                    }
+                }
+            }
+            vpaint_core::Selection::from_surface_alpha(fp)
+        });
+        let drawn = match (diff_sel, footprint_sel) {
+            (Some(mut a), Some(b)) => {
+                a.combine(&b, vpaint_core::SelectionCombineMode::Add);
+                Some(a)
+            }
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
         self.apply_auto_select_result(prev_sel, drawn);
     }
 
@@ -1018,6 +1036,7 @@ impl EditorApp {
             self.prepare_auto_select_drawn(Some(p));
         } else {
             self.draw_select_before = None;
+            self.draw_select_footprint = None;
             self.draw_select_prev_selection = None;
         }
         self.init_stroke_stabilizer(p);
@@ -1421,7 +1440,23 @@ impl EditorApp {
             // Unified composable brush pipeline: Symmetry × Wrap-Around × Brush v2 × Opacity Cap.
             let segments = self.expand_stroke_segments(from, to);
             let use_v2 = !v2.is_plain_round();
+            let track_footprint =
+                self.draw_select_before.is_some() && kind == BrushKind::Paint && color.a > 0;
             let mut acc_opt = self.stroke_opacity_acc.take();
+            let mut footprint_opt = if track_footprint {
+                let (w, h) = (
+                    self.doc.active_layer().surface.width(),
+                    self.doc.active_layer().surface.height(),
+                );
+                Some(
+                    self.draw_select_footprint
+                        .take()
+                        .filter(|fp| fp.width() == w && fp.height() == h)
+                        .unwrap_or_else(|| Surface::transparent(w, h)),
+                )
+            } else {
+                None
+            };
             let (surface, selection) = self.doc.active_layer_surface_and_selection_mut();
             let mut dirty = None;
             for (f, t) in segments {
@@ -1467,9 +1502,41 @@ impl EditorApp {
                         seg_skip,
                     )
                 };
+                if let Some(fp) = footprint_opt.as_mut() {
+                    if use_v2 {
+                        let _ = vpaint_core::paint_line_v2_dirty_tapered(
+                            fp,
+                            selection,
+                            Rgba8::WHITE,
+                            &settings,
+                            &v2,
+                            BrushKind::Paint,
+                            f,
+                            t,
+                            radius_from,
+                            seg_skip,
+                            dab_nonce,
+                        );
+                    } else {
+                        let _ = vpaint_core::paint_line_dirty_tapered(
+                            fp,
+                            selection,
+                            Rgba8::WHITE,
+                            &settings,
+                            BrushKind::Paint,
+                            f,
+                            t,
+                            radius_from,
+                            seg_skip,
+                        );
+                    }
+                }
                 dirty = union_dirty_rect(dirty, rect);
             }
             self.stroke_opacity_acc = acc_opt;
+            if let Some(fp) = footprint_opt {
+                self.draw_select_footprint = Some(fp);
+            }
             dirty
         };
         if let Some(snapshot) = self.stroke_alpha_snapshot.as_ref()
@@ -2935,6 +3002,9 @@ impl EditorApp {
         current: Point,
         points: Vec<Point>,
     ) {
+        if self.paste_transform.is_some() {
+            self.commit_paste_transform();
+        }
         let prev_selection = self.doc.selection().cloned();
         let (shape_selection, auto_select_add_base) =
             if self.auto_select_drawn && !self.edit_layer_mask {
@@ -3175,17 +3245,36 @@ impl EditorApp {
                 self.symmetry_radial_segments,
             )
         });
+        let mut footprint_opt = if self.draw_select_before.is_some() {
+            let (w, h) = (
+                self.doc.active_layer().surface.width(),
+                self.doc.active_layer().surface.height(),
+            );
+            Some(Surface::transparent(w, h))
+        } else {
+            None
+        };
         let (surface, selection) = self.doc.active_layer_surface_and_selection_mut();
         let rect = if let Some(pairs) = pairs {
             let mut dirty = None;
             for (pt, _) in pairs {
                 let r = paint_pencil_line_sized(surface, selection, color, pt, pt, size, false);
+                if let Some(fp) = footprint_opt.as_mut() {
+                    let _ = paint_pencil_line_sized(fp, selection, Rgba8::WHITE, pt, pt, size, false);
+                }
                 dirty = union_dirty_rect(dirty, r);
             }
             dirty
         } else {
+            if let Some(fp) = footprint_opt.as_mut() {
+                let _ =
+                    paint_pencil_line_sized(fp, selection, Rgba8::WHITE, point, point, size, false);
+            }
             paint_pencil_line_sized(surface, selection, color, point, point, size, false)
         };
+        if let Some(fp) = footprint_opt {
+            self.draw_select_footprint = Some(fp);
+        }
         self.pencil_last = Some(point);
         self.pencil_color = color;
         if rect.is_some() {
@@ -3216,17 +3305,42 @@ impl EditorApp {
                 self.symmetry_radial_segments,
             )
         });
+        let mut footprint_opt = if self.draw_select_before.is_some() {
+            let (w, h) = (
+                self.doc.active_layer().surface.width(),
+                self.doc.active_layer().surface.height(),
+            );
+            Some(
+                self.draw_select_footprint
+                    .take()
+                    .filter(|fp| fp.width() == w && fp.height() == h)
+                    .unwrap_or_else(|| Surface::transparent(w, h)),
+            )
+        } else {
+            None
+        };
         let (surface, selection) = self.doc.active_layer_surface_and_selection_mut();
         let rect = if let Some(pairs) = pairs {
             let mut dirty = None;
             for (f, t) in pairs {
                 let r = paint_pencil_line_sized(surface, selection, color, f, t, size, f != t);
+                if let Some(fp) = footprint_opt.as_mut() {
+                    let _ =
+                        paint_pencil_line_sized(fp, selection, Rgba8::WHITE, f, t, size, f != t);
+                }
                 dirty = union_dirty_rect(dirty, r);
             }
             dirty
         } else {
+            if let Some(fp) = footprint_opt.as_mut() {
+                let _ =
+                    paint_pencil_line_sized(fp, selection, Rgba8::WHITE, last, point, size, true);
+            }
             paint_pencil_line_sized(surface, selection, color, last, point, size, true)
         };
+        if let Some(fp) = footprint_opt {
+            self.draw_select_footprint = Some(fp);
+        }
         self.pencil_last = Some(point);
         if rect.is_some() {
             self.dirty = true;
@@ -4217,6 +4331,7 @@ impl EditorApp {
             return;
         }
         let before = self.doc.snapshot();
+        let auto_select_prev_selection = self.doc.selection().cloned();
         self.prepare_auto_select_drawn(Some(point));
         let settings = self.brush.clone();
         let selection = self.doc.selection().cloned();
@@ -4247,6 +4362,7 @@ impl EditorApp {
                 target,
                 color,
                 selection,
+                auto_select_prev_selection,
                 settings,
             },
         });
@@ -4349,6 +4465,13 @@ impl EditorApp {
             self.doc.active_layer_mut().surface = surface;
             self.dirty = true;
             self.gpu_dirty = true;
+        }
+        if self.auto_select_drawn && !self.edit_layer_mask {
+            let drawn = vpaint_core::Selection::from_surface_diff(
+                &live.base_surface,
+                &self.doc.active_layer().surface,
+            );
+            self.apply_auto_select_result(live.auto_select_prev_selection, drawn);
         }
         self.clear_partial_upload();
         self.status = format!("Replace color: tolerance {tolerance}, live updated (one undo step)");
@@ -5568,6 +5691,7 @@ impl EditorApp {
         self.drag = None;
         self.stroke = None;
         self.draw_select_before = None;
+        self.draw_select_footprint = None;
         if let Some(prev_sel) = self.draw_select_prev_selection.take() {
             self.doc.set_selection(Some(prev_sel));
             self.gpu_dirty = true;
@@ -7168,8 +7292,22 @@ impl EditorApp {
             self.apply_paste_transform();
         }
         if let Some(state) = self.paste_transform.take() {
+            let mut committed_sel = self.doc.selection().cloned();
+            if was_shape
+                && self.auto_select_drawn
+                && !self.edit_layer_mask
+                && !self.active_is_group()
+                && let Some(pixel_sel) = vpaint_core::Selection::from_surface_diff(
+                    &state.layer_base,
+                    &self.doc.active_layer().surface,
+                )
+            {
+                committed_sel = Some(pixel_sel);
+                self.doc.set_selection(committed_sel.clone());
+                self.gpu_dirty = true;
+            }
             if let Some(mut base) = state.auto_select_add_base {
-                if let Some(current) = self.doc.selection().cloned() {
+                if let Some(current) = committed_sel {
                     base.combine(&current, vpaint_core::SelectionCombineMode::Add);
                 }
                 self.doc.set_selection(Some(base));
@@ -17174,6 +17312,107 @@ mod tests {
             "raw pre-stabilizer pointer move must register non-zero speed even under heavy stabilizer damping"
         );
         app.end_stroke();
+    }
+
+    #[test]
+    fn auto_select_drawn_handles_same_color_overlap_noop_consecutive_shapes_and_recolor_live() {
+        let mut app = crate::app::EditorApp::test_new(Document::new(48, 48));
+        app.doc.active_layer_mut().surface.fill(Rgba8::TRANSPARENT);
+        app.auto_select_drawn = true;
+        app.auto_select_drawn_mode = crate::settings::AutoSelectDrawnMode::Replace;
+        app.brush.radius = 2.0;
+        app.brush.hardness = 1.0;
+        app.brush.opacity = 1.0;
+
+        // 1. Same-color overlap (Red painted across existing Red): NO hole at intersection!
+        app.begin_paint(Point::new(10, 20), BrushKind::Paint, Rgba8::RED);
+        app.continue_paint(Point::new(30, 20));
+        app.end_stroke();
+        // Now paint a vertical Red stroke crossing (20, 20) in Replace mode:
+        app.begin_paint(Point::new(20, 10), BrushKind::Paint, Rgba8::RED);
+        app.continue_paint(Point::new(20, 30));
+        app.end_stroke();
+        let sel_cross = app.doc.selection().expect("crossing stroke should be selected");
+        assert_eq!(
+            sel_cross.coverage(Point::new(20, 20)),
+            255,
+            "intersection with same color must NOT leave a hole in auto-selection"
+        );
+        assert_eq!(sel_cross.coverage(Point::new(20, 12)), 255);
+        assert_eq!(sel_cross.coverage(Point::new(12, 20)), 0, "old horizontal arm replaced");
+
+        // 2. No-Op in Replace mode (Alpha Lock on transparent pixels): preserves existing selection!
+        app.doc.active_layer_mut().alpha_lock = true;
+        app.begin_paint(Point::new(40, 40), BrushKind::Paint, Rgba8::BLUE);
+        app.end_stroke();
+        let sel_after_noop = app
+            .doc
+            .selection()
+            .expect("no-op stroke in Replace mode must NOT wipe existing selection");
+        assert_eq!(sel_after_noop.coverage(Point::new(20, 20)), 255);
+        app.doc.active_layer_mut().alpha_lock = false;
+
+        // 3. Consecutive Shapes in Add mode WITHOUT pressing Enter in between + pixel-accurate ellipse!
+        app.doc.active_layer_mut().surface.fill(Rgba8::TRANSPARENT);
+        app.doc.select_rect(Rect::new(2, 2, 4, 4));
+        app.auto_select_drawn_mode = crate::settings::AutoSelectDrawnMode::Add;
+        app.tool = Tool::EllipseShape;
+        app.shape_style = ShapeStyle::Filled;
+        app.color = Rgba8::GREEN;
+        app.drag = Some(crate::app::DragState::Shape {
+            start: Point::new(10, 10),
+            current: Point::new(26, 26),
+        });
+        app.commit_shape(); // Shape 1 floating (no Enter yet!)
+        app.tool = Tool::RectangleShape;
+        app.color = Rgba8::BLUE;
+        app.drag = Some(crate::app::DragState::Shape {
+            start: Point::new(32, 32),
+            current: Point::new(40, 40),
+        });
+        app.commit_shape(); // Shape 2 auto-commits Shape 1 first!
+        app.commit_paste_transform();
+        let sel_shapes = app.doc.selection().expect("selection after 2 consecutive shapes");
+        assert_eq!(sel_shapes.coverage(Point::new(3, 3)), 255, "original rect preserved");
+        assert_eq!(sel_shapes.coverage(Point::new(18, 18)), 255, "ellipse center selected");
+        assert_eq!(
+            sel_shapes.coverage(Point::new(10, 10)),
+            0,
+            "ellipse bounding-box corner must NOT be selected"
+        );
+        assert_eq!(sel_shapes.coverage(Point::new(36, 36)), 255, "second shape added");
+
+        // 4. Recolor live tolerance slider updates auto-selection live!
+        app.doc.active_layer_mut().surface.fill(Rgba8::TRANSPARENT);
+        app.doc.clear_selection();
+        app.auto_select_drawn_mode = crate::settings::AutoSelectDrawnMode::Replace;
+        app.doc
+            .active_layer_mut()
+            .surface
+            .set(Point::new(10, 10), Rgba8::opaque(100, 100, 100));
+        app.doc
+            .active_layer_mut()
+            .surface
+            .set(Point::new(11, 10), Rgba8::opaque(130, 100, 100));
+        app.recolor_target = Some(Rgba8::opaque(100, 100, 100));
+        app.recolor_tolerance = 5;
+        app.color = Rgba8::RED;
+        app.brush.radius = 4.0;
+        app.begin_recolor_stroke(Point::new(10, 10));
+        app.end_recolor_stroke();
+        let sel_recolor_low = app.doc.selection().expect("recolor should auto-select");
+        assert_eq!(sel_recolor_low.coverage(Point::new(10, 10)), 255);
+        assert_eq!(sel_recolor_low.coverage(Point::new(11, 10)), 0);
+
+        app.recolor_tolerance = 40;
+        app.refresh_recolor_preview();
+        let sel_recolor_high = app.doc.selection().expect("live recolor should expand selection");
+        assert_eq!(sel_recolor_high.coverage(Point::new(10, 10)), 255);
+        assert_eq!(
+            sel_recolor_high.coverage(Point::new(11, 10)),
+            255,
+            "increasing recolor tolerance live must expand auto-selection"
+        );
     }
 }
 

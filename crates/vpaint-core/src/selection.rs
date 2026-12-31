@@ -233,6 +233,24 @@ impl Selection {
         Self::from_mask(after.width(), after.height(), mask)
     }
 
+    /// Builds a selection from the alpha channel of `surface` (all pixels with
+    /// `a > 0`). Returns `None` when the surface is completely transparent.
+    pub fn from_surface_alpha(surface: &Surface) -> Option<Self> {
+        let px = surface.pixels();
+        let mut mask = vec![0u8; px.len()];
+        let mut any = false;
+        for (i, &p) in px.iter().enumerate() {
+            if p.a > 0 {
+                mask[i] = p.a;
+                any = true;
+            }
+        }
+        if !any {
+            return None;
+        }
+        Self::from_mask(surface.width(), surface.height(), mask)
+    }
+
     pub fn rectangle(width: u32, height: u32, rect: Rect) -> Self {
         let mut s = Self::empty(width, height);
         s.add_rect(rect);

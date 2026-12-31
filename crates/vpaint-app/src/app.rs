@@ -740,6 +740,7 @@ pub(crate) struct RecolorLive {
     pub(crate) target: Rgba8,
     pub(crate) color: Rgba8,
     pub(crate) selection: Option<Selection>,
+    pub(crate) auto_select_prev_selection: Option<Selection>,
     pub(crate) settings: BrushSettings,
 }
 
@@ -2734,6 +2735,7 @@ pub(crate) struct EditorApp {
     pub(crate) auto_select_drawn: bool,
     pub(crate) auto_select_drawn_mode: crate::settings::AutoSelectDrawnMode,
     pub(crate) draw_select_before: Option<vpaint_core::Surface>,
+    pub(crate) draw_select_footprint: Option<vpaint_core::Surface>,
     pub(crate) draw_select_prev_selection: Option<vpaint_core::Selection>,
     pub(crate) saved_selections: Vec<(String, vpaint_core::Selection)>,
     pub(crate) view_rotation_deg: f32,
@@ -3595,6 +3597,7 @@ impl EditorApp {
             auto_select_drawn: settings.auto_select_drawn,
             auto_select_drawn_mode: settings.auto_select_drawn_mode,
             draw_select_before: None,
+            draw_select_footprint: None,
             draw_select_prev_selection: None,
             saved_selections: Vec::new(),
             view_rotation_deg: 0.0,
