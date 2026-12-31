@@ -7546,42 +7546,239 @@ impl super::app::EditorApp {
         let accent = self.accent_color();
         let theme = self.theme;
         let bands = self.visualizer_bands.clone();
-        egui::TopBottomPanel::bottom("vpaint_visualizer")
-            .exact_height(settings.height)
-            .show_separator_line(false)
-            .frame(crate::theme::surface_frame(&ctx.style(), theme))
-            .show(ctx, |ui| {
-                let rect = ui.max_rect();
-                paint_visualizer(ui.painter(), rect, &settings, &bands, accent, theme);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if crate::theme::small_button(ui, "Visualizer")
-                        .on_hover_text("Audio visualizer settings")
-                        .clicked()
-                    {
-                        self.show_visualizer_dialog = true;
+        let mut open_settings = false;
+        let mut new_placement: Option<crate::visualizer::VisualizerPlacement> = None;
+        let mut stop_visualizer = false;
+
+        let strip_context_menu = |ui: &mut egui::Ui,
+                                  current: crate::visualizer::VisualizerPlacement,
+                                  new_placement: &mut Option<crate::visualizer::VisualizerPlacement>,
+                                  open_settings: &mut bool,
+                                  stop_visualizer: &mut bool| {
+            ui.label(egui::RichText::new("Visualizer Position").small().strong());
+            for placement in crate::visualizer::VisualizerPlacement::ALL {
+                if ui
+                    .selectable_label(current == placement, placement.label())
+                    .clicked()
+                {
+                    *new_placement = Some(placement);
+                    ui.close_menu();
+                }
+            }
+            ui.separator();
+            if ui.button("Audio Visualizer Settings…").clicked() {
+                *open_settings = true;
+                ui.close_menu();
+            }
+            if ui.button("Stop & Hide Visualizer").clicked() {
+                *stop_visualizer = true;
+                ui.close_menu();
+            }
+        };
+
+        let render_side = |is_left: bool,
+                           show_button: bool,
+                           new_placement: &mut Option<crate::visualizer::VisualizerPlacement>,
+                           open_settings: &mut bool,
+                           stop_visualizer: &mut bool| {
+            let id = if is_left {
+                "vpaint_visualizer_left"
+            } else {
+                "vpaint_visualizer_right"
+            };
+            let orientation = if is_left {
+                VisualizerOrientation::LeftEdge
+            } else {
+                VisualizerOrientation::RightEdge
+            };
+            let frame = crate::theme::surface_frame(&ctx.style(), theme)
+                .inner_margin(egui::Margin::ZERO);
+            let panel = if is_left {
+                egui::SidePanel::left(id)
+            } else {
+                egui::SidePanel::right(id)
+            };
+            panel
+                .exact_width(settings.height)
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(frame)
+                .show(ctx, |ui| {
+                    let rect = ui.max_rect();
+                    let resp = ui.interact(
+                        rect,
+                        ui.id().with(("vpaint_vis_hit", is_left)),
+                        egui::Sense::click(),
+                    );
+                    resp.context_menu(|ui| {
+                        strip_context_menu(
+                            ui,
+                            settings.placement,
+                            new_placement,
+                            open_settings,
+                            stop_visualizer,
+                        );
+                    });
+                    paint_visualizer(
+                        ui.painter(),
+                        rect,
+                        &settings,
+                        &bands,
+                        accent,
+                        theme,
+                        orientation,
+                    );
+                    // Subtle accent edge separating the visualizer from the canvas.
+                    let edge_x = if is_left {
+                        rect.right() - 0.5
+                    } else {
+                        rect.left() + 0.5
+                    };
+                    ui.painter().vline(
+                        edge_x,
+                        rect.y_range(),
+                        egui::Stroke::new(1.0_f32, accent.gamma_multiply(0.45)),
+                    );
+                    if show_button {
+                        let btn_size = egui::vec2(
+                            (rect.width() - 6.0).clamp(20.0, 26.0),
+                            22.0,
+                        );
+                        let btn_rect = egui::Rect::from_center_size(
+                            egui::pos2(rect.center().x, rect.bottom() - btn_size.y * 0.5 - 4.0),
+                            btn_size,
+                        );
+                        let btn = egui::Button::new(egui::RichText::new("♪").small().strong())
+                            .fill(ui.visuals().window_fill.gamma_multiply(0.82))
+                            .stroke(egui::Stroke::new(1.0_f32, accent.gamma_multiply(0.65)))
+                            .corner_radius(4.0);
+                        if ui
+                            .put(btn_rect, btn)
+                            .on_hover_text("Audio visualizer settings (Right-click strip to reposition)")
+                            .clicked()
+                        {
+                            *open_settings = true;
+                        }
                     }
                 });
-            });
+        };
+
+        match settings.placement {
+            crate::visualizer::VisualizerPlacement::Bottom => {
+                egui::TopBottomPanel::bottom("vpaint_visualizer")
+                    .exact_height(settings.height)
+                    .show_separator_line(false)
+                    .frame(crate::theme::surface_frame(&ctx.style(), theme))
+                    .show(ctx, |ui| {
+                        let rect = ui.max_rect();
+                        let resp = ui.interact(
+                            rect,
+                            ui.id().with("vpaint_vis_hit_bottom"),
+                            egui::Sense::click(),
+                        );
+                        resp.context_menu(|ui| {
+                            strip_context_menu(
+                                ui,
+                                settings.placement,
+                                &mut new_placement,
+                                &mut open_settings,
+                                &mut stop_visualizer,
+                            );
+                        });
+                        paint_visualizer(
+                            ui.painter(),
+                            rect,
+                            &settings,
+                            &bands,
+                            accent,
+                            theme,
+                            VisualizerOrientation::Bottom,
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if crate::theme::small_button(ui, "Visualizer")
+                                .on_hover_text(
+                                    "Audio visualizer settings (Right-click strip to reposition)",
+                                )
+                                .clicked()
+                            {
+                                open_settings = true;
+                            }
+                        });
+                    });
+            }
+            crate::visualizer::VisualizerPlacement::Left => {
+                render_side(
+                    true,
+                    true,
+                    &mut new_placement,
+                    &mut open_settings,
+                    &mut stop_visualizer,
+                );
+            }
+            crate::visualizer::VisualizerPlacement::Right => {
+                render_side(
+                    false,
+                    true,
+                    &mut new_placement,
+                    &mut open_settings,
+                    &mut stop_visualizer,
+                );
+            }
+            crate::visualizer::VisualizerPlacement::BothSides => {
+                render_side(
+                    true,
+                    false,
+                    &mut new_placement,
+                    &mut open_settings,
+                    &mut stop_visualizer,
+                );
+                render_side(
+                    false,
+                    true,
+                    &mut new_placement,
+                    &mut open_settings,
+                    &mut stop_visualizer,
+                );
+            }
+        }
+
+        if let Some(placement) = new_placement {
+            self.visualizer.placement = placement;
+            self.settings_dirty = true;
+        }
+        if open_settings {
+            self.show_visualizer_dialog = true;
+        }
+        if stop_visualizer {
+            self.visualizer.enabled = false;
+            self.audio.stop();
+            self.settings_dirty = true;
+        }
     }
 
     fn visualizer_dialog(&mut self, ctx: &egui::Context) {
         let mut open = true;
         let mut cancel = false;
+        let accent = self.accent_color();
         egui::Window::new("Audio Visualizer")
             .id(egui::Id::new("vpaint_visualizer_dialog"))
             .collapsible(false)
             .resizable(true)
-            .default_width(460.0)
+            .default_width(470.0)
             .open(&mut open)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .stroke(egui::Stroke::new(1.5_f32, accent)),
+            )
             .show(ctx, |ui| {
-                ui.set_min_width(420.0);
+                ui.set_min_width(430.0);
                 ui.label("Output monitor only. The microphone is never opened.");
                 let mut enabled = self.visualizer.enabled;
                 if ui
                     .checkbox(&mut enabled, "Enable")
                     .on_hover_text(
-                        "Show the strip above the status bar and listen to the default output.",
+                        "Show the audio visualizer and listen to the default output.",
                     )
                     .changed()
                 {
@@ -7611,6 +7808,24 @@ impl super::app::EditorApp {
                     }
                 });
                 ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Position:");
+                    for placement in crate::visualizer::VisualizerPlacement::ALL {
+                        if crate::theme::selectable(
+                            ui,
+                            self.visualizer.placement == placement,
+                            placement.label(),
+                        )
+                        .on_hover_text(placement.description())
+                        .clicked()
+                        {
+                            self.visualizer.placement = placement;
+                            self.settings_dirty = true;
+                        }
+                    }
+                });
+                ui.weak(self.visualizer.placement.description());
+                ui.add_space(4.0);
                 let mut bars = self.visualizer.bars.clamp(24, 48);
                 crate::theme::note_slider(ui.ctx());
                 if ui
@@ -7620,10 +7835,11 @@ impl super::app::EditorApp {
                     self.visualizer.bars = bars;
                     self.settings_dirty = true;
                 }
+                let size_label = self.visualizer.placement.size_label();
                 if ui
                     .add(
                         egui::Slider::new(&mut self.visualizer.height, 28.0..=120.0)
-                            .text("Height")
+                            .text(size_label)
                             .fixed_decimals(0),
                     )
                     .changed()
@@ -7728,22 +7944,134 @@ impl super::app::EditorApp {
                 } else {
                     demo_bands(self.visualizer.bars as usize)
                 };
-                let (rect, _) = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width(), 48.0),
+                let sanitized = self.visualizer.sanitized();
+                let preview_h = if sanitized.placement.is_vertical() {
+                    96.0
+                } else {
+                    58.0
+                };
+                let (frame_rect, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), preview_h),
                     egui::Sense::hover(),
                 );
-                paint_visualizer(
-                    ui.painter(),
-                    rect,
-                    &self.visualizer.sanitized(),
-                    &preview,
-                    self.accent_color(),
-                    self.theme,
+                let painter = ui.painter();
+                painter.rect_filled(frame_rect, 3.0, ui.visuals().extreme_bg_color);
+                painter.rect_stroke(
+                    frame_rect,
+                    3.0,
+                    egui::Stroke::new(1.0_f32, accent.gamma_multiply(0.45)),
+                    egui::StrokeKind::Inside,
                 );
+                match sanitized.placement {
+                    crate::visualizer::VisualizerPlacement::Bottom => {
+                        let strip_h = (frame_rect.height() * 0.72).max(28.0);
+                        let strip_rect = egui::Rect::from_min_max(
+                            egui::pos2(frame_rect.left() + 1.0, frame_rect.bottom() - strip_h),
+                            egui::pos2(frame_rect.right() - 1.0, frame_rect.bottom() - 1.0),
+                        );
+                        paint_visualizer(
+                            painter,
+                            strip_rect,
+                            &sanitized,
+                            &preview,
+                            accent,
+                            self.theme,
+                            VisualizerOrientation::Bottom,
+                        );
+                    }
+                    crate::visualizer::VisualizerPlacement::Left => {
+                        let strip_w = (sanitized.height * 0.65).clamp(24.0, 72.0);
+                        let strip_rect = egui::Rect::from_min_max(
+                            egui::pos2(frame_rect.left() + 1.0, frame_rect.top() + 1.0),
+                            egui::pos2(frame_rect.left() + 1.0 + strip_w, frame_rect.bottom() - 1.0),
+                        );
+                        paint_visualizer(
+                            painter,
+                            strip_rect,
+                            &sanitized,
+                            &preview,
+                            accent,
+                            self.theme,
+                            VisualizerOrientation::LeftEdge,
+                        );
+                        painter.text(
+                            egui::pos2(
+                                (strip_rect.right() + frame_rect.right()) * 0.5,
+                                frame_rect.center().y,
+                            ),
+                            egui::Align2::CENTER_CENTER,
+                            "Canvas",
+                            egui::TextStyle::Small.resolve(ui.style()),
+                            ui.visuals().weak_text_color(),
+                        );
+                    }
+                    crate::visualizer::VisualizerPlacement::Right => {
+                        let strip_w = (sanitized.height * 0.65).clamp(24.0, 72.0);
+                        let strip_rect = egui::Rect::from_min_max(
+                            egui::pos2(frame_rect.right() - 1.0 - strip_w, frame_rect.top() + 1.0),
+                            egui::pos2(frame_rect.right() - 1.0, frame_rect.bottom() - 1.0),
+                        );
+                        paint_visualizer(
+                            painter,
+                            strip_rect,
+                            &sanitized,
+                            &preview,
+                            accent,
+                            self.theme,
+                            VisualizerOrientation::RightEdge,
+                        );
+                        painter.text(
+                            egui::pos2(
+                                (frame_rect.left() + strip_rect.left()) * 0.5,
+                                frame_rect.center().y,
+                            ),
+                            egui::Align2::CENTER_CENTER,
+                            "Canvas",
+                            egui::TextStyle::Small.resolve(ui.style()),
+                            ui.visuals().weak_text_color(),
+                        );
+                    }
+                    crate::visualizer::VisualizerPlacement::BothSides => {
+                        let strip_w = (sanitized.height * 0.65).clamp(24.0, 68.0);
+                        let left_rect = egui::Rect::from_min_max(
+                            egui::pos2(frame_rect.left() + 1.0, frame_rect.top() + 1.0),
+                            egui::pos2(frame_rect.left() + 1.0 + strip_w, frame_rect.bottom() - 1.0),
+                        );
+                        let right_rect = egui::Rect::from_min_max(
+                            egui::pos2(frame_rect.right() - 1.0 - strip_w, frame_rect.top() + 1.0),
+                            egui::pos2(frame_rect.right() - 1.0, frame_rect.bottom() - 1.0),
+                        );
+                        paint_visualizer(
+                            painter,
+                            left_rect,
+                            &sanitized,
+                            &preview,
+                            accent,
+                            self.theme,
+                            VisualizerOrientation::LeftEdge,
+                        );
+                        paint_visualizer(
+                            painter,
+                            right_rect,
+                            &sanitized,
+                            &preview,
+                            accent,
+                            self.theme,
+                            VisualizerOrientation::RightEdge,
+                        );
+                        painter.text(
+                            frame_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "Canvas",
+                            egui::TextStyle::Small.resolve(ui.style()),
+                            ui.visuals().weak_text_color(),
+                        );
+                    }
+                }
                 ui.label(if self.audio.is_running() {
-                    "Live preview"
+                    "Live preview · Right-click any visualizer strip on the workspace to reposition"
                 } else {
-                    "Demo preview until audio starts"
+                    "Demo preview until audio starts · Right-click strip to reposition"
                 });
                 if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
                     cancel = true;
@@ -10353,6 +10681,13 @@ fn demo_bands(bars: usize) -> Vec<f32> {
         .collect()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VisualizerOrientation {
+    Bottom,
+    LeftEdge,
+    RightEdge,
+}
+
 fn paint_visualizer(
     painter: &egui::Painter,
     rect: egui::Rect,
@@ -10360,6 +10695,7 @@ fn paint_visualizer(
     bands: &[f32],
     accent: egui::Color32,
     theme: crate::settings::Theme,
+    orientation: VisualizerOrientation,
 ) {
     let panel = match theme {
         crate::settings::Theme::Dark => egui::Color32::from_rgb(24, 26, 32),
@@ -10372,7 +10708,6 @@ fn paint_visualizer(
     let bars = settings.bars.clamp(24, 48) as usize;
     let count = bars.max(1);
     let gap = 2.0;
-    let slot = (rect.width() / count as f32).max(1.0);
     let blend_color = |from: [u8; 3], to: [u8; 3], t: f32| -> egui::Color32 {
         let t = t.clamp(0.0, 1.0);
         egui::Color32::from_rgb(
@@ -10406,21 +10741,191 @@ fn paint_visualizer(
         let t_y = (position.y - rect.top()) / rect.height().max(1.0);
         color_at(t_x, t_y, level)
     };
+
+    if matches!(
+        orientation,
+        VisualizerOrientation::LeftEdge | VisualizerOrientation::RightEdge
+    ) {
+        let inward_right = orientation == VisualizerOrientation::LeftEdge;
+        let slot = (rect.height() / count as f32).max(1.0);
+        let max_amp = (rect.width() - 6.0).max(1.0);
+
+        match settings.style {
+            crate::visualizer::VisualizerStyle::Wave => {
+                let mut primary = Vec::with_capacity(count);
+                let mut mirrored = Vec::with_capacity(count);
+                for index in 0..count {
+                    let level = crate::visualizer::scaled_level(
+                        bands.get(index).copied().unwrap_or(0.0),
+                        settings.sensitivity,
+                    );
+                    // Bass at bottom, treble at top.
+                    let y = rect.bottom() - slot * (index as f32 + 0.5);
+                    if settings.mirror {
+                        let dx = level * (rect.width() * 0.45);
+                        primary.push(egui::pos2(rect.center().x + dx, y));
+                        mirrored.push(egui::pos2(rect.center().x - dx, y));
+                    } else {
+                        let amp = level * (rect.width() - 8.0).max(1.0);
+                        let x = if inward_right {
+                            rect.left() + 4.0 + amp
+                        } else {
+                            rect.right() - 4.0 - amp
+                        };
+                        primary.push(egui::pos2(x, y));
+                    }
+                }
+                for segment in primary.windows(2) {
+                    let midpoint = segment[0] + (segment[1] - segment[0]) * 0.5;
+                    painter.line_segment(
+                        [segment[0], segment[1]],
+                        egui::Stroke::new(2.0_f32, color_at_pos(midpoint, 1.0)),
+                    );
+                }
+                if settings.mirror {
+                    for segment in mirrored.windows(2) {
+                        let midpoint = segment[0] + (segment[1] - segment[0]) * 0.5;
+                        painter.line_segment(
+                            [segment[0], segment[1]],
+                            egui::Stroke::new(2.0_f32, color_at_pos(midpoint, 1.0)),
+                        );
+                    }
+                }
+            }
+            crate::visualizer::VisualizerStyle::Bars => {
+                for index in 0..count {
+                    let level = crate::visualizer::scaled_level(
+                        bands.get(index).copied().unwrap_or(0.0),
+                        settings.sensitivity,
+                    );
+                    // Bass at bottom, treble at top.
+                    let y_bottom = rect.bottom() - slot * index as f32 - gap * 0.5;
+                    let bar_h = (slot - gap).max(1.0);
+                    let bar_w = (level * max_amp).max(1.0);
+                    let bar = if settings.mirror {
+                        egui::Rect::from_center_size(
+                            egui::pos2(rect.center().x, y_bottom - bar_h * 0.5),
+                            egui::vec2(bar_w, bar_h),
+                        )
+                    } else if inward_right {
+                        egui::Rect::from_min_size(
+                            egui::pos2(rect.left() + 3.0, y_bottom - bar_h),
+                            egui::vec2(bar_w, bar_h),
+                        )
+                    } else {
+                        egui::Rect::from_min_size(
+                            egui::pos2(rect.right() - 3.0 - bar_w, y_bottom - bar_h),
+                            egui::vec2(bar_w, bar_h),
+                        )
+                    };
+                    if settings.color_mode
+                        == crate::visualizer::VisualizerColorMode::GradientHorizontal
+                    {
+                        let mut mesh = egui::Mesh::default();
+                        let left = bar.left();
+                        let right = bar.right();
+                        let top = bar.top();
+                        let bottom = bar.bottom();
+                        let mid_y = (top + bottom) * 0.5;
+                        let left_color = color_at_pos(egui::pos2(left, mid_y), level);
+                        let right_color = color_at_pos(egui::pos2(right, mid_y), level);
+                        mesh.colored_vertex(egui::pos2(left, top), left_color);
+                        mesh.colored_vertex(egui::pos2(right, top), right_color);
+                        mesh.colored_vertex(egui::pos2(left, bottom), left_color);
+                        mesh.colored_vertex(egui::pos2(right, bottom), right_color);
+                        mesh.add_triangle(0, 1, 2);
+                        mesh.add_triangle(2, 1, 3);
+                        painter.add(egui::Shape::mesh(mesh));
+                    } else {
+                        painter.rect_filled(bar, 1.5, color_at_pos(bar.center(), level));
+                    }
+                }
+            }
+            crate::visualizer::VisualizerStyle::Filled => {
+                let samples = count.saturating_mul(4).max(2);
+                let level_at = |position: f32| -> f32 {
+                    let scaled = position.clamp(0.0, 1.0) * (count.saturating_sub(1)) as f32;
+                    let low = scaled.floor() as usize;
+                    let high = (low + 1).min(count.saturating_sub(1));
+                    let blend = scaled - low as f32;
+                    let a = crate::visualizer::scaled_level(
+                        bands.get(low).copied().unwrap_or(0.0),
+                        settings.sensitivity,
+                    );
+                    let b = crate::visualizer::scaled_level(
+                        bands.get(high).copied().unwrap_or(0.0),
+                        settings.sensitivity,
+                    );
+                    a + (b - a) * blend
+                };
+                let fill_half = |grow_right: bool| {
+                    let mut mesh = egui::Mesh::default();
+                    let baseline_x = if settings.mirror {
+                        rect.center().x
+                    } else if inward_right {
+                        rect.left() + 3.0
+                    } else {
+                        rect.right() - 3.0
+                    };
+                    let amplitude = max_amp * if settings.mirror { 0.45 } else { 1.0 };
+                    for step in 0..=samples {
+                        let position = step as f32 / samples as f32;
+                        let level = level_at(position);
+                        // Bass at bottom (position 0), treble at top (position 1).
+                        let y = rect.bottom() - rect.height() * position;
+                        let offset = level * amplitude;
+                        let edge_x = if grow_right {
+                            baseline_x + offset
+                        } else {
+                            baseline_x - offset
+                        };
+                        let edge_color = color_at_pos(egui::pos2(edge_x, y), level);
+                        let baseline_color = color_at_pos(egui::pos2(baseline_x, y), level);
+                        mesh.colored_vertex(egui::pos2(edge_x, y), edge_color);
+                        mesh.colored_vertex(egui::pos2(baseline_x, y), baseline_color);
+                    }
+                    for step in 0..samples {
+                        let base = (step * 2) as u32;
+                        if grow_right {
+                            mesh.add_triangle(base, base + 1, base + 2);
+                            mesh.add_triangle(base + 2, base + 1, base + 3);
+                        } else {
+                            mesh.add_triangle(base, base + 2, base + 1);
+                            mesh.add_triangle(base + 2, base + 3, base + 1);
+                        }
+                    }
+                    painter.add(egui::Shape::mesh(mesh));
+                };
+                if settings.mirror {
+                    fill_half(true);
+                    fill_half(false);
+                } else {
+                    fill_half(inward_right);
+                }
+            }
+        }
+        return;
+    }
+
+    let slot = (rect.width() / count as f32).max(1.0);
     match settings.style {
         crate::visualizer::VisualizerStyle::Wave => {
             let mut points = Vec::with_capacity(count);
+            let mut mirrored = Vec::with_capacity(count);
             for index in 0..count {
                 let level = crate::visualizer::scaled_level(
                     bands.get(index).copied().unwrap_or(0.0),
                     settings.sensitivity,
                 );
                 let x = rect.left() + slot * (index as f32 + 0.5);
-                let y = if settings.mirror {
-                    rect.center().y - level * rect.height() * 0.45
+                if settings.mirror {
+                    let dy = level * rect.height() * 0.45;
+                    points.push(egui::pos2(x, rect.center().y - dy));
+                    mirrored.push(egui::pos2(x, rect.center().y + dy));
                 } else {
-                    rect.bottom() - 4.0 - level * (rect.height() - 8.0)
-                };
-                points.push(egui::pos2(x, y));
+                    let y = rect.bottom() - 4.0 - level * (rect.height() - 8.0);
+                    points.push(egui::pos2(x, y));
+                }
             }
             for segment in points.windows(2) {
                 let midpoint = segment[0] + (segment[1] - segment[0]) * 0.5;
@@ -10428,6 +10933,15 @@ fn paint_visualizer(
                     [segment[0], segment[1]],
                     egui::Stroke::new(2.0_f32, color_at_pos(midpoint, 1.0)),
                 );
+            }
+            if settings.mirror {
+                for segment in mirrored.windows(2) {
+                    let midpoint = segment[0] + (segment[1] - segment[0]) * 0.5;
+                    painter.line_segment(
+                        [segment[0], segment[1]],
+                        egui::Stroke::new(2.0_f32, color_at_pos(midpoint, 1.0)),
+                    );
+                }
             }
         }
         crate::visualizer::VisualizerStyle::Bars => {
@@ -12028,5 +12542,71 @@ mod tests {
             path_top < 240.0,
             "Path tool settings must appear near the top of the docked sidebar without scrolling, got y={path_top}"
         );
+    }
+
+    #[test]
+    fn visualizer_side_placements_work_in_floating_and_radial_modes() {
+        use crate::settings::WindowDesign;
+        use crate::visualizer::{VisualizerPlacement, VisualizerStyle};
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+
+        for design in [WindowDesign::Floating, WindowDesign::Radial] {
+            for (placement, expect_left, expect_right) in [
+                (VisualizerPlacement::Left, true, false),
+                (VisualizerPlacement::Right, false, true),
+                (VisualizerPlacement::BothSides, true, true),
+            ] {
+                for style in VisualizerStyle::ALL {
+                    let ctx = egui::Context::default();
+                    let mut app =
+                        crate::app::EditorApp::test_new(vpaint_core::Document::new(32, 32));
+                    app.window_design = design;
+                    app.visualizer.enabled = true;
+                    app.visualizer.height = 56.0;
+                    app.visualizer.placement = placement;
+                    app.visualizer.style = style;
+                    app.visualizer.mirror = style == VisualizerStyle::Wave;
+                    app.visualizer_bands = demo_bands(app.visualizer.bars as usize);
+                    app.apply_theme(&ctx);
+
+                    let mut central = egui::Rect::NOTHING;
+                    for _ in 0..2 {
+                        let _ = ctx.run(input.clone(), |ctx| {
+                            app.visualizer_strip(ctx);
+                            egui::CentralPanel::default().show(ctx, |ui| {
+                                central = ui.max_rect();
+                            });
+                        });
+                    }
+                    if expect_left {
+                        assert!(
+                            central.left() >= 50.0,
+                            "{design:?}/{placement:?}/{style:?}: expected left strip, central={central:?}"
+                        );
+                    } else {
+                        assert!(
+                            central.left() <= 16.0,
+                            "{design:?}/{placement:?}/{style:?}: unexpected left inset, central={central:?}"
+                        );
+                    }
+                    if expect_right {
+                        assert!(
+                            screen.right() - central.right() >= 50.0,
+                            "{design:?}/{placement:?}/{style:?}: expected right strip, central={central:?}"
+                        );
+                    } else {
+                        assert!(
+                            screen.right() - central.right() <= 16.0,
+                            "{design:?}/{placement:?}/{style:?}: unexpected right inset, central={central:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

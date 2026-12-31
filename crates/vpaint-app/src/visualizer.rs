@@ -109,6 +109,50 @@ impl VisualizerColorMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum VisualizerPlacement {
+    #[default]
+    Bottom,
+    Left,
+    Right,
+    BothSides,
+}
+
+impl VisualizerPlacement {
+    pub(crate) const ALL: [Self; 4] = [Self::Bottom, Self::Left, Self::Right, Self::BothSides];
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Bottom => "Bottom",
+            Self::Left => "Left",
+            Self::Right => "Right",
+            Self::BothSides => "Both sides",
+        }
+    }
+
+    pub(crate) const fn description(self) -> &'static str {
+        match self {
+            Self::Bottom => "Horizontal strip above the status bar.",
+            Self::Left => "Vertical strip along the left edge, pulsing inward.",
+            Self::Right => "Vertical strip along the right edge, pulsing inward.",
+            Self::BothSides => "Symmetric vertical strips on both the left and right edges.",
+        }
+    }
+
+    pub(crate) const fn is_vertical(self) -> bool {
+        matches!(self, Self::Left | Self::Right | Self::BothSides)
+    }
+
+    pub(crate) const fn size_label(self) -> &'static str {
+        if self.is_vertical() {
+            "Width"
+        } else {
+            "Height"
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct VisualizerSettings {
@@ -123,6 +167,7 @@ pub(crate) struct VisualizerSettings {
     pub(crate) mirror: bool,
     pub(crate) background: f32,
     pub(crate) style: VisualizerStyle,
+    pub(crate) placement: VisualizerPlacement,
 }
 
 impl Default for VisualizerSettings {
@@ -139,6 +184,7 @@ impl Default for VisualizerSettings {
             mirror: false,
             background: 0.55,
             style: VisualizerStyle::Bars,
+            placement: VisualizerPlacement::Bottom,
         }
     }
 }
@@ -1108,5 +1154,26 @@ mod tests {
         let missing: VisualizerSettings = serde_json::from_str("{}").expect("defaults");
         assert!(missing.enabled);
         assert_eq!(missing.bars, DEFAULT_BARS);
+        assert_eq!(missing.placement, VisualizerPlacement::Bottom);
+    }
+
+    #[test]
+    fn placement_roundtrip_and_labels() {
+        assert_eq!(VisualizerPlacement::ALL.len(), 4);
+        assert!(!VisualizerPlacement::Bottom.is_vertical());
+        assert!(VisualizerPlacement::Left.is_vertical());
+        assert!(VisualizerPlacement::Right.is_vertical());
+        assert!(VisualizerPlacement::BothSides.is_vertical());
+        assert_eq!(VisualizerPlacement::Bottom.size_label(), "Height");
+        assert_eq!(VisualizerPlacement::BothSides.size_label(), "Width");
+        for placement in VisualizerPlacement::ALL {
+            let settings = VisualizerSettings {
+                placement,
+                ..VisualizerSettings::default()
+            };
+            let json = serde_json::to_string(&settings).expect("json");
+            let loaded: VisualizerSettings = serde_json::from_str(&json).expect("parse");
+            assert_eq!(loaded.placement, placement);
+        }
     }
 }
