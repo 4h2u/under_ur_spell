@@ -4239,6 +4239,68 @@ mod tests {
     }
 
     #[test]
+    fn textured_dense_stroke_preserves_interior_grain_instead_of_washing_out() {
+        let settings = BrushSettings {
+            radius: 30.0,
+            hardness: 0.23,
+            opacity: 1.0,
+            spacing: 0.01,
+            flow: 0.93,
+            airbrush: true,
+            dynamics_size: false,
+            dynamics_opacity: false,
+        };
+        let v2 = BrushEngineV2Options {
+            tip_shape: BrushTipShape::Round,
+            texture: BrushTextureKind::Charcoal,
+            texture_scale: 8.0,
+            texture_strength: 0.75,
+            texture_params: BrushTextureParams::defaults_for(BrushTextureKind::Charcoal),
+            ..BrushEngineV2Options::default()
+        };
+        let mut surface = Surface::transparent(180, 100);
+        let mut acc = StrokeOpacityAccumulator::new(180, 100);
+        let mut cache = BrushRenderCache::new();
+        let mut carry = 0.0_f32;
+        paint_brush_segments_batched(
+            &mut surface,
+            None,
+            Rgba8::new(90, 145, 115, 255),
+            &settings,
+            &v2,
+            BrushKind::Paint,
+            &[(Point::new(35, 50), Point::new(145, 50))],
+            settings.radius,
+            false,
+            1,
+            Some(&mut acc),
+            None,
+            Some(&mut carry),
+            &mut cache,
+        );
+        // Sample strictly along the deep interior centerline (far from soft edges):
+        // even with Spacing=0.01 (~220 overlapping dabs!), Charcoal Tooth must
+        // preserve strong spatial grain contrast rather than saturating to flat 255.
+        let mut min_a = 255u8;
+        let mut max_a = 0u8;
+        for x in 55..125 {
+            for y in 44..56 {
+                let a = surface.get(Point::new(x, y)).unwrap().a;
+                min_a = min_a.min(a);
+                max_a = max_a.max(a);
+            }
+        }
+        assert!(
+            max_a >= 210,
+            "interior peaks should still deposit rich paint, got max_a={max_a}"
+        );
+        assert!(
+            max_a.saturating_sub(min_a) >= 80,
+            "dense textured stroke interior washed out to flat solid fill: min_a={min_a}, max_a={max_a}"
+        );
+    }
+
+    #[test]
     #[ignore = "Release-mode 4K brush performance benchmark"]
     fn perf_brush_4k_scenarios() {
         use std::time::Instant;

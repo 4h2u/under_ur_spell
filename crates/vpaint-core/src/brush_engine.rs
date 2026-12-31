@@ -1808,7 +1808,7 @@ pub fn paint_brush_segments_batched(
     let max_opacity = settings.opacity.clamp(0.0, 1.0);
     let direct_opacity = (max_opacity * flow).clamp(0.0, 1.0);
     let flow_inv255 = flow * INV_255;
-    let flow_inv65025 = flow * (INV_255 * INV_255);
+    let max_op_inv255 = max_opacity * INV_255;
     let direct_inv255 = direct_opacity * INV_255;
     let direct_inv65025 = direct_opacity * (INV_255 * INV_255);
     let max_op_u16 = (max_opacity * 65_535.0 + 0.5).clamp(0.0, 65_535.0) as u16;
@@ -1861,6 +1861,10 @@ pub fn paint_brush_segments_batched(
         if let Some(acc) = accum_tile.as_deref_mut() {
             // Accumulator mode: accumulate ALL overlapping dabs in L1 cache first,
             // then blend against `acc.before` ONCE per modified pixel!
+            // When a procedural paper/grain texture is active, it acts as a
+            // canvas-locked coverage ceiling (`max_opacity * tex_mod`) so dense
+            // overlapping dabs (even Spacing=0.01) preserve crisp interior texture
+            // instead of washing out to flat solid fill.
             let mut changed_mask = [0u64; TILE_SIZE];
             let mut any_changed = false;
 
@@ -1902,9 +1906,24 @@ pub fn paint_brush_segments_batched(
                             let lx = (px as usize) & TILE_MASK;
                             let tidx = tile_row + lx;
                             let bit = 1u64 << lx;
-                            // Early saturation skip when pixel already hit ceiling (and footprint recorded).
-                            let saturated =
-                                acc.accum[tidx] == u16::MAX && acc.applied_cov[tidx] >= max_op_u16;
+                            let tex_u8 = match tex_tile {
+                                Some(tt) => {
+                                    let t = tt[tidx];
+                                    if t == 0 {
+                                        continue;
+                                    }
+                                    t
+                                }
+                                None => 255,
+                            };
+                            let eff_max_op_u16 = if tex_u8 == 255 {
+                                max_op_u16
+                            } else {
+                                ((u32::from(max_op_u16) * u32::from(tex_u8) + 127) / 255) as u16
+                            };
+                            // Early saturation skip when pixel already hit paper-grain ceiling.
+                            let saturated = acc.accum[tidx] == u16::MAX
+                                && acc.applied_cov[tidx] >= eff_max_op_u16;
                             if saturated && (fp_tile.is_none() || (fp_word & bit) != 0) {
                                 continue;
                             }
@@ -1922,15 +1941,7 @@ pub fn paint_brush_segments_batched(
                             if sel_u8 == 0 {
                                 continue;
                             }
-                            let mut dab_cov = if let Some(tt) = tex_tile {
-                                let tex_u8 = tt[tidx];
-                                if tex_u8 == 0 {
-                                    continue;
-                                }
-                                f32::from(u16::from(tip_u8) * u16::from(tex_u8)) * flow_inv65025
-                            } else {
-                                f32::from(tip_u8) * flow_inv255
-                            };
+                            let mut dab_cov = f32::from(tip_u8) * flow_inv255;
                             if sel_u8 != 255 {
                                 dab_cov *= f32::from(sel_u8) * INV_255;
                             }
@@ -1952,8 +1963,12 @@ pub fn paint_brush_segments_batched(
                                 new_acc = prev_acc + 1;
                             }
                             acc.accum[tidx] = new_acc;
-                            let cand_cov =
-                                (f32::from(new_acc) * max_opacity + 0.5).min(65_535.0) as u16;
+                            let cand_cov = if tex_u8 == 255 {
+                                (f32::from(new_acc) * max_opacity + 0.5).min(65_535.0) as u16
+                            } else {
+                                (f32::from(new_acc) * max_op_inv255 * f32::from(tex_u8) + 0.5)
+                                    .min(65_535.0) as u16
+                            };
                             if cand_cov > acc.applied_cov[tidx] {
                                 acc.applied_cov[tidx] = cand_cov;
                                 changed_word |= bit;
@@ -1994,8 +2009,23 @@ pub fn paint_brush_segments_batched(
                             let lx = (px as usize) & TILE_MASK;
                             let tidx = tile_row + lx;
                             let bit = 1u64 << lx;
-                            let saturated =
-                                acc.accum[tidx] == u16::MAX && acc.applied_cov[tidx] >= max_op_u16;
+                            let tex_u8 = match tex_tile {
+                                Some(tt) => {
+                                    let t = tt[tidx];
+                                    if t == 0 {
+                                        continue;
+                                    }
+                                    t
+                                }
+                                None => 255,
+                            };
+                            let eff_max_op_u16 = if tex_u8 == 255 {
+                                max_op_u16
+                            } else {
+                                ((u32::from(max_op_u16) * u32::from(tex_u8) + 127) / 255) as u16
+                            };
+                            let saturated = acc.accum[tidx] == u16::MAX
+                                && acc.applied_cov[tidx] >= eff_max_op_u16;
                             if saturated && (fp_tile.is_none() || (fp_word & bit) != 0) {
                                 continue;
                             }
@@ -2009,7 +2039,7 @@ pub fn paint_brush_segments_batched(
                             if sel_u8 == 0 {
                                 continue;
                             }
-                            let mut falloff = eval_analytical_falloff(
+                            let falloff = eval_analytical_falloff(
                                 dab,
                                 tip_shape,
                                 plain_round,
@@ -2021,13 +2051,6 @@ pub fn paint_brush_segments_batched(
                             );
                             if falloff <= 0.0 {
                                 continue;
-                            }
-                            if let Some(tt) = tex_tile {
-                                let tex_u8 = tt[tidx];
-                                if tex_u8 == 0 {
-                                    continue;
-                                }
-                                falloff *= f32::from(tex_u8) * INV_255;
                             }
                             let mut dab_cov = (falloff * flow).min(1.0);
                             if sel_u8 != 255 {
@@ -2051,8 +2074,12 @@ pub fn paint_brush_segments_batched(
                                 new_acc = prev_acc + 1;
                             }
                             acc.accum[tidx] = new_acc;
-                            let cand_cov =
-                                (f32::from(new_acc) * max_opacity + 0.5).min(65_535.0) as u16;
+                            let cand_cov = if tex_u8 == 255 {
+                                (f32::from(new_acc) * max_opacity + 0.5).min(65_535.0) as u16
+                            } else {
+                                (f32::from(new_acc) * max_op_inv255 * f32::from(tex_u8) + 0.5)
+                                    .min(65_535.0) as u16
+                            };
                             if cand_cov > acc.applied_cov[tidx] {
                                 acc.applied_cov[tidx] = cand_cov;
                                 changed_word |= bit;

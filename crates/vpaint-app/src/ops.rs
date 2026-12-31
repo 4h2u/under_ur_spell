@@ -895,8 +895,10 @@ impl StrokeSpeedTracker {
         let screen_dist = doc_dist * zoom.clamp(0.05, 64.0);
         let raw_speed = (screen_dist / dt) / MAX_DYNAMIC_SPEED_SCREEN_PX_PER_SEC;
         let norm_speed = raw_speed.clamp(0.0, 1.0);
-        // Time-constant EMA (`tau = 45 ms`) keeps smoothing identical at 60/144/240 Hz.
-        let alpha = 1.0 - (-dt / 0.045_f32).exp();
+        // Time-constant EMA (`tau = 65 ms`) with capped integration step keeps
+        // 60/144/240 Hz convergence identical while resisting single-frame OS hitches.
+        let ema_dt = dt.min(0.05);
+        let alpha = 1.0 - (-ema_dt / 0.065_f32).exp();
         self.smoothed_speed = (self.smoothed_speed + (norm_speed - self.smoothed_speed) * alpha)
             .clamp(0.0, 1.0);
         self.last_raw_doc = raw_doc;

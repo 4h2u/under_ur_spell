@@ -1045,8 +1045,11 @@ impl EditorApp {
                 self.doc.active_layer().surface.height(),
             )
         };
-        self.stroke_opacity_acc = if !sanitized_brush.airbrush
-            && (sanitized_brush.opacity < 0.999 || sanitized_brush.dynamics_opacity)
+        let has_texture = self.brush_v2.texture != vpaint_core::BrushTextureKind::None
+            && self.brush_v2.texture_strength > 0.0;
+        self.stroke_opacity_acc = if has_texture
+            || (!sanitized_brush.airbrush
+                && (sanitized_brush.opacity < 0.999 || sanitized_brush.dynamics_opacity))
         {
             Some(vpaint_core::StrokeOpacityAccumulator::new(acc_w, acc_h))
         } else {
@@ -1099,7 +1102,10 @@ impl EditorApp {
             let now = Instant::now();
             self.airbrush_last_spray = now;
             self.stroke_speed.sample_airbrush_decay(now);
-            self.paint_segment(last, last, false);
+            // Pass `is_continuation = true`: since `from == to`, the dab still
+            // stamps to build up airbrush flow, while `seg_dist == 0` keeps the
+            // tip radius locked instead of inflating a round "lollipop" ball.
+            self.paint_segment(last, last, true);
             return true;
         }
         false
@@ -1187,11 +1193,22 @@ impl EditorApp {
         let dab_nonce = self.stroke_dab_nonce;
         let v2 = self.brush_v2.sanitized();
         let radius_from = self.stroke_speed.last_radius;
-        let settings = crate::ops::dynamic_brush_settings_for_speed(
+        let mut settings = crate::ops::dynamic_brush_settings_for_speed(
             &self.brush,
             &v2,
             self.stroke_speed.smoothed_speed(),
         );
+        if settings.dynamics_size && is_continuation {
+            // Geometric envelope theorem: two circles separated by `seg_dist`
+            // form a smooth bulge-free stroke only when `|r_to - r_from| < seg_dist`.
+            // Clamping radius slew to `0.50 * seg_dist` eliminates mid-stroke
+            // balls/beads on micro-slowdowns, frame hitches, and stationary ticks.
+            let seg_dist = ((to.x - from.x) as f32).hypot((to.y - from.y) as f32);
+            let max_delta = seg_dist * 0.50;
+            settings.radius = settings
+                .radius
+                .clamp((radius_from - max_delta).max(0.5), radius_from + max_delta);
+        }
         self.stroke_speed.last_radius = settings.radius;
         let seg_reach = ((radius_from.max(settings.radius) * (1.0 + v2.scatter)).ceil() as i32)
             .max(1);
@@ -1486,8 +1503,8 @@ impl EditorApp {
         }
         // Measure true hand velocity in screen-px/s BEFORE stabilizer damping so
         // Weighted/LazyCord smoothing never suppresses speed dynamics.
-        self.stroke_speed
-            .sample_move(raw_p, self.zoom, Instant::now());
+        let now = Instant::now();
+        self.stroke_speed.sample_move(raw_p, self.zoom, now);
         let p = if self.stabilizer_mode != vpaint_core::StabilizerMode::Off {
             let Some((sx, sy)) = self.active_stabilizer.push(raw_p.x as f32, raw_p.y as f32) else {
                 return;
@@ -1516,6 +1533,9 @@ impl EditorApp {
         if p == last {
             return;
         }
+        // Reset airbrush stationary timer while actively moving so stationary
+        // spray ticks only fire when the cursor actually pauses on one spot.
+        self.airbrush_last_spray = now;
         if let Some(stroke) = self.stroke.as_mut() {
             stroke.last = p;
         }
@@ -17236,6 +17256,96 @@ mod tests {
             "raw pre-stabilizer pointer move must register non-zero speed even under heavy stabilizer damping"
         );
         app.end_stroke();
+    }
+
+    #[test]
+    fn dynamics_size_and_airbrush_prevent_midstroke_balls_and_preserve_interior_texture() {
+        let mut app = crate::app::EditorApp::test_new(Document::new(240, 120));
+        app.doc.active_layer_mut().surface.fill(Rgba8::TRANSPARENT);
+        app.brush.radius = 45.0;
+        app.brush.hardness = 0.23;
+        app.brush.opacity = 1.0;
+        app.brush.spacing = 0.01;
+        app.brush.flow = 0.93;
+        app.brush.airbrush = true;
+        app.brush.dynamics_size = true;
+        app.brush.dynamics_opacity = false;
+        app.brush_v2.tip_shape = vpaint_core::BrushTipShape::Round;
+        app.brush_v2.texture = vpaint_core::BrushTextureKind::Charcoal;
+        app.brush_v2.texture_scale = 8.0;
+        app.brush_v2.texture_strength = 0.7;
+        app.brush_v2.texture_params =
+            vpaint_core::BrushTextureParams::defaults_for(vpaint_core::BrushTextureKind::Charcoal);
+        app.zoom = 1.0;
+
+        // 1. Start stroke -> textured stroke activates StrokeOpacityAccumulator even with Airbrush=ON.
+        app.begin_paint(Point::new(40, 60), BrushKind::Paint, Rgba8::new(90, 145, 115, 255));
+        assert!(
+            app.stroke_opacity_acc.is_some(),
+            "textured brush must use StrokeOpacityAccumulator even when Airbrush=ON"
+        );
+
+        // 2. Fast drag (60 Hz, 16ms/frame, 24px/frame = 1500 px/s) narrows radius smoothly
+        // while strictly obeying geometric envelope |dr| <= 0.5*ds.
+        let mut prev_r = app.stroke_speed.last_radius;
+        for step in 1..=6 {
+            std::thread::sleep(Duration::from_millis(16));
+            let x = 40 + step * 24;
+            app.continue_paint(Point::new(x, 60));
+            let now_r = app.stroke_speed.last_radius;
+            assert!(
+                (now_r - prev_r).abs() <= 24.0 * 0.50 + 1e-3,
+                "radius slew violated envelope theorem: {prev_r} -> {now_r} over 24px"
+            );
+            prev_r = now_r;
+        }
+        assert!(
+            prev_r < 28.0,
+            "fast drag should taper radius well below 45px, got {prev_r}"
+        );
+        // Active drag just reset airbrush_last_spray, so tick_airbrush_spray must NOT fire immediately.
+        assert!(
+            !app.tick_airbrush_spray(),
+            "airbrush stationary timer must reset while actively moving"
+        );
+
+        // 3. Simulate a sudden 100ms frame hitch + 2px micro-move: radius MUST NOT jump into a ball!
+        let r_before_hitch = app.stroke_speed.last_radius;
+        app.stroke_speed
+            .sample_airbrush_decay(Instant::now() + Duration::from_millis(200));
+        app.continue_paint(Point::new(186, 60));
+        let r_after_hitch = app.stroke_speed.last_radius;
+        assert!(
+            (r_after_hitch - r_before_hitch).abs() <= 2.0 * 0.50 + 1e-3,
+            "2px micro-step after frame hitch must not pop a ball: {r_before_hitch} -> {r_after_hitch}"
+        );
+
+        // 4. Stationary airbrush spray ticks at the end of the line must keep tip radius locked!
+        app.airbrush_last_spray = Instant::now() - Duration::from_millis(120);
+        assert!(app.tick_airbrush_spray());
+        assert!(
+            (app.stroke_speed.last_radius - r_after_hitch).abs() < 1e-4,
+            "stationary airbrush tick must NOT inflate a lollipop ball: {} -> {}",
+            r_after_hitch,
+            app.stroke_speed.last_radius
+        );
+        app.end_stroke();
+
+        // 5. Interior of the dense Spacing=0.01 Charcoal line must show real texture variance!
+        let surf = &app.doc.active_layer().surface;
+        let mut min_a = 255u8;
+        let mut max_a = 0u8;
+        for x in 70..160 {
+            for y in 56..64 {
+                let a = surf.get(Point::new(x, y)).unwrap().a;
+                min_a = min_a.min(a);
+                max_a = max_a.max(a);
+            }
+        }
+        assert!(
+            max_a.saturating_sub(min_a) >= 70,
+            "dense Charcoal stroke interior should retain visible grain: min_a={min_a}, max_a={max_a}"
+        );
     }
 
     #[test]
