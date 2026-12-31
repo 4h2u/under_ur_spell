@@ -200,6 +200,15 @@ impl Tool {
         matches!(self, Self::Text)
     }
 
+    /// Tools that draw or paint new content onto the active layer (eligible for
+    /// "Auto-select drawn pixels" after completion).
+    pub const fn is_drawing_tool(self) -> bool {
+        (self.is_paint() && !matches!(self, Self::Eraser))
+            || self.is_shape()
+            || self.is_text()
+            || matches!(self, Self::Path)
+    }
+
     /// Paint.NET selection group (`S` cycles through it).
     pub const SELECT_SHORTCUT_GROUP: [Self; 4] = [
         Self::RectSelect,

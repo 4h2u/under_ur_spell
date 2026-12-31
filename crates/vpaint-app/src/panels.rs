@@ -3762,6 +3762,18 @@ impl super::app::EditorApp {
         self.selection_fill_transparency_slider(ui);
         ui.separator();
         crate::theme::heading(ui, self.tool.label());
+        if self.tool.is_drawing_tool() {
+            if ui
+                .checkbox(&mut self.auto_select_drawn, "Auto-select drawn pixels")
+                .on_hover_text(
+                    "Put everything you draw into the selection marquee automatically as soon as you finish each stroke or shape.",
+                )
+                .changed()
+            {
+                self.settings_dirty = true;
+            }
+            ui.add_space(2.0);
+        }
         match self.tool {
             Tool::Brush
             | Tool::Smudge
@@ -5624,9 +5636,21 @@ impl super::app::EditorApp {
                 (v2_for_preview.tip_shape as u8).hash(&mut h);
                 v2_for_preview.aspect_ratio.to_bits().hash(&mut h);
                 v2_for_preview.angle_deg.to_bits().hash(&mut h);
+                v2_for_preview.scatter.to_bits().hash(&mut h);
                 (v2_for_preview.texture as u8).hash(&mut h);
                 v2_for_preview.texture_scale.to_bits().hash(&mut h);
                 v2_for_preview.texture_strength.to_bits().hash(&mut h);
+                v2_for_preview.texture_params.contrast.to_bits().hash(&mut h);
+                v2_for_preview.texture_params.density.to_bits().hash(&mut h);
+                v2_for_preview.texture_params.angle_deg.to_bits().hash(&mut h);
+                v2_for_preview.texture_params.jitter.to_bits().hash(&mut h);
+                v2_for_preview
+                    .texture_params
+                    .secondary_mix
+                    .to_bits()
+                    .hash(&mut h);
+                v2_for_preview.texture_params.seed.hash(&mut h);
+                v2_for_preview.texture_params.invert.hash(&mut h);
                 v2_for_preview.wet_edges.hash(&mut h);
                 preview_color.r.hash(&mut h);
                 preview_color.g.hash(&mut h);
@@ -5642,30 +5666,56 @@ impl super::app::EditorApp {
                 handle
             } else {
                 let mut surf = vpaint_core::Surface::transparent(PREVIEW_SZ, PREVIEW_SZ);
+                let has_scatter = v2_for_preview.scatter > 0.05;
                 let preview_settings = vpaint_core::BrushSettings {
-                    radius: (PREVIEW_SZ as f32 * 0.40),
+                    radius: if has_scatter {
+                        PREVIEW_SZ as f32 * 0.24
+                    } else {
+                        PREVIEW_SZ as f32 * 0.42
+                    },
                     hardness: brush_s.hardness,
-                    opacity: brush_s.opacity.max(0.15),
+                    opacity: brush_s.opacity.max(0.25),
                     spacing: 0.25,
-                    flow: brush_s.flow,
+                    flow: brush_s.flow.max(0.35),
                     airbrush: false,
                     dynamics_size: false,
                     dynamics_opacity: false,
                 };
-                let _ = vpaint_core::stamp_v2_dirty(
-                    &mut surf,
-                    None,
-                    preview_color,
-                    &preview_settings,
-                    &v2_for_preview,
-                    vpaint_core::BrushKind::Paint,
-                    vpaint_core::geom::Point::new(
-                        (PREVIEW_SZ / 2) as i32,
-                        (PREVIEW_SZ / 2) as i32,
-                    ),
-                    0.0,
-                    42,
-                );
+                if has_scatter {
+                    let spread = (v2_for_preview.scatter.min(1.5) * 7.5).round() as i32;
+                    let c = (PREVIEW_SZ / 2) as i32;
+                    for (idx, (ox, oy)) in [(-spread, -spread / 2), (0, 0), (spread, spread / 2)]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let _ = vpaint_core::stamp_v2_dirty(
+                            &mut surf,
+                            None,
+                            preview_color,
+                            &preview_settings,
+                            &v2_for_preview,
+                            vpaint_core::BrushKind::Paint,
+                            vpaint_core::geom::Point::new(c + ox, c + oy),
+                            0.0,
+                            42 + idx as u32 * 17,
+                        );
+                    }
+                } else {
+                    let _ = vpaint_core::stamp_v2_dirty(
+                        &mut surf,
+                        None,
+                        preview_color,
+                        &preview_settings,
+                        &v2_for_preview,
+                        vpaint_core::BrushKind::Paint,
+                        vpaint_core::geom::Point::new(
+                            (PREVIEW_SZ / 2) as i32,
+                            (PREVIEW_SZ / 2) as i32,
+                        ),
+                        0.0,
+                        42,
+                    );
+                }
                 let rgba = surf.as_bytes();
                 let img = egui::ColorImage::from_rgba_unmultiplied(
                     [PREVIEW_SZ as usize, PREVIEW_SZ as usize],
@@ -5899,6 +5949,7 @@ impl super::app::EditorApp {
                     );
                     ui.checkbox(&mut self.brush_v2.wet_edges, "Wet edges (watercolor)");
                     ui.separator();
+                    let prev_tex = self.brush_v2.texture;
                     ui.horizontal(|ui| {
                         ui.label("Texture");
                         egui::ComboBox::from_id_salt("vpaint_brush_texture_kind")
@@ -5914,19 +5965,411 @@ impl super::app::EditorApp {
                                 }
                             });
                     });
+                    if self.brush_v2.texture != prev_tex
+                        && self.brush_v2.texture != vpaint_core::BrushTextureKind::None
+                    {
+                        self.brush_v2.texture_params =
+                            vpaint_core::BrushTextureParams::defaults_for(self.brush_v2.texture);
+                    }
                     if self.brush_v2.texture != vpaint_core::BrushTextureKind::None {
-                        crate::theme::note_slider(ui.ctx());
-                        ui.add(
-                            egui::Slider::new(&mut self.brush_v2.texture_scale, 2.0..=32.0)
-                                .text("Tex scale")
-                                .fixed_decimals(1),
-                        );
-                        crate::theme::note_slider(ui.ctx());
-                        ui.add(
-                            egui::Slider::new(&mut self.brush_v2.texture_strength, 0.0..=1.0)
-                                .text("Tex strength")
-                                .fixed_decimals(2),
-                        );
+                        use vpaint_core::BrushTextureKind as Tex;
+                        let tex_kind = self.brush_v2.texture;
+                        let tp = &mut self.brush_v2.texture_params;
+                        egui::Frame::group(ui.style())
+                            .inner_margin(egui::Margin::same(6))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{} Settings",
+                                            tex_kind.label()
+                                        ))
+                                        .small()
+                                        .strong(),
+                                    );
+                                    if crate::theme::small_button(ui, "Reset")
+                                        .on_hover_text("Reset parameters for this texture")
+                                        .clicked()
+                                    {
+                                        *tp = vpaint_core::BrushTextureParams::defaults_for(
+                                            tex_kind,
+                                        );
+                                    }
+                                });
+                                crate::theme::note_slider(ui.ctx());
+                                ui.add(
+                                    egui::Slider::new(
+                                        &mut self.brush_v2.texture_scale,
+                                        1.0..=64.0,
+                                    )
+                                    .text("Scale")
+                                    .fixed_decimals(1),
+                                );
+                                crate::theme::note_slider(ui.ctx());
+                                ui.add(
+                                    egui::Slider::new(
+                                        &mut self.brush_v2.texture_strength,
+                                        0.0..=1.0,
+                                    )
+                                    .text("Strength")
+                                    .fixed_decimals(2),
+                                );
+                                match tex_kind {
+                                    Tex::None => {}
+                                    Tex::NoiseSpeckle => {
+                                        crate::theme::note_slider(ui.ctx());
+                                        ui.add(
+                                            egui::Slider::new(&mut tp.density, 0.05..=1.0)
+                                                .text("Speckle density")
+                                                .fixed_decimals(2),
+                                        );
+                                        crate::theme::note_slider(ui.ctx());
+                                        ui.add(
+                                            egui::Slider::new(&mut tp.contrast, 0.2..=3.0)
+                                                .text("Contrast")
+                                                .fixed_decimals(2),
+                                        );
+                                        crate::theme::note_slider(ui.ctx());
+                                        ui.add(
+                                            egui::Slider::new(&mut tp.jitter, 0.0..=1.0)
+                                                .text("Clumping")
+                                                .fixed_decimals(2),
+                                        )
+                                        .on_hover_text("0 = pixel-fine grain, 1 = organic clumps");
+                                        ui.horizontal(|ui| {
+                                            ui.label("Pattern seed:");
+                                            ui.add(
+                                                egui::DragValue::new(&mut tp.seed).range(0..=999),
+                                            );
+                                        });
+                                    }
+                                    Tex::CanvasWeave => {
+                                        crate::theme::note_slider(ui.ctx());
+                                        ui.add(
+                                            egui::Slider::new(&mut tp.density, 0.05..=1.0)
+                                                .text("Thread thickness")
+                                                .fixed_decimals(2),
+                                        );
+                                        crate::theme::note_slider(ui.ctx());
+                                        ui.add(
+                                            egui::Slider::new(&mut tp.angle_deg, -180.0..=180.0)
+                                                .text("Weave angle")
+                                                .suffix("°")
+                                                .fixed_decimals(0),
+                                        );
+                                        crate::theme::note_slider(ui.ctx());
+                                        ui.add(
+                                            egui::Slider::new(&mut tp.secondary_mix, 0.0..=1.0)
+                                                .text("Warp / weft balance")
+                                                .fixed_decimals(2),
+                                        );
+                                        crate::theme::note_slider(ui.ctx());
+                                        ui.add(
+                                            egui::Slider::new(&mut tp.contrast, 0.2..=3.0)
+                                                .text("Contrast")
+                                                .fixed_decimals(2),
+                                        );
+                                    }
+                                    Tex::PaperGrain => {
+                                        crate::theme::note_slider(ui.ctx());
+                                        ui.add(
+                                            egui::Slider::new(&mut tp.contrast, 0.2..=3.0)
+                                                .text("Tooth roughness")
+                                                .fixed_decimals(2),
+                                        );
+                                        crate::theme::note_slider(ui.ctx());
+                                        ui.add(
+                                            egui::Slider::new(&mut tp.density, 0.05..=1.0)
+                                                .text("Paper coverage")
+                                                .fixed_decimals(2),
+                                        );
+                                        crate::theme::note_slider(ui.ctx());
+                                        ui.add(
+                                            egui::Slider::new(&mut tp.secondary_mix, 0.0..=1.0)
+                                                .text("Fine grain mix")
+                                                .fixed_decimals(2),
+                                        );
+                                        ui.horizontal(|ui| {
+                                            ui.label("Pattern seed:");
+                                            ui.add(
+                                                egui::DragValue::new(&mut tp.seed).range(0..=999),
+                                            );
+                                        });
+                                    }
+                                    Tex::Hatching => {
+                                        crate::theme::note_slider(ui.ctx());
+                                        ui.add(
+                                            egui::Slider::new(&mut tp.angle_deg, -180.0..=180.0)
+                                                .text("Line angle")
+                                                .suffix("°")
+                                                .fixed_decimals(0),
+                                        );
+                                        crate::theme::note_slider(ui.ctx());
+                                        ui.add(
+                                            egui::Slider::new(&mut tp.density, 0.05..=1.0)
+                                                .text("Line thickness")
+                                                .fixed_decimals(2),
+                                        );
+                                        crate::theme::note_slider(ui.ctx());
+                                        ui.add(
+                                            egui::Slider::new(&mut tp.secondary_mix, 0.0..=1.0)
+                                                .text("Cross-hatch mix")
+                                                .fixed_decimals(2),
+                                        )
+                                        .on_hover_text("0 = parallel lines, 1 = full cross-hatching");
+                                        crate::theme::note_slider(ui.ctx());
+                                        ui.add(
+                                            egui::Slider::new(&mut tp.contrast, 0.2..=3.0)
+                                                .text("Sharpness")
+                                                .fixed_decimals(2),
+                                        );
+                                    }
+                                    Tex::HalftoneDots => {
+                                        crate::theme::note_slider(ui.ctx());
+                                        ui.add(
+                                            egui::Slider::new(&mut tp.density, 0.05..=1.0)
+                                                .text("Dot size")
+                                                .fixed_decimals(2),
+                                        );
+                                        crate::theme::note_slider(ui.ctx());
+                                        ui.add(
+                                            egui::Slider::new(&mut tp.angle_deg, -180.0..=180.0)
+                                                .text("Screen angle")
+                                                .suffix("°")
+                                                .fixed_decimals(0),
+                                        );
+                                        crate::theme::note_slider(ui.ctx());
+                                        ui.add(
+                                            egui::Slider::new(&mut tp.contrast, 0.2..=3.0)
+                                                .text("Dot crispness")
+                                                .fixed_decimals(2),
+                                        );
+                                        crate::theme::note_slider(ui.ctx());
+                                        ui.add(
+                                            egui::Slider::new(&mut tp.jitter, 0.0..=1.0)
+                                                .text("Grid jitter")
+                                                .fixed_decimals(2),
+                                        );
+                                    }
+                                    Tex::Charcoal => {
+                                        crate::theme::note_slider(ui.ctx());
+                                        ui.add(
+                                            egui::Slider::new(&mut tp.density, 0.05..=1.0)
+                                                .text("Tooth density")
+                                                .fixed_decimals(2),
+                                        );
+                                        crate::theme::note_slider(ui.ctx());
+                                        ui.add(
+                                            egui::Slider::new(&mut tp.contrast, 0.2..=3.0)
+                                                .text("Dry grit")
+                                                .fixed_decimals(2),
+                                        );
+                                        crate::theme::note_slider(ui.ctx());
+                                        ui.add(
+                                            egui::Slider::new(&mut tp.angle_deg, -180.0..=180.0)
+                                                .text("Streak angle")
+                                                .suffix("°")
+                                                .fixed_decimals(0),
+                                        );
+                                        crate::theme::note_slider(ui.ctx());
+                                        ui.add(
+                                            egui::Slider::new(&mut tp.jitter, 0.0..=1.0)
+                                                .text("Roughness")
+                                                .fixed_decimals(2),
+                                        );
+                                        ui.horizontal(|ui| {
+                                            ui.label("Pattern seed:");
+                                            ui.add(
+                                                egui::DragValue::new(&mut tp.seed).range(0..=999),
+                                            );
+                                        });
+                                    }
+                                    Tex::Stipple => {
+                                        crate::theme::note_slider(ui.ctx());
+                                        ui.add(
+                                            egui::Slider::new(&mut tp.density, 0.05..=1.0)
+                                                .text("Dot density")
+                                                .fixed_decimals(2),
+                                        );
+                                        crate::theme::note_slider(ui.ctx());
+                                        ui.add(
+                                            egui::Slider::new(&mut tp.jitter, 0.0..=1.0)
+                                                .text("Size variance")
+                                                .fixed_decimals(2),
+                                        );
+                                        crate::theme::note_slider(ui.ctx());
+                                        ui.add(
+                                            egui::Slider::new(&mut tp.contrast, 0.2..=3.0)
+                                                .text("Edge sharpness")
+                                                .fixed_decimals(2),
+                                        );
+                                        ui.horizontal(|ui| {
+                                            ui.label("Pattern seed:");
+                                            ui.add(
+                                                egui::DragValue::new(&mut tp.seed).range(0..=999),
+                                            );
+                                        });
+                                    }
+                                    Tex::WatercolorBloom => {
+                                        crate::theme::note_slider(ui.ctx());
+                                        ui.add(
+                                            egui::Slider::new(&mut tp.contrast, 0.2..=3.0)
+                                                .text("Granulation")
+                                                .fixed_decimals(2),
+                                        );
+                                        crate::theme::note_slider(ui.ctx());
+                                        ui.add(
+                                            egui::Slider::new(&mut tp.density, 0.05..=1.0)
+                                                .text("Pigment pooling")
+                                                .fixed_decimals(2),
+                                        );
+                                        crate::theme::note_slider(ui.ctx());
+                                        ui.add(
+                                            egui::Slider::new(&mut tp.jitter, 0.0..=1.0)
+                                                .text("Organic warp")
+                                                .fixed_decimals(2),
+                                        );
+                                        crate::theme::note_slider(ui.ctx());
+                                        ui.add(
+                                            egui::Slider::new(&mut tp.secondary_mix, 0.0..=1.0)
+                                                .text("Detail octaves")
+                                                .fixed_decimals(2),
+                                        );
+                                        ui.horizontal(|ui| {
+                                            ui.label("Pattern seed:");
+                                            ui.add(
+                                                egui::DragValue::new(&mut tp.seed).range(0..=999),
+                                            );
+                                        });
+                                    }
+                                    Tex::WoodGrain => {
+                                        crate::theme::note_slider(ui.ctx());
+                                        ui.add(
+                                            egui::Slider::new(&mut tp.angle_deg, -180.0..=180.0)
+                                                .text("Grain angle")
+                                                .suffix("°")
+                                                .fixed_decimals(0),
+                                        );
+                                        crate::theme::note_slider(ui.ctx());
+                                        ui.add(
+                                            egui::Slider::new(&mut tp.density, 0.05..=1.0)
+                                                .text("Ring thickness")
+                                                .fixed_decimals(2),
+                                        );
+                                        crate::theme::note_slider(ui.ctx());
+                                        ui.add(
+                                            egui::Slider::new(&mut tp.jitter, 0.0..=1.0)
+                                                .text("Knot turbulence")
+                                                .fixed_decimals(2),
+                                        );
+                                        crate::theme::note_slider(ui.ctx());
+                                        ui.add(
+                                            egui::Slider::new(&mut tp.contrast, 0.2..=3.0)
+                                                .text("Contrast")
+                                                .fixed_decimals(2),
+                                        );
+                                    }
+                                    Tex::ChalkDry => {
+                                        crate::theme::note_slider(ui.ctx());
+                                        ui.add(
+                                            egui::Slider::new(&mut tp.angle_deg, -180.0..=180.0)
+                                                .text("Streak angle")
+                                                .suffix("°")
+                                                .fixed_decimals(0),
+                                        );
+                                        crate::theme::note_slider(ui.ctx());
+                                        ui.add(
+                                            egui::Slider::new(&mut tp.density, 0.05..=1.0)
+                                                .text("Chalk fullness")
+                                                .fixed_decimals(2),
+                                        );
+                                        crate::theme::note_slider(ui.ctx());
+                                        ui.add(
+                                            egui::Slider::new(&mut tp.jitter, 0.0..=1.0)
+                                                .text("Fiber break")
+                                                .fixed_decimals(2),
+                                        );
+                                        crate::theme::note_slider(ui.ctx());
+                                        ui.add(
+                                            egui::Slider::new(&mut tp.contrast, 0.2..=3.0)
+                                                .text("Contrast")
+                                                .fixed_decimals(2),
+                                        );
+                                        ui.horizontal(|ui| {
+                                            ui.label("Pattern seed:");
+                                            ui.add(
+                                                egui::DragValue::new(&mut tp.seed).range(0..=999),
+                                            );
+                                        });
+                                    }
+                                    Tex::Splatter => {
+                                        crate::theme::note_slider(ui.ctx());
+                                        ui.add(
+                                            egui::Slider::new(&mut tp.density, 0.05..=1.0)
+                                                .text("Droplet density")
+                                                .fixed_decimals(2),
+                                        );
+                                        crate::theme::note_slider(ui.ctx());
+                                        ui.add(
+                                            egui::Slider::new(&mut tp.jitter, 0.0..=1.0)
+                                                .text("Size variation")
+                                                .fixed_decimals(2),
+                                        );
+                                        crate::theme::note_slider(ui.ctx());
+                                        ui.add(
+                                            egui::Slider::new(&mut tp.secondary_mix, 0.0..=1.0)
+                                                .text("Micro-mist mix")
+                                                .fixed_decimals(2),
+                                        );
+                                        crate::theme::note_slider(ui.ctx());
+                                        ui.add(
+                                            egui::Slider::new(&mut tp.contrast, 0.2..=3.0)
+                                                .text("Edge crispness")
+                                                .fixed_decimals(2),
+                                        );
+                                        ui.horizontal(|ui| {
+                                            ui.label("Pattern seed:");
+                                            ui.add(
+                                                egui::DragValue::new(&mut tp.seed).range(0..=999),
+                                            );
+                                        });
+                                    }
+                                    Tex::LinenCross => {
+                                        crate::theme::note_slider(ui.ctx());
+                                        ui.add(
+                                            egui::Slider::new(&mut tp.angle_deg, -180.0..=180.0)
+                                                .text("Weave angle")
+                                                .suffix("°")
+                                                .fixed_decimals(0),
+                                        );
+                                        crate::theme::note_slider(ui.ctx());
+                                        ui.add(
+                                            egui::Slider::new(&mut tp.density, 0.05..=1.0)
+                                                .text("Fiber density")
+                                                .fixed_decimals(2),
+                                        );
+                                        crate::theme::note_slider(ui.ctx());
+                                        ui.add(
+                                            egui::Slider::new(&mut tp.secondary_mix, 0.0..=1.0)
+                                                .text("Cross balance")
+                                                .fixed_decimals(2),
+                                        );
+                                        crate::theme::note_slider(ui.ctx());
+                                        ui.add(
+                                            egui::Slider::new(&mut tp.jitter, 0.0..=1.0)
+                                                .text("Thread irregularity")
+                                                .fixed_decimals(2),
+                                        );
+                                        crate::theme::note_slider(ui.ctx());
+                                        ui.add(
+                                            egui::Slider::new(&mut tp.contrast, 0.2..=3.0)
+                                                .text("Contrast")
+                                                .fixed_decimals(2),
+                                        );
+                                    }
+                                }
+                                ui.checkbox(&mut tp.invert, "Invert texture");
+                            });
                     }
                     ui.separator();
                     crate::theme::note_slider(ui.ctx());

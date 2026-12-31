@@ -503,10 +503,15 @@ impl EditorApp {
                                     ui.label(egui::RichText::new("Size").size(11.5));
                                     match target {
                                         PopupSizeTarget::BrushRadius => {
+                                            let max_r = self
+                                                .brush
+                                                .radius
+                                                .max(200.0)
+                                                .min(crate::settings::MAX_BRUSH_RADIUS);
                                             ui.add(
                                                 egui::Slider::new(
                                                     &mut self.brush.radius,
-                                                    1.0..=200.0,
+                                                    1.0..=max_r,
                                                 )
                                                 .logarithmic(true)
                                                 .suffix(" px"),
@@ -570,12 +575,12 @@ impl EditorApp {
                                         PopupOpacityTarget::BrushOpacity => {
                                             let mut opacity_pct = (self.brush.opacity * 100.0)
                                                 .round()
-                                                .clamp(0.0, 100.0);
+                                                .clamp(1.0, 100.0);
                                             if ui
                                                 .add(
                                                     egui::Slider::new(
                                                         &mut opacity_pct,
-                                                        0.0..=100.0,
+                                                        1.0..=100.0,
                                                     )
                                                     .fixed_decimals(0)
                                                     .suffix("%"),
@@ -583,7 +588,7 @@ impl EditorApp {
                                                 .changed()
                                             {
                                                 self.brush.opacity =
-                                                    (opacity_pct / 100.0).clamp(0.0, 1.0);
+                                                    (opacity_pct / 100.0).clamp(0.01, 1.0);
                                             }
                                         }
                                         PopupOpacityTarget::ActiveColorAlpha => {

@@ -209,6 +209,30 @@ impl Selection {
         })
     }
 
+    /// Builds a selection covering every non-transparent pixel modified between
+    /// `before` and `after`. Returns `None` when dimensions differ or no pixels
+    /// were drawn.
+    pub fn from_surface_diff(before: &Surface, after: &Surface) -> Option<Self> {
+        if before.width() != after.width() || before.height() != after.height() {
+            return None;
+        }
+        let b_px = before.pixels();
+        let a_px = after.pixels();
+        let mut mask = vec![0u8; a_px.len()];
+        let mut any = false;
+        for (i, (&bp, &ap)) in b_px.iter().zip(a_px.iter()).enumerate() {
+            if ap != bp && ap.a > 0 {
+                let cov = if bp.a == 0 { ap.a } else { 255 };
+                mask[i] = cov;
+                any = true;
+            }
+        }
+        if !any {
+            return None;
+        }
+        Self::from_mask(after.width(), after.height(), mask)
+    }
+
     pub fn rectangle(width: u32, height: u32, rect: Rect) -> Self {
         let mut s = Self::empty(width, height);
         s.add_rect(rect);
@@ -2219,5 +2243,28 @@ mod tests {
         assert_eq!(by_color.pixel_count(), 2);
         assert_eq!(by_color.coverage(Point::new(1, 1)), 255);
         assert_eq!(by_color.coverage(Point::new(3, 3)), 255);
+    }
+
+    #[test]
+    fn from_surface_diff_selects_only_non_transparent_modified_pixels() {
+        let mut before = Surface::transparent(8, 8);
+        before.set(Point::new(1, 1), Rgba8::RED);
+        before.set(Point::new(2, 2), Rgba8::BLUE);
+
+        // Identical surfaces produce None.
+        assert!(Selection::from_surface_diff(&before, &before).is_none());
+
+        // Painting a new pixel and recoloring an existing pixel selects both,
+        // while erasing a pixel to transparent does NOT select the erased pixel.
+        let mut after = before.clone();
+        after.set(Point::new(1, 1), Rgba8::TRANSPARENT); // erased -> excluded
+        after.set(Point::new(2, 2), Rgba8::GREEN); // modified -> included
+        after.set(Point::new(5, 4), Rgba8::new(255, 128, 0, 180)); // newly drawn -> included
+
+        let sel = Selection::from_surface_diff(&before, &after).expect("diff selection");
+        assert_eq!(sel.pixel_count(), 2);
+        assert_eq!(sel.coverage(Point::new(1, 1)), 0);
+        assert_eq!(sel.coverage(Point::new(2, 2)), 255);
+        assert_eq!(sel.coverage(Point::new(5, 4)), 180);
     }
 }

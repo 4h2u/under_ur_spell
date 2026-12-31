@@ -67,14 +67,14 @@ pub use ai_upscale::{
 pub use blend::{BlendMode, blend_channel, blend_over, blend_over_f32, greyout_pixel};
 pub use brush::{
     BrushDynamicsCurve, BrushEngineV2Options, BrushKind, BrushSettings, BrushTextureKind,
-    BrushTipShape, DEFAULT_FILTER_STRENGTH, DEFAULT_TONAL_EXPOSURE, FilterBrush,
-    FilterBrushOptions, MAX_BRUSH_RADIUS, SmudgeCarry, SpongeMode, StabilizerMode,
+    BrushTextureParams, BrushTipShape, DEFAULT_FILTER_STRENGTH, DEFAULT_TONAL_EXPOSURE,
+    FilterBrush, FilterBrushOptions, MAX_BRUSH_RADIUS, SmudgeCarry, SpongeMode, StabilizerMode,
     StrokeOpacityAccumulator, StrokeStabilizer, SymmetryMode, TonalRange, paint_filter_line,
-    paint_filter_line_continue,
-    paint_filter_line_with_options, paint_line, paint_line_dirty, paint_line_dirty_continue,
-    paint_line_v2_dirty, paint_pencil_line, paint_pencil_line_sized, paint_smudge_line,
-    paint_smudge_line_ex, preserve_alpha_from_snapshot, stamp, stamp_dirty, stamp_v2_dirty,
-    symmetry_points, symmetry_segment_pairs,
+    paint_filter_line_continue, paint_filter_line_with_options, paint_line, paint_line_dirty,
+    paint_line_dirty_continue, paint_line_v2_dirty, paint_line_v2_dirty_seeded, paint_pencil_line,
+    paint_pencil_line_sized, paint_smudge_line, paint_smudge_line_ex,
+    preserve_alpha_from_snapshot, stamp, stamp_dirty, stamp_v2_dirty, symmetry_points,
+    symmetry_segment_pairs,
 };
 pub use clone_stamp::{clone_line, clone_stamp, clone_stamp_line_continue};
 pub use color::Rgba8;

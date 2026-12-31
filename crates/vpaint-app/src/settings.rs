@@ -838,6 +838,8 @@ pub(crate) struct PersistedSettings {
     pub(crate) brush_dynamics_opacity: bool,
     #[serde(default)]
     pub(crate) brush_v2: vpaint_core::BrushEngineV2Options,
+    #[serde(default)]
+    pub(crate) auto_select_drawn: bool,
     pub(crate) brush_presets: Vec<BrushPreset>,
     pub(crate) display_profile: Option<PathBuf>,
     pub(crate) softproof_profile: Option<PathBuf>,
@@ -1004,6 +1006,7 @@ impl Default for PersistedSettings {
             brush_dynamics_size: false,
             brush_dynamics_opacity: false,
             brush_v2: vpaint_core::BrushEngineV2Options::default(),
+            auto_select_drawn: false,
             brush_presets: default_brush_presets(),
             display_profile: None,
             softproof_profile: None,

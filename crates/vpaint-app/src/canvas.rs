@@ -3579,6 +3579,14 @@ impl EditorApp {
                         painter.add(egui::Shape::closed_line(pts, stroke));
                     }
                 }
+                if v2.scatter > 1e-3 {
+                    let scatter_r = radius * (1.0 + v2.scatter);
+                    painter.circle_stroke(
+                        pointer,
+                        scatter_r,
+                        egui::Stroke::new(1.0_f32, self.accent_color().gamma_multiply(0.38)),
+                    );
+                }
             } else {
                 painter.circle_stroke(pointer, radius, stroke);
             }

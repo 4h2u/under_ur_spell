@@ -924,9 +924,46 @@ impl EditorApp {
         self.krita_suite.stroke_origin_doc = Some((p.x as f32, p.y as f32));
     }
 
+    fn prepare_auto_select_drawn(&mut self, start_point: Option<Point>) {
+        if !self.auto_select_drawn || self.edit_layer_mask || self.active_is_group() {
+            self.draw_select_before = None;
+            return;
+        }
+        // If the user starts drawing outside an existing selection while
+        // Auto-Select is active, clear the stale marquee so the new stroke
+        // isn't silently clipped to the previously drawn object.
+        if let Some(p) = start_point
+            && let Some(sel) = self.doc.selection()
+            && sel.coverage(p) == 0
+        {
+            self.doc.clear_selection();
+        }
+        self.draw_select_before = Some(self.doc.active_layer().surface.clone());
+    }
+
+    fn finalize_auto_select_drawn(&mut self) {
+        let Some(before) = self.draw_select_before.take() else {
+            return;
+        };
+        if !self.auto_select_drawn || self.edit_layer_mask || self.active_is_group() {
+            return;
+        }
+        if let Some(sel) =
+            vpaint_core::Selection::from_surface_diff(&before, &self.doc.active_layer().surface)
+        {
+            self.doc.set_selection(Some(sel));
+            self.gpu_dirty = true;
+        }
+    }
+
     pub(crate) fn begin_paint(&mut self, p: Point, kind: BrushKind, color: Rgba8) {
         if self.active_bitmap_layer_mut("Paint").is_none() {
             return;
+        }
+        if kind == BrushKind::Paint {
+            self.prepare_auto_select_drawn(Some(p));
+        } else {
+            self.draw_select_before = None;
         }
         self.record_before_labeled(crate::app::brush_history_label(kind));
         self.init_stroke_stabilizer(p);
@@ -938,16 +975,26 @@ impl EditorApp {
                 None
             };
         let sanitized_brush = self.brush.sanitized();
-        self.stroke_opacity_acc = if !self.edit_layer_mask
-            && !sanitized_brush.airbrush
-            && sanitized_brush.opacity < 0.999
-        {
-            Some(vpaint_core::StrokeOpacityAccumulator::new(
-                self.doc.active_layer().surface.clone(),
-            ))
+        let (acc_w, acc_h) = if self.edit_layer_mask {
+            self.doc
+                .active_layer()
+                .mask
+                .as_ref()
+                .map_or((self.doc.width(), self.doc.height()), |m| {
+                    (m.surface.width(), m.surface.height())
+                })
         } else {
-            None
+            (
+                self.doc.active_layer().surface.width(),
+                self.doc.active_layer().surface.height(),
+            )
         };
+        self.stroke_opacity_acc =
+            if !sanitized_brush.airbrush && sanitized_brush.opacity < 0.999 {
+                Some(vpaint_core::StrokeOpacityAccumulator::new(acc_w, acc_h))
+            } else {
+                None
+            };
         self.stroke = Some(crate::app::Stroke {
             last: p,
             kind,
@@ -982,7 +1029,12 @@ impl EditorApp {
         let Some(stroke) = self.stroke.as_ref() else {
             return false;
         };
-        if stroke.liquify || stroke.healing || stroke.spot_healing || stroke.smudge.is_some() || stroke.filter.is_some() {
+        if stroke.liquify
+            || stroke.healing
+            || stroke.spot_healing
+            || stroke.smudge.is_some()
+            || stroke.filter.is_some()
+        {
             return false;
         }
         if self.airbrush_last_spray.elapsed() >= Duration::from_millis(45) {
@@ -1057,6 +1109,8 @@ impl EditorApp {
         let liquify = stroke.liquify;
         let smudging = stroke.smudge.is_some();
         let skip_first = is_continuation && from != to;
+        self.stroke_dab_nonce = self.stroke_dab_nonce.wrapping_add(1);
+        let dab_nonce = self.stroke_dab_nonce;
         let v2 = self.brush_v2.sanitized();
         let settings = crate::ops::dynamic_brush_settings_with_curves(&self.brush, &v2, from, to);
         let dirty_rect = if liquify {
@@ -1083,15 +1137,17 @@ impl EditorApp {
             };
             let segments = self.expand_stroke_segments(from, to);
             let use_v2 = !v2.is_plain_round();
+            let mut acc_opt = self.stroke_opacity_acc.take();
             let (layer, selection) = self.doc.active_layer_and_selection_mut();
             let Some(mask) = layer.mask.as_mut() else {
+                self.stroke_opacity_acc = acc_opt;
                 return;
             };
             let mut dirty = None;
             for (f, t) in segments {
                 let seg_skip = is_continuation && f != t;
-                let rect = if use_v2 {
-                    vpaint_core::paint_line_v2_dirty(
+                let rect = if let Some(acc) = acc_opt.as_mut() {
+                    acc.paint_line_dirty_seeded(
                         &mut mask.surface,
                         selection,
                         mask_color,
@@ -1101,6 +1157,20 @@ impl EditorApp {
                         f,
                         t,
                         seg_skip,
+                        dab_nonce,
+                    )
+                } else if use_v2 {
+                    vpaint_core::paint_line_v2_dirty_seeded(
+                        &mut mask.surface,
+                        selection,
+                        mask_color,
+                        &settings,
+                        &v2,
+                        kind,
+                        f,
+                        t,
+                        seg_skip,
+                        dab_nonce,
                     )
                 } else if seg_skip {
                     paint_line_dirty_continue(
@@ -1125,6 +1195,7 @@ impl EditorApp {
                 };
                 dirty = union_dirty_rect(dirty, rect);
             }
+            self.stroke_opacity_acc = acc_opt;
             dirty
         } else if spot_healing {
             let (surface, selection) = self.doc.active_layer_surface_and_selection_mut();
@@ -1299,12 +1370,12 @@ impl EditorApp {
             for (f, t) in segments {
                 let seg_skip = is_continuation && f != t;
                 let rect = if let Some(acc) = acc_opt.as_mut() {
-                    acc.paint_line_dirty(
-                        surface, selection, color, &settings, &v2, kind, f, t, seg_skip,
+                    acc.paint_line_dirty_seeded(
+                        surface, selection, color, &settings, &v2, kind, f, t, seg_skip, dab_nonce,
                     )
                 } else if use_v2 {
-                    vpaint_core::paint_line_v2_dirty(
-                        surface, selection, color, &settings, &v2, kind, f, t, seg_skip,
+                    vpaint_core::paint_line_v2_dirty_seeded(
+                        surface, selection, color, &settings, &v2, kind, f, t, seg_skip, dab_nonce,
                     )
                 } else if seg_skip {
                     paint_line_dirty_continue(surface, selection, color, &settings, kind, f, t)
@@ -1368,6 +1439,7 @@ impl EditorApp {
         if self.active_bitmap_layer_mut("Smudge").is_none() {
             return;
         }
+        self.prepare_auto_select_drawn(Some(p));
         self.record_before_labeled("Smudge");
         self.init_stroke_stabilizer(p);
         self.stroke_opacity_acc = None;
@@ -1396,6 +1468,7 @@ impl EditorApp {
         if self.active_bitmap_layer_mut(label).is_none() {
             return;
         }
+        self.prepare_auto_select_drawn(Some(p));
         self.record_before_labeled(label);
         self.init_stroke_stabilizer(p);
         self.stroke_opacity_acc = None;
@@ -1418,6 +1491,7 @@ impl EditorApp {
             return;
         }
         if self.healing_mode == crate::settings::HealingMode::Spot {
+            self.prepare_auto_select_drawn(Some(p));
             self.record_before_labeled("Spot Healing");
             self.init_stroke_stabilizer(p);
             self.stroke_opacity_acc = None;
@@ -1456,6 +1530,7 @@ impl EditorApp {
         } else {
             self.doc.active_layer().surface.clone()
         };
+        self.prepare_auto_select_drawn(Some(p));
         self.record_before_labeled("Healing");
         self.init_stroke_stabilizer(p);
         self.stroke_opacity_acc = None;
@@ -1487,6 +1562,7 @@ impl EditorApp {
             self.status = "Liquify: strength is 0.".to_owned();
             return;
         }
+        self.prepare_auto_select_drawn(Some(p));
         self.record_before_labeled("Liquify");
         self.init_stroke_stabilizer(p);
         self.stroke_opacity_acc = None;
@@ -1513,6 +1589,7 @@ impl EditorApp {
         self.active_stabilizer.clear();
         self.stroke_alpha_snapshot = None;
         self.stroke_opacity_acc = None;
+        self.finalize_auto_select_drawn();
         if let Some((points, color, radius, hardness, opacity, erase)) =
             self.krita_suite.macro_active_stroke.take()
             && !points.is_empty()
@@ -1549,6 +1626,12 @@ impl EditorApp {
         let color = self.color;
         if self.doc.active_layer().surface.get(p).is_none() {
             return;
+        }
+        if self.auto_select_drawn
+            && !self.edit_layer_mask
+            && self.doc.selection().is_some_and(|s| s.coverage(p) == 0)
+        {
+            self.doc.clear_selection();
         }
         if self.doc.selection().is_some_and(|s| s.coverage(p) == 0) {
             self.status = "Fill: start point is outside the selection.".to_owned();
@@ -1638,6 +1721,16 @@ impl EditorApp {
                 } else {
                     self.clear_partial_upload();
                 }
+            }
+            if self.auto_select_drawn
+                && !self.edit_layer_mask
+                && let Some(sel) = vpaint_core::Selection::from_surface_diff(
+                    &live.base_surface,
+                    &self.doc.active_layer().surface,
+                )
+            {
+                self.doc.set_selection(Some(sel));
+                self.gpu_dirty = true;
             }
             if initial {
                 self.status = if self.fill_aggressive {
@@ -2744,6 +2837,13 @@ impl EditorApp {
         current: Point,
         points: Vec<Point>,
     ) {
+        let origin = points.first().copied().unwrap_or(start);
+        if self.auto_select_drawn
+            && !self.edit_layer_mask
+            && self.doc.selection().is_some_and(|s| s.coverage(origin) == 0)
+        {
+            self.doc.clear_selection();
+        }
         let shape = crate::app::FloatingShape {
             tool,
             start,
@@ -2960,6 +3060,7 @@ impl EditorApp {
             return;
         }
         let size = self.pencil_size.clamp(1, 32);
+        self.prepare_auto_select_drawn(Some(point));
         self.record_before_labeled("Pencil");
         let pairs = (self.symmetry_mode != vpaint_core::SymmetryMode::Off).then(|| {
             let axis = self.effective_symmetry_axis();
@@ -3033,6 +3134,7 @@ impl EditorApp {
 
     pub(crate) fn end_pencil(&mut self) {
         if self.pencil_last.take().is_some() {
+            self.finalize_auto_select_drawn();
             self.record_recent_color(self.color);
             self.status = "Pencil: stroke finished.".to_owned();
         }
@@ -3110,6 +3212,7 @@ impl EditorApp {
             self.path_smoothness,
             closed,
         );
+        self.prepare_auto_select_drawn(points.first().copied());
         let selection = self.doc.selection().cloned();
         let color = self.color;
         let outline_color = self.color2;
@@ -3203,6 +3306,7 @@ impl EditorApp {
                 &font_family,
             );
         }
+        self.finalize_auto_select_drawn();
         self.path_points.clear();
         self.path_cursor = None;
         self.status = if had_text && !draw_stroke {
@@ -3645,6 +3749,12 @@ impl EditorApp {
         }
         let now = Instant::now();
         if self.gradient_preview.is_none() {
+            if self.auto_select_drawn
+                && !self.edit_layer_mask
+                && self.doc.selection().is_some_and(|s| s.coverage(from) == 0)
+            {
+                self.doc.clear_selection();
+            }
             let active_path = self.active_path();
             let base_surface = self.doc.active_layer().surface.clone();
             self.gradient_preview = Some(crate::app::GradientPreview {
@@ -3700,6 +3810,9 @@ impl EditorApp {
             }
             let options = self.current_gradient_options();
             let degenerate = crate::app::gradient_is_degenerate(from, to);
+            let before_for_sel = self
+                .auto_select_drawn
+                .then(|| preview.base_surface.clone());
             if same_path && preview.last_endpoints == Some((from, to)) {
                 let painted = std::mem::replace(
                     &mut self.doc.active_layer_mut().surface,
@@ -3718,6 +3831,15 @@ impl EditorApp {
                 self.record_before_labeled("Gradient");
                 let (surface, selection) = self.doc.active_layer_surface_and_selection_mut();
                 paint_gradient(surface, selection, from, to, options);
+            }
+            if let Some(before) = before_for_sel
+                && !self.edit_layer_mask
+                && let Some(sel) = vpaint_core::Selection::from_surface_diff(
+                    &before,
+                    &self.doc.active_layer().surface,
+                )
+            {
+                self.doc.set_selection(Some(sel));
             }
             self.dirty = true;
             self.gpu_dirty = true;
@@ -3757,9 +3879,11 @@ impl EditorApp {
         }
         let options = self.current_gradient_options();
         let degenerate = crate::app::gradient_is_degenerate(from, to);
+        self.prepare_auto_select_drawn(Some(from));
         self.record_before_labeled("Gradient");
         let (surface, selection) = self.doc.active_layer_surface_and_selection_mut();
         paint_gradient(surface, selection, from, to, options);
+        self.finalize_auto_select_drawn();
         self.dirty = true;
         self.gpu_dirty = true;
         let kind = crate::app::gradient_kind_label(options.kind);
@@ -3818,6 +3942,7 @@ impl EditorApp {
         let Some(anchor) = self.clone_source_anchor else {
             return;
         };
+        self.prepare_auto_select_drawn(Some(destination));
         let offset = if self.clone_aligned {
             if let Some(existing) = self.clone_aligned_offset {
                 existing
@@ -3910,6 +4035,7 @@ impl EditorApp {
     /// Ends the clone-stamp stroke.
     pub(crate) fn end_clone_stroke(&mut self) {
         if let Some(clone) = self.clone_stroke.take() {
+            self.finalize_auto_select_drawn();
             let source = crate::app::clone_source_position(clone.last, clone.offset);
             self.status = format!(
                 "Clone stamp: stroke finished (last source ({}, {})).",
@@ -3962,6 +4088,7 @@ impl EditorApp {
             self.status = "Replace color: paint color is transparent.".to_owned();
             return;
         }
+        self.prepare_auto_select_drawn(Some(point));
         let settings = self.brush.clone();
         let selection = self.doc.selection().cloned();
         let layer_path = self.active_path();
@@ -4046,6 +4173,7 @@ impl EditorApp {
 
     pub(crate) fn end_recolor_stroke(&mut self) {
         if let Some(stroke) = self.recolor_stroke.take() {
+            self.finalize_auto_select_drawn();
             self.recolor_live = if stroke.before.is_none() {
                 Some(stroke.live)
             } else {
@@ -5311,6 +5439,7 @@ impl EditorApp {
         self.measurement = None;
         self.drag = None;
         self.stroke = None;
+        self.draw_select_before = None;
         self.clone_stroke = None;
         self.recolor_stroke = None;
         self.recolor_live = None;
@@ -16674,6 +16803,118 @@ mod tests {
         app.adjust_brush_radius(1.25);
         assert!(app.pencil_size > 4);
         assert_eq!(app.brush.radius, old_brush_r);
+    }
+
+    #[test]
+    fn auto_select_drawn_selects_drawn_pixels_and_clears_stale_marquee_across_tools() {
+        let mut app = crate::app::EditorApp::test_new(Document::new(32, 32));
+        app.doc.active_layer_mut().surface.fill(Rgba8::TRANSPARENT);
+        app.auto_select_drawn = true;
+        app.brush.radius = 2.0;
+        app.brush.hardness = 1.0;
+        app.brush.opacity = 1.0;
+
+        // 1. First brush stroke at (6, 6) -> selects drawn pixels around (6, 6).
+        app.begin_paint(Point::new(6, 6), BrushKind::Paint, Rgba8::RED);
+        app.end_stroke();
+        let sel1 = app.doc.selection().expect("first stroke should be selected");
+        assert_eq!(sel1.coverage(Point::new(6, 6)), 255);
+        assert_eq!(sel1.coverage(Point::new(24, 24)), 0);
+
+        // 2. Second brush stroke OUTSIDE first selection at (24, 24) -> auto-clears
+        // stale marquee, paints cleanly, and selects the new stroke instead.
+        app.begin_paint(Point::new(24, 24), BrushKind::Paint, Rgba8::BLUE);
+        app.end_stroke();
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(24, 24)),
+            Some(Rgba8::BLUE)
+        );
+        let sel2 = app.doc.selection().expect("second stroke should be selected");
+        assert_eq!(sel2.coverage(Point::new(24, 24)), 255);
+        assert_eq!(sel2.coverage(Point::new(6, 6)), 0);
+
+        // 3. Eraser stroke does NOT turn erased pixels into a selection.
+        app.doc.clear_selection();
+        app.begin_paint(Point::new(6, 6), BrushKind::Erase, Rgba8::TRANSPARENT);
+        app.end_stroke();
+        assert!(
+            app.doc.selection().is_none(),
+            "eraser must not auto-select erased pixels"
+        );
+
+        // 4. Pencil stroke selects drawn pixels.
+        app.pencil_size = 2;
+        app.begin_pencil_with_color(Point::new(14, 14), Rgba8::GREEN);
+        app.end_pencil();
+        let sel_pencil = app.doc.selection().expect("pencil should auto-select");
+        assert_eq!(sel_pencil.coverage(Point::new(14, 14)), 255);
+
+        // 5. Flood fill outside stale selection clears marquee and selects filled pixels.
+        app.color = Rgba8::opaque(255, 255, 0);
+        app.flood_fill_at(Point::new(2, 2));
+        let sel_fill = app.doc.selection().expect("fill should auto-select");
+        assert_eq!(sel_fill.coverage(Point::new(2, 2)), 255);
+    }
+
+    #[test]
+    fn layer_mask_painting_caps_opacity_via_sparse_accumulator() {
+        let mut app = crate::app::EditorApp::test_new(Document::new(24, 24));
+        app.doc.active_layer_mut().mask =
+            Some(vpaint_core::LayerMask::from_selection(&Selection::full(24, 24)));
+        app.edit_layer_mask = true;
+        app.brush.radius = 4.0;
+        app.brush.hardness = 1.0;
+        app.brush.opacity = 0.30;
+        app.brush.flow = 1.0;
+        app.brush.spacing = 0.1;
+        app.brush.airbrush = false;
+
+        // 1. Erase (mask out) back and forth at 30% opacity over full mask (alpha 255):
+        // With StrokeOpacityAccumulator active on masks, alpha should drop ~30%
+        // from 255 -> ~179, instead of stacking to 0!
+        app.begin_paint(Point::new(8, 12), BrushKind::Erase, Rgba8::BLACK);
+        app.continue_paint(Point::new(16, 12));
+        app.continue_paint(Point::new(8, 12));
+        app.end_stroke();
+
+        let center_erase = app
+            .doc
+            .active_layer()
+            .mask
+            .as_ref()
+            .unwrap()
+            .surface
+            .get(Point::new(12, 12))
+            .unwrap();
+        assert!(
+            (center_erase.a as i32 - 179).abs() <= 8,
+            "layer mask erase at 30% opacity should cap near ~179 (not stack to 0), got {}",
+            center_erase.a
+        );
+
+        // 2. Paint (reveal) back and forth at 30% opacity over empty mask (alpha 0):
+        // Alpha should rise ~30% from 0 -> ~77, instead of stacking to 255!
+        app.doc.active_layer_mut().mask =
+            Some(vpaint_core::LayerMask::from_selection(&Selection::empty(24, 24)));
+        app.begin_paint(Point::new(8, 12), BrushKind::Paint, Rgba8::WHITE);
+        app.continue_paint(Point::new(16, 12));
+        app.continue_paint(Point::new(8, 12));
+        app.end_stroke();
+
+        let center_paint = app
+            .doc
+            .active_layer()
+            .mask
+            .as_ref()
+            .unwrap()
+            .surface
+            .get(Point::new(12, 12))
+            .unwrap();
+        assert!(
+            (center_paint.a as i32 - 77).abs() <= 8,
+            "layer mask paint at 30% opacity should cap near ~77 (not stack to 255), got {}",
+            center_paint.a
+        );
     }
 }
 

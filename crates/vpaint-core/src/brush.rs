@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -1631,32 +1633,181 @@ impl BrushTipShape {
 pub enum BrushTextureKind {
     #[default]
     None,
+    NoiseSpeckle,
     CanvasWeave,
     PaperGrain,
     Hatching,
     HalftoneDots,
-    NoiseSpeckle,
+    Charcoal,
+    Stipple,
+    WatercolorBloom,
+    WoodGrain,
+    ChalkDry,
+    Splatter,
+    LinenCross,
 }
 
 impl BrushTextureKind {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 13] = [
         Self::None,
+        Self::NoiseSpeckle,
         Self::CanvasWeave,
         Self::PaperGrain,
         Self::Hatching,
         Self::HalftoneDots,
-        Self::NoiseSpeckle,
+        Self::Charcoal,
+        Self::Stipple,
+        Self::WatercolorBloom,
+        Self::WoodGrain,
+        Self::ChalkDry,
+        Self::Splatter,
+        Self::LinenCross,
     ];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::None => "None",
+            Self::NoiseSpeckle => "Noise Speckle",
             Self::CanvasWeave => "Canvas Weave",
-            Self::PaperGrain => "Paper Grain",
+            Self::PaperGrain => "Cold-Press Paper",
             Self::Hatching => "Cross-Hatching",
             Self::HalftoneDots => "Halftone Dots",
-            Self::NoiseSpeckle => "Noise Speckle",
+            Self::Charcoal => "Charcoal Tooth",
+            Self::Stipple => "Stipple Dots",
+            Self::WatercolorBloom => "Watercolor Granulation",
+            Self::WoodGrain => "Wood Grain",
+            Self::ChalkDry => "Dry Chalk",
+            Self::Splatter => "Ink Splatter",
+            Self::LinenCross => "Fine Linen",
         }
+    }
+}
+
+/// Texture-specific procedural parameters shared cleanly across all
+/// [`BrushTextureKind`] variants so each texture surfaces only the controls
+/// that affect it while remaining compact and backwards-compatible in JSON.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrushTextureParams {
+    /// Contrast / sharpness curve in `[0.2, 3.0]` (`1.0` = neutral).
+    pub contrast: f32,
+    /// Density / fill threshold / thread thickness in `[0.05, 1.0]`.
+    pub density: f32,
+    /// Pattern rotation in degrees `[-180, 180]`.
+    pub angle_deg: f32,
+    /// Organic irregularity / clumping / turbulence in `[0.0, 1.0]`.
+    pub jitter: f32,
+    /// Secondary pattern balance (cross-hatch mix, warp/weft balance, detail octave, micro-mist) in `[0.0, 1.0]`.
+    pub secondary_mix: f32,
+    /// Deterministic pattern variation seed `[0, 999]`.
+    pub seed: u32,
+    /// Invert bright/dark texture modulation.
+    pub invert: bool,
+}
+
+impl Default for BrushTextureParams {
+    fn default() -> Self {
+        Self {
+            contrast: 1.0,
+            density: 0.55,
+            angle_deg: 0.0,
+            jitter: 0.35,
+            secondary_mix: 0.5,
+            seed: 0,
+            invert: false,
+        }
+    }
+}
+
+impl BrushTextureParams {
+    pub fn defaults_for(kind: BrushTextureKind) -> Self {
+        let mut p = Self::default();
+        match kind {
+            BrushTextureKind::None => {}
+            BrushTextureKind::NoiseSpeckle => {
+                p.density = 0.55;
+                p.contrast = 1.25;
+                p.jitter = 0.25;
+            }
+            BrushTextureKind::CanvasWeave => {
+                p.density = 0.55;
+                p.angle_deg = 0.0;
+                p.secondary_mix = 0.5;
+                p.contrast = 1.1;
+            }
+            BrushTextureKind::PaperGrain => {
+                p.density = 0.5;
+                p.contrast = 1.2;
+                p.secondary_mix = 0.4;
+            }
+            BrushTextureKind::Hatching => {
+                p.angle_deg = 45.0;
+                p.density = 0.45;
+                p.secondary_mix = 0.65;
+                p.contrast = 1.5;
+            }
+            BrushTextureKind::HalftoneDots => {
+                p.angle_deg = 45.0;
+                p.density = 0.55;
+                p.contrast = 2.0;
+                p.jitter = 0.0;
+            }
+            BrushTextureKind::Charcoal => {
+                p.angle_deg = 15.0;
+                p.density = 0.52;
+                p.contrast = 1.55;
+                p.jitter = 0.6;
+            }
+            BrushTextureKind::Stipple => {
+                p.density = 0.5;
+                p.jitter = 0.55;
+                p.contrast = 1.8;
+            }
+            BrushTextureKind::WatercolorBloom => {
+                p.density = 0.55;
+                p.contrast = 1.3;
+                p.jitter = 0.5;
+                p.secondary_mix = 0.45;
+            }
+            BrushTextureKind::WoodGrain => {
+                p.angle_deg = 0.0;
+                p.density = 0.5;
+                p.jitter = 0.45;
+                p.contrast = 1.25;
+            }
+            BrushTextureKind::ChalkDry => {
+                p.angle_deg = 0.0;
+                p.density = 0.5;
+                p.jitter = 0.65;
+                p.contrast = 1.45;
+            }
+            BrushTextureKind::Splatter => {
+                p.density = 0.48;
+                p.jitter = 0.7;
+                p.secondary_mix = 0.4;
+                p.contrast = 1.9;
+            }
+            BrushTextureKind::LinenCross => {
+                p.angle_deg = 0.0;
+                p.density = 0.55;
+                p.secondary_mix = 0.5;
+                p.jitter = 0.2;
+                p.contrast = 1.2;
+            }
+        }
+        p
+    }
+
+    pub fn sanitized(mut self) -> Self {
+        let def = Self::default();
+        let finite = |v: f32, d: f32| if v.is_finite() { v } else { d };
+        self.contrast = finite(self.contrast, def.contrast).clamp(0.2, 3.0);
+        self.density = finite(self.density, def.density).clamp(0.05, 1.0);
+        self.angle_deg = finite(self.angle_deg, def.angle_deg).clamp(-180.0, 180.0);
+        self.jitter = finite(self.jitter, def.jitter).clamp(0.0, 1.0);
+        self.secondary_mix = finite(self.secondary_mix, def.secondary_mix).clamp(0.0, 1.0);
+        self.seed = self.seed.min(999);
+        self
     }
 }
 
@@ -1699,6 +1850,7 @@ impl BrushDynamicsCurve {
 /// Extended Krita-style brush engine options (tip shape, rotation, scatter,
 /// procedural grain texture, wet edges, and sensor curves).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BrushEngineV2Options {
     pub tip_shape: BrushTipShape,
     /// Elliptical / flat tip ratio in `[0.1, 1.0]` (`1.0` = circular).
@@ -1712,6 +1864,8 @@ pub struct BrushEngineV2Options {
     pub texture: BrushTextureKind,
     pub texture_scale: f32,
     pub texture_strength: f32,
+    #[serde(default)]
+    pub texture_params: BrushTextureParams,
     /// Watercolor-style wet edge accumulation near the dab perimeter.
     pub wet_edges: bool,
     pub size_curve: BrushDynamicsCurve,
@@ -1729,6 +1883,7 @@ impl Default for BrushEngineV2Options {
             texture: BrushTextureKind::None,
             texture_scale: 8.0,
             texture_strength: 0.6,
+            texture_params: BrushTextureParams::default(),
             wet_edges: false,
             size_curve: BrushDynamicsCurve::default(),
             opacity_curve: BrushDynamicsCurve::default(),
@@ -1745,6 +1900,7 @@ impl BrushEngineV2Options {
         self.scatter = finite(self.scatter, def.scatter).clamp(0.0, 4.0);
         self.texture_scale = finite(self.texture_scale, def.texture_scale).clamp(1.0, 64.0);
         self.texture_strength = finite(self.texture_strength, def.texture_strength).clamp(0.0, 1.0);
+        self.texture_params = self.texture_params.sanitized();
         self.size_curve.min_out =
             finite(self.size_curve.min_out, def.size_curve.min_out).clamp(0.0, 1.0);
         self.size_curve.max_out =
@@ -1789,37 +1945,188 @@ fn hash_unit(x: i32, y: i32, seed: u32) -> f32 {
     (h as f32) / (u32::MAX as f32)
 }
 
-fn sample_brush_texture(kind: BrushTextureKind, px: i32, py: i32, scale: f32) -> f32 {
+#[inline]
+fn value_noise_2d(x: f32, y: f32, seed: u32) -> f32 {
+    let ix = x.floor() as i32;
+    let iy = y.floor() as i32;
+    let fx = x - ix as f32;
+    let fy = y - iy as f32;
+    let ux = fx * fx * (3.0 - 2.0 * fx);
+    let uy = fy * fy * (3.0 - 2.0 * fy);
+    let n00 = hash_unit(ix, iy, seed);
+    let n10 = hash_unit(ix + 1, iy, seed);
+    let n01 = hash_unit(ix, iy + 1, seed);
+    let n11 = hash_unit(ix + 1, iy + 1, seed);
+    let a = n00 + (n10 - n00) * ux;
+    let b = n01 + (n11 - n01) * ux;
+    a + (b - a) * uy
+}
+
+#[inline]
+fn apply_texture_contrast(v: f32, contrast: f32, invert: bool) -> f32 {
+    let c = contrast.clamp(0.2, 3.0);
+    let out = ((v - 0.5) * c + 0.5).clamp(0.0, 1.0);
+    if invert { 1.0 - out } else { out }
+}
+
+fn sample_brush_texture(
+    kind: BrushTextureKind,
+    px: i32,
+    py: i32,
+    scale: f32,
+    params: &BrushTextureParams,
+) -> f32 {
+    if kind == BrushTextureKind::None {
+        return 1.0;
+    }
     let s = scale.clamp(1.0, 64.0);
-    let u = px as f32 / s;
-    let v = py as f32 / s;
-    match kind {
+    let (sin_a, cos_a) = params.angle_deg.to_radians().sin_cos();
+    let fx = px as f32;
+    let fy = py as f32;
+    let u = (fx * cos_a + fy * sin_a) / s;
+    let v = (-fx * sin_a + fy * cos_a) / s;
+    let seed = params.seed.wrapping_mul(1013).wrapping_add(17);
+    let density = params.density.clamp(0.05, 1.0);
+    let jitter = params.jitter.clamp(0.0, 1.0);
+    let sec = params.secondary_mix.clamp(0.0, 1.0);
+
+    let raw = match kind {
         BrushTextureKind::None => 1.0,
+        BrushTextureKind::NoiseSpeckle => {
+            let fine = hash_unit(px, py, seed.wrapping_add(97));
+            let coarse = value_noise_2d(u * 2.0, v * 2.0, seed.wrapping_add(131));
+            let mixed = fine * (1.0 - jitter * 0.7) + coarse * (jitter * 0.7);
+            let thresh = 1.0 - density;
+            ((mixed - thresh * 0.75) / (1.0 - thresh * 0.55).max(0.05)).clamp(0.0, 1.0)
+        }
         BrushTextureKind::CanvasWeave => {
-            let wx = (u * std::f32::consts::TAU).sin().abs();
-            let wy = (v * std::f32::consts::TAU).sin().abs();
-            (0.35 + 0.65 * wx.max(wy)).clamp(0.0, 1.0)
+            let wx = (u * std::f32::consts::TAU).sin().abs().powf(1.5 - density);
+            let wy = (v * std::f32::consts::TAU).sin().abs().powf(1.5 - density);
+            let w_x = wx * (1.0 - sec * 0.5);
+            let w_y = wy * (0.5 + sec * 0.5);
+            (0.2 + 0.8 * w_x.max(w_y)).clamp(0.0, 1.0)
         }
         BrushTextureKind::PaperGrain => {
-            let ix = u.floor() as i32;
-            let iy = v.floor() as i32;
-            let n1 = hash_unit(ix, iy, 11);
-            let n2 = hash_unit(px, py, 37);
-            (0.3 + 0.45 * n1 + 0.25 * n2).clamp(0.0, 1.0)
+            let n1 = value_noise_2d(u, v, seed.wrapping_add(11));
+            let n2 = value_noise_2d(u * 3.1, v * 3.1, seed.wrapping_add(37));
+            let micro = hash_unit(px, py, seed.wrapping_add(59));
+            let grain = n1 * (1.0 - sec * 0.55) + n2 * (sec * 0.35) + micro * (sec * 0.20);
+            let lift = (density - 0.5) * 0.6;
+            (grain + lift).clamp(0.0, 1.0)
         }
         BrushTextureKind::Hatching => {
-            let d1 = ((u + v) * std::f32::consts::PI).sin().abs();
-            let d2 = ((u - v) * std::f32::consts::PI).sin().abs();
-            (0.2 + 0.8 * d1.min(d2)).clamp(0.0, 1.0)
+            let d1 = (u * std::f32::consts::PI).sin().abs();
+            let d2 = (v * std::f32::consts::PI).sin().abs();
+            let line1 = if d1 < density { 1.0 - (d1 / density) * 0.4 } else { 0.08 };
+            let line2 = if d2 < density { 1.0 - (d2 / density) * 0.4 } else { 0.08 };
+            (line1.max(line2 * sec)).clamp(0.0, 1.0)
         }
         BrushTextureKind::HalftoneDots => {
-            let fx = u.rem_euclid(1.0) - 0.5;
-            let fy = v.rem_euclid(1.0) - 0.5;
-            let dist = fx.hypot(fy);
-            if dist <= 0.36 { 1.0 } else { 0.1 }
+            let ix = u.floor() as i32;
+            let iy = v.floor() as i32;
+            let jx = (hash_unit(ix, iy, seed.wrapping_add(23)) - 0.5) * 0.45 * jitter;
+            let jy = (hash_unit(ix, iy, seed.wrapping_add(41)) - 0.5) * 0.45 * jitter;
+            let cx = u.rem_euclid(1.0) - 0.5 - jx;
+            let cy = v.rem_euclid(1.0) - 0.5 - jy;
+            let dist = cx.hypot(cy);
+            let r = 0.12 + density * 0.42;
+            let soft = (0.18 / params.contrast.max(0.2)).clamp(0.02, 0.35);
+            (1.0 - ((dist - (r - soft)) / soft).clamp(0.0, 1.0)).clamp(0.0, 1.0)
         }
-        BrushTextureKind::NoiseSpeckle => hash_unit(px, py, 97),
-    }
+        BrushTextureKind::Charcoal => {
+            let tooth = value_noise_2d(u * 0.65, v * 2.4, seed.wrapping_add(71));
+            let grit = hash_unit(px, py, seed.wrapping_add(89));
+            let streaks = value_noise_2d(u * 0.25, v * 4.0, seed.wrapping_add(103));
+            let tooth_mix = tooth * (0.65 - jitter * 0.25)
+                + streaks * (0.20 + jitter * 0.20)
+                + grit * (0.15 + jitter * 0.25);
+            let cut = 1.0 - density;
+            ((tooth_mix - cut * 0.65) / (1.0 - cut * 0.45).max(0.05)).clamp(0.0, 1.0)
+        }
+        BrushTextureKind::Stipple => {
+            let ix = u.floor() as i32;
+            let iy = v.floor() as i32;
+            let cx = 0.15 + hash_unit(ix, iy, seed.wrapping_add(151)) * 0.70;
+            let cy = 0.15 + hash_unit(ix, iy, seed.wrapping_add(173)) * 0.70;
+            let dx = u.rem_euclid(1.0) - cx;
+            let dy = v.rem_euclid(1.0) - cy;
+            let size_var = 1.0 - jitter * 0.65 * hash_unit(ix, iy, seed.wrapping_add(197));
+            let r = (0.10 + density * 0.36) * size_var;
+            let dist = dx.hypot(dy);
+            (1.0 - ((dist - r * 0.7) / (r * 0.35).max(0.03)).clamp(0.0, 1.0)).clamp(0.0, 1.0)
+        }
+        BrushTextureKind::WatercolorBloom => {
+            let wx = (value_noise_2d(u * 0.8, v * 0.8, seed.wrapping_add(211)) - 0.5) * 1.8 * jitter;
+            let wy = (value_noise_2d(u * 0.8 + 7.3, v * 0.8 - 3.1, seed.wrapping_add(223)) - 0.5)
+                * 1.8
+                * jitter;
+            let base = value_noise_2d(u + wx, v + wy, seed.wrapping_add(239));
+            let detail = value_noise_2d((u + wx) * 2.5, (v + wy) * 2.5, seed.wrapping_add(251));
+            let combined = base * (1.0 - sec * 0.45) + detail * (sec * 0.45);
+            // Slight granulation ridge around mid-density values
+            let ridge = 1.0 - ((combined - density).abs() * 1.8).clamp(0.0, 0.75);
+            (combined * 0.55 + ridge * 0.45).clamp(0.0, 1.0)
+        }
+        BrushTextureKind::WoodGrain => {
+            let warp = (value_noise_2d(u * 0.35, v * 0.35, seed.wrapping_add(271)) - 0.5)
+                * 3.5
+                * jitter;
+            let rings = ((v * 1.6 + warp) * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+            let fiber = value_noise_2d(u * 0.2, v * 3.0, seed.wrapping_add(283));
+            let val = rings.powf(1.4 - density * 0.9) * 0.8 + fiber * 0.2;
+            val.clamp(0.0, 1.0)
+        }
+        BrushTextureKind::ChalkDry => {
+            let band = value_noise_2d(u * 0.2, v * 3.2, seed.wrapping_add(307));
+            let break_n = value_noise_2d(u * 1.8, v * 1.8, seed.wrapping_add(317));
+            let dust = hash_unit(px, py, seed.wrapping_add(331));
+            let chalk = band * (1.0 - jitter * 0.4) + break_n * (jitter * 0.35) + dust * 0.25;
+            let cut = 1.0 - density;
+            ((chalk - cut * 0.65) / (1.0 - cut * 0.45).max(0.05)).clamp(0.0, 1.0)
+        }
+        BrushTextureKind::Splatter => {
+            let su = u * 0.65;
+            let sv = v * 0.65;
+            let ix = su.floor() as i32;
+            let iy = sv.floor() as i32;
+            let present = hash_unit(ix, iy, seed.wrapping_add(353));
+            let blob = if present <= density {
+                let cx = 0.2 + hash_unit(ix, iy, seed.wrapping_add(367)) * 0.6;
+                let cy = 0.2 + hash_unit(ix, iy, seed.wrapping_add(379)) * 0.6;
+                let dx = su.rem_euclid(1.0) - cx;
+                let dy = sv.rem_euclid(1.0) - cy;
+                let r = (0.12 + 0.32 * density)
+                    * (1.0 - 0.65 * jitter * hash_unit(ix, iy, seed.wrapping_add(389)));
+                let wob = 1.0
+                    + 0.22
+                        * jitter
+                        * (dy.atan2(dx) * 3.0 + present * 6.28).sin();
+                let dist = dx.hypot(dy) / wob.max(0.4);
+                (1.0 - ((dist - r * 0.8) / (r * 0.25).max(0.02)).clamp(0.0, 1.0)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let mist_h = hash_unit(px, py, seed.wrapping_add(401));
+            let mist = if mist_h > 1.0 - sec * density * 0.35 {
+                0.85
+            } else {
+                0.0
+            };
+            blob.max(mist)
+        }
+        BrushTextureKind::LinenCross => {
+            let w_j = (value_noise_2d(u * 0.5, v * 0.5, seed.wrapping_add(419)) - 0.5) * 0.4 * jitter;
+            let ux = ((u + w_j) * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+            let vy = ((v - w_j) * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+            let checker = (((u.floor() as i32 + v.floor() as i32) & 1) == 0) as u8;
+            let primary = if checker == 0 { ux } else { vy };
+            let secondary = if checker == 0 { vy } else { ux };
+            let weave = primary * (0.55 + (1.0 - sec) * 0.35) + secondary * (sec * 0.45);
+            (weave.powf(1.5 - density)).clamp(0.0, 1.0)
+        }
+    };
+
+    apply_texture_contrast(raw, params.contrast, params.invert)
 }
 
 /// Stamp one Brush Engine v2 dab at `(cx, cy)` with tip shape, rotation,
@@ -1872,7 +2179,8 @@ pub fn stamp_v2_dirty(
     for py in clip.y..clip.bottom() {
         let row = py as usize * w;
         for px in clip.x..clip.right() {
-            let sel_cov = selection.map_or(1.0_f32, |s| f32::from(s.coverage(Point::new(px, py))) / 255.0);
+            let sel_cov = selection
+                .map_or(1.0_f32, |s| f32::from(s.coverage(Point::new(px, py))) / 255.0);
             if sel_cov <= 0.0 {
                 continue;
             }
@@ -1928,7 +2236,13 @@ pub fn stamp_v2_dirty(
                 falloff = (falloff * (0.55 + 0.75 * rim)).clamp(0.0, 1.0);
             }
             if v2.texture != BrushTextureKind::None && v2.texture_strength > 0.0 {
-                let tex = sample_brush_texture(v2.texture, px, py, v2.texture_scale);
+                let tex = sample_brush_texture(
+                    v2.texture,
+                    px,
+                    py,
+                    v2.texture_scale,
+                    &v2.texture_params,
+                );
                 let strength = v2.texture_strength.clamp(0.0, 1.0);
                 falloff *= (1.0 - strength) + strength * tex;
             }
@@ -1964,6 +2278,26 @@ pub fn paint_line_v2_dirty(
     to: Point,
     skip_first: bool,
 ) -> Option<Rect> {
+    paint_line_v2_dirty_seeded(
+        surface, selection, color, settings, v2, kind, from, to, skip_first, 0,
+    )
+}
+
+/// Seeded variant of [`paint_line_v2_dirty`] so stationary Airbrush ticks with
+/// `Spray`, `Bristle`, or `Scatter` generate fresh stochastic dabs every tick.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_line_v2_dirty_seeded(
+    surface: &mut Surface,
+    selection: Option<&Selection>,
+    color: Rgba8,
+    settings: &BrushSettings,
+    v2: &BrushEngineV2Options,
+    kind: BrushKind,
+    from: Point,
+    to: Point,
+    skip_first: bool,
+    stroke_nonce: u32,
+) -> Option<Rect> {
     let settings = settings.sanitized();
     let v2 = v2.sanitized();
     let dx = (to.x - from.x) as f32;
@@ -1986,7 +2320,8 @@ pub fn paint_line_v2_dirty(
         let seed = (i as u32)
             .wrapping_mul(2654435761)
             ^ (from.x as u32).wrapping_mul(1597334677)
-            ^ (to.y as u32).wrapping_mul(3812015801);
+            ^ (to.y as u32).wrapping_mul(3812015801)
+            ^ stroke_nonce.wrapping_mul(2246822519);
         if scatter_px > 0.0 {
             let rx = (hash_unit(sx as i32, sy as i32, seed) * 2.0 - 1.0) * scatter_px;
             let ry = (hash_unit(sy as i32, sx as i32, seed.wrapping_add(13)) * 2.0 - 1.0) * scatter_px;
@@ -2014,26 +2349,68 @@ pub fn paint_line_v2_dirty(
     dirty
 }
 
-/// Per-stroke coverage accumulator separating `Flow` (per-dab buildup) from
-/// `Opacity` (maximum stroke alpha ceiling).
+const ACCUM_TILE_SHIFT: u32 = 6; // 64x64 tiles
+const ACCUM_TILE_SIZE: usize = 1 << ACCUM_TILE_SHIFT;
+const ACCUM_TILE_MASK: usize = ACCUM_TILE_SIZE - 1;
+const ACCUM_TILE_PIXELS: usize = ACCUM_TILE_SIZE * ACCUM_TILE_SIZE;
+
+#[derive(Clone, Debug)]
+struct StrokeAccumTile {
+    before: Vec<Rgba8>,
+    accum: Vec<f32>,
+    applied_cov: Vec<f32>,
+}
+
+/// Sparse tile-based per-stroke coverage accumulator separating `Flow`
+/// (per-dab buildup) from `Opacity` (maximum stroke alpha ceiling).
 ///
-/// Each dab accumulates `1 - (1 - acc) * (1 - flow * falloff)` into `accum`,
-/// and the destination pixel is always composited once against `before` at
-/// `accum * opacity`. Overlapping dabs within the same stroke therefore build
-/// smoothly with `Flow` while never exceeding `Opacity`.
+/// - Allocates **0 bytes** on `new(w, h)` and snapshots 64×64 tiles lazily as
+///   the stroke touches them (orders of magnitude less RAM & zero click lag on
+///   4K/8K canvases).
+/// - Tracks monotonic `applied_cov` per pixel so speed-based `dynamics_opacity`
+///   never washes out darker pixels already laid down earlier in the same stroke.
 #[derive(Clone, Debug)]
 pub struct StrokeOpacityAccumulator {
-    before: Surface,
-    accum: Vec<f32>,
+    width: u32,
+    height: u32,
+    tiles: HashMap<(i32, i32), StrokeAccumTile>,
 }
 
 impl StrokeOpacityAccumulator {
-    pub fn new(before: Surface) -> Self {
-        let len = (before.width() as usize).saturating_mul(before.height() as usize);
+    pub fn new(width: u32, height: u32) -> Self {
         Self {
-            before,
-            accum: vec![0.0_f32; len],
+            width,
+            height,
+            tiles: HashMap::new(),
         }
+    }
+
+    fn ensure_tile<'a>(
+        tiles: &'a mut HashMap<(i32, i32), StrokeAccumTile>,
+        tx: i32,
+        ty: i32,
+        surface_pixels: &[Rgba8],
+        surf_w: usize,
+        surf_h: usize,
+    ) -> &'a mut StrokeAccumTile {
+        tiles.entry((tx, ty)).or_insert_with(|| {
+            let mut before = vec![Rgba8::TRANSPARENT; ACCUM_TILE_PIXELS];
+            let x0 = (tx as usize) << ACCUM_TILE_SHIFT;
+            let y0 = (ty as usize) << ACCUM_TILE_SHIFT;
+            let copy_w = (surf_w.saturating_sub(x0)).min(ACCUM_TILE_SIZE);
+            let copy_h = (surf_h.saturating_sub(y0)).min(ACCUM_TILE_SIZE);
+            for ly in 0..copy_h {
+                let src_row = (y0 + ly) * surf_w + x0;
+                let dst_row = ly * ACCUM_TILE_SIZE;
+                before[dst_row..dst_row + copy_w]
+                    .copy_from_slice(&surface_pixels[src_row..src_row + copy_w]);
+            }
+            StrokeAccumTile {
+                before,
+                accum: vec![0.0_f32; ACCUM_TILE_PIXELS],
+                applied_cov: vec![0.0_f32; ACCUM_TILE_PIXELS],
+            }
+        })
     }
 
     /// Paint a stroke segment (plain round or Brush Engine v2) using `flow`
@@ -2051,11 +2428,31 @@ impl StrokeOpacityAccumulator {
         to: Point,
         skip_first: bool,
     ) -> Option<Rect> {
+        self.paint_line_dirty_seeded(
+            surface, selection, color, settings, v2, kind, from, to, skip_first, 0,
+        )
+    }
+
+    /// Seeded variant of [`Self::paint_line_dirty`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_line_dirty_seeded(
+        &mut self,
+        surface: &mut Surface,
+        selection: Option<&Selection>,
+        color: Rgba8,
+        settings: &BrushSettings,
+        v2: &BrushEngineV2Options,
+        kind: BrushKind,
+        from: Point,
+        to: Point,
+        skip_first: bool,
+        stroke_nonce: u32,
+    ) -> Option<Rect> {
         let settings = settings.sanitized();
         let v2 = v2.sanitized();
         if settings.opacity <= 0.0
-            || surface.width() != self.before.width()
-            || surface.height() != self.before.height()
+            || surface.width() != self.width
+            || surface.height() != self.height
         {
             return None;
         }
@@ -2084,13 +2481,13 @@ impl StrokeOpacityAccumulator {
             };
         let (sin_a, cos_a) = angle.sin_cos();
         let reach = (radius.ceil() as i32).max(1);
-        let w = surface.width() as usize;
+        let surf_w = surface.width() as usize;
+        let surf_h = surface.height() as usize;
         let surf_rect = Rect::new(0, 0, surface.width(), surface.height());
         let inner = settings.hardness;
         let flow = settings.flow.clamp(0.01, 1.0);
         let max_opacity = settings.opacity.clamp(0.0, 1.0);
 
-        let before_pixels = self.before.pixels();
         let dst_pixels = surface.pixels_mut();
         let mut dirty: Option<Rect> = None;
         let start_i = if skip_first && steps > 0 { 1 } else { 0 };
@@ -2102,7 +2499,8 @@ impl StrokeOpacityAccumulator {
             let seed = (i as u32)
                 .wrapping_mul(2654435761)
                 ^ (from.x as u32).wrapping_mul(1597334677)
-                ^ (to.y as u32).wrapping_mul(3812015801);
+                ^ (to.y as u32).wrapping_mul(3812015801)
+                ^ stroke_nonce.wrapping_mul(2246822519);
             if scatter_px > 0.0 {
                 let rx = (hash_unit(sx as i32, sy as i32, seed) * 2.0 - 1.0) * scatter_px;
                 let ry = (hash_unit(sy as i32, sx as i32, seed.wrapping_add(13)) * 2.0 - 1.0)
@@ -2120,109 +2518,149 @@ impl StrokeOpacityAccumulator {
             let Some(clip) = bounds.intersect(surf_rect) else {
                 continue;
             };
+            let tx0 = clip.x >> ACCUM_TILE_SHIFT;
+            let ty0 = clip.y >> ACCUM_TILE_SHIFT;
+            let tx1 = (clip.right() - 1) >> ACCUM_TILE_SHIFT;
+            let ty1 = (clip.bottom() - 1) >> ACCUM_TILE_SHIFT;
             let mut touched = false;
-            for py in clip.y..clip.bottom() {
-                let row = py as usize * w;
-                for px in clip.x..clip.right() {
-                    let sel_cov = selection
-                        .map_or(1.0_f32, |s| f32::from(s.coverage(Point::new(px, py))) / 255.0);
-                    if sel_cov <= 0.0 {
-                        continue;
-                    }
-                    let ddx = (px - center.x) as f32;
-                    let ddy = (py - center.y) as f32;
-                    let norm_dist = if plain_round {
-                        ddx.hypot(ddy) / radius
-                    } else {
-                        let lx = ddx * cos_a + ddy * sin_a;
-                        let ly = (-ddx * sin_a + ddy * cos_a) / aspect;
-                        match v2.tip_shape {
-                            BrushTipShape::Round | BrushTipShape::Calligraphy => {
-                                lx.hypot(ly) / radius
+
+            for ty in ty0..=ty1 {
+                let tile_y_min = (ty << ACCUM_TILE_SHIFT).max(clip.y);
+                let tile_y_max = ((ty + 1) << ACCUM_TILE_SHIFT).min(clip.bottom());
+                for tx in tx0..=tx1 {
+                    let tile_x_min = (tx << ACCUM_TILE_SHIFT).max(clip.x);
+                    let tile_x_max = ((tx + 1) << ACCUM_TILE_SHIFT).min(clip.right());
+                    let tile = Self::ensure_tile(
+                        &mut self.tiles,
+                        tx,
+                        ty,
+                        dst_pixels,
+                        surf_w,
+                        surf_h,
+                    );
+                    for py in tile_y_min..tile_y_max {
+                        let row = py as usize * surf_w;
+                        let ly = (py as usize) & ACCUM_TILE_MASK;
+                        let tile_row = ly * ACCUM_TILE_SIZE;
+                        for px in tile_x_min..tile_x_max {
+                            let sel_cov = selection.map_or(1.0_f32, |s| {
+                                f32::from(s.coverage(Point::new(px, py))) / 255.0
+                            });
+                            if sel_cov <= 0.0 {
+                                continue;
                             }
-                            BrushTipShape::Flat => (lx.abs().max(ly.abs())) / radius,
-                            BrushTipShape::Star => {
-                                let r = lx.hypot(ly) / radius;
-                                let theta = ly.atan2(lx);
-                                let star_mod = 0.65 + 0.35 * (5.0 * theta).cos();
-                                r / star_mod
-                            }
-                            BrushTipShape::Bristle => {
-                                let r = lx.hypot(ly) / radius;
-                                if r > 1.0 {
-                                    2.0
-                                } else {
-                                    let bristle = ((ly * 1.4).sin() * 0.5 + 0.5)
-                                        * (0.5 + 0.5 * hash_unit(px, py, seed.wrapping_add(7)));
-                                    if bristle < 0.35 { 2.0 } else { r }
-                                }
-                            }
-                            BrushTipShape::Spray => {
-                                let r = lx.hypot(ly) / radius;
-                                if r > 1.0 {
-                                    2.0
-                                } else {
-                                    let prob = (1.0 - r) * 0.45;
-                                    if hash_unit(px, py, seed.wrapping_add(19)) > prob {
-                                        2.0
-                                    } else {
-                                        r
+                            let ddx = (px - center.x) as f32;
+                            let ddy = (py - center.y) as f32;
+                            let norm_dist = if plain_round {
+                                ddx.hypot(ddy) / radius
+                            } else {
+                                let lx = ddx * cos_a + ddy * sin_a;
+                                let ly_rot = (-ddx * sin_a + ddy * cos_a) / aspect;
+                                match v2.tip_shape {
+                                    BrushTipShape::Round | BrushTipShape::Calligraphy => {
+                                        lx.hypot(ly_rot) / radius
+                                    }
+                                    BrushTipShape::Flat => (lx.abs().max(ly_rot.abs())) / radius,
+                                    BrushTipShape::Star => {
+                                        let r = lx.hypot(ly_rot) / radius;
+                                        let theta = ly_rot.atan2(lx);
+                                        let star_mod = 0.65 + 0.35 * (5.0 * theta).cos();
+                                        r / star_mod
+                                    }
+                                    BrushTipShape::Bristle => {
+                                        let r = lx.hypot(ly_rot) / radius;
+                                        if r > 1.0 {
+                                            2.0
+                                        } else {
+                                            let bristle = ((ly_rot * 1.4).sin() * 0.5 + 0.5)
+                                                * (0.5
+                                                    + 0.5
+                                                        * hash_unit(px, py, seed.wrapping_add(7)));
+                                            if bristle < 0.35 { 2.0 } else { r }
+                                        }
+                                    }
+                                    BrushTipShape::Spray => {
+                                        let r = lx.hypot(ly_rot) / radius;
+                                        if r > 1.0 {
+                                            2.0
+                                        } else {
+                                            let prob = (1.0 - r) * 0.45;
+                                            if hash_unit(px, py, seed.wrapping_add(19)) > prob {
+                                                2.0
+                                            } else {
+                                                r
+                                            }
+                                        }
                                     }
                                 }
+                            };
+                            if norm_dist > 1.0 {
+                                continue;
                             }
-                        }
-                    };
-                    if norm_dist > 1.0 {
-                        continue;
-                    }
-                    let mut falloff = if norm_dist <= inner {
-                        1.0
-                    } else {
-                        1.0 - ((norm_dist - inner) / (1.0 - inner).max(0.001)).clamp(0.0, 1.0)
-                    };
-                    if !plain_round {
-                        if v2.wet_edges {
-                            let rim = ((norm_dist - 0.65) / 0.35).clamp(0.0, 1.0);
-                            falloff = (falloff * (0.55 + 0.75 * rim)).clamp(0.0, 1.0);
-                        }
-                        if v2.texture != BrushTextureKind::None && v2.texture_strength > 0.0 {
-                            let tex = sample_brush_texture(v2.texture, px, py, v2.texture_scale);
-                            let strength = v2.texture_strength.clamp(0.0, 1.0);
-                            falloff *= (1.0 - strength) + strength * tex;
-                        }
-                    }
-                    let dab_cov = (falloff * flow * sel_cov).clamp(0.0, 1.0);
-                    if dab_cov <= 0.0 {
-                        continue;
-                    }
-                    let idx = row + px as usize;
-                    let prev_acc = self.accum[idx];
-                    let new_acc = (1.0 - (1.0 - prev_acc) * (1.0 - dab_cov)).clamp(0.0, 1.0);
-                    if new_acc <= prev_acc {
-                        continue;
-                    }
-                    self.accum[idx] = new_acc;
-                    let final_cov = (new_acc * max_opacity).clamp(0.0, 1.0);
-                    dst_pixels[idx] = match kind {
-                        BrushKind::Paint => crate::blend::blend_over(
-                            before_pixels[idx],
-                            color,
-                            BlendMode::Normal,
-                            final_cov,
-                        ),
-                        BrushKind::Erase => {
-                            let mut dst = before_pixels[idx];
-                            dst.a = (f32::from(dst.a) * (1.0 - final_cov))
-                                .round()
-                                .clamp(0.0, 255.0) as u8;
-                            if dst.a == 0 {
-                                Rgba8::TRANSPARENT
+                            let mut falloff = if norm_dist <= inner {
+                                1.0
                             } else {
-                                dst
+                                1.0 - ((norm_dist - inner) / (1.0 - inner).max(0.001))
+                                    .clamp(0.0, 1.0)
+                            };
+                            if !plain_round {
+                                if v2.wet_edges {
+                                    let rim = ((norm_dist - 0.65) / 0.35).clamp(0.0, 1.0);
+                                    falloff = (falloff * (0.55 + 0.75 * rim)).clamp(0.0, 1.0);
+                                }
+                                if v2.texture != BrushTextureKind::None
+                                    && v2.texture_strength > 0.0
+                                {
+                                    let tex = sample_brush_texture(
+                                        v2.texture,
+                                        px,
+                                        py,
+                                        v2.texture_scale,
+                                        &v2.texture_params,
+                                    );
+                                    let strength = v2.texture_strength.clamp(0.0, 1.0);
+                                    falloff *= (1.0 - strength) + strength * tex;
+                                }
                             }
+                            let dab_cov = (falloff * flow * sel_cov).clamp(0.0, 1.0);
+                            if dab_cov <= 0.0 {
+                                continue;
+                            }
+                            let tidx = tile_row + ((px as usize) & ACCUM_TILE_MASK);
+                            let prev_acc = tile.accum[tidx];
+                            let new_acc =
+                                (1.0 - (1.0 - prev_acc) * (1.0 - dab_cov)).clamp(0.0, 1.0);
+                            tile.accum[tidx] = new_acc;
+                            let prev_applied = tile.applied_cov[tidx];
+                            let candidate_cov = (new_acc * max_opacity).clamp(0.0, 1.0);
+                            if candidate_cov <= prev_applied {
+                                continue;
+                            }
+                            tile.applied_cov[tidx] = candidate_cov;
+                            let idx = row + px as usize;
+                            dst_pixels[idx] = match kind {
+                                BrushKind::Paint => crate::blend::blend_over(
+                                    tile.before[tidx],
+                                    color,
+                                    BlendMode::Normal,
+                                    candidate_cov,
+                                ),
+                                BrushKind::Erase => {
+                                    let mut dst = tile.before[tidx];
+                                    dst.a = (f32::from(dst.a) * (1.0 - candidate_cov))
+                                        .round()
+                                        .clamp(0.0, 255.0)
+                                        as u8;
+                                    if dst.a == 0 {
+                                        Rgba8::TRANSPARENT
+                                    } else {
+                                        dst
+                                    }
+                                }
+                            };
+                            touched = true;
                         }
-                    };
-                    touched = true;
+                    }
                 }
             }
             if touched {
@@ -3668,5 +4106,198 @@ mod tests {
                 assert!(dirty.is_some(), "tip {tip:?} + tex {tex:?} should paint");
             }
         }
+    }
+
+    #[test]
+    fn brush_texture_params_modulate_all_12_textures_and_roundtrip_serde() {
+        assert_eq!(BrushTextureKind::ALL.len(), 13);
+        let mut raw_params = BrushTextureParams {
+            contrast: 99.0,
+            density: -1.0,
+            angle_deg: 999.0,
+            jitter: f32::NAN,
+            secondary_mix: 2.0,
+            seed: 5000,
+            invert: true,
+        };
+        raw_params = raw_params.sanitized();
+        assert!((raw_params.contrast - 3.0).abs() < 1e-5);
+        assert!((raw_params.density - 0.05).abs() < 1e-5);
+        assert!((raw_params.angle_deg - 180.0).abs() < 1e-5);
+        assert!((raw_params.jitter - 0.35).abs() < 1e-5);
+        assert!((raw_params.secondary_mix - 1.0).abs() < 1e-5);
+        assert_eq!(raw_params.seed, 999);
+        assert!(raw_params.invert);
+
+        // Serde roundtrip + backwards-compatible deserialization when texture_params is absent.
+        let v2_with = BrushEngineV2Options {
+            texture: BrushTextureKind::WatercolorBloom,
+            texture_params: BrushTextureParams::defaults_for(BrushTextureKind::WatercolorBloom),
+            ..BrushEngineV2Options::default()
+        };
+        let json = serde_json::to_string(&v2_with).expect("serialize v2");
+        let parsed: BrushEngineV2Options = serde_json::from_str(&json).expect("deserialize v2");
+        assert_eq!(parsed, v2_with);
+        let legacy: BrushEngineV2Options =
+            serde_json::from_str(r#"{"tip_shape":"round","texture":"noise_speckle"}"#)
+                .expect("legacy v2 json without texture_params must deserialize");
+        assert_eq!(legacy.texture, BrushTextureKind::NoiseSpeckle);
+        assert_eq!(legacy.texture_params, BrushTextureParams::default());
+
+        // Every one of the 12 non-None textures must produce valid [0, 1] values,
+        // vary across space, and flip when `invert` is toggled.
+        for kind in BrushTextureKind::ALL
+            .into_iter()
+            .filter(|k| *k != BrushTextureKind::None)
+        {
+            let normal = BrushTextureParams::defaults_for(kind);
+            let mut inverted = normal;
+            inverted.invert = true;
+            let mut min_v = 1.0_f32;
+            let mut max_v = 0.0_f32;
+            let mut diff_on_invert = false;
+            for y in 0..16 {
+                for x in 0..16 {
+                    let a = sample_brush_texture(kind, x, y, 8.0, &normal);
+                    let b = sample_brush_texture(kind, x, y, 8.0, &inverted);
+                    assert!(a.is_finite() && (0.0..=1.0).contains(&a), "{kind:?}: {a}");
+                    assert!(b.is_finite() && (0.0..=1.0).contains(&b), "{kind:?}: {b}");
+                    assert!(
+                        ((a + b) - 1.0).abs() < 1e-4,
+                        "{kind:?} invert should complement: a={a}, b={b}"
+                    );
+                    min_v = min_v.min(a);
+                    max_v = max_v.max(a);
+                    if (a - b).abs() > 0.05 {
+                        diff_on_invert = true;
+                    }
+                }
+            }
+            assert!(
+                max_v - min_v > 0.05,
+                "{kind:?} should have spatial contrast, got [{min_v}, {max_v}]"
+            );
+            assert!(diff_on_invert, "{kind:?} invert should visibly change output");
+        }
+    }
+
+    #[test]
+    fn stroke_opacity_accumulator_is_sparse_and_monotonic_under_speed_dynamics() {
+        // 1. Sparse initialization allocates 0 tiles even for 8K dimensions.
+        let big = StrokeOpacityAccumulator::new(8192, 8192);
+        assert!(big.tiles.is_empty());
+
+        // 2. High-opacity slow segment followed by overlapping low-opacity fast segment
+        // must NEVER wash out earlier darker pixels (monotonic applied_cov).
+        let mut surface = Surface::transparent(32, 32);
+        let mut accum = StrokeOpacityAccumulator::new(32, 32);
+        let v2 = BrushEngineV2Options::default();
+
+        let high = BrushSettings {
+            radius: 5.0,
+            hardness: 1.0,
+            opacity: 0.85,
+            spacing: 0.2,
+            flow: 1.0,
+            airbrush: false,
+            dynamics_size: false,
+            dynamics_opacity: true,
+        };
+        let low = BrushSettings {
+            opacity: 0.25,
+            ..high
+        };
+
+        accum.paint_line_dirty_seeded(
+            &mut surface,
+            None,
+            Rgba8::RED,
+            &high,
+            &v2,
+            BrushKind::Paint,
+            Point::new(16, 16),
+            Point::new(16, 16),
+            false,
+            1,
+        );
+        let alpha_after_high = surface.get(Point::new(16, 16)).unwrap().a;
+        assert!(
+            (alpha_after_high as i32 - 217).abs() <= 4,
+            "expected ~85% alpha (217), got {alpha_after_high}"
+        );
+
+        accum.paint_line_dirty_seeded(
+            &mut surface,
+            None,
+            Rgba8::RED,
+            &low,
+            &v2,
+            BrushKind::Paint,
+            Point::new(6, 16),
+            Point::new(26, 16),
+            false,
+            2,
+        );
+        let alpha_after_low = surface.get(Point::new(16, 16)).unwrap().a;
+        assert!(
+            alpha_after_low >= alpha_after_high,
+            "fast low-opacity segment washed out earlier dark pixel: {alpha_after_high} -> {alpha_after_low}"
+        );
+        // Meanwhile an untouched pixel outside the first dab (r=5 around x=16) covered only
+        // by the low-opacity pass stays capped near ~25% (~64).
+        let side_alpha = surface.get(Point::new(6, 16)).unwrap().a;
+        assert!(
+            (side_alpha as i32 - 64).abs() <= 5,
+            "side pixel should be capped near ~25% (64), got {side_alpha}"
+        );
+    }
+
+    #[test]
+    fn paint_line_v2_dirty_seeded_varies_stationary_spray_dabs() {
+        let settings = BrushSettings {
+            radius: 10.0,
+            hardness: 1.0,
+            opacity: 1.0,
+            spacing: 0.25,
+            flow: 1.0,
+            airbrush: true,
+            dynamics_size: false,
+            dynamics_opacity: false,
+        };
+        let v2 = BrushEngineV2Options {
+            tip_shape: BrushTipShape::Spray,
+            scatter: 0.5,
+            ..BrushEngineV2Options::default()
+        };
+        let mut s1 = Surface::transparent(40, 40);
+        let mut s2 = Surface::transparent(40, 40);
+        paint_line_v2_dirty_seeded(
+            &mut s1,
+            None,
+            Rgba8::RED,
+            &settings,
+            &v2,
+            BrushKind::Paint,
+            Point::new(20, 20),
+            Point::new(20, 20),
+            false,
+            1,
+        );
+        paint_line_v2_dirty_seeded(
+            &mut s2,
+            None,
+            Rgba8::RED,
+            &settings,
+            &v2,
+            BrushKind::Paint,
+            Point::new(20, 20),
+            Point::new(20, 20),
+            false,
+            2,
+        );
+        assert_ne!(
+            s1, s2,
+            "stationary airbrush ticks with different nonces must produce distinct spray/scatter dabs"
+        );
     }
 }
