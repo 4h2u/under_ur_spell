@@ -1901,14 +1901,28 @@ pub fn paint_brush_segments_batched(
     } else {
         (user_flow.powf(1.25) * 0.99).clamp(0.005, 0.99)
     };
+    // Airbrush mode builds continuously without an Opacity ceiling (up to 100%),
+    // with Opacity and Flow jointly controlling the spray rate per pass.
+    // Using sub-linear exponents prevents low-opacity + low-flow presets
+    // (like the built-in Airbrush: opacity=0.25, flow=0.25, dynamics_opacity=on)
+    // from collapsing into an invisible ~2% whisper while still keeping
+    // single passes soft and buildable.
+    let airbrush_pass_rate =
+        (max_opacity.powf(0.60) * user_flow.powf(0.80) * 0.99).clamp(0.015, 0.99);
+    let eff_pass_flow = if settings.airbrush {
+        airbrush_pass_rate
+    } else {
+        pass_flow
+    };
+    let eff_ceiling = if settings.airbrush { 1.0 } else { max_opacity };
     // On mouse-down (`is_start_click`), non-airbrush strokes immediately show
     // a crisp `pass_flow` click dot in `applied_cov`, while seeding `acc.accum`
-    // with only `0.18 * (1 - inner)` of a pass so dragging merges into the
+    // with only `0.28 * (1 - inner)` of a pass so dragging merges into the
     // body with ZERO dark start dot, ZERO overshoot ring, and ZERO 1px blink.
-    let start_display_flow = if user_flow >= 0.999 && !wet_edges {
+    let start_display_flow = if user_flow >= 0.999 && !wet_edges && !settings.airbrush {
         1.0
     } else if settings.airbrush {
-        (1.0 - (1.0 - pass_flow).powf(0.35)).clamp(0.01, 1.0)
+        (1.0 - (1.0 - airbrush_pass_rate).powf(0.45)).clamp(0.015, 1.0)
     } else {
         pass_flow
     };
@@ -1927,29 +1941,33 @@ pub fn paint_brush_segments_batched(
     let accum_dab_flow = if is_start_click {
         start_accum_flow
     } else if is_airbrush_tick {
-        (user_flow * 0.22).clamp(0.01, 1.0)
-    } else if pass_flow >= 1.0 || n_eff <= 1.05 {
-        pass_flow
+        (airbrush_pass_rate * 0.35).clamp(0.01, 0.50)
+    } else if eff_pass_flow >= 1.0 || n_eff <= 1.05 {
+        eff_pass_flow
     } else {
-        (1.0 - (1.0 - pass_flow).powf(1.0 / n_eff)).clamp(0.0005, 1.0)
+        (1.0 - (1.0 - eff_pass_flow).powf(1.0 / n_eff)).clamp(0.0005, 1.0)
     };
     let display_dab_flow = if is_start_click {
         start_display_flow
     } else {
         0.0
     };
-    let direct_pass_cov = (max_opacity * pass_flow).clamp(0.0, 1.0);
+    let direct_pass_cov = if settings.airbrush {
+        airbrush_pass_rate
+    } else {
+        (max_opacity * pass_flow).clamp(0.0, 1.0)
+    };
     let start_direct_cov = if user_flow >= 0.999 && !settings.airbrush {
         max_opacity
     } else if settings.airbrush {
-        (1.0 - (1.0 - direct_pass_cov).powf(0.35)).clamp(0.01, 1.0)
+        (1.0 - (1.0 - direct_pass_cov).powf(0.45)).clamp(0.015, 1.0)
     } else {
         direct_pass_cov
     };
     let direct_opacity = if is_start_click {
         start_direct_cov
     } else if is_airbrush_tick {
-        (max_opacity * user_flow * 0.22).clamp(0.005, 1.0)
+        (airbrush_pass_rate * 0.35).clamp(0.01, 0.50)
     } else if direct_pass_cov >= 1.0 || n_eff <= 1.05 {
         direct_pass_cov
     } else {
@@ -1966,8 +1984,8 @@ pub fn paint_brush_segments_batched(
     };
     let tex_oms = 1.0 - tex_strength;
     let use_height_map = has_texture && texture_uses_height_map(v2.texture);
-    let wet_ref_load = pass_flow.clamp(0.05, 0.99);
-    let max_op_u16 = (max_opacity * 65_535.0 + 0.5).clamp(0.0, 65_535.0) as u16;
+    let wet_ref_load = eff_pass_flow.clamp(0.05, 0.99);
+    let max_op_u16 = (eff_ceiling * 65_535.0 + 0.5).clamp(0.0, 65_535.0) as u16;
     let use_accum = accumulator.is_some();
 
     let work_count = cache.work_tiles.len();
@@ -2027,7 +2045,7 @@ pub fn paint_brush_segments_batched(
             } else {
                 eff_load * (tex_oms + tex_strength * (f32::from(tex_u8) * INV_255))
             };
-            (deposit * max_opacity * 65_535.0 + 0.5).clamp(0.0, 65_535.0) as u16
+            (deposit * eff_ceiling * 65_535.0 + 0.5).clamp(0.0, 65_535.0) as u16
         };
 
         if let Some(acc) = accum_tile.as_deref_mut() {

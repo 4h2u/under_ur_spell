@@ -1049,11 +1049,11 @@ impl EditorApp {
             && self.brush_v2.texture_strength > 0.0;
         self.stroke_opacity_acc = if has_texture
             || self.brush_v2.wet_edges
-            || (!sanitized_brush.airbrush
-                && (sanitized_brush.opacity < 0.999
-                    || sanitized_brush.flow < 0.999
-                    || sanitized_brush.dynamics_opacity
-                    || sanitized_brush.spacing < 0.15))
+            || sanitized_brush.airbrush
+            || sanitized_brush.opacity < 0.999
+            || sanitized_brush.flow < 0.999
+            || sanitized_brush.dynamics_opacity
+            || sanitized_brush.spacing < 0.15
         {
             Some(vpaint_core::StrokeOpacityAccumulator::new(acc_w, acc_h))
         } else {
@@ -17452,6 +17452,54 @@ mod tests {
             255,
             "increasing recolor tolerance live must expand auto-selection"
         );
+    }
+
+    #[test]
+    fn all_builtin_brush_presets_render_clearly_visible_and_airbrush_builds_up() {
+        for (idx, preset) in crate::settings::default_brush_presets().into_iter().enumerate() {
+            let mut app = crate::app::EditorApp::test_new(Document::new(260, 140));
+            app.doc.active_layer_mut().surface.fill(Rgba8::WHITE);
+            app.brush_presets = crate::settings::default_brush_presets();
+            app.apply_brush_preset(idx);
+            app.color = Rgba8::BLACK;
+            app.zoom = 1.0;
+
+            // Simulate a realistic 60 Hz drag across 120 px.
+            app.begin_paint(Point::new(40, 70), BrushKind::Paint, Rgba8::BLACK);
+            for s in 1..=10 {
+                std::thread::sleep(Duration::from_millis(8));
+                app.continue_paint(Point::new(40 + s * 12, 70));
+            }
+            app.end_stroke();
+
+            let mid = app.doc.active_layer().surface.get(Point::new(100, 70)).unwrap();
+            let drop = 255u8.saturating_sub(mid.r);
+            assert!(
+                drop >= 20,
+                "Preset '{}' must be clearly visible on a normal drag, got RGB={mid:?} (drop={drop})",
+                preset.name
+            );
+
+            if preset.airbrush {
+                // Airbrush must build up noticeably on a 2nd sweep over the same path.
+                app.begin_paint(Point::new(40, 70), BrushKind::Paint, Rgba8::BLACK);
+                for s in 1..=10 {
+                    app.continue_paint(Point::new(40 + s * 12, 70));
+                }
+                // And holding stationary must continue building up past single-pass opacity.
+                for _ in 0..8 {
+                    app.airbrush_last_spray = Instant::now() - Duration::from_millis(60);
+                    assert!(app.tick_airbrush_spray());
+                }
+                app.end_stroke();
+                let after = app.doc.active_layer().surface.get(Point::new(160, 70)).unwrap();
+                let after_drop = 255u8.saturating_sub(after.r);
+                assert!(
+                    after_drop > drop + 35,
+                    "Airbrush preset must build up smoothly across passes and stationary hold: before_drop={drop}, after_drop={after_drop}"
+                );
+            }
+        }
     }
 
     #[test]
