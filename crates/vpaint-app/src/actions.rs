@@ -935,6 +935,16 @@ impl EditorApp {
             liquify: false,
         });
         self.paint_segment(p, p, false);
+        if self.krita_suite.macro_recording && !self.krita_suite.macro_replaying {
+            self.krita_suite.macro_active_stroke = Some((
+                vec![(p.x, p.y)],
+                color,
+                self.brush.radius,
+                self.brush.hardness,
+                self.brush.opacity,
+                matches!(kind, BrushKind::Erase),
+            ));
+        }
         self.status = match kind {
             BrushKind::Paint => "Brush stroke".to_owned(),
             BrushKind::Erase => "Radieren".to_owned(),
@@ -1316,6 +1326,11 @@ impl EditorApp {
         if let Some(stroke) = self.stroke.as_mut() {
             stroke.last = p;
         }
+        if let Some((pts, ..)) = self.krita_suite.macro_active_stroke.as_mut()
+            && pts.last().copied() != Some((p.x, p.y))
+        {
+            pts.push((p.x, p.y));
+        }
         self.paint_segment(last, p, true);
     }
 
@@ -1457,6 +1472,19 @@ impl EditorApp {
     pub(crate) fn end_stroke(&mut self) {
         self.active_stabilizer.clear();
         self.stroke_alpha_snapshot = None;
+        if let Some((points, color, radius, hardness, opacity, erase)) =
+            self.krita_suite.macro_active_stroke.take()
+            && !points.is_empty()
+        {
+            self.record_macro_step(vpaint_core::MacroStep::PaintStroke {
+                points,
+                color,
+                radius,
+                hardness,
+                opacity,
+                erase,
+            });
+        }
         if let Some(stroke) = self.stroke.take() {
             if matches!(stroke.kind, BrushKind::Paint)
                 && !stroke.healing
@@ -1499,6 +1527,13 @@ impl EditorApp {
             recorded: false,
         });
         self.apply_fill_live(true);
+        self.record_macro_step(vpaint_core::MacroStep::FloodFill {
+            x: p.x,
+            y: p.y,
+            color,
+            tolerance: self.fill_tolerance,
+            contiguous: self.fill_contiguous,
+        });
     }
 
     /// Recomputes the last flood-fill click from its original layer when
@@ -4496,6 +4531,7 @@ impl EditorApp {
         };
         self.record_before_labeled("Layer: rotate");
         if self.doc.rotate_active_layer(degrees) {
+            self.record_macro_step(vpaint_core::MacroStep::RotateLayer { degrees });
             self.dirty = true;
             self.gpu_dirty = true;
             self.status = format!("Layer rotated ({label})");
@@ -4519,6 +4555,11 @@ impl EditorApp {
             self.doc.flip_active_layer_vertical()
         };
         if ok {
+            self.record_macro_step(if horizontal {
+                vpaint_core::MacroStep::FlipHorizontal
+            } else {
+                vpaint_core::MacroStep::FlipVertical
+            });
             self.dirty = true;
             self.gpu_dirty = true;
             self.status = if horizontal {
@@ -7256,8 +7297,19 @@ impl EditorApp {
                 }
             }
             FileDialog::SaveMacro => {
+                let name = if self.krita_suite.macro_draft_name.trim().is_empty() {
+                    "Custom Macro".to_owned()
+                } else {
+                    self.krita_suite.macro_draft_name.trim().to_owned()
+                };
+                let existing_hotkey = self
+                    .saved_macros
+                    .iter()
+                    .find(|m| m.name == name)
+                    .and_then(|m| m.hotkey.clone());
                 let macro_doc = vpaint_core::ActionMacro {
-                    name: "Custom Macro".to_owned(),
+                    name,
+                    hotkey: existing_hotkey,
                     steps: self.krita_suite.macro_steps.clone(),
                 };
                 match serde_json::to_string_pretty(&macro_doc)
@@ -7282,6 +7334,11 @@ impl EditorApp {
                             .map_err(|e| e.to_string())
                     }) {
                     Ok(m) => {
+                        self.krita_suite.macro_draft_name = if m.name.trim().is_empty() {
+                            "Loaded Macro".to_owned()
+                        } else {
+                            m.name.clone()
+                        };
                         self.krita_suite.macro_steps = m.steps;
                         self.error = None;
                         self.status = format!(

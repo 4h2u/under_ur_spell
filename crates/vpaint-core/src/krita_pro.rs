@@ -416,6 +416,117 @@ impl EasingCurve {
 
 // ------------------------------------------------------ Action Macro Recorder
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MacroHotkey {
+    #[serde(default)]
+    pub ctrl: bool,
+    #[serde(default)]
+    pub alt: bool,
+    #[serde(default)]
+    pub shift: bool,
+    pub key: String,
+}
+
+impl MacroHotkey {
+    pub fn new(ctrl: bool, alt: bool, shift: bool, key: impl Into<String>) -> Self {
+        Self {
+            ctrl,
+            alt,
+            shift,
+            key: key.into(),
+        }
+    }
+
+    pub fn format_label(&self) -> String {
+        let mut parts = Vec::with_capacity(4);
+        if self.ctrl {
+            parts.push("Ctrl");
+        }
+        if self.alt {
+            parts.push("Alt");
+        }
+        if self.shift {
+            parts.push("Shift");
+        }
+        parts.push(self.key.as_str());
+        parts.join("+")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MacroLayerAction {
+    AddLayer,
+    DuplicateLayer,
+    DeleteLayer,
+    MergeDown,
+    Flatten,
+    ToggleVisibility,
+    SetOpacity(f32),
+    ToggleGreyout,
+}
+
+impl MacroLayerAction {
+    pub fn label(self) -> String {
+        match self {
+            Self::AddLayer => "Layer: New".to_owned(),
+            Self::DuplicateLayer => "Layer: Duplicate".to_owned(),
+            Self::DeleteLayer => "Layer: Delete".to_owned(),
+            Self::MergeDown => "Layer: Merge Down".to_owned(),
+            Self::Flatten => "Layer: Flatten".to_owned(),
+            Self::ToggleVisibility => "Layer: Toggle Visibility".to_owned(),
+            Self::SetOpacity(v) => format!("Layer: Opacity {:.0}%", v.clamp(0.0, 1.0) * 100.0),
+            Self::ToggleGreyout => "Layer: Toggle Greyout".to_owned(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MacroViewAction {
+    SetSymmetry(crate::brush::SymmetryMode),
+    ToggleWrapAround,
+    ToggleMirrorX,
+    ToggleMirrorY,
+    ZoomReset,
+    FitToWindow,
+}
+
+impl MacroViewAction {
+    pub fn label(self) -> String {
+        match self {
+            Self::SetSymmetry(m) => format!("View: Symmetry ({})", m.label()),
+            Self::ToggleWrapAround => "View: Toggle Wrap-Around".to_owned(),
+            Self::ToggleMirrorX => "View: Toggle Mirror X".to_owned(),
+            Self::ToggleMirrorY => "View: Toggle Mirror Y".to_owned(),
+            Self::ZoomReset => "View: Zoom 100%".to_owned(),
+            Self::FitToWindow => "View: Fit to Window".to_owned(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MacroSelectionAction {
+    SelectAll,
+    Deselect,
+    InvertSelection,
+    DeleteSelection,
+    FillSelectionPrimary,
+}
+
+impl MacroSelectionAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SelectAll => "Selection: Select All",
+            Self::Deselect => "Selection: Deselect",
+            Self::InvertSelection => "Selection: Invert",
+            Self::DeleteSelection => "Selection: Delete",
+            Self::FillSelectionPrimary => "Selection: Fill Primary",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MacroStep {
@@ -430,19 +541,196 @@ pub enum MacroStep {
     },
     FlipHorizontal,
     FlipVertical,
+    RotateLayer {
+        degrees: f32,
+    },
+    RotateImage {
+        clockwise: bool,
+    },
+    PaintStroke {
+        points: Vec<(i32, i32)>,
+        color: Rgba8,
+        radius: f32,
+        hardness: f32,
+        opacity: f32,
+        erase: bool,
+    },
+    FloodFill {
+        x: i32,
+        y: i32,
+        color: Rgba8,
+        tolerance: u8,
+        contiguous: bool,
+    },
+    SelectTool(crate::tool::Tool),
+    SetColor {
+        primary: Option<Rgba8>,
+        secondary: Option<Rgba8>,
+    },
+    LayerAction(MacroLayerAction),
+    ViewAction(MacroViewAction),
+    SelectionAction(MacroSelectionAction),
+    /// Universal lossless RLE pixel diff patch for any drawing/shape/text/transform/plugin edit.
+    PaintPatch {
+        label: String,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        rgba_rle: Vec<(u32, Rgba8)>,
+    },
 }
 
 impl MacroStep {
     pub fn label(&self) -> String {
         match self {
-            Self::ApplyEffect(spec) => format!("Effect: {spec:?}"),
-            Self::ApplyGamutMask { mask, anchor_hue_deg } => {
-                format!("Gamut Mask: {} ({:.0}°)", mask.label(), anchor_hue_deg)
-            }
+            Self::ApplyEffect(spec) => format!("Effect: {}", spec.label()),
+            Self::ApplyGamutMask {
+                mask,
+                anchor_hue_deg,
+            } => format!("Gamut Mask: {} ({:.0}°)", mask.label(), anchor_hue_deg),
             Self::ApplyLayerStyles(_) => "Apply Layer Styles".to_owned(),
             Self::HdrTonemap { exposure_ev } => format!("HDR ACES Tonemap ({exposure_ev:+.1} EV)"),
             Self::FlipHorizontal => "Flip Horizontal".to_owned(),
             Self::FlipVertical => "Flip Vertical".to_owned(),
+            Self::RotateLayer { degrees } => format!("Rotate Layer ({degrees:.0}°)"),
+            Self::RotateImage { clockwise } => {
+                if *clockwise {
+                    "Rotate Image 90° CW".to_owned()
+                } else {
+                    "Rotate Image 90° CCW".to_owned()
+                }
+            }
+            Self::PaintStroke {
+                points,
+                radius,
+                erase,
+                ..
+            } => format!(
+                "{} Stroke ({} pts, r={radius:.1})",
+                if *erase { "Eraser" } else { "Brush" },
+                points.len()
+            ),
+            Self::FloodFill {
+                x, y, tolerance, ..
+            } => format!("Flood Fill at ({x}, {y}) tol={tolerance}"),
+            Self::SelectTool(tool) => format!("Tool: {}", tool.label()),
+            Self::SetColor { primary, secondary } => match (primary, secondary) {
+                (Some(c), _) => format!("Set Primary #{:02X}{:02X}{:02X}", c.r, c.g, c.b),
+                (None, Some(c)) => format!("Set Secondary #{:02X}{:02X}{:02X}", c.r, c.g, c.b),
+                (None, None) => "Set Color".to_owned(),
+            },
+            Self::LayerAction(act) => act.label(),
+            Self::ViewAction(act) => act.label(),
+            Self::SelectionAction(act) => act.label().to_owned(),
+            Self::PaintPatch {
+                label,
+                width,
+                height,
+                ..
+            } => format!("{label} ({width}×{height})"),
+        }
+    }
+}
+
+/// Compute a minimal bounding-box RLE diff patch between `before` and `after`.
+/// Returns `None` if both surfaces are identical or have mismatched dimensions.
+pub fn encode_surface_diff_patch(
+    before: &Surface,
+    after: &Surface,
+    label: impl Into<String>,
+) -> Option<MacroStep> {
+    if before.width() != after.width() || before.height() != after.height() {
+        return None;
+    }
+    let w = before.width();
+    let h = before.height();
+    let b_px = before.pixels();
+    let a_px = after.pixels();
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    let mut any = false;
+    let w_usize = w as usize;
+    for y in 0..h {
+        let row_start = y as usize * w_usize;
+        let b_row = &b_px[row_start..row_start + w_usize];
+        let a_row = &a_px[row_start..row_start + w_usize];
+        if b_row == a_row {
+            continue;
+        }
+        for x in 0..w_usize {
+            if b_row[x] != a_row[x] {
+                let xu = x as u32;
+                any = true;
+                min_x = min_x.min(xu);
+                min_y = min_y.min(y);
+                max_x = max_x.max(xu);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    if !any {
+        return None;
+    }
+    let pw = max_x - min_x + 1;
+    let ph = max_y - min_y + 1;
+    let mut rle: Vec<(u32, Rgba8)> = Vec::new();
+    for py in 0..ph {
+        let src_row = (min_y + py) as usize * w_usize + min_x as usize;
+        for &px in &a_px[src_row..src_row + pw as usize] {
+            if let Some(last) = rle.last_mut()
+                && last.1 == px
+            {
+                last.0 += 1;
+            } else {
+                rle.push((1, px));
+            }
+        }
+    }
+    Some(MacroStep::PaintPatch {
+        label: label.into(),
+        x: min_x as i32,
+        y: min_y as i32,
+        width: pw,
+        height: ph,
+        rgba_rle: rle,
+    })
+}
+
+/// Apply a previously encoded RLE `PaintPatch` onto `surface` (clamped safely to bounds).
+pub fn apply_paint_patch(
+    surface: &mut Surface,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    rgba_rle: &[(u32, Rgba8)],
+) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let sw = surface.width() as i32;
+    let sh = surface.height() as i32;
+    let sw_usize = surface.width() as usize;
+    let pixels = surface.pixels_mut();
+    let total = (width as usize).saturating_mul(height as usize);
+    let mut idx = 0usize;
+    for &(count, px) in rgba_rle {
+        let end = idx.saturating_add(count as usize).min(total);
+        while idx < end {
+            let lx = (idx % width as usize) as i32;
+            let ly = (idx / width as usize) as i32;
+            let dx = x + lx;
+            let dy = y + ly;
+            if dx >= 0 && dx < sw && dy >= 0 && dy < sh {
+                pixels[dy as usize * sw_usize + dx as usize] = px;
+            }
+            idx += 1;
+        }
+        if idx >= total {
+            break;
         }
     }
 }
@@ -450,6 +738,8 @@ impl MacroStep {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ActionMacro {
     pub name: String,
+    #[serde(default)]
+    pub hotkey: Option<MacroHotkey>,
     pub steps: Vec<MacroStep>,
 }
 
@@ -457,21 +747,81 @@ pub struct ActionMacro {
 pub fn run_macro_on_surface(surface: &Surface, steps: &[MacroStep]) -> Surface {
     let mut cur = surface.clone();
     for step in steps {
-        cur = match step {
-            MacroStep::ApplyEffect(spec) => apply_effect(&cur, spec),
+        match step {
+            MacroStep::ApplyEffect(spec) => cur = apply_effect(&cur, spec),
             MacroStep::ApplyGamutMask {
                 mask,
                 anchor_hue_deg,
-            } => apply_gamut_mask_to_surface(&cur, *mask, *anchor_hue_deg),
-            MacroStep::ApplyLayerStyles(cfg) => apply_layer_styles(&cur, cfg),
+            } => cur = apply_gamut_mask_to_surface(&cur, *mask, *anchor_hue_deg),
+            MacroStep::ApplyLayerStyles(cfg) => cur = apply_layer_styles(&cur, cfg),
             MacroStep::HdrTonemap { exposure_ev } => {
                 let mut out = Surface::transparent(cur.width(), cur.height());
                 apply_hdr_tonemap_into(&cur, &mut out, *exposure_ev);
-                out
+                cur = out;
             }
-            MacroStep::FlipHorizontal => cur.flipped_horizontal(),
-            MacroStep::FlipVertical => cur.flipped_vertical(),
-        };
+            MacroStep::FlipHorizontal => cur = cur.flipped_horizontal(),
+            MacroStep::FlipVertical => cur = cur.flipped_vertical(),
+            MacroStep::PaintStroke {
+                points,
+                color,
+                radius,
+                hardness,
+                opacity,
+                erase,
+            } => {
+                let settings = crate::brush::BrushSettings {
+                    radius: *radius,
+                    hardness: *hardness,
+                    opacity: *opacity,
+                    ..crate::brush::BrushSettings::default()
+                };
+                let kind = if *erase {
+                    crate::brush::BrushKind::Erase
+                } else {
+                    crate::brush::BrushKind::Paint
+                };
+                if let Some(&(x0, y0)) = points.first() {
+                    if points.len() == 1 {
+                        let p = crate::Point::new(x0, y0);
+                        let _ = crate::brush::paint_line_dirty(
+                            &mut cur, None, *color, &settings, kind, p, p,
+                        );
+                    } else {
+                        for (i, w) in points.windows(2).enumerate() {
+                            let from = crate::Point::new(w[0].0, w[0].1);
+                            let to = crate::Point::new(w[1].0, w[1].1);
+                            if i == 0 {
+                                let _ = crate::brush::paint_line_dirty(
+                                    &mut cur, None, *color, &settings, kind, from, to,
+                                );
+                            } else {
+                                let _ = crate::brush::paint_line_dirty_continue(
+                                    &mut cur, None, *color, &settings, kind, from, to,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            MacroStep::PaintPatch {
+                x,
+                y,
+                width,
+                height,
+                rgba_rle,
+                ..
+            } => {
+                apply_paint_patch(&mut cur, *x, *y, *width, *height, rgba_rle);
+            }
+            MacroStep::FloodFill { .. }
+            | MacroStep::RotateLayer { .. }
+            | MacroStep::RotateImage { .. }
+            | MacroStep::SelectTool(_)
+            | MacroStep::SetColor { .. }
+            | MacroStep::LayerAction(_)
+            | MacroStep::ViewAction(_)
+            | MacroStep::SelectionAction(_) => {}
+        }
     }
     cur
 }
@@ -497,6 +847,7 @@ mod tests {
         let s = Surface::new(8, 8, Rgba8::new(180, 120, 60, 255));
         let macro_rec = ActionMacro {
             name: "Warm HDR".into(),
+            hotkey: Some(MacroHotkey::new(false, true, false, "1")),
             steps: vec![
                 MacroStep::HdrTonemap { exposure_ev: 0.5 },
                 MacroStep::ApplyGamutMask {
@@ -509,8 +860,17 @@ mod tests {
         let json = serde_json::to_string(&macro_rec).unwrap();
         let parsed: ActionMacro = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, macro_rec);
+        assert_eq!(parsed.hotkey.as_ref().unwrap().format_label(), "Alt+1");
         let out = run_macro_on_surface(&s, &parsed.steps);
         assert_eq!(out.width(), 8);
+
+        // Verify RLE PaintPatch roundtrip
+        let mut modified = s.clone();
+        modified.set(crate::Point::new(2, 3), Rgba8::opaque(10, 20, 30));
+        modified.set(crate::Point::new(5, 6), Rgba8::opaque(40, 50, 60));
+        let patch = encode_surface_diff_patch(&s, &modified, "Draw Test").expect("diff patch");
+        let replayed = run_macro_on_surface(&s, &[patch]);
+        assert_eq!(replayed, modified);
     }
 
     #[test]

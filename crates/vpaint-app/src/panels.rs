@@ -1122,6 +1122,42 @@ impl super::app::EditorApp {
                                     );
                                 });
                             }
+                            ui.menu_button(
+                                format!("Symmetry ({})", self.symmetry_mode.label()),
+                                |ui| {
+                                    for mode in vpaint_core::SymmetryMode::ALL {
+                                        crate::theme::selectable_value(
+                                            ui,
+                                            &mut self.symmetry_mode,
+                                            mode,
+                                            mode.label(),
+                                        );
+                                    }
+                                    if self.symmetry_mode == vpaint_core::SymmetryMode::Radial {
+                                        ui.separator();
+                                        crate::theme::note_slider(ui.ctx());
+                                        ui.add(
+                                            egui::Slider::new(
+                                                &mut self.symmetry_radial_segments,
+                                                2..=16,
+                                            )
+                                            .text("Segments")
+                                            .integer(),
+                                        );
+                                    }
+                                    if self.symmetry_mode != vpaint_core::SymmetryMode::Off {
+                                        ui.separator();
+                                        if crate::theme::button(ui, "Center axis").clicked() {
+                                            self.center_symmetry_axis();
+                                        }
+                                        ui.small("Alt+drag axis marker on canvas to move.");
+                                    }
+                                },
+                            )
+                            .response
+                            .on_hover_text(
+                                "Mirrors actual drawing strokes across an axis (distinct from Mirror View).",
+                            );
                             ui.separator();
                             ui.checkbox(&mut self.paste_auto_select, "Auto-select after paste")
                                 .on_hover_text(
@@ -1145,6 +1181,42 @@ impl super::app::EditorApp {
                                 );
                             });
                         }
+                        ui.menu_button(
+                            format!("Symmetry ({})", self.symmetry_mode.label()),
+                            |ui| {
+                                for mode in vpaint_core::SymmetryMode::ALL {
+                                    crate::theme::selectable_value(
+                                        ui,
+                                        &mut self.symmetry_mode,
+                                        mode,
+                                        mode.label(),
+                                    );
+                                }
+                                if self.symmetry_mode == vpaint_core::SymmetryMode::Radial {
+                                    ui.separator();
+                                    crate::theme::note_slider(ui.ctx());
+                                    ui.add(
+                                        egui::Slider::new(
+                                            &mut self.symmetry_radial_segments,
+                                            2..=16,
+                                        )
+                                        .text("Segments")
+                                        .integer(),
+                                    );
+                                }
+                                if self.symmetry_mode != vpaint_core::SymmetryMode::Off {
+                                    ui.separator();
+                                    if crate::theme::button(ui, "Center axis").clicked() {
+                                        self.center_symmetry_axis();
+                                    }
+                                    ui.small("Alt+drag axis marker on canvas to move.");
+                                }
+                            },
+                        )
+                        .response
+                        .on_hover_text(
+                            "Mirrors actual drawing strokes across an axis (Vertical, Horizontal, Both, Radial).",
+                        );
                         ui.checkbox(
                             &mut self.krita_suite.show_reference_docker,
                             "Reference Images Docker",
@@ -9745,13 +9817,46 @@ impl super::app::EditorApp {
 
     fn shortcuts_window(&mut self, ctx: &egui::Context) {
         let mut window_open = true;
+        let mut open_macro_recorder = false;
+        let accent = self.accent_color();
         egui::Window::new("Keyboard Shortcuts")
             .collapsible(false)
             .resizable(false)
             .open(&mut window_open)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .stroke(egui::Stroke::new(1.5_f32, accent)),
+            )
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                egui::ScrollArea::vertical().max_height(460.0).show(ui, |ui| {
+                    crate::theme::heading(ui, "Custom Hotkeys (Macro System)");
+                    ui.label(
+                        "Eigene Hotkeys können über das Makro-Menü (View → Action Macro Recorder) erstellt und zugewiesen werden: Makro aufnehmen (Effekte inkl. Settings, Zeichnungen, Ebenen, Ansicht) und einen freien Hotkey binden.",
+                    );
+                    ui.add_space(4.0);
+                    if crate::theme::button(ui, "Open Action Macro Recorder…").clicked() {
+                        open_macro_recorder = true;
+                    }
+                    let bound_macros: Vec<(String, String, usize)> = self
+                        .saved_macros
+                        .iter()
+                        .filter_map(|m| {
+                            m.hotkey
+                                .as_ref()
+                                .map(|hk| (hk.format_label(), m.name.clone(), m.steps.len()))
+                        })
+                        .collect();
+                    if !bound_macros.is_empty() {
+                        ui.add_space(4.0);
+                        for (hk, name, steps) in bound_macros {
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(hk).monospace().strong().color(accent));
+                                ui.label(format!("Macro: {name} ({steps} steps)"));
+                            });
+                        }
+                    }
+                    ui.separator();
                     crate::theme::heading(ui, "Tools");
                     for (keys, action) in [
                         ("B/E/F/G/P/L/R/K/T", "Brush/Eraser/Fill/Gradient/Pencil/Clone Stamp/Recolor/Eyedropper/Text"),
@@ -9793,6 +9898,10 @@ impl super::app::EditorApp {
                     }
                 });
             });
+        if open_macro_recorder {
+            self.krita_suite.show_macro_recorder = true;
+            self.show_shortcuts = false;
+        }
         if !window_open {
             self.show_shortcuts = false;
         }

@@ -3243,6 +3243,7 @@ impl EditorApp {
 
         self.record_before_labeled(crate::app::effect_history_label(&spec));
         self.doc.active_layer_mut().surface = result;
+        self.record_macro_step(vpaint_core::MacroStep::ApplyEffect(spec));
         self.dirty = true;
         self.gpu_dirty = true;
         match gpu_error {

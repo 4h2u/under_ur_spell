@@ -207,9 +207,10 @@ pub use transform::{
     cage_transform, perspective_transform, solve_homography, warp_mesh_transform,
 };
 pub use krita_pro::{
-    ActionMacro, EasingCurve, GamutMaskKind, MacroStep, SurfaceF32, apply_gamut_mask,
-    apply_gamut_mask_into, apply_gamut_mask_to_surface, apply_hdr_tonemap_into, cmyk_to_rgba,
-    rgba_to_cmyk, run_macro_on_surface,
+    ActionMacro, EasingCurve, GamutMaskKind, MacroHotkey, MacroLayerAction, MacroSelectionAction,
+    MacroStep, MacroViewAction, SurfaceF32, apply_gamut_mask, apply_gamut_mask_into,
+    apply_gamut_mask_to_surface, apply_hdr_tonemap_into, apply_paint_patch, cmyk_to_rgba,
+    encode_surface_diff_patch, rgba_to_cmyk, run_macro_on_surface,
 };
 pub use vector_layer::{VectorLayer, VectorObject, VectorObjectKind};
 

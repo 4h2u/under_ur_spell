@@ -874,6 +874,9 @@ pub(crate) struct PersistedSettings {
     /// CAVA-style output visualizer. Off until the user enables it.
     #[serde(default = "crate::visualizer::default_visualizer")]
     pub(crate) visualizer: crate::visualizer::VisualizerSettings,
+    /// Saved Action Macros with optional assigned custom hotkeys.
+    #[serde(default)]
+    pub(crate) saved_macros: Vec<vpaint_core::ActionMacro>,
 }
 
 impl Default for PersistedSettings {
@@ -1015,6 +1018,7 @@ impl Default for PersistedSettings {
             favorite_effects: Vec::new(),
             last_path: None,
             visualizer: crate::visualizer::VisualizerSettings::default(),
+            saved_macros: Vec::new(),
         }
     }
 }

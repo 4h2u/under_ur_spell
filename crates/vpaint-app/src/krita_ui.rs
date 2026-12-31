@@ -211,7 +211,15 @@ pub(crate) struct KritaSuiteState {
     pub(crate) gamut_anchor_hue: f32,
     pub(crate) hdr_exposure_ev: f32,
     pub(crate) show_macro_recorder: bool,
+    pub(crate) macro_recording: bool,
+    pub(crate) macro_replaying: bool,
+    pub(crate) macro_draft_name: String,
     pub(crate) macro_steps: Vec<vpaint_core::MacroStep>,
+    pub(crate) macro_active_stroke: Option<(Vec<(i32, i32)>, Rgba8, f32, f32, f32, bool)>,
+    pub(crate) macro_record_snapshot: Option<(Vec<usize>, Surface)>,
+    pub(crate) macro_record_view_state: Option<(vpaint_core::SymmetryMode, bool, bool, bool)>,
+    pub(crate) macro_hotkey_capture: Option<usize>,
+    pub(crate) macro_hotkey_error: Option<String>,
 }
 
 impl Default for KritaSuiteState {
@@ -252,7 +260,15 @@ impl Default for KritaSuiteState {
             gamut_anchor_hue: 0.0,
             hdr_exposure_ev: 0.0,
             show_macro_recorder: false,
+            macro_recording: false,
+            macro_replaying: false,
+            macro_draft_name: "Custom Macro".to_owned(),
             macro_steps: Vec::new(),
+            macro_active_stroke: None,
+            macro_record_snapshot: None,
+            macro_record_view_state: None,
+            macro_hotkey_capture: None,
+            macro_hotkey_error: None,
         }
     }
 }
@@ -1960,9 +1976,11 @@ impl EditorApp {
         if apply_now && !self.doc.active_layer().is_group() {
             self.discard_layer_styles_preview();
             let src = self.doc.active_layer().surface.clone();
-            let styled = vpaint_core::apply_layer_styles(&src, &self.krita_suite.layer_style_cfg);
+            let cfg_copy = self.krita_suite.layer_style_cfg;
+            let styled = vpaint_core::apply_layer_styles(&src, &cfg_copy);
             self.record_before_labeled("Layer: Apply Layer Styles");
             self.doc.active_layer_mut().surface = styled;
+            self.record_macro_step(vpaint_core::MacroStep::ApplyLayerStyles(cfg_copy));
             self.dirty = true;
             self.gpu_dirty = true;
             self.clear_partial_upload();
@@ -2581,6 +2599,19 @@ impl EditorApp {
                 self.record_before_labeled(label);
                 self.doc.active_layer_mut().surface = out;
             }
+            match self.krita_suite.color_studio_mode {
+                ColorStudioMode::GamutMask => {
+                    self.record_macro_step(vpaint_core::MacroStep::ApplyGamutMask {
+                        mask: self.krita_suite.gamut_mask,
+                        anchor_hue_deg: self.krita_suite.gamut_anchor_hue,
+                    });
+                }
+                ColorStudioMode::LinearHdr => {
+                    self.record_macro_step(vpaint_core::MacroStep::HdrTonemap {
+                        exposure_ev: self.krita_suite.hdr_exposure_ev,
+                    });
+                }
+            }
             self.dirty = true;
             self.gpu_dirty = true;
             self.clear_partial_upload();
@@ -2598,93 +2629,587 @@ impl EditorApp {
         }
     }
 
-    fn show_macro_recorder_docker(&mut self, ctx: &egui::Context) {
-        if !self.krita_suite.show_macro_recorder {
+    /// Record a semantic macro step when live recording is active (and not replaying),
+    /// and sync the active-layer snapshot so the universal diff tracker does not double-record.
+    pub(crate) fn record_macro_step(&mut self, step: vpaint_core::MacroStep) {
+        if !self.krita_suite.macro_recording || self.krita_suite.macro_replaying {
             return;
         }
+        self.krita_suite.macro_steps.push(step);
+        self.refresh_macro_record_snapshot();
+    }
+
+    fn refresh_macro_record_snapshot(&mut self) {
+        if !self.krita_suite.macro_recording {
+            self.krita_suite.macro_record_snapshot = None;
+            self.krita_suite.macro_record_view_state = None;
+            return;
+        }
+        if !self.doc.active_layer().is_group() {
+            let path = self.active_path();
+            self.krita_suite.macro_record_snapshot =
+                Some((path, self.doc.active_layer().surface.clone()));
+        } else {
+            self.krita_suite.macro_record_snapshot = None;
+        }
+        self.krita_suite.macro_record_view_state = Some((
+            self.symmetry_mode,
+            self.wrap_around_mode,
+            self.view_mirror_x,
+            self.view_mirror_y,
+        ));
+    }
+
+    /// Called once per frame in `EditorApp::update`: captures any pixel mutation
+    /// (shapes, text, gradients, transforms, manga, vector rasterize, plugins, AI, etc.)
+    /// or view toggle that didn't emit a dedicated semantic step.
+    pub(crate) fn poll_macro_recording_diff(&mut self) {
+        if !self.krita_suite.macro_recording || self.krita_suite.macro_replaying {
+            return;
+        }
+        // Detect view state toggles (Symmetry, Wrap-Around, Mirror X/Y).
+        let cur_view = (
+            self.symmetry_mode,
+            self.wrap_around_mode,
+            self.view_mirror_x,
+            self.view_mirror_y,
+        );
+        if let Some(prev) = self.krita_suite.macro_record_view_state {
+            if prev.0 != cur_view.0 {
+                self.krita_suite
+                    .macro_steps
+                    .push(vpaint_core::MacroStep::ViewAction(
+                        vpaint_core::MacroViewAction::SetSymmetry(cur_view.0),
+                    ));
+            }
+            if prev.1 != cur_view.1 {
+                self.krita_suite
+                    .macro_steps
+                    .push(vpaint_core::MacroStep::ViewAction(
+                        vpaint_core::MacroViewAction::ToggleWrapAround,
+                    ));
+            }
+            if prev.2 != cur_view.2 {
+                self.krita_suite
+                    .macro_steps
+                    .push(vpaint_core::MacroStep::ViewAction(
+                        vpaint_core::MacroViewAction::ToggleMirrorX,
+                    ));
+            }
+            if prev.3 != cur_view.3 {
+                self.krita_suite
+                    .macro_steps
+                    .push(vpaint_core::MacroStep::ViewAction(
+                        vpaint_core::MacroViewAction::ToggleMirrorY,
+                    ));
+            }
+        }
+        self.krita_suite.macro_record_view_state = Some(cur_view);
+
+        // Wait until any interactive stroke, drag, floating transform, or live preview finishes
+        // before diffing pixels so intermediate drag frames are never recorded.
+        if self.stroke.is_some()
+            || self.drag.is_some()
+            || self.floating_shape.is_some()
+            || self.paste_transform.is_some()
+            || self.live_effect_preview.is_some()
+            || self.krita_suite.transform.preview_base.is_some()
+            || self.krita_suite.layer_styles_preview_base.is_some()
+            || self.krita_suite.color_studio_preview_base.is_some()
+            || self.doc.active_layer().is_group()
+        {
+            return;
+        }
+        let path = self.active_path();
+        let should_diff = self
+            .krita_suite
+            .macro_record_snapshot
+            .as_ref()
+            .is_some_and(|(snap_path, _)| snap_path == &path);
+        if should_diff {
+            let label = self
+                .history
+                .undo_labels()
+                .next()
+                .map(|s| s.to_owned())
+                .unwrap_or_else(|| "Canvas Edit".to_owned());
+            let patch = self
+                .krita_suite
+                .macro_record_snapshot
+                .as_ref()
+                .and_then(|(_, before)| {
+                    vpaint_core::encode_surface_diff_patch(
+                        before,
+                        &self.doc.active_layer().surface,
+                        label,
+                    )
+                });
+            if let Some(step) = patch {
+                self.krita_suite.macro_steps.push(step);
+                self.krita_suite.macro_record_snapshot =
+                    Some((path, self.doc.active_layer().surface.clone()));
+            }
+        } else {
+            self.krita_suite.macro_record_snapshot =
+                Some((path, self.doc.active_layer().surface.clone()));
+        }
+    }
+
+    /// Execute a sequence of `MacroStep`s with full app capabilities (GPU effects,
+    /// strokes, fills, patches, transforms, tools, layers, selections, and view toggles).
+    pub(crate) fn execute_macro_steps(&mut self, name: &str, steps: &[vpaint_core::MacroStep]) {
+        if steps.is_empty() {
+            return;
+        }
+        let prev_replaying = self.krita_suite.macro_replaying;
+        self.krita_suite.macro_replaying = true;
+        for step in steps {
+            match step {
+                vpaint_core::MacroStep::ApplyEffect(spec) => {
+                    self.apply_effect_to_active_layer(*spec);
+                }
+                vpaint_core::MacroStep::ApplyGamutMask {
+                    mask,
+                    anchor_hue_deg,
+                } => {
+                    if !self.doc.active_layer().is_group() {
+                        let mut out = Surface::transparent(self.doc.width(), self.doc.height());
+                        vpaint_core::apply_gamut_mask_into(
+                            &self.doc.active_layer().surface,
+                            &mut out,
+                            *mask,
+                            *anchor_hue_deg,
+                        );
+                        self.record_before_labeled("Macro: Gamut Mask");
+                        self.doc.active_layer_mut().surface = out;
+                        self.dirty = true;
+                        self.gpu_dirty = true;
+                        self.clear_partial_upload();
+                    }
+                }
+                vpaint_core::MacroStep::ApplyLayerStyles(cfg) => {
+                    if !self.doc.active_layer().is_group() {
+                        let styled =
+                            vpaint_core::apply_layer_styles(&self.doc.active_layer().surface, cfg);
+                        self.record_before_labeled("Macro: Layer Styles");
+                        self.doc.active_layer_mut().surface = styled;
+                        self.dirty = true;
+                        self.gpu_dirty = true;
+                        self.clear_partial_upload();
+                    }
+                }
+                vpaint_core::MacroStep::HdrTonemap { exposure_ev } => {
+                    if !self.doc.active_layer().is_group() {
+                        let mut out = Surface::transparent(self.doc.width(), self.doc.height());
+                        vpaint_core::apply_hdr_tonemap_into(
+                            &self.doc.active_layer().surface,
+                            &mut out,
+                            *exposure_ev,
+                        );
+                        self.record_before_labeled("Macro: HDR Tonemap");
+                        self.doc.active_layer_mut().surface = out;
+                        self.dirty = true;
+                        self.gpu_dirty = true;
+                        self.clear_partial_upload();
+                    }
+                }
+                vpaint_core::MacroStep::FlipHorizontal => self.flip_active_layer(true),
+                vpaint_core::MacroStep::FlipVertical => self.flip_active_layer(false),
+                vpaint_core::MacroStep::RotateLayer { degrees } => {
+                    self.rotate_active_layer(*degrees);
+                }
+                vpaint_core::MacroStep::RotateImage { clockwise } => {
+                    self.rotate_quarter(*clockwise);
+                }
+                vpaint_core::MacroStep::PaintStroke {
+                    points,
+                    color,
+                    radius,
+                    hardness,
+                    opacity,
+                    erase,
+                } => {
+                    if !self.doc.active_layer().is_group() && !points.is_empty() {
+                        self.record_before_labeled("Macro: Stroke");
+                        let settings = vpaint_core::BrushSettings {
+                            radius: *radius,
+                            hardness: *hardness,
+                            opacity: *opacity,
+                            ..vpaint_core::BrushSettings::default()
+                        };
+                        let kind = if *erase {
+                            vpaint_core::BrushKind::Erase
+                        } else {
+                            vpaint_core::BrushKind::Paint
+                        };
+                        let (surface, selection) =
+                            self.doc.active_layer_surface_and_selection_mut();
+                        if points.len() == 1 {
+                            let p = Point::new(points[0].0, points[0].1);
+                            let _ = vpaint_core::paint_line_dirty(
+                                surface, selection, *color, &settings, kind, p, p,
+                            );
+                        } else {
+                            for (i, w) in points.windows(2).enumerate() {
+                                let from = Point::new(w[0].0, w[0].1);
+                                let to = Point::new(w[1].0, w[1].1);
+                                if i == 0 {
+                                    let _ = vpaint_core::paint_line_dirty(
+                                        surface, selection, *color, &settings, kind, from, to,
+                                    );
+                                } else {
+                                    let _ = vpaint_core::paint_line_dirty_continue(
+                                        surface, selection, *color, &settings, kind, from, to,
+                                    );
+                                }
+                            }
+                        }
+                        self.dirty = true;
+                        self.gpu_dirty = true;
+                        self.clear_partial_upload();
+                    }
+                }
+                vpaint_core::MacroStep::FloodFill {
+                    x,
+                    y,
+                    color,
+                    tolerance,
+                    contiguous,
+                } => {
+                    if !self.doc.active_layer().is_group() {
+                        self.record_before_labeled("Macro: Flood Fill");
+                        let (surface, selection) =
+                            self.doc.active_layer_surface_and_selection_mut();
+                        let _ = crate::ops::flood_fill_ex(
+                            surface,
+                            None,
+                            selection,
+                            Point::new(*x, *y),
+                            *color,
+                            *tolerance,
+                            *contiguous,
+                        );
+                        self.dirty = true;
+                        self.gpu_dirty = true;
+                        self.clear_partial_upload();
+                    }
+                }
+                vpaint_core::MacroStep::SelectTool(tool) => self.select_tool(*tool),
+                vpaint_core::MacroStep::SetColor { primary, secondary } => {
+                    if let Some(c) = primary {
+                        self.color = *c;
+                    }
+                    if let Some(c) = secondary {
+                        self.color2 = *c;
+                    }
+                }
+                vpaint_core::MacroStep::LayerAction(act) => match act {
+                    vpaint_core::MacroLayerAction::AddLayer => self.add_layer(),
+                    vpaint_core::MacroLayerAction::DuplicateLayer => self.duplicate_active_layer(),
+                    vpaint_core::MacroLayerAction::DeleteLayer => self.delete_active_layer(),
+                    vpaint_core::MacroLayerAction::MergeDown => self.merge_down_active(),
+                    vpaint_core::MacroLayerAction::Flatten => self.flatten_document(),
+                    vpaint_core::MacroLayerAction::ToggleVisibility => {
+                        self.toggle_active_layer_visibility();
+                    }
+                    vpaint_core::MacroLayerAction::SetOpacity(v) => {
+                        self.record_before_labeled("Macro: Layer Opacity");
+                        self.set_active_layer_opacity(*v);
+                    }
+                    vpaint_core::MacroLayerAction::ToggleGreyout => {
+                        let path = self.active_path();
+                        let next = !self.doc.active_layer().greyout;
+                        self.set_layer_greyout_at(&path, next);
+                    }
+                },
+                vpaint_core::MacroStep::ViewAction(act) => match act {
+                    vpaint_core::MacroViewAction::SetSymmetry(mode) => {
+                        self.symmetry_mode = *mode;
+                    }
+                    vpaint_core::MacroViewAction::ToggleWrapAround => {
+                        self.wrap_around_mode = !self.wrap_around_mode;
+                    }
+                    vpaint_core::MacroViewAction::ToggleMirrorX => {
+                        self.view_mirror_x = !self.view_mirror_x;
+                    }
+                    vpaint_core::MacroViewAction::ToggleMirrorY => {
+                        self.view_mirror_y = !self.view_mirror_y;
+                    }
+                    vpaint_core::MacroViewAction::ZoomReset => self.set_zoom(1.0),
+                    vpaint_core::MacroViewAction::FitToWindow => self.fit_pending = true,
+                },
+                vpaint_core::MacroStep::SelectionAction(act) => match act {
+                    vpaint_core::MacroSelectionAction::SelectAll => self.select_all_selection(),
+                    vpaint_core::MacroSelectionAction::Deselect => self.deselect(),
+                    vpaint_core::MacroSelectionAction::InvertSelection => self.invert_selection(),
+                    vpaint_core::MacroSelectionAction::DeleteSelection => self.delete_selection(),
+                    vpaint_core::MacroSelectionAction::FillSelectionPrimary => {
+                        self.fill_selection_with_primary();
+                    }
+                },
+                vpaint_core::MacroStep::PaintPatch {
+                    label,
+                    x,
+                    y,
+                    width,
+                    height,
+                    rgba_rle,
+                } => {
+                    if !self.doc.active_layer().is_group() {
+                        self.record_before_labeled(format!("Macro: {label}"));
+                        vpaint_core::apply_paint_patch(
+                            &mut self.doc.active_layer_mut().surface,
+                            *x,
+                            *y,
+                            *width,
+                            *height,
+                            rgba_rle,
+                        );
+                        self.dirty = true;
+                        self.gpu_dirty = true;
+                        self.clear_partial_upload();
+                    }
+                }
+            }
+        }
+        self.krita_suite.macro_replaying = prev_replaying;
+        self.refresh_macro_record_snapshot();
+        self.status = format!("Macro '{name}' executed ({} steps)", steps.len());
+    }
+
+    /// Check if a pressed key combination matches any saved macro's assigned hotkey.
+    pub(crate) fn try_trigger_macro_hotkey(&mut self, ctx: &egui::Context) -> bool {
+        if self.saved_macros.is_empty() {
+            return false;
+        }
+        let Some(pressed) = capture_pressed_macro_hotkey(ctx) else {
+            return false;
+        };
+        let found = self
+            .saved_macros
+            .iter()
+            .position(|m| m.hotkey.as_ref() == Some(&pressed));
+        if let Some(idx) = found {
+            let name = self.saved_macros[idx].name.clone();
+            let steps = self.saved_macros[idx].steps.clone();
+            self.execute_macro_steps(&name, &steps);
+            return true;
+        }
+        false
+    }
+
+    fn show_macro_recorder_docker(&mut self, ctx: &egui::Context) {
+        if !self.krita_suite.show_macro_recorder {
+            self.krita_suite.macro_hotkey_capture = None;
+            return;
+        }
+        // Handle live hotkey capture for a saved macro before rendering UI.
+        if let Some(capture_idx) = self.krita_suite.macro_hotkey_capture {
+            if capture_idx >= self.saved_macros.len() {
+                self.krita_suite.macro_hotkey_capture = None;
+            } else {
+                let (esc, clear_key) = ctx.input(|i| {
+                    let plain = !i.modifiers.ctrl
+                        && !i.modifiers.command
+                        && !i.modifiers.alt
+                        && !i.modifiers.shift;
+                    (
+                        i.key_pressed(egui::Key::Escape),
+                        plain
+                            && (i.key_pressed(egui::Key::Backspace)
+                                || i.key_pressed(egui::Key::Delete)),
+                    )
+                });
+                if esc {
+                    self.krita_suite.macro_hotkey_capture = None;
+                    self.krita_suite.macro_hotkey_error = None;
+                } else if clear_key {
+                    self.saved_macros[capture_idx].hotkey = None;
+                    self.krita_suite.macro_hotkey_capture = None;
+                    self.krita_suite.macro_hotkey_error = None;
+                    self.settings_dirty = true;
+                    self.status = format!(
+                        "Cleared hotkey for macro '{}'",
+                        self.saved_macros[capture_idx].name
+                    );
+                } else if let Some(candidate) = capture_pressed_macro_hotkey(ctx) {
+                    if let Some(conflict) =
+                        check_macro_hotkey_conflict(&candidate, capture_idx, &self.saved_macros)
+                    {
+                        self.krita_suite.macro_hotkey_error = Some(format!(
+                            "Hotkey {} is already used by: {conflict}",
+                            candidate.format_label()
+                        ));
+                    } else {
+                        let label = candidate.format_label();
+                        let name = self.saved_macros[capture_idx].name.clone();
+                        self.saved_macros[capture_idx].hotkey = Some(candidate);
+                        self.krita_suite.macro_hotkey_capture = None;
+                        self.krita_suite.macro_hotkey_error = None;
+                        self.settings_dirty = true;
+                        self.status = format!("Assigned hotkey {label} to macro '{name}'");
+                    }
+                }
+            }
+        }
+
         let mut open = true;
-        let mut run_now = false;
+        let mut run_draft = false;
+        let mut save_to_library = false;
         let mut open_save = false;
         let mut open_load = false;
+        let mut run_saved: Option<usize> = None;
+        let mut load_saved: Option<usize> = None;
+        let mut delete_saved: Option<usize> = None;
         let accent = self.accent_color();
-        egui::Window::new("Action Macro Recorder & Batch Runner")
+        egui::Window::new("Action Macro Recorder & Hotkeys")
             .id(egui::Id::new("vpaint_macro_recorder_docker"))
             .open(&mut open)
-            .default_width(330.0)
+            .default_width(370.0)
             .frame(
                 egui::Frame::window(&ctx.style())
                     .stroke(egui::Stroke::new(1.5_f32, accent)),
             )
             .show(ctx, |ui| {
-                ui.label("Add Action Step:");
-                ui.horizontal_wrapped(|ui| {
-                    if crate::theme::small_button(ui, "+ Flip H").clicked() {
-                        self.krita_suite
-                            .macro_steps
-                            .push(vpaint_core::MacroStep::FlipHorizontal);
-                    }
-                    if crate::theme::small_button(ui, "+ Flip V").clicked() {
-                        self.krita_suite
-                            .macro_steps
-                            .push(vpaint_core::MacroStep::FlipVertical);
-                    }
-                    if crate::theme::small_button(ui, "+ HDR Tonemap").clicked() {
-                        self.krita_suite
-                            .macro_steps
-                            .push(vpaint_core::MacroStep::HdrTonemap {
-                                exposure_ev: self.krita_suite.hdr_exposure_ev,
-                            });
-                    }
-                    if crate::theme::small_button(ui, "+ Gamut Mask").clicked() {
-                        self.krita_suite
-                            .macro_steps
-                            .push(vpaint_core::MacroStep::ApplyGamutMask {
-                                mask: self.krita_suite.gamut_mask,
-                                anchor_hue_deg: self.krita_suite.gamut_anchor_hue,
-                            });
-                    }
-                    if crate::theme::small_button(ui, "+ Layer Styles").clicked() {
-                        self.krita_suite.macro_steps.push(
-                            vpaint_core::MacroStep::ApplyLayerStyles(
-                                self.krita_suite.layer_style_cfg,
-                            ),
+                // Live Recording controls
+                ui.horizontal(|ui| {
+                    if self.krita_suite.macro_recording {
+                        let stop_btn = egui::Button::new(
+                            egui::RichText::new("■ Stop Recording")
+                                .strong()
+                                .color(egui::Color32::from_rgb(255, 96, 96)),
                         );
+                        if ui.add(stop_btn).clicked() {
+                            self.krita_suite.macro_recording = false;
+                            self.krita_suite.macro_active_stroke = None;
+                            self.krita_suite.macro_record_snapshot = None;
+                            self.krita_suite.macro_record_view_state = None;
+                            self.status = format!(
+                                "Macro recording stopped ({} steps)",
+                                self.krita_suite.macro_steps.len()
+                            );
+                        }
+                        ui.colored_label(
+                            egui::Color32::from_rgb(255, 110, 110),
+                            format!("● REC ({} steps)", self.krita_suite.macro_steps.len()),
+                        );
+                    } else {
+                        if crate::theme::button(ui, "● Record Actions").clicked() {
+                            self.krita_suite.macro_recording = true;
+                            self.krita_suite.macro_active_stroke = None;
+                            self.refresh_macro_record_snapshot();
+                            self.status =
+                                "Macro recording started — effects, drawings, layers & view changes are captured."
+                                    .to_owned();
+                        }
+                        ui.weak("Records effects, strokes, shapes, layers & view");
                     }
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("Name:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.krita_suite.macro_draft_name)
+                            .desired_width(170.0),
+                    );
+                    if ui
+                        .add_enabled(
+                            !self.krita_suite.macro_steps.is_empty(),
+                            crate::theme::CornerButton::new("Save to Library"),
+                        )
+                        .clicked()
+                    {
+                        save_to_library = true;
+                    }
+                });
+                ui.collapsing("Quick-Add Steps", |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if crate::theme::small_button(ui, "+ Flip H").clicked() {
+                            self.krita_suite
+                                .macro_steps
+                                .push(vpaint_core::MacroStep::FlipHorizontal);
+                        }
+                        if crate::theme::small_button(ui, "+ Flip V").clicked() {
+                            self.krita_suite
+                                .macro_steps
+                                .push(vpaint_core::MacroStep::FlipVertical);
+                        }
+                        if crate::theme::small_button(ui, "+ HDR Tonemap").clicked() {
+                            self.krita_suite
+                                .macro_steps
+                                .push(vpaint_core::MacroStep::HdrTonemap {
+                                    exposure_ev: self.krita_suite.hdr_exposure_ev,
+                                });
+                        }
+                        if crate::theme::small_button(ui, "+ Gamut Mask").clicked() {
+                            self.krita_suite
+                                .macro_steps
+                                .push(vpaint_core::MacroStep::ApplyGamutMask {
+                                    mask: self.krita_suite.gamut_mask,
+                                    anchor_hue_deg: self.krita_suite.gamut_anchor_hue,
+                                });
+                        }
+                        if crate::theme::small_button(ui, "+ Layer Styles").clicked() {
+                            self.krita_suite.macro_steps.push(
+                                vpaint_core::MacroStep::ApplyLayerStyles(
+                                    self.krita_suite.layer_style_cfg,
+                                ),
+                            );
+                        }
+                        if let Some(last_eff) = self.last_effect
+                            && crate::theme::small_button(
+                                ui,
+                                format!("+ Last Effect ({})", last_eff.label()),
+                            )
+                            .clicked()
+                        {
+                            self.krita_suite
+                                .macro_steps
+                                .push(vpaint_core::MacroStep::ApplyEffect(last_eff));
+                        }
+                    });
                 });
                 ui.separator();
                 let mut remove_idx = None;
                 let mut swap_pair = None;
                 let len = self.krita_suite.macro_steps.len();
-                for (i, step) in self.krita_suite.macro_steps.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.label(format!("{}. {}", i + 1, step.label()));
-                        if i > 0 && crate::theme::small_button(ui, "↑").clicked() {
-                            swap_pair = Some((i, i - 1));
+                egui::ScrollArea::vertical()
+                    .id_salt("vpaint_macro_steps_scroll")
+                    .max_height(150.0)
+                    .show(ui, |ui| {
+                        if len == 0 {
+                            ui.weak("No steps yet. Press ● Record Actions and perform any edits.");
                         }
-                        if i + 1 < len && crate::theme::small_button(ui, "↓").clicked() {
-                            swap_pair = Some((i, i + 1));
-                        }
-                        if crate::theme::small_button(ui, "✕").clicked() {
-                            remove_idx = Some(i);
+                        for (i, step) in self.krita_suite.macro_steps.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.label(format!("{}. {}", i + 1, step.label()));
+                                if i > 0 && crate::theme::small_button(ui, "↑").clicked() {
+                                    swap_pair = Some((i, i - 1));
+                                }
+                                if i + 1 < len && crate::theme::small_button(ui, "↓").clicked() {
+                                    swap_pair = Some((i, i + 1));
+                                }
+                                if crate::theme::small_button(ui, "✕").clicked() {
+                                    remove_idx = Some(i);
+                                }
+                            });
                         }
                     });
-                }
                 if let Some((a, b)) = swap_pair {
                     self.krita_suite.macro_steps.swap(a, b);
                 }
                 if let Some(i) = remove_idx {
                     self.krita_suite.macro_steps.remove(i);
                 }
-                ui.separator();
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui
                         .add_enabled(
                             !self.krita_suite.macro_steps.is_empty(),
-                            crate::theme::CornerButton::new("Run Macro"),
+                            crate::theme::CornerButton::new("▶ Run Draft"),
                         )
                         .clicked()
                     {
-                        run_now = true;
+                        run_draft = true;
                     }
                     if !self.krita_suite.macro_steps.is_empty()
                         && crate::theme::small_button(ui, "Clear").clicked()
@@ -2694,32 +3219,128 @@ impl EditorApp {
                     if ui
                         .add_enabled(
                             !self.krita_suite.macro_steps.is_empty(),
-                            crate::theme::CornerButton::new("Save Macro…"),
+                            crate::theme::CornerButton::new("Export…"),
                         )
                         .clicked()
                     {
                         open_save = true;
                     }
-                    if crate::theme::small_button(ui, "Load Macro…").clicked() {
+                    if crate::theme::small_button(ui, "Import…").clicked() {
                         open_load = true;
                     }
                 });
+
+                ui.separator();
+                ui.strong("Saved Macros & Custom Hotkeys");
+                if let Some(err) = &self.krita_suite.macro_hotkey_error {
+                    ui.colored_label(egui::Color32::from_rgb(255, 100, 100), err);
+                }
+                if self.krita_suite.macro_hotkey_capture.is_some() {
+                    ui.colored_label(
+                        accent,
+                        "Press desired key combo… (Esc = cancel, Backspace = clear)",
+                    );
+                }
+                egui::ScrollArea::vertical()
+                    .id_salt("vpaint_saved_macros_scroll")
+                    .max_height(180.0)
+                    .show(ui, |ui| {
+                        if self.saved_macros.is_empty() {
+                            ui.weak("Save a macro above to assign a custom hotkey.");
+                        }
+                        for i in 0..self.saved_macros.len() {
+                            let name = self.saved_macros[i].name.clone();
+                            let step_count = self.saved_macros[i].steps.len();
+                            let hk_label = self.saved_macros[i]
+                                .hotkey
+                                .as_ref()
+                                .map(|h| h.format_label())
+                                .unwrap_or_else(|| "Set Hotkey…".to_owned());
+                            let capturing = self.krita_suite.macro_hotkey_capture == Some(i);
+                            ui.horizontal(|ui| {
+                                if crate::theme::small_button(ui, "▶")
+                                    .on_hover_text("Run macro")
+                                    .clicked()
+                                {
+                                    run_saved = Some(i);
+                                }
+                                ui.label(format!("{name} ({step_count})"));
+                                let btn_text = if capturing {
+                                    egui::RichText::new("Press key…").strong().color(accent)
+                                } else {
+                                    egui::RichText::new(hk_label).monospace()
+                                };
+                                if ui
+                                    .small_button(btn_text)
+                                    .on_hover_text("Click to assign or clear a custom hotkey")
+                                    .clicked()
+                                {
+                                    if capturing {
+                                        self.krita_suite.macro_hotkey_capture = None;
+                                    } else {
+                                        self.krita_suite.macro_hotkey_capture = Some(i);
+                                        self.krita_suite.macro_hotkey_error = None;
+                                    }
+                                }
+                                if crate::theme::small_button(ui, "✎")
+                                    .on_hover_text("Load steps into draft editor")
+                                    .clicked()
+                                {
+                                    load_saved = Some(i);
+                                }
+                                if crate::theme::small_button(ui, "✕")
+                                    .on_hover_text("Delete saved macro")
+                                    .clicked()
+                                {
+                                    delete_saved = Some(i);
+                                }
+                            });
+                        }
+                    });
             });
 
-        if run_now && !self.doc.active_layer().is_group() {
-            let out = vpaint_core::run_macro_on_surface(
-                &self.doc.active_layer().surface,
-                &self.krita_suite.macro_steps,
-            );
-            self.record_before_labeled("Macro: Run Actions");
-            self.doc.active_layer_mut().surface = out;
-            self.dirty = true;
-            self.gpu_dirty = true;
-            self.clear_partial_upload();
-            self.status = format!(
-                "Macro executed ({} steps)",
-                self.krita_suite.macro_steps.len()
-            );
+        if save_to_library && !self.krita_suite.macro_steps.is_empty() {
+            let name = if self.krita_suite.macro_draft_name.trim().is_empty() {
+                format!("Macro {}", self.saved_macros.len() + 1)
+            } else {
+                self.krita_suite.macro_draft_name.trim().to_owned()
+            };
+            if let Some(existing) = self.saved_macros.iter_mut().find(|m| m.name == name) {
+                existing.steps = self.krita_suite.macro_steps.clone();
+            } else {
+                self.saved_macros.push(vpaint_core::ActionMacro {
+                    name: name.clone(),
+                    hotkey: None,
+                    steps: self.krita_suite.macro_steps.clone(),
+                });
+            }
+            self.settings_dirty = true;
+            self.status = format!("Saved macro '{name}' to library");
+        }
+        if run_draft && !self.krita_suite.macro_steps.is_empty() {
+            let name = self.krita_suite.macro_draft_name.clone();
+            let steps = self.krita_suite.macro_steps.clone();
+            self.execute_macro_steps(&name, &steps);
+        }
+        if let Some(i) = run_saved
+            && i < self.saved_macros.len()
+        {
+            let name = self.saved_macros[i].name.clone();
+            let steps = self.saved_macros[i].steps.clone();
+            self.execute_macro_steps(&name, &steps);
+        }
+        if let Some(i) = load_saved
+            && i < self.saved_macros.len()
+        {
+            self.krita_suite.macro_draft_name = self.saved_macros[i].name.clone();
+            self.krita_suite.macro_steps = self.saved_macros[i].steps.clone();
+        }
+        if let Some(i) = delete_saved
+            && i < self.saved_macros.len()
+        {
+            self.saved_macros.remove(i);
+            self.krita_suite.macro_hotkey_capture = None;
+            self.settings_dirty = true;
         }
         if open_save {
             self.open_dialog(FileDialog::SaveMacro);
@@ -2729,8 +3350,193 @@ impl EditorApp {
         }
         if !open {
             self.krita_suite.show_macro_recorder = false;
+            self.krita_suite.macro_hotkey_capture = None;
         }
     }
+}
+
+/// Convert an `egui::Key` to a canonical, human-readable string for `MacroHotkey`.
+pub(crate) fn egui_key_to_macro_name(key: egui::Key) -> Option<&'static str> {
+    use egui::Key;
+    Some(match key {
+        Key::A => "A",
+        Key::B => "B",
+        Key::C => "C",
+        Key::D => "D",
+        Key::E => "E",
+        Key::F => "F",
+        Key::G => "G",
+        Key::H => "H",
+        Key::I => "I",
+        Key::J => "J",
+        Key::K => "K",
+        Key::L => "L",
+        Key::M => "M",
+        Key::N => "N",
+        Key::O => "O",
+        Key::P => "P",
+        Key::Q => "Q",
+        Key::R => "R",
+        Key::S => "S",
+        Key::T => "T",
+        Key::U => "U",
+        Key::V => "V",
+        Key::W => "W",
+        Key::X => "X",
+        Key::Y => "Y",
+        Key::Z => "Z",
+        Key::Num0 => "0",
+        Key::Num1 => "1",
+        Key::Num2 => "2",
+        Key::Num3 => "3",
+        Key::Num4 => "4",
+        Key::Num5 => "5",
+        Key::Num6 => "6",
+        Key::Num7 => "7",
+        Key::Num8 => "8",
+        Key::Num9 => "9",
+        Key::F1 => "F1",
+        Key::F2 => "F2",
+        Key::F3 => "F3",
+        Key::F4 => "F4",
+        Key::F5 => "F5",
+        Key::F6 => "F6",
+        Key::F7 => "F7",
+        Key::F8 => "F8",
+        Key::F9 => "F9",
+        Key::F10 => "F10",
+        Key::F11 => "F11",
+        Key::F12 => "F12",
+        Key::Home => "Home",
+        Key::End => "End",
+        Key::Insert => "Insert",
+        Key::PageUp => "PgUp",
+        Key::PageDown => "PgDn",
+        Key::ArrowUp => "Up",
+        Key::ArrowDown => "Down",
+        Key::ArrowLeft => "Left",
+        Key::ArrowRight => "Right",
+        Key::Comma => ",",
+        Key::Period => ".",
+        Key::Semicolon => ";",
+        Key::Slash => "/",
+        Key::Backslash => "\\",
+        Key::OpenBracket => "[",
+        Key::CloseBracket => "]",
+        Key::Minus => "-",
+        Key::Plus | Key::Equals => "+",
+        Key::Tab => "Tab",
+        Key::Space => "Space",
+        Key::Enter => "Enter",
+        Key::Escape => "Escape",
+        Key::Delete => "Delete",
+        Key::Backspace => "Backspace",
+        _ => return None,
+    })
+}
+
+fn capture_pressed_macro_hotkey(ctx: &egui::Context) -> Option<vpaint_core::MacroHotkey> {
+    ctx.input(|i| {
+        let ctrl = i.modifiers.ctrl || i.modifiers.command;
+        let alt = i.modifiers.alt;
+        let shift = i.modifiers.shift;
+        for ev in &i.events {
+            if let egui::Event::Key {
+                key,
+                pressed: true,
+                repeat: false,
+                ..
+            } = ev
+                && let Some(name) = egui_key_to_macro_name(*key)
+            {
+                return Some(vpaint_core::MacroHotkey::new(ctrl, alt, shift, name));
+            }
+        }
+        None
+    })
+}
+
+fn normalize_builtin_combo(combo: &str) -> Option<vpaint_core::MacroHotkey> {
+    let mut ctrl = false;
+    let mut alt = false;
+    let mut shift = false;
+    let mut key: Option<String> = None;
+    for raw in combo.split('+') {
+        let part = raw.trim();
+        if part.is_empty() {
+            // Handles "Ctrl++" where the trailing '+' splits into empty pieces.
+            key = Some("+".to_owned());
+            continue;
+        }
+        match part {
+            "Ctrl" => ctrl = true,
+            "Alt" => alt = true,
+            "Shift" => shift = true,
+            other => key = Some(other.to_owned()),
+        }
+    }
+    Some(vpaint_core::MacroHotkey::new(ctrl, alt, shift, key?))
+}
+
+/// Returns `Some(conflict_description)` if `candidate` is already occupied by a
+/// built-in shortcut, tool key, reserved key, or another saved macro.
+pub(crate) fn check_macro_hotkey_conflict(
+    candidate: &vpaint_core::MacroHotkey,
+    target_idx: usize,
+    saved_macros: &[vpaint_core::ActionMacro],
+) -> Option<String> {
+    // Reserved navigation/confirmation keys (bare)
+    if !candidate.ctrl && !candidate.alt && !candidate.shift {
+        match candidate.key.as_str() {
+            "Escape" | "Enter" | "Space" | "Tab" => {
+                return Some(format!("Reserved key ({})", candidate.key));
+            }
+            _ => {}
+        }
+    }
+    // Check Ctrl+1..9 tab switching
+    if candidate.ctrl
+        && !candidate.alt
+        && !candidate.shift
+        && matches!(
+            candidate.key.as_str(),
+            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
+        )
+    {
+        return Some(format!("Switch to Tab {}", candidate.key));
+    }
+    // Check Ctrl+Shift+Z (Redo alias)
+    if candidate.ctrl && !candidate.alt && candidate.shift && candidate.key == "Z" {
+        return Some("Redo".to_owned());
+    }
+    // Check all PAINTNET_MENU_SHORTCUTS (including '/' alternatives)
+    for &(combos, action) in crate::app::PAINTNET_MENU_SHORTCUTS {
+        for part in combos.split('/') {
+            if let Some(parsed) = normalize_builtin_combo(part.trim())
+                && &parsed == candidate
+            {
+                return Some(action.to_owned());
+            }
+        }
+    }
+    // Check all Tool shortcuts (bare and Shift+ group cycling)
+    if !candidate.ctrl && !candidate.alt {
+        for tool in vpaint_core::Tool::ALL {
+            if let Some(ch) = tool.shortcut() {
+                let upper = ch.to_ascii_uppercase().to_string();
+                if candidate.key == upper {
+                    return Some(format!("Tool: {}", tool.label()));
+                }
+            }
+        }
+    }
+    // Check other saved macros
+    for (i, m) in saved_macros.iter().enumerate() {
+        if i != target_idx && m.hotkey.as_ref() == Some(candidate) {
+            return Some(format!("Macro \"{}\"", m.name));
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -2786,6 +3592,88 @@ mod tests {
         assert_ne!(
             app.krita_suite.references[0].id,
             app.krita_suite.references[1].id
+        );
+    }
+
+    #[test]
+    fn macro_hotkey_conflict_detection_and_live_recording_replay() {
+        use vpaint_core::{ActionMacro, EffectSpec, MacroHotkey, MacroStep, SymmetryMode};
+
+        let saved = vec![
+            ActionMacro {
+                name: "First".into(),
+                hotkey: Some(MacroHotkey::new(false, true, false, "1")),
+                steps: vec![MacroStep::FlipHorizontal],
+            },
+            ActionMacro {
+                name: "Second".into(),
+                hotkey: None,
+                steps: vec![MacroStep::FlipVertical],
+            },
+        ];
+        // Built-in menu, tool, tab, and reserved shortcuts must be rejected.
+        assert!(check_macro_hotkey_conflict(&MacroHotkey::new(true, false, false, "S"), 1, &saved).is_some());
+        assert!(check_macro_hotkey_conflict(&MacroHotkey::new(false, false, false, "B"), 1, &saved).is_some());
+        assert!(check_macro_hotkey_conflict(&MacroHotkey::new(true, false, false, "1"), 1, &saved).is_some());
+        assert!(check_macro_hotkey_conflict(&MacroHotkey::new(false, false, false, "F5"), 1, &saved).is_some());
+        assert!(check_macro_hotkey_conflict(&MacroHotkey::new(false, false, false, "Escape"), 1, &saved).is_some());
+        // Conflict with another macro must be rejected; same index is allowed.
+        assert!(check_macro_hotkey_conflict(&MacroHotkey::new(false, true, false, "1"), 1, &saved).is_some());
+        assert!(check_macro_hotkey_conflict(&MacroHotkey::new(false, true, false, "1"), 0, &saved).is_none());
+        // Free hotkeys (e.g. Alt+2, F2, Ctrl+Alt+K) are allowed.
+        assert!(check_macro_hotkey_conflict(&MacroHotkey::new(false, true, false, "2"), 1, &saved).is_none());
+        assert!(check_macro_hotkey_conflict(&MacroHotkey::new(false, false, false, "F2"), 1, &saved).is_none());
+        assert!(check_macro_hotkey_conflict(&MacroHotkey::new(true, true, false, "K"), 1, &saved).is_none());
+
+        // Live recording captures effects with settings, view toggles, and universal pixel edits.
+        let mut doc = Document::new(8, 8);
+        doc.active_layer_mut().surface.fill(Rgba8::opaque(40, 80, 120));
+        let mut app = EditorApp::test_new(doc);
+        app.krita_suite.macro_recording = true;
+        app.refresh_macro_record_snapshot();
+
+        app.apply_effect_to_active_layer(EffectSpec::Invert);
+        app.symmetry_mode = SymmetryMode::Horizontal;
+        app.poll_macro_recording_diff();
+        // Direct arbitrary pixel mutation (simulating shape/text/plugin) -> PaintPatch
+        app.doc
+            .active_layer_mut()
+            .surface
+            .set(Point::new(3, 4), Rgba8::opaque(1, 2, 3));
+        app.poll_macro_recording_diff();
+        app.krita_suite.macro_recording = false;
+
+        assert!(app
+            .krita_suite
+            .macro_steps
+            .iter()
+            .any(|s| matches!(s, MacroStep::ApplyEffect(EffectSpec::Invert))));
+        assert!(app.krita_suite.macro_steps.iter().any(|s| matches!(
+            s,
+            MacroStep::ViewAction(vpaint_core::MacroViewAction::SetSymmetry(
+                SymmetryMode::Horizontal
+            ))
+        )));
+        assert!(app
+            .krita_suite
+            .macro_steps
+            .iter()
+            .any(|s| matches!(s, MacroStep::PaintPatch { .. })));
+
+        // Replay onto a fresh document reproduces all recorded changes.
+        let recorded = app.krita_suite.macro_steps.clone();
+        let mut doc2 = Document::new(8, 8);
+        doc2.active_layer_mut().surface.fill(Rgba8::opaque(40, 80, 120));
+        let mut app2 = EditorApp::test_new(doc2);
+        app2.execute_macro_steps("Test", &recorded);
+        assert_eq!(app2.symmetry_mode, SymmetryMode::Horizontal);
+        assert_eq!(
+            app2.doc.active_layer().surface.get(Point::new(3, 4)),
+            Some(Rgba8::opaque(1, 2, 3))
+        );
+        assert_eq!(
+            app2.doc.active_layer().surface.get(Point::new(0, 0)),
+            Some(Rgba8::opaque(215, 175, 135))
         );
     }
 }

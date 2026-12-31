@@ -2622,6 +2622,7 @@ pub(crate) struct EditorApp {
     pub(crate) show_settings_dialog: bool,
     pub(crate) show_visualizer_dialog: bool,
     pub(crate) visualizer: crate::visualizer::VisualizerSettings,
+    pub(crate) saved_macros: Vec<vpaint_core::ActionMacro>,
     pub(crate) visualizer_status: String,
     pub(crate) visualizer_bands: Vec<f32>,
     pub(crate) audio: crate::visualizer::AudioSession,
@@ -3469,6 +3470,7 @@ impl EditorApp {
             show_settings_dialog: false,
             show_visualizer_dialog: false,
             visualizer: settings.visualizer.clone(),
+            saved_macros: settings.saved_macros.clone(),
             visualizer_status: "Off".to_owned(),
             visualizer_bands: Vec::new(),
             audio: crate::visualizer::AudioSession::idle(),
@@ -4465,6 +4467,7 @@ impl EditorApp {
                 .collect(),
             last_path: self.path.clone(),
             visualizer: self.visualizer.clone(),
+            saved_macros: self.saved_macros.clone(),
         }
         .sanitized()
     }
@@ -5873,7 +5876,10 @@ impl EditorApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.pending.is_some() || self.pending_overwrite.is_some() {
+        if self.pending.is_some()
+            || self.pending_overwrite.is_some()
+            || self.krita_suite.macro_hotkey_capture.is_some()
+        {
             return;
         }
         let text_focused = ctx
@@ -5931,6 +5937,13 @@ impl EditorApp {
         }
         if text_focused {
             // Native TextEdit/DragValue keeps its own copy/cut/paste.
+            return;
+        }
+        if !self.any_effect_or_ai_dialog_open()
+            && !self.show_text_dialog
+            && self.dialog.is_none()
+            && self.try_trigger_macro_hotkey(ctx)
+        {
             return;
         }
         let shape_editing = matches!(self.drag, Some(DragState::Shape { .. }))
@@ -7204,6 +7217,7 @@ impl eframe::App for EditorApp {
         self.poll_mcp_live(ctx);
         self.handle_shortcuts(ctx);
         self.refresh_floating_shape();
+        self.poll_macro_recording_diff();
         self.handle_close_request(ctx);
         self.handle_dropped_files(ctx);
 
