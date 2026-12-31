@@ -5594,17 +5594,177 @@ impl super::app::EditorApp {
     }
 
     fn brush_section(&mut self, ui: &mut egui::Ui, supports_dynamics: bool) {
+        let supports_v2 = self.tool == Tool::Brush
+            || (self.tool == Tool::Eraser
+                && self.eraser_mode == crate::settings::EraserMode::Brush);
+        let accent = self.accent_color();
+
+        // Live pixel-accurate dab preview (cached in egui temp memory, recomputed only on change).
+        {
+            const PREVIEW_SZ: u32 = 52;
+            let v2_for_preview = if supports_v2 {
+                self.brush_v2.sanitized()
+            } else {
+                vpaint_core::BrushEngineV2Options::default()
+            };
+            let brush_s = self.brush.sanitized();
+            let preview_color = if self.tool == Tool::Eraser {
+                vpaint_core::Rgba8::new(accent.r(), accent.g(), accent.b(), 255)
+            } else if self.color.a > 16 {
+                self.color
+            } else {
+                vpaint_core::Rgba8::new(accent.r(), accent.g(), accent.b(), 255)
+            };
+            let key: u64 = {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                brush_s.hardness.to_bits().hash(&mut h);
+                brush_s.opacity.to_bits().hash(&mut h);
+                brush_s.flow.to_bits().hash(&mut h);
+                (v2_for_preview.tip_shape as u8).hash(&mut h);
+                v2_for_preview.aspect_ratio.to_bits().hash(&mut h);
+                v2_for_preview.angle_deg.to_bits().hash(&mut h);
+                (v2_for_preview.texture as u8).hash(&mut h);
+                v2_for_preview.texture_scale.to_bits().hash(&mut h);
+                v2_for_preview.texture_strength.to_bits().hash(&mut h);
+                v2_for_preview.wet_edges.hash(&mut h);
+                preview_color.r.hash(&mut h);
+                preview_color.g.hash(&mut h);
+                preview_color.b.hash(&mut h);
+                h.finish()
+            };
+            let cache_id = egui::Id::new("vpaint_brush_dab_preview_cache");
+            let cached: Option<(u64, egui::TextureHandle)> =
+                ui.ctx().data(|d| d.get_temp(cache_id));
+            let tex = if let Some((old_key, handle)) = cached
+                && old_key == key
+            {
+                handle
+            } else {
+                let mut surf = vpaint_core::Surface::transparent(PREVIEW_SZ, PREVIEW_SZ);
+                let preview_settings = vpaint_core::BrushSettings {
+                    radius: (PREVIEW_SZ as f32 * 0.40),
+                    hardness: brush_s.hardness,
+                    opacity: brush_s.opacity.max(0.15),
+                    spacing: 0.25,
+                    flow: brush_s.flow,
+                    airbrush: false,
+                    dynamics_size: false,
+                    dynamics_opacity: false,
+                };
+                let _ = vpaint_core::stamp_v2_dirty(
+                    &mut surf,
+                    None,
+                    preview_color,
+                    &preview_settings,
+                    &v2_for_preview,
+                    vpaint_core::BrushKind::Paint,
+                    vpaint_core::geom::Point::new(
+                        (PREVIEW_SZ / 2) as i32,
+                        (PREVIEW_SZ / 2) as i32,
+                    ),
+                    0.0,
+                    42,
+                );
+                let rgba = surf.as_bytes();
+                let img = egui::ColorImage::from_rgba_unmultiplied(
+                    [PREVIEW_SZ as usize, PREVIEW_SZ as usize],
+                    rgba,
+                );
+                let handle = ui.ctx().load_texture(
+                    "vpaint_brush_dab_preview_tex",
+                    img,
+                    egui::TextureOptions::LINEAR,
+                );
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(cache_id, (key, handle.clone())));
+                handle
+            };
+            ui.horizontal(|ui| {
+                let (rect, _) = ui.allocate_exact_size(
+                    egui::vec2(PREVIEW_SZ as f32, PREVIEW_SZ as f32),
+                    egui::Sense::hover(),
+                );
+                let painter = ui.painter();
+                let checker_size = self.checker_texture.size();
+                let uv = egui::Rect::from_min_max(
+                    egui::pos2(0.0, 0.0),
+                    egui::pos2(
+                        rect.width() / (checker_size[0] as f32).max(1.0),
+                        rect.height() / (checker_size[1] as f32).max(1.0),
+                    ),
+                );
+                painter.image(self.checker_texture.id(), rect, uv, egui::Color32::WHITE);
+                painter.image(
+                    tex.id(),
+                    rect,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
+                painter.rect_stroke(
+                    rect,
+                    3.0,
+                    egui::Stroke::new(1.0_f32, accent.gamma_multiply(0.55)),
+                    egui::StrokeKind::Inside,
+                );
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Ø {:.0}px · {:.0}% hard",
+                            brush_s.radius * 2.0,
+                            brush_s.hardness * 100.0
+                        ))
+                        .small()
+                        .strong(),
+                    );
+                    ui.weak(format!(
+                        "Op {:.0}% · Flow {:.0}%",
+                        brush_s.opacity * 100.0,
+                        brush_s.flow * 100.0
+                    ));
+                    if supports_v2 {
+                        let tip_info = if v2_for_preview.texture
+                            != vpaint_core::BrushTextureKind::None
+                        {
+                            format!(
+                                "{} · {}",
+                                v2_for_preview.tip_shape.label(),
+                                v2_for_preview.texture.label()
+                            )
+                        } else {
+                            v2_for_preview.tip_shape.label().to_owned()
+                        };
+                        ui.weak(tip_info);
+                    }
+                });
+            });
+            ui.add_space(2.0);
+        }
+
+        let active_preset_idx = self
+            .brush_presets
+            .iter()
+            .position(|p| p.name == self.brush_preset_name);
         ui.horizontal(|ui| {
             ui.label("Preset:");
             egui::ComboBox::from_id_salt("brush_presets")
                 .selected_text(self.brush_preset_name.clone())
                 .show_ui(ui, |ui| {
                     for (index, preset) in self.brush_presets.clone().iter().enumerate() {
-                        if crate::theme::selectable(ui, false, &preset.name).clicked() {
+                        let is_selected = self.brush_preset_name == preset.name;
+                        if crate::theme::selectable(ui, is_selected, &preset.name).clicked() {
                             self.apply_brush_preset(index);
                         }
                     }
                 });
+            if let Some(idx) = active_preset_idx
+                && self.brush_presets.len() > 1
+                && crate::theme::small_button(ui, "×")
+                    .on_hover_text("Delete selected brush preset")
+                    .clicked()
+            {
+                self.delete_brush_preset(idx);
+            }
         });
         ui.horizontal(|ui| {
             ui.add(
@@ -5637,7 +5797,8 @@ impl super::app::EditorApp {
             egui::Slider::new(&mut self.brush.opacity, 0.01..=1.0)
                 .text("Opacity")
                 .fixed_decimals(2),
-        );
+        )
+        .on_hover_text("Maximum opacity ceiling per stroke (does not stack above this in a single stroke)");
         crate::theme::note_slider(ui.ctx());
         ui.add(
             egui::Slider::new(&mut self.brush.spacing, 0.01..=10.0)
@@ -5649,9 +5810,11 @@ impl super::app::EditorApp {
             egui::Slider::new(&mut self.brush.flow, 0.01..=1.0)
                 .text("Flow")
                 .fixed_decimals(2),
-        );
+        )
+        .on_hover_text("Per-dab paint buildup speed toward the Opacity ceiling");
         if supports_dynamics {
-            ui.checkbox(&mut self.brush.airbrush, "Airbrush");
+            ui.checkbox(&mut self.brush.airbrush, "Airbrush")
+                .on_hover_text("Continuously sprays paint while holding the mouse button down");
             ui.checkbox(&mut self.brush.dynamics_size, "Dynamics: size by speed");
             ui.checkbox(
                 &mut self.brush.dynamics_opacity,
@@ -5694,93 +5857,97 @@ impl super::app::EditorApp {
                 );
             }
         }
-        egui::CollapsingHeader::new("Brush Engine v2 (Tips & Textures)")
-            .id_salt("vpaint_brush_v2_section")
-            .default_open(false)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Tip");
-                    egui::ComboBox::from_id_salt("vpaint_brush_tip_shape")
-                        .selected_text(self.brush_v2.tip_shape.label())
-                        .show_ui(ui, |ui| {
-                            for shape in vpaint_core::BrushTipShape::ALL {
-                                crate::theme::selectable_value(
-                                    ui,
-                                    &mut self.brush_v2.tip_shape,
-                                    shape,
-                                    shape.label(),
-                                );
-                            }
-                        });
-                });
-                crate::theme::note_slider(ui.ctx());
-                ui.add(
-                    egui::Slider::new(&mut self.brush_v2.aspect_ratio, 0.1..=1.0)
-                        .text("Aspect")
-                        .fixed_decimals(2),
-                );
-                crate::theme::note_slider(ui.ctx());
-                ui.add(
-                    egui::Slider::new(&mut self.brush_v2.angle_deg, -180.0..=180.0)
-                        .text("Angle")
-                        .suffix("°")
-                        .fixed_decimals(0),
-                );
-                ui.checkbox(&mut self.brush_v2.follow_stroke_angle, "Follow stroke angle");
-                crate::theme::note_slider(ui.ctx());
-                ui.add(
-                    egui::Slider::new(&mut self.brush_v2.scatter, 0.0..=4.0)
-                        .text("Scatter")
-                        .fixed_decimals(2),
-                );
-                ui.checkbox(&mut self.brush_v2.wet_edges, "Wet edges (watercolor)");
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label("Texture");
-                    egui::ComboBox::from_id_salt("vpaint_brush_texture_kind")
-                        .selected_text(self.brush_v2.texture.label())
-                        .show_ui(ui, |ui| {
-                            for tex in vpaint_core::BrushTextureKind::ALL {
-                                crate::theme::selectable_value(
-                                    ui,
-                                    &mut self.brush_v2.texture,
-                                    tex,
-                                    tex.label(),
-                                );
-                            }
-                        });
-                });
-                if self.brush_v2.texture != vpaint_core::BrushTextureKind::None {
+        if supports_v2 {
+            egui::CollapsingHeader::new("Brush Engine v2 (Tips & Textures)")
+                .id_salt("vpaint_brush_v2_section")
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Tip");
+                        egui::ComboBox::from_id_salt("vpaint_brush_tip_shape")
+                            .selected_text(self.brush_v2.tip_shape.label())
+                            .show_ui(ui, |ui| {
+                                for shape in vpaint_core::BrushTipShape::ALL {
+                                    crate::theme::selectable_value(
+                                        ui,
+                                        &mut self.brush_v2.tip_shape,
+                                        shape,
+                                        shape.label(),
+                                    );
+                                }
+                            });
+                    });
                     crate::theme::note_slider(ui.ctx());
                     ui.add(
-                        egui::Slider::new(&mut self.brush_v2.texture_scale, 2.0..=32.0)
-                            .text("Tex scale")
-                            .fixed_decimals(1),
-                    );
-                    crate::theme::note_slider(ui.ctx());
-                    ui.add(
-                        egui::Slider::new(&mut self.brush_v2.texture_strength, 0.0..=1.0)
-                            .text("Tex strength")
+                        egui::Slider::new(&mut self.brush_v2.aspect_ratio, 0.1..=1.0)
+                            .text("Aspect")
                             .fixed_decimals(2),
                     );
-                }
-                ui.separator();
-                crate::theme::note_slider(ui.ctx());
-                ui.add(
-                    egui::Slider::new(&mut self.brush_v2.size_curve.gamma, 0.2..=3.0)
-                        .text("Size curve γ")
-                        .fixed_decimals(2),
-                );
-                crate::theme::note_slider(ui.ctx());
-                ui.add(
-                    egui::Slider::new(&mut self.brush_v2.opacity_curve.gamma, 0.2..=3.0)
-                        .text("Opacity curve γ")
-                        .fixed_decimals(2),
-                );
-                if crate::theme::small_button(ui, "Reset Brush v2").clicked() {
-                    self.brush_v2 = vpaint_core::BrushEngineV2Options::default();
-                }
-            });
+                    crate::theme::note_slider(ui.ctx());
+                    ui.add(
+                        egui::Slider::new(&mut self.brush_v2.angle_deg, -180.0..=180.0)
+                            .text("Angle")
+                            .suffix("°")
+                            .fixed_decimals(0),
+                    );
+                    ui.checkbox(&mut self.brush_v2.follow_stroke_angle, "Follow stroke angle");
+                    crate::theme::note_slider(ui.ctx());
+                    ui.add(
+                        egui::Slider::new(&mut self.brush_v2.scatter, 0.0..=4.0)
+                            .text("Scatter")
+                            .fixed_decimals(2),
+                    );
+                    ui.checkbox(&mut self.brush_v2.wet_edges, "Wet edges (watercolor)");
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label("Texture");
+                        egui::ComboBox::from_id_salt("vpaint_brush_texture_kind")
+                            .selected_text(self.brush_v2.texture.label())
+                            .show_ui(ui, |ui| {
+                                for tex in vpaint_core::BrushTextureKind::ALL {
+                                    crate::theme::selectable_value(
+                                        ui,
+                                        &mut self.brush_v2.texture,
+                                        tex,
+                                        tex.label(),
+                                    );
+                                }
+                            });
+                    });
+                    if self.brush_v2.texture != vpaint_core::BrushTextureKind::None {
+                        crate::theme::note_slider(ui.ctx());
+                        ui.add(
+                            egui::Slider::new(&mut self.brush_v2.texture_scale, 2.0..=32.0)
+                                .text("Tex scale")
+                                .fixed_decimals(1),
+                        );
+                        crate::theme::note_slider(ui.ctx());
+                        ui.add(
+                            egui::Slider::new(&mut self.brush_v2.texture_strength, 0.0..=1.0)
+                                .text("Tex strength")
+                                .fixed_decimals(2),
+                        );
+                    }
+                    ui.separator();
+                    crate::theme::note_slider(ui.ctx());
+                    ui.add(
+                        egui::Slider::new(&mut self.brush_v2.size_curve.gamma, 0.2..=3.0)
+                            .text("Size curve γ")
+                            .fixed_decimals(2),
+                    )
+                    .on_hover_text("Response curve for 'Dynamics: size by speed'");
+                    crate::theme::note_slider(ui.ctx());
+                    ui.add(
+                        egui::Slider::new(&mut self.brush_v2.opacity_curve.gamma, 0.2..=3.0)
+                            .text("Opacity curve γ")
+                            .fixed_decimals(2),
+                    )
+                    .on_hover_text("Response curve for 'Dynamics: opacity by speed'");
+                    if crate::theme::small_button(ui, "Reset Brush v2").clicked() {
+                        self.brush_v2 = vpaint_core::BrushEngineV2Options::default();
+                    }
+                });
+        }
         if crate::theme::small_button(ui, "Reset").clicked() {
             self.apply_brush_preset(0);
         }

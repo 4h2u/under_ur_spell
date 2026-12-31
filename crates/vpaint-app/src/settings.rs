@@ -395,6 +395,8 @@ pub(crate) struct BrushPreset {
     pub(crate) airbrush: bool,
     pub(crate) dynamics_size: bool,
     pub(crate) dynamics_opacity: bool,
+    #[serde(default)]
+    pub(crate) v2: vpaint_core::BrushEngineV2Options,
 }
 
 impl BrushPreset {
@@ -408,6 +410,7 @@ impl BrushPreset {
         self.opacity = clamp_or(self.opacity, 0.01, 1.0, 0.9);
         self.spacing = clamp_or(self.spacing, 0.01, 10.0, 0.25);
         self.flow = clamp_or(self.flow, 0.01, 1.0, 1.0);
+        self.v2 = self.v2.sanitized();
         self
     }
 }
@@ -424,6 +427,7 @@ pub(crate) fn default_brush_presets() -> Vec<BrushPreset> {
             airbrush: false,
             dynamics_size: false,
             dynamics_opacity: false,
+            v2: vpaint_core::BrushEngineV2Options::default(),
         },
         BrushPreset {
             name: "Soft".to_owned(),
@@ -435,6 +439,7 @@ pub(crate) fn default_brush_presets() -> Vec<BrushPreset> {
             airbrush: false,
             dynamics_size: false,
             dynamics_opacity: true,
+            v2: vpaint_core::BrushEngineV2Options::default(),
         },
         BrushPreset {
             name: "Airbrush".to_owned(),
@@ -446,6 +451,7 @@ pub(crate) fn default_brush_presets() -> Vec<BrushPreset> {
             airbrush: true,
             dynamics_size: false,
             dynamics_opacity: true,
+            v2: vpaint_core::BrushEngineV2Options::default(),
         },
     ]
 }
@@ -830,6 +836,8 @@ pub(crate) struct PersistedSettings {
     pub(crate) brush_airbrush: bool,
     pub(crate) brush_dynamics_size: bool,
     pub(crate) brush_dynamics_opacity: bool,
+    #[serde(default)]
+    pub(crate) brush_v2: vpaint_core::BrushEngineV2Options,
     pub(crate) brush_presets: Vec<BrushPreset>,
     pub(crate) display_profile: Option<PathBuf>,
     pub(crate) softproof_profile: Option<PathBuf>,
@@ -995,6 +1003,7 @@ impl Default for PersistedSettings {
             brush_airbrush: false,
             brush_dynamics_size: false,
             brush_dynamics_opacity: false,
+            brush_v2: vpaint_core::BrushEngineV2Options::default(),
             brush_presets: default_brush_presets(),
             display_profile: None,
             softproof_profile: None,
@@ -1210,6 +1219,7 @@ impl PersistedSettings {
         );
         self.brush_spacing = clamp_or(self.brush_spacing, 0.01, 10.0, 0.25);
         self.brush_flow = clamp_or(self.brush_flow, 0.01, 1.0, 1.0);
+        self.brush_v2 = self.brush_v2.sanitized();
         self.brush_presets = self
             .brush_presets
             .into_iter()

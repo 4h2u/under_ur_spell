@@ -3528,11 +3528,60 @@ impl EditorApp {
             )
             && let Some(pointer) = response.hover_pos().filter(|p| rect.contains(*p))
         {
-            painter.circle_stroke(
-                pointer,
-                radius,
-                egui::Stroke::new(1.5_f32, self.accent_color()),
-            );
+            let stroke = egui::Stroke::new(1.5_f32, self.accent_color());
+            let uses_v2 = matches!(self.tool, Tool::Brush)
+                || (self.tool == Tool::Eraser
+                    && self.eraser_mode == crate::settings::EraserMode::Brush);
+            let v2 = self.brush_v2.sanitized();
+            if uses_v2 && !v2.is_plain_round() {
+                let aspect = match v2.tip_shape {
+                    vpaint_core::BrushTipShape::Calligraphy => v2.aspect_ratio.clamp(0.1, 0.35),
+                    vpaint_core::BrushTipShape::Flat => v2.aspect_ratio.clamp(0.15, 0.6),
+                    _ => v2.aspect_ratio.clamp(0.1, 1.0),
+                };
+                let (sin_a, cos_a) = v2.angle_deg.to_radians().sin_cos();
+                let to_screen = |lx: f32, ly: f32| -> egui::Pos2 {
+                    let sy = ly * aspect;
+                    egui::pos2(
+                        pointer.x + lx * cos_a - sy * sin_a,
+                        pointer.y + lx * sin_a + sy * cos_a,
+                    )
+                };
+                match v2.tip_shape {
+                    vpaint_core::BrushTipShape::Flat => {
+                        let pts = vec![
+                            to_screen(-radius, -radius),
+                            to_screen(radius, -radius),
+                            to_screen(radius, radius),
+                            to_screen(-radius, radius),
+                        ];
+                        painter.add(egui::Shape::closed_line(pts, stroke));
+                    }
+                    vpaint_core::BrushTipShape::Star => {
+                        const SEGS: usize = 40;
+                        let pts: Vec<egui::Pos2> = (0..SEGS)
+                            .map(|i| {
+                                let theta = (i as f32 / SEGS as f32) * std::f32::consts::TAU;
+                                let r = radius * (0.65 + 0.35 * (5.0 * theta).cos());
+                                to_screen(r * theta.cos(), r * theta.sin())
+                            })
+                            .collect();
+                        painter.add(egui::Shape::closed_line(pts, stroke));
+                    }
+                    _ => {
+                        const SEGS: usize = 36;
+                        let pts: Vec<egui::Pos2> = (0..SEGS)
+                            .map(|i| {
+                                let theta = (i as f32 / SEGS as f32) * std::f32::consts::TAU;
+                                to_screen(radius * theta.cos(), radius * theta.sin())
+                            })
+                            .collect();
+                        painter.add(egui::Shape::closed_line(pts, stroke));
+                    }
+                }
+            } else {
+                painter.circle_stroke(pointer, radius, stroke);
+            }
         }
         ai_zone_close_resp
     }
@@ -4652,6 +4701,10 @@ impl EditorApp {
                 }
                 if self.stroke.is_some() {
                     self.continue_paint(doc_point);
+                    if self.brush.airbrush {
+                        self.tick_airbrush_spray();
+                        ctx.request_repaint_after(std::time::Duration::from_millis(45));
+                    }
                 }
             } else if point_inside && response.clicked_by(primary) {
                 self.begin_paint(doc_point, kind, color);
@@ -4668,6 +4721,10 @@ impl EditorApp {
                     }
                     if self.stroke.is_some() {
                         self.continue_paint(doc_point);
+                        if self.brush.airbrush {
+                            self.tick_airbrush_spray();
+                            ctx.request_repaint_after(std::time::Duration::from_millis(45));
+                        }
                     }
                 } else if point_inside && response.clicked_by(secondary) && self.stroke.is_none() {
                     self.begin_paint(doc_point, BrushKind::Paint, secondary_color);

@@ -851,17 +851,32 @@ pub(crate) fn dynamic_brush_settings(
     from: Point,
     to: Point,
 ) -> BrushSettings {
+    dynamic_brush_settings_with_curves(
+        settings,
+        &vpaint_core::BrushEngineV2Options::default(),
+        from,
+        to,
+    )
+}
+
+pub(crate) fn dynamic_brush_settings_with_curves(
+    settings: &BrushSettings,
+    v2: &vpaint_core::BrushEngineV2Options,
+    from: Point,
+    to: Point,
+) -> BrushSettings {
     let mut result = settings.sanitized();
     if result.airbrush {
         result.spacing = result.spacing.min(0.05);
     }
     let distance = ((to.x - from.x) as f32).hypot((to.y - from.y) as f32);
     let speed = (distance / result.radius.max(1.0)).clamp(0.0, 1.0);
+    let slowness = 1.0 - speed;
     if result.dynamics_size {
-        result.radius *= 1.0 - 0.5 * speed;
+        result.radius = (result.radius * v2.size_curve.evaluate(slowness)).max(0.5);
     }
     if result.dynamics_opacity {
-        result.opacity *= 1.0 - 0.75 * speed;
+        result.opacity = (result.opacity * v2.opacity_curve.evaluate(slowness)).clamp(0.01, 1.0);
     }
     result
 }

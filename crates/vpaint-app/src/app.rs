@@ -2722,6 +2722,8 @@ pub(crate) struct EditorApp {
     pub(crate) stabilizer_distance: f32,
     pub(crate) active_stabilizer: vpaint_core::StrokeStabilizer,
     pub(crate) stroke_alpha_snapshot: Option<vpaint_core::Surface>,
+    pub(crate) stroke_opacity_acc: Option<vpaint_core::StrokeOpacityAccumulator>,
+    pub(crate) airbrush_last_spray: Instant,
     pub(crate) saved_selections: Vec<(String, vpaint_core::Selection)>,
     pub(crate) view_rotation_deg: f32,
     pub(crate) view_mirror_x: bool,
@@ -3575,13 +3577,15 @@ impl EditorApp {
                 settings.stabilizer_distance,
             ),
             stroke_alpha_snapshot: None,
+            stroke_opacity_acc: None,
+            airbrush_last_spray: Instant::now(),
             saved_selections: Vec::new(),
             view_rotation_deg: 0.0,
             view_mirror_x: false,
             view_mirror_y: false,
             wrap_around_mode: false,
             wrap_around_draw_mirrors: settings.wrap_around_draw_mirrors,
-            brush_v2: vpaint_core::BrushEngineV2Options::default(),
+            brush_v2: settings.brush_v2.sanitized(),
             krita_suite: crate::krita_ui::KritaSuiteState::default(),
             poly_lasso_line_mode: settings.poly_lasso_line_mode,
             poly_lasso_smoothness: settings.poly_lasso_smoothness,
@@ -4456,6 +4460,7 @@ impl EditorApp {
             brush_airbrush: self.brush.airbrush,
             brush_dynamics_size: self.brush.dynamics_size,
             brush_dynamics_opacity: self.brush.dynamics_opacity,
+            brush_v2: self.brush_v2.sanitized(),
             brush_presets: self.brush_presets.clone(),
             shape_style: self.shape_style,
             shape_stroke_width: self.shape_stroke_width,
@@ -4509,6 +4514,7 @@ impl EditorApp {
             dynamics_size: preset.dynamics_size,
             dynamics_opacity: preset.dynamics_opacity,
         };
+        self.brush_v2 = preset.v2.sanitized();
         self.brush_preset_name = preset.name;
         self.settings_dirty = true;
     }
@@ -4524,6 +4530,7 @@ impl EditorApp {
             airbrush: self.brush.airbrush,
             dynamics_size: self.brush.dynamics_size,
             dynamics_opacity: self.brush.dynamics_opacity,
+            v2: self.brush_v2.sanitized(),
         }
         .sanitized();
         if let Some(existing) = self
@@ -4537,6 +4544,20 @@ impl EditorApp {
         }
         self.settings_dirty = true;
         self.status = "Brush preset saved".to_owned();
+    }
+
+    pub(crate) fn delete_brush_preset(&mut self, index: usize) {
+        if self.brush_presets.len() <= 1 || index >= self.brush_presets.len() {
+            return;
+        }
+        let removed = self.brush_presets.remove(index);
+        if self.brush_preset_name == removed.name
+            && let Some(first) = self.brush_presets.first()
+        {
+            self.brush_preset_name = first.name.clone();
+        }
+        self.settings_dirty = true;
+        self.status = format!("Deleted brush preset '{}'", removed.name);
     }
 
     /// Returns `(frame_index, opacity, optional_tint)` in bottom-to-top paint

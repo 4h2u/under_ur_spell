@@ -1737,6 +1737,29 @@ impl Default for BrushEngineV2Options {
 }
 
 impl BrushEngineV2Options {
+    pub fn sanitized(mut self) -> Self {
+        let def = Self::default();
+        let finite = |v: f32, d: f32| if v.is_finite() { v } else { d };
+        self.aspect_ratio = finite(self.aspect_ratio, def.aspect_ratio).clamp(0.1, 1.0);
+        self.angle_deg = finite(self.angle_deg, def.angle_deg).clamp(-180.0, 180.0);
+        self.scatter = finite(self.scatter, def.scatter).clamp(0.0, 4.0);
+        self.texture_scale = finite(self.texture_scale, def.texture_scale).clamp(1.0, 64.0);
+        self.texture_strength = finite(self.texture_strength, def.texture_strength).clamp(0.0, 1.0);
+        self.size_curve.min_out =
+            finite(self.size_curve.min_out, def.size_curve.min_out).clamp(0.0, 1.0);
+        self.size_curve.max_out =
+            finite(self.size_curve.max_out, def.size_curve.max_out).clamp(0.0, 1.0);
+        self.size_curve.gamma =
+            finite(self.size_curve.gamma, def.size_curve.gamma).clamp(0.15, 4.0);
+        self.opacity_curve.min_out =
+            finite(self.opacity_curve.min_out, def.opacity_curve.min_out).clamp(0.0, 1.0);
+        self.opacity_curve.max_out =
+            finite(self.opacity_curve.max_out, def.opacity_curve.max_out).clamp(0.0, 1.0);
+        self.opacity_curve.gamma =
+            finite(self.opacity_curve.gamma, def.opacity_curve.gamma).clamp(0.15, 4.0);
+        self
+    }
+
     pub fn is_plain_round(&self) -> bool {
         self.tip_shape == BrushTipShape::Round
             && (self.aspect_ratio - 1.0).abs() < 1e-3
@@ -1814,6 +1837,7 @@ pub fn stamp_v2_dirty(
     dab_seed: u32,
 ) -> Option<Rect> {
     let settings = settings.sanitized();
+    let v2 = v2.sanitized();
     let radius = settings.radius.max(MIN_RADIUS);
     let opacity = (settings.opacity * settings.flow).clamp(0.0, 1.0);
     if opacity <= 0.0 {
@@ -1941,9 +1965,13 @@ pub fn paint_line_v2_dirty(
     skip_first: bool,
 ) -> Option<Rect> {
     let settings = settings.sanitized();
+    let v2 = v2.sanitized();
     let dx = (to.x - from.x) as f32;
     let dy = (to.y - from.y) as f32;
     let dist = dx.hypot(dy);
+    if skip_first && dist <= 1e-4 {
+        return None;
+    }
     let step = (settings.radius.max(MIN_RADIUS) * settings.spacing).max(0.5);
     let steps = ((dist / step).ceil() as u64).min(MAX_LINE_STAMPS);
     let stroke_angle = if dist > 1e-3 { dy.atan2(dx) } else { 0.0 };
@@ -1970,7 +1998,7 @@ pub fn paint_line_v2_dirty(
             selection,
             color,
             &settings,
-            v2,
+            &v2,
             kind,
             Point::new(sx.round() as i32, sy.round() as i32),
             stroke_angle,
@@ -1984,6 +2012,228 @@ pub fn paint_line_v2_dirty(
         }
     }
     dirty
+}
+
+/// Per-stroke coverage accumulator separating `Flow` (per-dab buildup) from
+/// `Opacity` (maximum stroke alpha ceiling).
+///
+/// Each dab accumulates `1 - (1 - acc) * (1 - flow * falloff)` into `accum`,
+/// and the destination pixel is always composited once against `before` at
+/// `accum * opacity`. Overlapping dabs within the same stroke therefore build
+/// smoothly with `Flow` while never exceeding `Opacity`.
+#[derive(Clone, Debug)]
+pub struct StrokeOpacityAccumulator {
+    before: Surface,
+    accum: Vec<f32>,
+}
+
+impl StrokeOpacityAccumulator {
+    pub fn new(before: Surface) -> Self {
+        let len = (before.width() as usize).saturating_mul(before.height() as usize);
+        Self {
+            before,
+            accum: vec![0.0_f32; len],
+        }
+    }
+
+    /// Paint a stroke segment (plain round or Brush Engine v2) using `flow`
+    /// per dab and capping the cumulative stroke at `settings.opacity`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_line_dirty(
+        &mut self,
+        surface: &mut Surface,
+        selection: Option<&Selection>,
+        color: Rgba8,
+        settings: &BrushSettings,
+        v2: &BrushEngineV2Options,
+        kind: BrushKind,
+        from: Point,
+        to: Point,
+        skip_first: bool,
+    ) -> Option<Rect> {
+        let settings = settings.sanitized();
+        let v2 = v2.sanitized();
+        if settings.opacity <= 0.0
+            || surface.width() != self.before.width()
+            || surface.height() != self.before.height()
+        {
+            return None;
+        }
+        let dx = (to.x - from.x) as f32;
+        let dy = (to.y - from.y) as f32;
+        let dist = dx.hypot(dy);
+        if skip_first && dist <= 1e-4 {
+            return None;
+        }
+        let radius = settings.radius.max(MIN_RADIUS);
+        let step = (radius * settings.spacing).max(0.5);
+        let steps = ((dist / step).ceil() as u64).min(MAX_LINE_STAMPS);
+        let stroke_angle = if dist > 1e-3 { dy.atan2(dx) } else { 0.0 };
+        let scatter_px = v2.scatter.clamp(0.0, 4.0) * radius;
+        let plain_round = v2.is_plain_round();
+        let aspect = match v2.tip_shape {
+            BrushTipShape::Calligraphy => v2.aspect_ratio.clamp(0.1, 0.35),
+            BrushTipShape::Flat => v2.aspect_ratio.clamp(0.15, 0.6),
+            _ => v2.aspect_ratio.clamp(0.1, 1.0),
+        };
+        let angle = v2.angle_deg.to_radians()
+            + if v2.follow_stroke_angle {
+                stroke_angle
+            } else {
+                0.0
+            };
+        let (sin_a, cos_a) = angle.sin_cos();
+        let reach = (radius.ceil() as i32).max(1);
+        let w = surface.width() as usize;
+        let surf_rect = Rect::new(0, 0, surface.width(), surface.height());
+        let inner = settings.hardness;
+        let flow = settings.flow.clamp(0.01, 1.0);
+        let max_opacity = settings.opacity.clamp(0.0, 1.0);
+
+        let before_pixels = self.before.pixels();
+        let dst_pixels = surface.pixels_mut();
+        let mut dirty: Option<Rect> = None;
+        let start_i = if skip_first && steps > 0 { 1 } else { 0 };
+
+        for i in start_i..=steps {
+            let t = if steps == 0 { 0.0 } else { i as f32 / steps as f32 };
+            let mut sx = from.x as f32 + dx * t;
+            let mut sy = from.y as f32 + dy * t;
+            let seed = (i as u32)
+                .wrapping_mul(2654435761)
+                ^ (from.x as u32).wrapping_mul(1597334677)
+                ^ (to.y as u32).wrapping_mul(3812015801);
+            if scatter_px > 0.0 {
+                let rx = (hash_unit(sx as i32, sy as i32, seed) * 2.0 - 1.0) * scatter_px;
+                let ry = (hash_unit(sy as i32, sx as i32, seed.wrapping_add(13)) * 2.0 - 1.0)
+                    * scatter_px;
+                sx += rx;
+                sy += ry;
+            }
+            let center = Point::new(sx.round() as i32, sy.round() as i32);
+            let bounds = Rect::new(
+                center.x - reach,
+                center.y - reach,
+                (2 * reach + 1) as u32,
+                (2 * reach + 1) as u32,
+            );
+            let Some(clip) = bounds.intersect(surf_rect) else {
+                continue;
+            };
+            let mut touched = false;
+            for py in clip.y..clip.bottom() {
+                let row = py as usize * w;
+                for px in clip.x..clip.right() {
+                    let sel_cov = selection
+                        .map_or(1.0_f32, |s| f32::from(s.coverage(Point::new(px, py))) / 255.0);
+                    if sel_cov <= 0.0 {
+                        continue;
+                    }
+                    let ddx = (px - center.x) as f32;
+                    let ddy = (py - center.y) as f32;
+                    let norm_dist = if plain_round {
+                        ddx.hypot(ddy) / radius
+                    } else {
+                        let lx = ddx * cos_a + ddy * sin_a;
+                        let ly = (-ddx * sin_a + ddy * cos_a) / aspect;
+                        match v2.tip_shape {
+                            BrushTipShape::Round | BrushTipShape::Calligraphy => {
+                                lx.hypot(ly) / radius
+                            }
+                            BrushTipShape::Flat => (lx.abs().max(ly.abs())) / radius,
+                            BrushTipShape::Star => {
+                                let r = lx.hypot(ly) / radius;
+                                let theta = ly.atan2(lx);
+                                let star_mod = 0.65 + 0.35 * (5.0 * theta).cos();
+                                r / star_mod
+                            }
+                            BrushTipShape::Bristle => {
+                                let r = lx.hypot(ly) / radius;
+                                if r > 1.0 {
+                                    2.0
+                                } else {
+                                    let bristle = ((ly * 1.4).sin() * 0.5 + 0.5)
+                                        * (0.5 + 0.5 * hash_unit(px, py, seed.wrapping_add(7)));
+                                    if bristle < 0.35 { 2.0 } else { r }
+                                }
+                            }
+                            BrushTipShape::Spray => {
+                                let r = lx.hypot(ly) / radius;
+                                if r > 1.0 {
+                                    2.0
+                                } else {
+                                    let prob = (1.0 - r) * 0.45;
+                                    if hash_unit(px, py, seed.wrapping_add(19)) > prob {
+                                        2.0
+                                    } else {
+                                        r
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    if norm_dist > 1.0 {
+                        continue;
+                    }
+                    let mut falloff = if norm_dist <= inner {
+                        1.0
+                    } else {
+                        1.0 - ((norm_dist - inner) / (1.0 - inner).max(0.001)).clamp(0.0, 1.0)
+                    };
+                    if !plain_round {
+                        if v2.wet_edges {
+                            let rim = ((norm_dist - 0.65) / 0.35).clamp(0.0, 1.0);
+                            falloff = (falloff * (0.55 + 0.75 * rim)).clamp(0.0, 1.0);
+                        }
+                        if v2.texture != BrushTextureKind::None && v2.texture_strength > 0.0 {
+                            let tex = sample_brush_texture(v2.texture, px, py, v2.texture_scale);
+                            let strength = v2.texture_strength.clamp(0.0, 1.0);
+                            falloff *= (1.0 - strength) + strength * tex;
+                        }
+                    }
+                    let dab_cov = (falloff * flow * sel_cov).clamp(0.0, 1.0);
+                    if dab_cov <= 0.0 {
+                        continue;
+                    }
+                    let idx = row + px as usize;
+                    let prev_acc = self.accum[idx];
+                    let new_acc = (1.0 - (1.0 - prev_acc) * (1.0 - dab_cov)).clamp(0.0, 1.0);
+                    if new_acc <= prev_acc {
+                        continue;
+                    }
+                    self.accum[idx] = new_acc;
+                    let final_cov = (new_acc * max_opacity).clamp(0.0, 1.0);
+                    dst_pixels[idx] = match kind {
+                        BrushKind::Paint => crate::blend::blend_over(
+                            before_pixels[idx],
+                            color,
+                            BlendMode::Normal,
+                            final_cov,
+                        ),
+                        BrushKind::Erase => {
+                            let mut dst = before_pixels[idx];
+                            dst.a = (f32::from(dst.a) * (1.0 - final_cov))
+                                .round()
+                                .clamp(0.0, 255.0) as u8;
+                            if dst.a == 0 {
+                                Rgba8::TRANSPARENT
+                            } else {
+                                dst
+                            }
+                        }
+                    };
+                    touched = true;
+                }
+            }
+            if touched {
+                dirty = Some(match dirty {
+                    Some(acc) => acc.union(clip).unwrap_or(acc),
+                    None => clip,
+                });
+            }
+        }
+        dirty
+    }
 }
 
 #[cfg(test)]

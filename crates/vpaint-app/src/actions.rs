@@ -914,11 +914,7 @@ impl EditorApp {
                 && self.eraser_mode == crate::settings::EraserMode::MagicFlood)
     }
 
-    pub(crate) fn begin_paint(&mut self, p: Point, kind: BrushKind, color: Rgba8) {
-        if self.active_bitmap_layer_mut("Paint").is_none() {
-            return;
-        }
-        self.record_before_labeled(crate::app::brush_history_label(kind));
+    fn init_stroke_stabilizer(&mut self, p: Point) {
         self.active_stabilizer = vpaint_core::StrokeStabilizer::new(
             self.stabilizer_mode,
             self.stabilizer_strength,
@@ -926,12 +922,32 @@ impl EditorApp {
         );
         self.active_stabilizer.reset(p.x as f32, p.y as f32);
         self.krita_suite.stroke_origin_doc = Some((p.x as f32, p.y as f32));
+    }
+
+    pub(crate) fn begin_paint(&mut self, p: Point, kind: BrushKind, color: Rgba8) {
+        if self.active_bitmap_layer_mut("Paint").is_none() {
+            return;
+        }
+        self.record_before_labeled(crate::app::brush_history_label(kind));
+        self.init_stroke_stabilizer(p);
+        self.airbrush_last_spray = Instant::now();
         self.stroke_alpha_snapshot =
             if self.doc.active_layer().alpha_lock && !self.edit_layer_mask {
                 Some(self.doc.active_layer().surface.clone())
             } else {
                 None
             };
+        let sanitized_brush = self.brush.sanitized();
+        self.stroke_opacity_acc = if !self.edit_layer_mask
+            && !sanitized_brush.airbrush
+            && sanitized_brush.opacity < 0.999
+        {
+            Some(vpaint_core::StrokeOpacityAccumulator::new(
+                self.doc.active_layer().surface.clone(),
+            ))
+        } else {
+            None
+        };
         self.stroke = Some(crate::app::Stroke {
             last: p,
             kind,
@@ -959,6 +975,67 @@ impl EditorApp {
         };
     }
 
+    pub(crate) fn tick_airbrush_spray(&mut self) -> bool {
+        if !self.brush.airbrush {
+            return false;
+        }
+        let Some(stroke) = self.stroke.as_ref() else {
+            return false;
+        };
+        if stroke.liquify || stroke.healing || stroke.spot_healing || stroke.smudge.is_some() || stroke.filter.is_some() {
+            return false;
+        }
+        if self.airbrush_last_spray.elapsed() >= Duration::from_millis(45) {
+            let last = stroke.last;
+            self.airbrush_last_spray = Instant::now();
+            self.paint_segment(last, last, false);
+            return true;
+        }
+        false
+    }
+
+    fn expand_stroke_segments(&self, from: Point, to: Point) -> Vec<(Point, Point)> {
+        let base_pairs = if self.symmetry_mode != vpaint_core::SymmetryMode::Off {
+            let axis = self.effective_symmetry_axis();
+            vpaint_core::symmetry_segment_pairs(
+                from,
+                to,
+                axis,
+                self.symmetry_mode,
+                self.symmetry_radial_segments,
+            )
+        } else {
+            vec![(from, to)]
+        };
+        if !self.wrap_around_mode {
+            return base_pairs;
+        }
+        let dw = self.doc.width().max(1) as i32;
+        let dh = self.doc.height().max(1) as i32;
+        let mut expanded = Vec::with_capacity(base_pairs.len() * 9);
+        for (sf, st) in base_pairs {
+            let f0 = Point::new(sf.x.rem_euclid(dw), sf.y.rem_euclid(dh));
+            let mut dx = st.x - sf.x;
+            let mut dy = st.y - sf.y;
+            if dx.abs() > dw / 2 {
+                dx = ((dx + dw / 2).rem_euclid(dw)) - dw / 2;
+            }
+            if dy.abs() > dh / 2 {
+                dy = ((dy + dh / 2).rem_euclid(dh)) - dh / 2;
+            }
+            let t0 = Point::new(f0.x + dx, f0.y + dy);
+            for oy in -1..=1 {
+                for ox in -1..=1 {
+                    expanded.push((
+                        Point::new(f0.x + ox * dw, f0.y + oy * dh),
+                        Point::new(t0.x + ox * dw, t0.y + oy * dh),
+                    ));
+                }
+            }
+        }
+        expanded
+    }
+
     pub(crate) fn paint_segment(&mut self, from: Point, to: Point, is_continuation: bool) {
         if self.doc.active_layer().is_group() {
             return;
@@ -980,7 +1057,8 @@ impl EditorApp {
         let liquify = stroke.liquify;
         let smudging = stroke.smudge.is_some();
         let skip_first = is_continuation && from != to;
-        let settings = crate::ops::dynamic_brush_settings(&self.brush, from, to);
+        let v2 = self.brush_v2.sanitized();
+        let settings = crate::ops::dynamic_brush_settings_with_curves(&self.brush, &v2, from, to);
         let dirty_rect = if liquify {
             let (surface, selection) = self.doc.active_layer_surface_and_selection_mut();
             vpaint_core::liquify_line(
@@ -1003,64 +1081,51 @@ impl EditorApp {
             } else {
                 Rgba8::WHITE
             };
-            let sym_mode = self.symmetry_mode;
-            let sym_segs = self.symmetry_radial_segments;
-            let pairs = (sym_mode != vpaint_core::SymmetryMode::Off).then(|| {
-                let axis = self.effective_symmetry_axis();
-                vpaint_core::symmetry_segment_pairs(from, to, axis, sym_mode, sym_segs)
-            });
+            let segments = self.expand_stroke_segments(from, to);
+            let use_v2 = !v2.is_plain_round();
             let (layer, selection) = self.doc.active_layer_and_selection_mut();
             let Some(mask) = layer.mask.as_mut() else {
                 return;
             };
-            if let Some(pairs) = pairs {
-                let mut dirty = None;
-                for (f, t) in pairs {
-                    let rect = if is_continuation && f != t {
-                        paint_line_dirty_continue(
-                            &mut mask.surface,
-                            selection,
-                            mask_color,
-                            &settings,
-                            kind,
-                            f,
-                            t,
-                        )
-                    } else {
-                        paint_line_dirty(
-                            &mut mask.surface,
-                            selection,
-                            mask_color,
-                            &settings,
-                            kind,
-                            f,
-                            t,
-                        )
-                    };
-                    dirty = union_dirty_rect(dirty, rect);
-                }
-                dirty
-            } else if skip_first {
-                paint_line_dirty_continue(
-                    &mut mask.surface,
-                    selection,
-                    mask_color,
-                    &settings,
-                    kind,
-                    from,
-                    to,
-                )
-            } else {
-                paint_line_dirty(
-                    &mut mask.surface,
-                    selection,
-                    mask_color,
-                    &settings,
-                    kind,
-                    from,
-                    to,
-                )
+            let mut dirty = None;
+            for (f, t) in segments {
+                let seg_skip = is_continuation && f != t;
+                let rect = if use_v2 {
+                    vpaint_core::paint_line_v2_dirty(
+                        &mut mask.surface,
+                        selection,
+                        mask_color,
+                        &settings,
+                        &v2,
+                        kind,
+                        f,
+                        t,
+                        seg_skip,
+                    )
+                } else if seg_skip {
+                    paint_line_dirty_continue(
+                        &mut mask.surface,
+                        selection,
+                        mask_color,
+                        &settings,
+                        kind,
+                        f,
+                        t,
+                    )
+                } else {
+                    paint_line_dirty(
+                        &mut mask.surface,
+                        selection,
+                        mask_color,
+                        &settings,
+                        kind,
+                        f,
+                        t,
+                    )
+                };
+                dirty = union_dirty_rect(dirty, rect);
             }
+            dirty
         } else if spot_healing {
             let (surface, selection) = self.doc.active_layer_surface_and_selection_mut();
             if skip_first {
@@ -1224,75 +1289,32 @@ impl EditorApp {
                     surface, selection, &settings, filter, options, from, to,
                 )
             }
-        } else if self.symmetry_mode != vpaint_core::SymmetryMode::Off {
-            let axis = self.effective_symmetry_axis();
-            let pairs = vpaint_core::symmetry_segment_pairs(
-                from,
-                to,
-                axis,
-                self.symmetry_mode,
-                self.symmetry_radial_segments,
-            );
+        } else {
+            // Unified composable brush pipeline: Symmetry × Wrap-Around × Brush v2 × Opacity Cap.
+            let segments = self.expand_stroke_segments(from, to);
+            let use_v2 = !v2.is_plain_round();
+            let mut acc_opt = self.stroke_opacity_acc.take();
             let (surface, selection) = self.doc.active_layer_surface_and_selection_mut();
             let mut dirty = None;
-            for (f, t) in pairs {
-                let rect = if is_continuation && f != t {
+            for (f, t) in segments {
+                let seg_skip = is_continuation && f != t;
+                let rect = if let Some(acc) = acc_opt.as_mut() {
+                    acc.paint_line_dirty(
+                        surface, selection, color, &settings, &v2, kind, f, t, seg_skip,
+                    )
+                } else if use_v2 {
+                    vpaint_core::paint_line_v2_dirty(
+                        surface, selection, color, &settings, &v2, kind, f, t, seg_skip,
+                    )
+                } else if seg_skip {
                     paint_line_dirty_continue(surface, selection, color, &settings, kind, f, t)
                 } else {
                     paint_line_dirty(surface, selection, color, &settings, kind, f, t)
                 };
                 dirty = union_dirty_rect(dirty, rect);
             }
+            self.stroke_opacity_acc = acc_opt;
             dirty
-        } else if self.wrap_around_mode {
-            let dw = self.doc.width().max(1) as i32;
-            let dh = self.doc.height().max(1) as i32;
-            let f0 = Point::new(from.x.rem_euclid(dw), from.y.rem_euclid(dh));
-            let mut dx = to.x - from.x;
-            let mut dy = to.y - from.y;
-            if dx.abs() > dw / 2 {
-                dx = ((dx + dw / 2).rem_euclid(dw)) - dw / 2;
-            }
-            if dy.abs() > dh / 2 {
-                dy = ((dy + dh / 2).rem_euclid(dh)) - dh / 2;
-            }
-            let t0 = Point::new(f0.x + dx, f0.y + dy);
-            let (surface, selection) = self.doc.active_layer_surface_and_selection_mut();
-            let mut dirty = None;
-            for oy in -1..=1 {
-                for ox in -1..=1 {
-                    let f = Point::new(f0.x + ox * dw, f0.y + oy * dh);
-                    let t = Point::new(t0.x + ox * dw, t0.y + oy * dh);
-                    let rect = if skip_first {
-                        paint_line_dirty_continue(surface, selection, color, &settings, kind, f, t)
-                    } else {
-                        paint_line_dirty(surface, selection, color, &settings, kind, f, t)
-                    };
-                    dirty = union_dirty_rect(dirty, rect);
-                }
-            }
-            dirty
-        } else if !self.brush_v2.is_plain_round() {
-            let v2 = self.brush_v2;
-            let (surface, selection) = self.doc.active_layer_surface_and_selection_mut();
-            vpaint_core::paint_line_v2_dirty(
-                surface,
-                selection,
-                color,
-                &settings,
-                &v2,
-                kind,
-                from,
-                to,
-                skip_first,
-            )
-        } else {
-            let (surface, selection) = self.doc.active_layer_surface_and_selection_mut();
-            if skip_first {
-                paint_line_dirty_continue(surface, selection, color, &settings, kind, from, to)
-            } else {
-                paint_line_dirty(surface, selection, color, &settings, kind, from, to)
-            }
         };
         if let Some(snapshot) = self.stroke_alpha_snapshot.as_ref()
             && !self.edit_layer_mask
@@ -1347,6 +1369,8 @@ impl EditorApp {
             return;
         }
         self.record_before_labeled("Smudge");
+        self.init_stroke_stabilizer(p);
+        self.stroke_opacity_acc = None;
         self.stroke = Some(crate::app::Stroke {
             last: p,
             kind: BrushKind::Paint,
@@ -1373,6 +1397,8 @@ impl EditorApp {
             return;
         }
         self.record_before_labeled(label);
+        self.init_stroke_stabilizer(p);
+        self.stroke_opacity_acc = None;
         self.stroke = Some(crate::app::Stroke {
             last: p,
             kind: BrushKind::Paint,
@@ -1393,6 +1419,8 @@ impl EditorApp {
         }
         if self.healing_mode == crate::settings::HealingMode::Spot {
             self.record_before_labeled("Spot Healing");
+            self.init_stroke_stabilizer(p);
+            self.stroke_opacity_acc = None;
             self.stroke = Some(crate::app::Stroke {
                 last: p,
                 kind: BrushKind::Paint,
@@ -1429,6 +1457,8 @@ impl EditorApp {
             self.doc.active_layer().surface.clone()
         };
         self.record_before_labeled("Healing");
+        self.init_stroke_stabilizer(p);
+        self.stroke_opacity_acc = None;
         self.stroke = Some(crate::app::Stroke {
             last: p,
             kind: BrushKind::Paint,
@@ -1458,6 +1488,8 @@ impl EditorApp {
             return;
         }
         self.record_before_labeled("Liquify");
+        self.init_stroke_stabilizer(p);
+        self.stroke_opacity_acc = None;
         self.stroke = Some(crate::app::Stroke {
             last: p,
             kind: BrushKind::Paint,
@@ -1480,6 +1512,7 @@ impl EditorApp {
     pub(crate) fn end_stroke(&mut self) {
         self.active_stabilizer.clear();
         self.stroke_alpha_snapshot = None;
+        self.stroke_opacity_acc = None;
         if let Some((points, color, radius, hardness, opacity, erase)) =
             self.krita_suite.macro_active_stroke.take()
             && !points.is_empty()
@@ -5384,6 +5417,18 @@ impl EditorApp {
     /// Changes the brush radius by `factor` (Paint.NET: [ and ]).
     pub(crate) fn adjust_brush_radius(&mut self, factor: f32) {
         if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        if self.tool == Tool::Pencil {
+            let current = self.pencil_size.clamp(1, 32) as f32;
+            let next = if factor > 1.0 {
+                (current * factor).ceil().max(current + 1.0)
+            } else {
+                (current * factor).floor().min(current - 1.0)
+            }
+            .clamp(1.0, 32.0) as u32;
+            self.pencil_size = next;
+            self.status = format!("Pencil size: {next} px");
             return;
         }
         if self.tool == Tool::Liquify {
@@ -16518,6 +16563,117 @@ mod tests {
         assert_eq!(app.animation_index, 1);
         let px = app.doc.composite().get(Point::new(4, 4)).unwrap();
         assert_eq!(px.a, 0, "transparent cel must start with alpha 0");
+    }
+
+    #[test]
+    fn brush_causal_chain_composes_symmetry_wrap_v2_and_opacity_cap() {
+        let mut app = crate::app::EditorApp::test_new(Document::new(32, 32));
+        app.doc.active_layer_mut().surface.fill(Rgba8::TRANSPARENT);
+        app.brush.radius = 4.0;
+        app.brush.hardness = 1.0;
+        app.brush.opacity = 0.30;
+        app.brush.flow = 1.0;
+        app.brush.spacing = 0.1;
+        app.brush.airbrush = false;
+        app.symmetry_mode = vpaint_core::SymmetryMode::Vertical;
+        app.wrap_around_mode = true;
+        app.brush_v2.tip_shape = vpaint_core::BrushTipShape::Flat;
+        app.brush_v2.aspect_ratio = 0.5;
+
+        // Paint near top edge (y=1) so Wrap-Around must bleed to bottom edge (y=31),
+        // Horizontal symmetry must mirror x=6 -> x=26, and Opacity=0.30 must cap
+        // overlapping dabs near ~77 alpha instead of stacking to 255!
+        app.begin_paint(Point::new(6, 1), BrushKind::Paint, Rgba8::RED);
+        app.continue_paint(Point::new(10, 1));
+        app.continue_paint(Point::new(6, 1));
+        app.end_stroke();
+
+        let surf = &app.doc.active_layer().surface;
+        let orig = surf.get(Point::new(8, 1)).unwrap();
+        let sym = surf.get(Point::new(24, 1)).unwrap();
+        let wrapped = surf.get(Point::new(8, 31)).unwrap();
+        let wrapped_sym = surf.get(Point::new(24, 31)).unwrap();
+        for (label, px) in [
+            ("orig", orig),
+            ("sym", sym),
+            ("wrapped", wrapped),
+            ("wrapped_sym", wrapped_sym),
+        ] {
+            assert!(
+                (px.a as i32 - 77).abs() <= 6,
+                "{label}: expected stroke opacity cap ~77 (30%), got {}",
+                px.a
+            );
+        }
+    }
+
+    #[test]
+    fn brush_dynamics_curves_presets_stabilizer_and_pencil_shortcuts_work() {
+        // 1. Dynamics curves actually shape radius & opacity.
+        let mut brush = vpaint_core::BrushSettings::default();
+        brush.radius = 20.0;
+        brush.opacity = 1.0;
+        brush.dynamics_size = true;
+        brush.dynamics_opacity = true;
+        let mut v2_soft = vpaint_core::BrushEngineV2Options::default();
+        v2_soft.size_curve.gamma = 0.4;
+        v2_soft.opacity_curve.gamma = 0.4;
+        let mut v2_steep = vpaint_core::BrushEngineV2Options::default();
+        v2_steep.size_curve.gamma = 2.5;
+        v2_steep.opacity_curve.gamma = 2.5;
+        let s_soft = crate::ops::dynamic_brush_settings_with_curves(
+            &brush,
+            &v2_soft,
+            Point::new(0, 0),
+            Point::new(10, 0),
+        );
+        let s_steep = crate::ops::dynamic_brush_settings_with_curves(
+            &brush,
+            &v2_steep,
+            Point::new(0, 0),
+            Point::new(10, 0),
+        );
+        assert!(s_soft.radius > s_steep.radius + 2.0);
+        assert!(s_soft.opacity > s_steep.opacity + 0.1);
+
+        // 2. Brush presets persist and restore brush_v2, and delete_brush_preset removes it.
+        let mut app = crate::app::EditorApp::test_new(Document::new(16, 16));
+        app.brush_v2.tip_shape = vpaint_core::BrushTipShape::Calligraphy;
+        app.brush_v2.wet_edges = true;
+        app.brush_preset_name = "CalligTest".to_owned();
+        app.save_brush_preset();
+        let saved_idx = app
+            .brush_presets
+            .iter()
+            .position(|p| p.name == "CalligTest")
+            .expect("preset saved");
+        app.apply_brush_preset(0);
+        assert_eq!(app.brush_v2.tip_shape, vpaint_core::BrushTipShape::Round);
+        assert!(!app.brush_v2.wet_edges);
+        app.apply_brush_preset(saved_idx);
+        assert_eq!(
+            app.brush_v2.tip_shape,
+            vpaint_core::BrushTipShape::Calligraphy
+        );
+        assert!(app.brush_v2.wet_edges);
+        app.delete_brush_preset(saved_idx);
+        assert!(!app.brush_presets.iter().any(|p| p.name == "CalligTest"));
+
+        // 3. Stabilizer is initialized for Smudge/Filter strokes too.
+        app.stabilizer_mode = vpaint_core::StabilizerMode::LazyCord;
+        app.stabilizer_distance = 12.0;
+        app.begin_smudge(Point::new(5, 5));
+        assert_eq!(app.active_stabilizer.mode(), vpaint_core::StabilizerMode::LazyCord);
+        assert_eq!(app.active_stabilizer.current(), Some((5.0, 5.0)));
+        app.end_stroke();
+
+        // 4. [ and ] shortcuts resize Pencil instead of Brush.
+        app.tool = Tool::Pencil;
+        app.pencil_size = 4;
+        let old_brush_r = app.brush.radius;
+        app.adjust_brush_radius(1.25);
+        assert!(app.pencil_size > 4);
+        assert_eq!(app.brush.radius, old_brush_r);
     }
 }
 
