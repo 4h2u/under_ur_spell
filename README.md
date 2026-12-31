@@ -2,7 +2,7 @@
   <img src="assets/vpaint-hero-v2.png" width="640" alt="under_ur_spell hero artwork">
 </p>
 
-<h1 align="center">under_ur_spell</h1>
+<h1 align="center">4nd3r_4r_sp3ll</h1>
 
 <p align="center">
   <strong>Native, GPU-accelerated image editor for Linux and Windows — written from scratch in Rust + Vulkan.</strong>
