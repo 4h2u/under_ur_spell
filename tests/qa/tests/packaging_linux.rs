@@ -76,7 +76,7 @@ fn desktop_entry_declares_the_expected_integration() {
     assert!(contents.contains("[Desktop Entry]"), "group header missing");
     let keys = desktop_keys(&contents);
     assert_eq!(keys.get("Type"), Some(&"Application"));
-    assert_eq!(keys.get("Name"), Some(&"Vulkan Paint"));
+    assert_eq!(keys.get("Name"), Some(&"under_ur_spell"));
     assert_eq!(
         keys.get("Exec"),
         Some(&"vpaint %F"),
@@ -142,7 +142,7 @@ fn kde_service_menu_opens_images_and_projects_with_vpaint() {
         assert!(mime.contains(expected), "context menu missing {expected}");
     }
     assert!(contents.contains("[Desktop Action EditWithVpaint]"));
-    assert!(contents.contains("Name[de]=Mit Vulkan Paint bearbeiten"));
+    assert!(contents.contains("Name[de]=Mit under_ur_spell bearbeiten"));
     // KDE service menus intentionally use keys outside the Application subset
     // accepted by desktop-file-validate; the install cycle below tests them.
 }
@@ -167,7 +167,7 @@ fn mime_and_svg_files_are_well_formed_xml() {
         !svg_text.contains("xlink:href=\"http"),
         "no external image refs"
     );
-    assert!(svg_text.contains("<title>Vulkan Paint</title>"));
+    assert!(svg_text.contains("<title>under_ur_spell</title>"));
 
     if tool_available("xmllint") {
         for file in [&mime, &svg] {

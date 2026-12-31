@@ -1,6 +1,6 @@
 [package]
 name = "vpaint-headless"
-description = "Window-less effect chains for Vulkan Paint (`vpaint --headless`)"
+description = "Window-less effect chains for under_ur_spell (`vpaint --headless`)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

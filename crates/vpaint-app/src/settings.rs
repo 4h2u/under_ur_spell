@@ -18,7 +18,7 @@ use vpaint_core::{
 pub(crate) const SETTINGS_VERSION: u32 = 1;
 /// Maximum number of MRU files.
 pub(crate) const MAX_RECENT_FILES: usize = 10;
-/// Maximum number of folders recently opened in vkpaint.
+/// Maximum number of folders recently opened in under_ur_spell.
 pub(crate) const MAX_RECENT_DIRS: usize = 6;
 /// Default undo limit.
 pub(crate) const DEFAULT_UNDO_LIMIT: usize = 64;
@@ -860,7 +860,7 @@ pub(crate) struct PersistedSettings {
     pub(crate) undo_memory_mb: u32,
     /// Recently opened files, newest first (max 10).
     pub(crate) recent_files: Vec<PathBuf>,
-    /// Folders recently opened in vkpaint, newest first (max 6).
+    /// Folders recently opened in under_ur_spell, newest first (max 6).
     pub(crate) recent_dirs: Vec<PathBuf>,
     /// Recently used effect-menu ids, newest first (max 5).
     pub(crate) recent_effects: Vec<String>,
@@ -1263,7 +1263,7 @@ impl PersistedSettings {
         }
         self.custom_fonts = fonts;
         // Migration for existing sessions: the folders of files recently
-        // opened in vkpaint are also vkpaint-owned histories.
+        // opened in under_ur_spell are also under_ur_spell-owned histories.
         if self.recent_dirs.is_empty() {
             for path in self.recent_files.clone() {
                 if let Some(parent) = path.parent() {
@@ -1475,7 +1475,7 @@ pub(crate) fn normalize_dir(path: &Path) -> PathBuf {
     strip_windows_verbatim_prefix(resolved)
 }
 
-/// Remembers a folder opened in vkpaint (max 6, deduplicated).
+/// Remembers a folder opened in under_ur_spell (max 6, deduplicated).
 pub(crate) fn push_recent_dir(recent: &mut Vec<PathBuf>, path: &Path) {
     if path.as_os_str().is_empty() || !path.is_dir() {
         return;

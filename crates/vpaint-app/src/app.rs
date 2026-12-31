@@ -2466,8 +2466,8 @@ fn notify_update_complete(notice: &str) {
     {
         let _ = std::process::Command::new("notify-send")
             .arg("--app-name")
-            .arg("Vulkan Paint")
-            .arg("Vulkan Paint update")
+            .arg("under_ur_spell")
+            .arg("under_ur_spell update")
             .arg(notice)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -2771,7 +2771,7 @@ pub(crate) struct EditorApp {
     pub(crate) pdf_path: Option<PathBuf>,
     /// MRU files (newest first, max 10).
     pub(crate) recent_files: Vec<PathBuf>,
-    /// Folders recently opened in vkpaint, newest first (max 6).
+    /// Folders recently opened in under_ur_spell, newest first (max 6).
     pub(crate) recent_dirs: Vec<PathBuf>,
     /// Last persisted settings (change detection for autosave).
     saved_settings: PersistedSettings,
@@ -4135,7 +4135,7 @@ impl EditorApp {
                 self.update_notice = Some(message);
                 self.update_can_install = true;
             } else if manual {
-                self.status = "Vulkan Paint is up to date.".to_owned();
+                self.status = "under_ur_spell is up to date.".to_owned();
             }
         }
     }
@@ -4728,7 +4728,7 @@ impl EditorApp {
         self.settings_dirty = true;
     }
 
-    /// Remembers a folder opened in vkpaint in its own history (max 6).
+    /// Remembers a folder opened in under_ur_spell in its own history (max 6).
     pub(crate) fn remember_recent_dir(&mut self, dir: &Path) {
         if dir.as_os_str().is_empty() || !dir.is_dir() {
             return;
@@ -6865,7 +6865,7 @@ impl EditorApp {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| self.doc.name.clone());
         let title = format!(
-            "{}{} — Vulkan Paint",
+            "{}{} — under_ur_spell",
             if self.dirty { "* " } else { "" },
             name
         );

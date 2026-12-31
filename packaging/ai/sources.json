@@ -6,7 +6,7 @@
   "runtime": {
     "id": "cpu-sidecar",
     "version": "0.1.0",
-    "url": "https://github.com/4h2u/vulkan-paint/releases/download/models/vpaint-ai-sidecar-linux-x86_64",
+    "url": "https://github.com/4h2u/under_ur_spell/releases/download/models/vpaint-ai-sidecar-linux-x86_64",
     "bytes": 36463192,
     "sha256": "a159c623eddec6f0ad2784d74aedcc3bda0860d4ebbc343efdb7b7d4f45d9b47",
     "license": "GPL-2.0-or-later",
@@ -18,7 +18,7 @@
     {
       "id": "migan",
       "effect": "inpaint",
-      "url": "https://github.com/4h2u/vulkan-paint/releases/download/models/vpaint-ai-model-migan.onnx",
+      "url": "https://github.com/4h2u/under_ur_spell/releases/download/models/vpaint-ai-model-migan.onnx",
       "bytes": 28079181,
       "sha256": "6f1f3530a1a2324b19752018ce756088b07973cda8d7d890034ace5c8a48c40b",
       "license": "MIT",
@@ -32,7 +32,7 @@
     {
       "id": "u2net",
       "effect": "matte",
-      "url": "https://github.com/4h2u/vulkan-paint/releases/download/models/vpaint-ai-model-u2net.onnx",
+      "url": "https://github.com/4h2u/under_ur_spell/releases/download/models/vpaint-ai-model-u2net.onnx",
       "bytes": 175997641,
       "sha256": "8d10d2f3bb75ae3b6d527c77944fc5e7dcd94b29809d47a739a7a728a912b491",
       "md5": "60024c5c889badc19c04ad937298a77b",

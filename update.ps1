@@ -1,11 +1,11 @@
 <#
 .SYNOPSIS
-    Git-source updater for a user-local Vulkan Paint Windows installation.
+    Git-source updater for a user-local under_ur_spell Windows installation.
 
 .DESCRIPTION
     Checks for updates, fast-forwards the source git checkout (never force-pulling,
     resetting, or stashing), rebuilds vpaint-app in release mode, and swaps the
-    installed vpaint.exe safely (even while Vulkan Paint is running). Settings in
+    installed vpaint.exe safely (even while under_ur_spell is running). Settings in
     %APPDATA%\vpaint\settings.json are never read or modified.
 
 .EXAMPLE
@@ -793,6 +793,12 @@ try {
         Move-Item -LiteralPath $PrevExe -Destination $ExePath -Force -ErrorAction SilentlyContinue
     }
     Fail "Failed to install new binary: $($_.Exception.Message)"
+}
+
+try {
+    Install-UpdatedFileSafe -Source $BuiltExe -Destination (Join-Path $ResolvedPrefix 'vspell.exe')
+} catch {
+    Write-Warning "Could not update 'vspell.exe' ($($_.Exception.Message)); vpaint.exe was updated."
 }
 
 # Sync updated MCP binaries and plugins safely via rename-aside so loaded DLLs or

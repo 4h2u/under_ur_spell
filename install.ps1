@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    User-local Vulkan Paint installer for Windows.
+    User-local under_ur_spell installer for Windows.
 
 .DESCRIPTION
     Builds the release binary and plugins (unless -NoBuild is passed), installs
@@ -30,7 +30,7 @@ $ErrorActionPreference = 'Stop'
 
 $RepoRoot = [System.IO.Path]::GetFullPath($PSScriptRoot)
 $ProgId = 'VulkanPaint.Document'
-$ShortcutName = 'Vulkan Paint.lnk'
+$ShortcutName = 'under_ur_spell.lnk'
 
 function Fail {
     param([string]$Message)
@@ -222,7 +222,7 @@ function Install-UserIntegration {
         $shortcut = $wsh.CreateShortcut($shortcutPath)
         $shortcut.TargetPath = $exePath
         $shortcut.WorkingDirectory = $InstallDir
-        $shortcut.Description = 'Vulkan Paint'
+        $shortcut.Description = 'under_ur_spell'
         $shortcut.IconLocation = "$exePath,0"
         $shortcut.Save()
         Write-Output "[install] Created Start Menu shortcut at '$shortcutPath'."
@@ -240,7 +240,7 @@ function Install-UserIntegration {
     if (-not (Test-Path -LiteralPath $progIdKey)) {
         New-Item -Path $progIdKey -Force | Out-Null
     }
-    Set-ItemProperty -Path $progIdKey -Name '(default)' -Value 'Vulkan Paint Document'
+    Set-ItemProperty -Path $progIdKey -Name '(default)' -Value 'under_ur_spell Document'
 
     $iconKey = "$progIdKey\DefaultIcon"
     if (-not (Test-Path -LiteralPath $iconKey)) {
@@ -286,7 +286,7 @@ function Uninstall-VulkanPaint {
             Remove-Item -LiteralPath $InstallDir -Recurse -Force -ErrorAction Stop
             Write-Output "[uninstall] Removed '$InstallDir'."
         } catch {
-            Write-Warning "Could not fully remove '$InstallDir': $($_.Exception.Message). Close Vulkan Paint if it is running and remove any remaining files manually."
+            Write-Warning "Could not fully remove '$InstallDir': $($_.Exception.Message). Close under_ur_spell if it is running and remove any remaining files manually."
         }
     } else {
         Write-Output "[uninstall] Install directory '$InstallDir' does not exist."
@@ -456,6 +456,7 @@ if (-not (Test-Path -LiteralPath $ResolvedPrefix -PathType Container)) {
 
 Write-Output "[install] Installing into '$ResolvedPrefix'..."
 Install-FileSafe -Source $SourceExe -Destination (Join-Path $ResolvedPrefix 'vpaint.exe')
+Install-FileSafe -Source $SourceExe -Destination (Join-Path $ResolvedPrefix 'vspell.exe')
 
 $SourceSidecar = Join-Path $ReleaseDir 'vpaint-ai-sidecar.exe'
 if (Test-Path -LiteralPath $SourceSidecar -PathType Leaf) {
@@ -493,7 +494,7 @@ if ($null -ne $headCommit) {
 }
 
 Install-UserIntegration -InstallDir $ResolvedPrefix
-Write-Output "[install] Done. Vulkan Paint installed to '$ResolvedPrefix'."
+Write-Output "[install] Done. under_ur_spell installed to '$ResolvedPrefix'."
 
 if ($Run) {
     $installedExe = Join-Path $ResolvedPrefix 'vpaint.exe'

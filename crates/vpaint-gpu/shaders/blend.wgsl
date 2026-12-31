@@ -1,4 +1,4 @@
-// GPU compositor for Vulkan Paint.
+// GPU compositor for under_ur_spell.
 //
 // One dispatch composites exactly one layer onto the ping-pong accumulator:
 //

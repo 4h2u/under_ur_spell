@@ -620,7 +620,7 @@ impl EditorApp {
         self.show_gmic_dialog = true;
     }
 
-    /// Optional external G'MIC process; no GPL code is linked into vkpaint.
+    /// Optional external G'MIC process; no GPL code is linked into under_ur_spell.
     pub(crate) fn run_gmic(&mut self) {
         if self.active_bitmap_layer_mut("G'MIC").is_none() {
             return;

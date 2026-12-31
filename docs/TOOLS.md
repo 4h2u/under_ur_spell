@@ -1,6 +1,6 @@
 # Tools Reference (36 Tools)
 
-Vulkan Paint includes 36 tools organized into five groups in the Tools panel (`PAINT`, `SELECT`, `SHAPES`, `RETOUCH`, `NAVIGATE`). Most tool modes and sliders are saved automatically in `settings.json`.
+under_ur_spell includes 36 tools organized into five groups in the Tools panel (`PAINT`, `SELECT`, `SHAPES`, `RETOUCH`, `NAVIGATE`). Most tool modes and sliders are saved automatically in `settings.json`.
 
 All tools respect active selection masks (and, when enabled, layer mask editing for `Brush` and `Eraser`). Hold **Space** at any time to pan the canvas temporarily.
 

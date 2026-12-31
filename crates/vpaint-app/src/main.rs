@@ -1,7 +1,7 @@
-//! Vulkan Paint — a native Paint.NET alternative on Rust, egui/eframe and
+//! under_ur_spell — a native Paint.NET alternative on Rust, egui/eframe and
 //! Vulkan/wgpu.
 //!
-//! Start: `vpaint [PATH]` opens an image or a `.vpaint` project. Without a path
+//! Start: `vspell [PATH]` or `vpaint [PATH]` opens an image or a `.vpaint` project. Without a path
 //! an empty document starts; files can be opened by drag and drop or the
 //! File menu. “Open” is an image picker with tiles,
 //! preview and completion (no native `rfd`).
@@ -81,7 +81,7 @@ use eframe::egui;
 use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
 use wgpu::Backends;
 
-const APP_NAME: &str = "Vulkan Paint";
+const APP_NAME: &str = "under_ur_spell";
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/vpaint.png");
 
 fn window_icon() -> Option<Arc<egui::IconData>> {
@@ -250,7 +250,7 @@ fn main() -> ExitCode {
     if let Err(err) = run(initial, instance_rx, portable) {
         eprintln!("vpaint: {err}");
         eprintln!(
-            "Note: Vulkan Paint explicitly requests wgpu's Vulkan backend. \
+            "Note: under_ur_spell explicitly requests wgpu's Vulkan backend. \
              Check `vulkaninfo --summary` and install a Vulkan driver if needed \
              (AMD: RADV/Mesa, NVIDIA: proprietary driver)."
         );
@@ -420,7 +420,7 @@ fn run(
     eframe::run_native(APP_NAME, native_options, creator)
 }
 
-/// wgpu configuration for Vulkan Paint.
+/// wgpu configuration for under_ur_spell.
 ///
 /// On Linux, `Backends::VULKAN` is set explicitly so startup fails cleanly
 /// instead of silently falling back to OpenGL. On Windows, `Backends::VULKAN |
@@ -441,7 +441,7 @@ fn vulkan_wgpu_config() -> WgpuConfiguration {
     setup.device_descriptor = std::sync::Arc::new(|adapter: &wgpu::Adapter| {
         let limits = adapter.limits();
         wgpu::DeviceDescriptor {
-            label: Some("vulkan-paint device"),
+            label: Some("under_ur_spell device"),
             required_features: wgpu::Features::empty(),
             required_limits: wgpu::Limits {
                 // Documents may be up to 16384 px wide/tall; otherwise eframe
@@ -619,7 +619,8 @@ where
 fn print_help() {
     println!("{APP_NAME} {}", env!("CARGO_PKG_VERSION"));
     println!();
-    println!("Usage: vpaint [OPTIONS] [PATH …]");
+    println!("Usage: vspell [OPTIONS] [PATH …]");
+    println!("       vpaint [OPTIONS] [PATH …]");
     println!();
     println!("  PATH …                image (.png/.jpg/.jpeg/.webp/.bmp/.gif)");
     println!("                        or project (.vpaint) to open");
@@ -635,7 +636,7 @@ fn print_help() {
     println!(
         "                        apply classical or AI effect chains without a window or display;"
     );
-    println!("                        `vpaint --headless --help` and docs/HEADLESS.md");
+    println!("                        `vspell --headless --help` / `vpaint --headless --help` and docs/HEADLESS.md");
     println!("  --mcp                 start headless MCP (Model Context Protocol) JSON-RPC 2.0");
     println!(
         "                        server over stdio (labeled contact-sheet sweeps; docs/MCP.md)"

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the Vulkan Paint Flatpak repository in dist/flatpak.
+# Builds the under_ur_spell Flatpak repository in dist/flatpak.
 #
 #   scripts/build-flatpak.sh              # build the repo
 #   scripts/build-flatpak.sh --help       # help

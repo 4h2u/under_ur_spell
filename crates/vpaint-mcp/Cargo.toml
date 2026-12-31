@@ -1,6 +1,6 @@
 [package]
 name = "vpaint-mcp"
-description = "Headless MCP (Model Context Protocol) server for Vulkan Paint with labeled contact-sheet sweeps"
+description = "Headless MCP (Model Context Protocol) server for under_ur_spell with labeled contact-sheet sweeps"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

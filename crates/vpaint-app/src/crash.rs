@@ -75,8 +75,8 @@ pub(crate) fn format_crash_log(
     backtrace: &Backtrace,
 ) -> String {
     format!(
-        "Vulkan Paint crash log\n\
-         =====================\n\
+        "under_ur_spell crash log\n\
+         =======================\n\
          Message: {message}\n\
          Location: {}\n\
          Time (unix): {}\n\

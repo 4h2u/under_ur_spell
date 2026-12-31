@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 publish = false
-description = "Cross-crate integration tests for the Vulkan Paint workspace (QA)"
+description = "Cross-crate integration tests for the under_ur_spell workspace (QA)"
 
 # The workspace root is a virtual manifest and intentionally has no `tests`
 # package. QA integration tests therefore form their own (standalone) workspace

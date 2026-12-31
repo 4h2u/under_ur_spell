@@ -19,6 +19,6 @@ The solver keeps OkLab luminance and the source alpha. A selection masks the wri
 
 Effects → External AI Colorize. Presets fill a command template for DDColor, DeOldify, Zhang 2016 and ColTran. They are not installed or invoked until Run.
 
-The template must contain `{input}` and `{output}`. `{model}` is replaced with the local weights path and is required by the named presets. vkpaint writes a temporary PNG of the active layer, runs the program, and imports the output. Alpha is copied back from the source when the size matches. A selection blends the result. Timeout and Cancel stop the process. Failure does not write a history step.
+The template must contain `{input}` and `{output}`. `{model}` is replaced with the local weights path and is required by the named presets. under_ur_spell writes a temporary PNG of the active layer, runs the program, and imports the output. Alpha is copied back from the source when the size matches. A selection blends the result. Timeout and Cancel stop the process. Failure does not write a history step.
 
 Weights and upstream licenses stay with the user. No model code is linked into the binary.

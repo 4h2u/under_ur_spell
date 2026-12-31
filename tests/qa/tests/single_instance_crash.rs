@@ -145,7 +145,7 @@ fn crash_log_path_in(state_home: Option<&Path>, home: Option<&Path>, timestamp: 
 fn format_crash_log(message: &str, location: Option<&str>) -> String {
     let backtrace = std::backtrace::Backtrace::force_capture();
     format!(
-        "Vulkan Paint crash log\n\
+        "under_ur_spell crash log\n\
          =====================\n\
          Message: {message}\n\
          Location: {}\n\
@@ -311,7 +311,7 @@ fn crash_log_path_content_write_and_errors() {
     assert!(fallback.to_string_lossy().ends_with("crash-7.log"));
     // Content: message, location and backtrace (unknown location fallback).
     let content = format_crash_log("Test-Panic", Some("src/main.rs:42:7"));
-    assert!(content.contains("Vulkan Paint crash log"));
+    assert!(content.contains("under_ur_spell crash log"));
     assert!(content.contains("Message: Test-Panic"));
     assert!(content.contains("Location: src/main.rs:42:7"));
     assert!(content.contains("Time (unix):"));
@@ -342,7 +342,16 @@ fn app_instance_and_crash_unit_tests_pass() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
     for filter in ["instance", "crash"] {
         let output = Command::new("cargo")
-            .args(["test", "-p", "vpaint-app", "--target-dir", "target", filter])
+            .args([
+                "test",
+                "-p",
+                "vpaint-app",
+                "--bin",
+                "vpaint",
+                "--target-dir",
+                "target",
+                filter,
+            ])
             .current_dir(&root)
             .output()
             .expect("cargo test -p vpaint-app");

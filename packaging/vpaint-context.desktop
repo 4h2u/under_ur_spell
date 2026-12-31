@@ -1,14 +1,14 @@
 [Desktop Entry]
 Type=Service
-Name=Vulkan Paint context menu
-Name[de]=Vulkan-Paint-Kontextmenü
+Name=under_ur_spell context menu
+Name[de]=under_ur_spell-Kontextmenü
 X-KDE-ServiceTypes=KonqPopupMenu/Plugin
 X-KDE-Priority=TopLevel
 MimeType=application/x-vpaint;image/x-paintdotnet;image/png;image/jpeg;image/webp;image/bmp;image/gif;image/tiff;image/x-tga;image/x-qoi;image/vnd-ms.dds;image/avif;image/jxl;
 Actions=EditWithVpaint;
 
 [Desktop Action EditWithVpaint]
-Name=Edit with Vulkan Paint
-Name[de]=Mit Vulkan Paint bearbeiten
+Name=Edit with under_ur_spell
+Name[de]=Mit under_ur_spell bearbeiten
 Exec=vpaint %F
 Icon=vpaint

@@ -504,14 +504,14 @@ pub(crate) fn paint_brand(ui: &mut egui::Ui, theme: Theme) {
         WASHI,
     );
     painter.text(
-        egui::pos2(rect.right() - 116.0, center_y - 7.0),
+        egui::pos2(rect.right() - 134.0, center_y - 7.0),
         egui::Align2::LEFT_CENTER,
-        "VULKAN PAINT",
-        egui::FontId::proportional(14.0),
+        "UNDER_UR_SPELL",
+        egui::FontId::proportional(13.0),
         accent,
     );
     painter.text(
-        egui::pos2(rect.right() - 116.0, center_y + 8.0),
+        egui::pos2(rect.right() - 134.0, center_y + 8.0),
         egui::Align2::LEFT_CENTER,
         "絵画 — Tokyo Atelier",
         egui::FontId::proportional(11.0),

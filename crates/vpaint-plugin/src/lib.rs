@@ -1,4 +1,4 @@
-//! Native effect plugin ABI v1/v2 for Vulkan Paint.
+//! Native effect plugin ABI v1/v2 for under_ur_spell.
 //!
 //! ABI v1 remains supported; ABI v2 adds typed parameters (up to 64),
 //! preview flags and a live-preview contract. This crate only defines the

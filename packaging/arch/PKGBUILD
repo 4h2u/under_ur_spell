@@ -1,4 +1,4 @@
-# Maintainer: Vulkan Paint contributors
+# Maintainer: under_ur_spell contributors
 pkgname=vpaint
 pkgver=0.5.1
 pkgrel=1
@@ -28,6 +28,7 @@ package() {
     cd "$srcdir/$pkgname-$pkgver"
 
     install -Dm755 target/release/vpaint "$pkgdir/usr/bin/vpaint"
+    ln -sfn vpaint "$pkgdir/usr/bin/vspell"
     install -Dm644 packaging/appimage/vpaint.desktop \
         "$pkgdir/usr/share/applications/vpaint.desktop"
     install -Dm644 assets/vpaint.svg \
@@ -54,7 +55,7 @@ package() {
         install -Dm644 LICENSE.md "$pkgdir/usr/share/licenses/vpaint/LICENSE"
     else
         cat > "$pkgdir/usr/share/licenses/vpaint/LICENSE" <<'LICENSE_TEXT'
-Vulkan Paint is free software licensed under AGPL-3.0-or-later.
+under_ur_spell is free software licensed under AGPL-3.0-or-later.
 Third-party components and their licenses are listed in LICENSES-thirdparty.txt.
 LICENSE_TEXT
         chmod 0644 "$pkgdir/usr/share/licenses/vpaint/LICENSE"

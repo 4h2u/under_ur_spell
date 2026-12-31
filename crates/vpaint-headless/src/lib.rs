@@ -1,4 +1,4 @@
-//! Headless (window-less) effect chains for Vulkan Paint.
+//! Headless (window-less) effect chains for under_ur_spell.
 //!
 //! `vpaint --headless --input in.png --output out.png --recipe chain.json`
 //! loads one image with `vpaint_io::load_image`, applies an ordered chain of

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds an AppImage distribution of Vulkan Paint.
+# Builds an AppImage distribution of under_ur_spell.
 #
 #   scripts/build-appimage.sh                 # build release + AppImage
 #   scripts/build-appimage.sh --help          # help

@@ -1,4 +1,4 @@
-//! GPU compositor for Vulkan Paint (`wgpu` 24, Vulkan backend on Linux).
+//! GPU compositor for under_ur_spell (`wgpu` 24, Vulkan backend on Linux).
 //!
 //! [`GpuEngine`] uploads the visible layers of a [`vpaint_core::Document`] into
 //! `Rgba8Unorm` textures, composites them with a WGSL compute shader into

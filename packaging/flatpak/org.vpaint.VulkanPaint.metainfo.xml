@@ -1,21 +1,21 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
   <id>org.vpaint.VulkanPaint</id>
-  <name>Vulkan Paint</name>
+  <name>under_ur_spell</name>
   <summary>Linux-native image editor with Vulkan GPU compositing</summary>
   <summary xml:lang="de">Linux-nativer Bildeditor mit Vulkan-GPU-Komposition</summary>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>AGPL-3.0-or-later</project_license>
   <developer id="org.vpaint">
-    <name>Vulkan Paint contributors</name>
+    <name>under_ur_spell contributors</name>
   </developer>
   <description>
     <p>
-      Vulkan Paint is a native Paint.NET alternative for Linux, written in Rust
+      under_ur_spell is a native Paint.NET alternative for Linux, written in Rust
       with egui/eframe and a Vulkan/wgpu compositor.
     </p>
     <p xml:lang="de">
-      Vulkan Paint ist eine native Paint.NET-Alternative für Linux, geschrieben
+      under_ur_spell ist eine native Paint.NET-Alternative für Linux, geschrieben
       in Rust mit egui/eframe und einem Vulkan/wgpu-Compositor.
     </p>
     <ul>

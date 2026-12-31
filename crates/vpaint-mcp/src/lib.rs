@@ -1,6 +1,6 @@
-//! Headless MCP (Model Context Protocol) server for Vulkan Paint.
+//! Headless MCP (Model Context Protocol) server for under_ur_spell.
 //!
-//! Exposes Vulkan Paint's classical (`vpaint-core` / `vpaint-gpu`) and AI
+//! Exposes under_ur_spell's classical (`vpaint-core` / `vpaint-gpu`) and AI
 //! sidecar (`vpaint-ai` / `vpaint-headless`) pipelines to Vision-LLMs over
 //! newline-delimited JSON-RPC 2.0 on `stdio`.
 //!

@@ -1,4 +1,4 @@
-//! `wgpu`-based compositor for Vulkan Paint.
+//! `wgpu`-based compositor for under_ur_spell.
 //!
 //! The engine keeps one `Rgba8Unorm` texture per visible layer, two ping-pong
 //! `Rgba8Unorm` accumulator textures and one `Rgba8UnormSrgb` display texture.

@@ -56,12 +56,12 @@ fetch \
   "bb169b7e374731730d2ae406fb39de7be4b315f413a9132efe896261c31bb503" \
   "13425244"
 fetch \
-  "https://github.com/4h2u/vulkan-paint/releases/download/models/vpaint-ai-model-migan.onnx" \
+  "https://github.com/4h2u/under_ur_spell/releases/download/models/vpaint-ai-model-migan.onnx" \
   "$cache/migan_pipeline_v2.onnx" \
   "6f1f3530a1a2324b19752018ce756088b07973cda8d7d890034ace5c8a48c40b" \
   "28079181"
 fetch \
-  "https://github.com/4h2u/vulkan-paint/releases/download/models/vpaint-ai-model-u2net.onnx" \
+  "https://github.com/4h2u/under_ur_spell/releases/download/models/vpaint-ai-model-u2net.onnx" \
   "$cache/u2net.onnx" \
   "8d10d2f3bb75ae3b6d527c77944fc5e7dcd94b29809d47a739a7a728a912b491" \
   "175997641"
@@ -127,14 +127,14 @@ cat > "$migan/ATTRIBUTION.txt" << 'EOF'
 MI-GAN pipeline ONNX for Object Eraser.
 Copyright (c) 2024 Picsart AI Research (PAIR). MIT. See LICENSE-WEIGHTS.
 Source: https://github.com/Picsart-AI-Research/MI-GAN
-File: https://github.com/4h2u/vulkan-paint/releases/download/models/vpaint-ai-model-migan.onnx
+File: https://github.com/4h2u/under_ur_spell/releases/download/models/vpaint-ai-model-migan.onnx
 Installer entry name: model.bin
 EOF
 cat > "$u2net/ATTRIBUTION.txt" << 'EOF'
 U²-Net ONNX for Remove Background.
 Xuebin Qin et al., Apache-2.0. See LICENSE.
 Source repo: https://github.com/xuebinqin/U-2-Net
-ONNX redistribution: https://github.com/4h2u/vulkan-paint/releases/download/models/vpaint-ai-model-u2net.onnx
+ONNX redistribution: https://github.com/4h2u/under_ur_spell/releases/download/models/vpaint-ai-model-u2net.onnx
 Installer entry name: model.bin
 EOF
 
@@ -179,7 +179,7 @@ index = {
       "import_file": sidecar,
       "bytes": int(sidecar_size),
       "sha256": sidecar_sha,
-      "https_url": "https://github.com/4h2u/vulkan-paint/releases/download/models/vpaint-ai-sidecar-linux-x86_64",
+      "https_url": "https://github.com/4h2u/under_ur_spell/releases/download/models/vpaint-ai-sidecar-linux-x86_64",
       "entry": "sidecar",
       "license": "GPL-2.0-or-later",
       "bundled_runtime_license": "MIT",
@@ -193,7 +193,7 @@ index = {
       "import_file": migan,
       "bytes": int(migan_size),
       "sha256": migan_sha,
-      "https_url": "https://github.com/4h2u/vulkan-paint/releases/download/models/vpaint-ai-model-migan.onnx",
+      "https_url": "https://github.com/4h2u/under_ur_spell/releases/download/models/vpaint-ai-model-migan.onnx",
       "entry": "model.bin",
       "license": "MIT",
       "runtime_id": "cpu-sidecar"
@@ -205,7 +205,7 @@ index = {
       "import_file": u2net,
       "bytes": int(u2_size),
       "sha256": u2_sha,
-      "https_url": "https://github.com/4h2u/vulkan-paint/releases/download/models/vpaint-ai-model-u2net.onnx",
+      "https_url": "https://github.com/4h2u/under_ur_spell/releases/download/models/vpaint-ai-model-u2net.onnx",
       "entry": "model.bin",
       "license": "Apache-2.0",
       "runtime_id": "cpu-sidecar"
@@ -262,7 +262,7 @@ cat > "$dist/vpaint-ai-release-index.json" << EOF
       "import_file": "$migan/model.bin",
       "bytes": $migan_size,
       "sha256": "$migan_sha",
-      "https_url": "https://github.com/4h2u/vulkan-paint/releases/download/models/vpaint-ai-model-migan.onnx",
+      "https_url": "https://github.com/4h2u/under_ur_spell/releases/download/models/vpaint-ai-model-migan.onnx",
       "entry": "model.bin",
       "license": "MIT",
       "runtime_id": "cpu-sidecar"
@@ -274,7 +274,7 @@ cat > "$dist/vpaint-ai-release-index.json" << EOF
       "import_file": "$u2net/model.bin",
       "bytes": $u2_size,
       "sha256": "$u2_sha",
-      "https_url": "https://github.com/4h2u/vulkan-paint/releases/download/models/vpaint-ai-model-u2net.onnx",
+      "https_url": "https://github.com/4h2u/under_ur_spell/releases/download/models/vpaint-ai-model-u2net.onnx",
       "entry": "model.bin",
       "license": "Apache-2.0",
       "runtime_id": "cpu-sidecar"

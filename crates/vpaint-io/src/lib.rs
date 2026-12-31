@@ -1,4 +1,4 @@
-//! Image import/export and `.vpaint` project serialization for Vulkan Paint.
+//! Image import/export and `.vpaint` project serialization for under_ur_spell.
 //!
 //! The crate is the only place that touches image files; `vpaint-core` stays
 //! free of IO. Public API:

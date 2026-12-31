@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ---------------------------------------------------------------------------
-# Headless Vulkan / wgpu check for Vulkan Paint
+# Headless Vulkan / wgpu check for under_ur_spell
 #
 # Verifies, without an X11/Wayland display:
 #   1. Vulkan loader + ICD availability
@@ -45,7 +45,7 @@ declare -a SUMMARY=()
 
 usage() {
     cat <<'USAGE_EOF'
-Headless Vulkan / wgpu check for Vulkan Paint.
+Headless Vulkan / wgpu check for under_ur_spell.
 
 Usage: scripts/headless-gpu-check.sh [options]
 
@@ -97,7 +97,7 @@ fail() {
     FAILURES=$((FAILURES + 1))
 }
 
-printf 'Vulkan Paint — headless GPU check\n'
+printf 'under_ur_spell — headless GPU check\n'
 printf 'workspace : %s\n' "$ROOT"
 printf 'date      : %s\n' "$(date -Is)"
 printf 'host      : %s (%s)\n' "$(uname -n)" "$(uname -m)"

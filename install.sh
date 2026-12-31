@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Automatic Vulkan Paint installer: fetches build dependencies, builds the
+# Automatic under_ur_spell installer: fetches build dependencies, builds the
 # release binary and installs it locally.
 #
 #   ./install.sh                 # fetch dependencies, build, install to ~/.local
@@ -81,7 +81,7 @@ path_is_inside() {
 reject_unsafe_prefix() {
     local settings
     if [ "${EUID:-1}" -eq 0 ]; then
-        fail "Refusing to run as root. Vulkan Paint installs user-local; do not use sudo."
+        fail "Refusing to run as root. under_ur_spell installs user-local; do not use sudo."
     fi
     case "$PREFIX" in
         ""|*$'\n'*|*$'\r'*|*settings.json*) fail "Refusing unsafe installation prefix." ;;

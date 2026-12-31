@@ -1278,7 +1278,7 @@ impl super::app::EditorApp {
                             self.show_shortcuts = true;
                             ui.close_menu();
                         }
-                        if crate::theme::button(ui, "About Vulkan Paint").clicked() {
+                        if crate::theme::button(ui, "About under_ur_spell").clicked() {
                             self.show_about = true;
                             ui.close_menu();
                         }
@@ -1286,7 +1286,7 @@ impl super::app::EditorApp {
                         if self.update_install_rx.is_some() {
                             ui.add_enabled(
                                 false,
-                                crate::theme::CornerButton::new("Updating Vulkan Paint…"),
+                                crate::theme::CornerButton::new("Updating under_ur_spell…"),
                             );
                         } else if self.update_can_install {
                             if crate::theme::button(ui, "Install Update").clicked() {
@@ -1408,7 +1408,7 @@ impl super::app::EditorApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
             let pct = (snap.fraction.clamp(0.0, 1.0) * 100.0).round() as u8;
             let accent = self.accent_color();
-            let tooltip = format!("Updating Vulkan Paint: {} ({pct}%)", snap.stage);
+            let tooltip = format!("Updating under_ur_spell: {} ({pct}%)", snap.stage);
             ui.add_space(14.0);
             ui.label(
                 egui::RichText::new(format!("Updating {pct}%"))
@@ -8233,7 +8233,7 @@ impl super::app::EditorApp {
         }
     }
 
-    /// Always-visible bar of folders recently opened in vkpaint.
+    /// Always-visible bar of folders recently opened in under_ur_spell.
     /// Returns the clicked folder when one was chosen.
     pub(crate) fn recent_folder_bar(&self, ui: &mut egui::Ui) -> Option<std::path::PathBuf> {
         let dirs: Vec<std::path::PathBuf> = self
@@ -8251,7 +8251,7 @@ impl super::app::EditorApp {
                 .color(ui.visuals().selection.stroke.color),
         );
         if dirs.is_empty() {
-            ui.weak("(no vkpaint folders yet)");
+            ui.weak("(no under_ur_spell folders yet)");
             return None;
         }
         ui.horizontal_wrapped(|ui| {
@@ -9682,13 +9682,13 @@ impl super::app::EditorApp {
 
     fn about_window(&mut self, ctx: &egui::Context) {
         let mut window_open = true;
-        egui::Window::new("About Vulkan Paint")
+        egui::Window::new("About under_ur_spell")
             .collapsible(false)
             .resizable(false)
             .open(&mut window_open)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
-                crate::theme::heading(ui, "Vulkan Paint");
+                crate::theme::heading(ui, "under_ur_spell");
                 ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
                 ui.label("Native Paint.NET alternative built on Rust + egui/eframe + Vulkan/wgpu.");
                 ui.label("Document model: vpaint-core · compositing: vpaint-gpu · I/O: vpaint-io");

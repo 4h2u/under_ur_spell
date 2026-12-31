@@ -1,4 +1,4 @@
-// GPU pointwise effect pass for Vulkan Paint.
+// GPU pointwise effect pass for under_ur_spell.
 //
 // One dispatch applies one `vpaint_core::EffectSpec` to a whole surface. The
 // shader mirrors `vpaint_core::effects::apply_effect_pixel` exactly:

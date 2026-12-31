@@ -9,6 +9,10 @@ rust-version.workspace = true
 name = "vpaint"
 path = "src/main.rs"
 
+[[bin]]
+name = "vspell"
+path = "src/main.rs"
+
 [dependencies]
 anyhow = { workspace = true }
 arboard = { workspace = true }

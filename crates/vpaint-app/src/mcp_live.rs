@@ -2046,14 +2046,14 @@ fn run_live_listener_loop(
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let err_val = serde_json::to_value(ToolResult::error(
-                    "Timed out waiting for Vulkan Paint UI thread to process live MCP request.",
+                    "Timed out waiting for under_ur_spell UI thread to process live MCP request.",
                 ))
                 .unwrap_or_else(|_| json!({"content": [], "isError": true}));
                 let _ = write_json_line(&mut stream, &err_val);
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 let err_val = serde_json::to_value(ToolResult::error(
-                    "Vulkan Paint UI thread disconnected while processing live MCP request.",
+                    "under_ur_spell UI thread disconnected while processing live MCP request.",
                 ))
                 .unwrap_or_else(|_| json!({"content": [], "isError": true}));
                 let _ = write_json_line(&mut stream, &err_val);
@@ -2183,14 +2183,14 @@ fn run_live_tcp_listener_loop(
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let err_val = serde_json::to_value(ToolResult::error(
-                    "Timed out waiting for Vulkan Paint UI thread to process live MCP request.",
+                    "Timed out waiting for under_ur_spell UI thread to process live MCP request.",
                 ))
                 .unwrap_or_else(|_| json!({"content": [], "isError": true}));
                 let _ = write_json_line(&mut stream, &err_val);
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 let err_val = serde_json::to_value(ToolResult::error(
-                    "Vulkan Paint UI thread disconnected while processing live MCP request.",
+                    "under_ur_spell UI thread disconnected while processing live MCP request.",
                 ))
                 .unwrap_or_else(|_| json!({"content": [], "isError": true}));
                 let _ = write_json_line(&mut stream, &err_val);

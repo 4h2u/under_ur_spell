@@ -32,7 +32,7 @@ BIN_NAME=vpaint
 if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
     cat <<EOF
 Usage: $0 [--help]
-Removes Vulkan Paint from PREFIX (default: \$HOME/.local).
+Removes under_ur_spell from PREFIX (default: \$HOME/.local).
 EOF
     exit 0
 fi
@@ -104,6 +104,7 @@ remove_file() {
 # leave a half-removed prefix after an earlier file was already unlinked.
 for uninstall_path in \
     "$PREFIX/bin/$BIN_NAME" \
+    "$PREFIX/bin/vspell" \
     "$PREFIX/lib/$APP_ID/$BIN_NAME" \
     "$PREFIX/share/vpaint/plugins/libvpaint_plugin_ascii_wake.so" \
     "$PREFIX/lib/$APP_ID/$BIN_NAME.prev" \
@@ -128,6 +129,7 @@ done
 unset uninstall_path
 
 remove_file "$PREFIX/bin/$BIN_NAME"
+remove_file "$PREFIX/bin/vspell"
 remove_file "$PREFIX/lib/$APP_ID/$BIN_NAME"
 remove_file "$PREFIX/share/vpaint/plugins/libvpaint_plugin_ascii_wake.so"
 rmdir "$PREFIX/share/vpaint/plugins" 2>/dev/null || true
@@ -186,4 +188,4 @@ if [ -n "$user_data" ] && [ "$(realpath -m -- "$PREFIX/share")" = "$user_data" ]
 fi
 
 echo
-echo "Removed Vulkan Paint from $PREFIX (own files only)."
+echo "Removed under_ur_spell from $PREFIX (own files only)."

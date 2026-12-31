@@ -1,4 +1,4 @@
-//! Sepia sample effect plugin for Vulkan Paint (ABI v1).
+//! Sepia sample effect plugin for under_ur_spell (ABI v1).
 //!
 //! Build with `cargo build -p vpaint-plugin-sepia`; the resulting
 //! `libvpaint_plugin_sepia.so` exports [`vpaint_plugin_entry`], which returns a

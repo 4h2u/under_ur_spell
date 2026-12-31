@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
   <mime-type type="application/x-vpaint">
-    <comment>Vulkan Paint project</comment>
-    <comment xml:lang="de">Vulkan-Paint-Projekt</comment>
-    <comment xml:lang="en">Vulkan Paint project</comment>
+    <comment>under_ur_spell project</comment>
+    <comment xml:lang="de">under_ur_spell-Projekt</comment>
+    <comment xml:lang="en">under_ur_spell project</comment>
     <glob pattern="*.vpaint" case-sensitive="false"/>
     <sub-class-of type="application/octet-stream"/>
   </mime-type>
@@ -14,7 +14,7 @@
     <glob pattern="*.pdn" case-sensitive="false"/>
     <sub-class-of type="image/png"/>
   </mime-type>
-  <!-- Image formats supported by Vulkan Paint; adds globs for formats
+  <!-- Image formats supported by under_ur_spell; adds globs for formats
        that are not registered everywhere in the system MIME database.
        Do not use sub-class-of type="image": shared-mime-info requires a
        type/subtype and rejects the bare media type. -->

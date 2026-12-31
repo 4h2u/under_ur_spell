@@ -215,7 +215,7 @@ test_contained_install_and_no_session_tools() {
     new_fixture
     run_capture invoke_install "$CASE_PREFIX"
     assert_eq "$CAP_STATUS" "0" "contained install exit"
-    assert_contains "$CAP_OUT" "Vulkan Paint installed at: $CASE_PREFIX" "success names prefix"
+    assert_contains "$CAP_OUT" "under_ur_spell installed at: $CASE_PREFIX" "success names prefix"
     [ -x "$CASE_PREFIX/lib/vpaint/vpaint" ]
     [ ! -L "$CASE_PREFIX/lib/vpaint/vpaint" ]
     [ -x "$CASE_PREFIX/share/vpaint/plugins/libvpaint_plugin_ascii_wake.so" ]
@@ -236,7 +236,7 @@ test_share_symlink_does_not_escape() {
     run_capture invoke_install "$CASE_PREFIX"
     assert_eq "$CAP_STATUS" "1" "share symlink exit"
     assert_contains "$CAP_ERR" "symlink" "share symlink message"
-    assert_not_contains "$CAP_OUT" "Vulkan Paint installed" "no success after escape"
+    assert_not_contains "$CAP_OUT" "under_ur_spell installed" "no success after escape"
     assert_eq "$(cat "$outside/canary.txt")" "canary" "outside canary intact"
     [ ! -e "$outside/applications/vpaint.desktop" ]
     [ ! -e "$outside/vpaint/plugins/libvpaint_plugin_ascii_wake.so" ]

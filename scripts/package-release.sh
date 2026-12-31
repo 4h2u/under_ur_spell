@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds a Vulkan Paint release tarball.
+# Builds a under_ur_spell release tarball.
 #
 #   scripts/package-release.sh            # build release + tarball + SHA256
 #   scripts/package-release.sh --help     # help
@@ -103,6 +103,7 @@ install -d -m 0755 \
     "$STAGE/share/doc/$APP_NAME"
 
 install -m 0755 "$BIN" "$STAGE/bin/$APP_NAME"
+ln -sfn "$APP_NAME" "$STAGE/bin/vspell"
 install -m 0644 "$REPO_ROOT/README.md" "$STAGE/README.md"
 install -m 0644 "$REPO_ROOT/assets/LICENSES.txt" "$STAGE/LICENSES-thirdparty.txt"
 install -m 0644 "$REPO_ROOT/assets/vpaint.svg" \

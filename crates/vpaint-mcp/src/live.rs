@@ -4,7 +4,7 @@
 //! Unlike the headless `vpaint --mcp` server, this server exposes 10 focused
 //! `live_*` tools that forward `tools/call` requests over a local Unix domain
 //! socket (Linux/macOS) or an authenticated `127.0.0.1` loopback TCP endpoint
-//! (Windows) to a running Vulkan Paint desktop window (when
+//! (Windows) to a running under_ur_spell desktop window (when
 //! `MCP → Live MCP Bridge` is enabled). All protocol traffic stays on `stdout`
 //! and diagnostics on `stderr`, with zero GUI dependencies in `vpaint-mcp`.
 
@@ -47,8 +47,8 @@ pub const LIVE_TOOL_NAMES: &[&str] = &[
     "live_export",
 ];
 
-const LIVE_SERVER_INSTRUCTIONS: &str = "Vulkan Paint Live GUI MCP server. \
-Connects to an open Vulkan Paint window when `MCP -> Live MCP Bridge` is enabled. \
+const LIVE_SERVER_INSTRUCTIONS: &str = "under_ur_spell Live GUI MCP server. \
+Connects to an open under_ur_spell window when `MCP -> Live MCP Bridge` is enabled. \
 Recommended workflow: \
 1) live_status to inspect document size, layers, active layer, selection, active AI Work Zone (`ai_zone`), and undo/redo counts; \
 2) live_screenshot (optionally with `crop: \"ai_zone\"` or `grid_overlay: true`) to see the current canvas and pixel coordinates; \
@@ -178,7 +178,7 @@ pub fn live_tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "live_status",
-            "description": "Inspect the active document in the running Vulkan Paint window: document name, dimensions, full layer list (index, id, name, visible, opacity, blend_mode, active), selection coverage, AI Work Zone (`ai_zone` bounds/coverage/lock_layer), and undo/redo counts.",
+            "description": "Inspect the active document in the running under_ur_spell window: document name, dimensions, full layer list (index, id, name, visible, opacity, blend_mode, active), selection coverage, AI Work Zone (`ai_zone` bounds/coverage/lock_layer), and undo/redo counts.",
             "inputSchema": {
                 "type": "object",
                 "properties": {}
@@ -222,7 +222,7 @@ pub fn live_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "live_layers",
-            "description": "Inspect or mutate layers in the active Vulkan Paint document (list, select, add, duplicate, delete, rename, set_visibility, set_opacity, set_blend_mode, move). Mutating actions push a real GUI undo step.",
+            "description": "Inspect or mutate layers in the active under_ur_spell document (list, select, add, duplicate, delete, rename, set_visibility, set_opacity, set_blend_mode, move). Mutating actions push a real GUI undo step.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -621,7 +621,7 @@ pub fn live_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "live_undo_redo",
-            "description": "Perform one or more real GUI `undo` or `redo` steps in the open Vulkan Paint window and return the updated canvas preview.",
+            "description": "Perform one or more real GUI `undo` or `redo` steps in the open under_ur_spell window and return the updated canvas preview.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -669,7 +669,7 @@ pub fn live_tool_definitions() -> Vec<Value> {
 }
 
 /// Stateless MCP JSON-RPC 2.0 server forwarding `live_*` tool calls to the
-/// running Vulkan Paint GUI window over a local IPC channel (Unix domain
+/// running under_ur_spell GUI window over a local IPC channel (Unix domain
 /// socket on Linux/macOS, authenticated `127.0.0.1` loopback TCP on Windows).
 pub struct LiveMcpServer {
     socket_path: PathBuf,
@@ -931,7 +931,7 @@ fn send_live_ipc_request(socket_path: &Path, tool: &str, arguments: &Value) -> V
         Ok(s) => s,
         Err(_) => {
             return tool_error_value(format!(
-                "Could not connect to a running Vulkan Paint window at {}. Open Vulkan Paint and enable MCP -> Live MCP Bridge, then retry.",
+                "Could not connect to a running under_ur_spell window at {}. Open under_ur_spell and enable MCP -> Live MCP Bridge, then retry.",
                 socket_path.display()
             ));
         }
@@ -961,11 +961,11 @@ fn send_live_ipc_request(socket_path: &Path, tool: &str, arguments: &Value) -> V
     let mut reader = BufReader::new(stream);
     match read_bounded_line(&mut reader, MAX_IPC_RESPONSE_BYTES, false) {
         Ok(BoundedRead::Eof) => tool_error_value(format!(
-            "Vulkan Paint Live MCP Bridge at {} closed the connection without replying.",
+            "under_ur_spell Live MCP Bridge at {} closed the connection without replying.",
             socket_path.display()
         )),
         Ok(BoundedRead::TooLong) => tool_error_value(format!(
-            "Vulkan Paint Live MCP Bridge response exceeded maximum size of {MAX_IPC_RESPONSE_BYTES} bytes."
+            "under_ur_spell Live MCP Bridge response exceeded maximum size of {MAX_IPC_RESPONSE_BYTES} bytes."
         )),
         Ok(BoundedRead::Line(resp_line)) => match serde_json::from_str::<Value>(resp_line.trim()) {
             Ok(val) if val.is_object() => val,
@@ -990,7 +990,7 @@ fn send_live_ipc_request(socket_path: &Path, tool: &str, arguments: &Value) -> V
         Ok(content) => content,
         Err(_) => {
             return tool_error_value(format!(
-                "Could not connect to a running Vulkan Paint window (endpoint file {} not found). Open Vulkan Paint and enable MCP -> Start Live MCP Bridge, then retry.",
+                "Could not connect to a running under_ur_spell window (endpoint file {} not found). Open under_ur_spell and enable MCP -> Start Live MCP Bridge, then retry.",
                 socket_path.display()
             ));
         }
@@ -1000,7 +1000,7 @@ fn send_live_ipc_request(socket_path: &Path, tool: &str, arguments: &Value) -> V
         Ok(val) => val,
         Err(err) => {
             return tool_error_value(format!(
-                "Invalid Live MCP Bridge endpoint file {}: {err}. Restart MCP -> Start Live MCP Bridge in Vulkan Paint.",
+                "Invalid Live MCP Bridge endpoint file {}: {err}. Restart MCP -> Start Live MCP Bridge in under_ur_spell.",
                 socket_path.display()
             ));
         }
@@ -1032,7 +1032,7 @@ fn send_live_ipc_request(socket_path: &Path, tool: &str, arguments: &Value) -> V
         Ok(s) => s,
         Err(_) => {
             return tool_error_value(format!(
-                "Could not connect to a running Vulkan Paint window at {addr} (from {}). Open Vulkan Paint and enable MCP -> Start Live MCP Bridge, then retry.",
+                "Could not connect to a running under_ur_spell window at {addr} (from {}). Open under_ur_spell and enable MCP -> Start Live MCP Bridge, then retry.",
                 socket_path.display()
             ));
         }
@@ -1060,10 +1060,10 @@ fn send_live_ipc_request(socket_path: &Path, tool: &str, arguments: &Value) -> V
     let mut reader = BufReader::new(stream);
     match read_bounded_line(&mut reader, MAX_IPC_RESPONSE_BYTES, false) {
         Ok(BoundedRead::Eof) => tool_error_value(format!(
-            "Vulkan Paint Live MCP Bridge at {addr} closed the connection without replying."
+            "under_ur_spell Live MCP Bridge at {addr} closed the connection without replying."
         )),
         Ok(BoundedRead::TooLong) => tool_error_value(format!(
-            "Vulkan Paint Live MCP Bridge response exceeded maximum size of {MAX_IPC_RESPONSE_BYTES} bytes."
+            "under_ur_spell Live MCP Bridge response exceeded maximum size of {MAX_IPC_RESPONSE_BYTES} bytes."
         )),
         Ok(BoundedRead::Line(resp_line)) => match serde_json::from_str::<Value>(resp_line.trim()) {
             Ok(val) if val.is_object() => val,

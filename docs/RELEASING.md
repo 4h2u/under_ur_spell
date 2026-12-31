@@ -1,6 +1,6 @@
-# Releasing Vulkan Paint
+# Releasing under_ur_spell
 
-This document describes the release process for Vulkan Paint. No files are
+This document describes the release process for under_ur_spell. No files are
 downloaded automatically; all tools must be available locally.
 
 ## 1. Set the Version Number

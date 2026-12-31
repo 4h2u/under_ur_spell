@@ -1,4 +1,4 @@
-//! ICC color management for Vulkan Paint.
+//! ICC color management for under_ur_spell.
 //!
 //! The implementation talks to the system **liblcms2** (Little CMS 2) through
 //! [`libloading`], i.e. the library is loaded at runtime and there is no build-

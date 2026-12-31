@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Update a user-local Vulkan Paint install from this git source checkout.
+# Update a user-local under_ur_spell install from this git source checkout.
 #
 #   ./update.sh                  # fetch, fast-forward, build, install
 #   ./update.sh --check          # report installed vs source/upstream; no build
@@ -34,7 +34,7 @@ usage() {
     cat <<USAGE
 Usage: $0 [--check] [--no-pull] [--force] [--full-release] [--prune-cache] [--rollback] [--run] [--prefix DIR]
 
-Update a user-local Vulkan Paint install from this git source checkout.
+Update a user-local under_ur_spell install from this git source checkout.
 
 This is a git-source updater only. It does not download GitHub release
 assets, because none are published and there are no release tags. It will
@@ -98,7 +98,7 @@ Exit codes:
      fast-forward failure, install failure, rollback failure, root)
   2  usage error (unknown argument, bad or empty prefix, conflicting options)
 
-Quit Vulkan Paint before updating. A running process keeps the old binary
+Quit under_ur_spell before updating. A running process keeps the old binary
 inode until it exits; this script does not kill it.
 USAGE
 }
@@ -501,7 +501,7 @@ resolve_repo_root() {
         REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$script_path")" && pwd)
     fi
     if [ ! -e "$REPO_ROOT/.git" ]; then
-        fail "This directory is not a git checkout. Vulkan Paint's updater only updates a git source tree. It does not download GitHub release assets, because none are published. Clone the repository and run ./update.sh there, or reinstall the current sources with ./install.sh."
+        fail "This directory is not a git checkout. under_ur_spell's updater only updates a git source tree. It does not download GitHub release assets, because none are published. Clone the repository and run ./update.sh there, or reinstall the current sources with ./install.sh."
     fi
     require_tool git
     inside=$(git -C "$REPO_ROOT" rev-parse --is-inside-work-tree 2>/dev/null || true)
@@ -1098,7 +1098,7 @@ if [ "$CHECK" -eq 1 ] && [ "$RUN" -eq 1 ]; then
 fi
 
 if [ "${EUID:-1}" -eq 0 ]; then
-    fail "Refusing to run as root. Vulkan Paint installs user-local; do not use sudo."
+    fail "Refusing to run as root. under_ur_spell installs user-local; do not use sudo."
 fi
 
 if [ "$CLI_PREFIX_SET" -eq 1 ]; then

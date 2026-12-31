@@ -72,7 +72,7 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          name: Vulkan Paint ${{ github.ref_name }}
+          name: under_ur_spell ${{ github.ref_name }}
           tag_name: ${{ github.ref_name }}
           generate_release_notes: true
           fail_on_unmatched_files: true
@@ -139,6 +139,7 @@ jobs:
           $stage = Join-Path "dist" $pkg
           New-Item -ItemType Directory -Force -Path (Join-Path $stage "plugins") | Out-Null
           Copy-Item "target/release/vpaint.exe" $stage
+          Copy-Item "target/release/vpaint.exe" (Join-Path $stage "vspell.exe")
           Copy-Item "target/release/vpaint-mcp.exe" $stage
           Copy-Item "target/release/vpaint-mcp-live.exe" $stage
           Copy-Item "target/release/vpaint-ai-sidecar.exe" $stage
@@ -154,7 +155,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          name: Vulkan Paint ${{ github.ref_name }}
+          name: under_ur_spell ${{ github.ref_name }}
           tag_name: ${{ github.ref_name }}
           fail_on_unmatched_files: true
           files: |

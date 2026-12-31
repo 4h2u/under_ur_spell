@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="assets/vpaint-hero-v2.png" width="640" alt="Vulkan Paint hero artwork">
+  <img src="assets/vpaint-hero-v2.png" width="640" alt="under_ur_spell hero artwork">
 </p>
 
-<h1 align="center">Vulkan Paint</h1>
+<h1 align="center">under_ur_spell</h1>
 
 <p align="center">
   <strong>Native, GPU-accelerated image editor for Linux and Windows — written from scratch in Rust + Vulkan.</strong>
@@ -15,11 +15,11 @@
   <img alt="Platform" src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows-2b3440">
 </p>
 
-Vulkan Paint (`vpaint`) is a fast, Paint.NET-inspired raster editor with an egui interface and a wgpu/Vulkan compositor. No Paint.NET code is included — it is built from scratch in Rust for snappy everyday editing, layered compositing, local AI tools, and scriptable automation.
+under_ur_spell (`vspell` / `vpaint`) is a fast, Paint.NET-inspired raster editor with an egui interface and a wgpu/Vulkan compositor. No Paint.NET code is included — it is built from scratch in Rust for snappy everyday editing, layered compositing, local AI tools, and scriptable automation.
 
-![Vulkan Paint editor](assets/vpaint-screenshot.jpg)
+![under_ur_spell editor](assets/vpaint-screenshot.jpg)
 
-> **Latest release:** [v0.5.1](https://github.com/4h2u/vulkan-paint/releases/tag/v0.5.1) — prebuilt Linux tarballs and Windows portable zips (when available) live on [GitHub Releases](https://github.com/4h2u/vulkan-paint/releases); AI models and runtimes are centralized in the [`models` release](https://github.com/4h2u/vulkan-paint/releases/tag/models).
+> **Latest release:** [v0.5.1](https://github.com/4h2u/under_ur_spell/releases/tag/v0.5.1) — prebuilt Linux tarballs and Windows portable zips (when available) live on [GitHub Releases](https://github.com/4h2u/under_ur_spell/releases); AI models and runtimes are centralized in the [`models` release](https://github.com/4h2u/under_ur_spell/releases/tag/models).
 
 ---
 
@@ -29,7 +29,7 @@ Vulkan Paint (`vpaint`) is a fast, Paint.NET-inspired raster editor with an egui
 - **112 Classical Effects + Favorites** — Color, Tone, Blur, Photo, Stylize, Glitch, Dither, Line Art, Distort & Render with live previews, selection masking, and a persistent **Favorites** category. → [`docs/EFFECTS.md`](docs/EFFECTS.md)
 - **Local AI Effects (on demand)** — GPU shader tools (AI Upscale, Denoise, Sharpen) plus one-click sidecars for Object Eraser, Background Removal, Colorize, Real-ESRGAN, MobileSAM, Depth/Bokeh, Deblur, Face Restore & RIFE frame interpolation via **Effects → AI Effects → Model Installer…**. → [`docs/SCRIBBLE-AND-AI-COLORIZE.md`](docs/SCRIBBLE-AND-AI-COLORIZE.md)
 - **Layers, Masks & Animation** — Layer groups, 21 blend modes, adjustment layers, free transform, and a multi-frame animation timeline with onion skin & GIF/WebP export. → [`docs/BLEND-MODES.md`](docs/BLEND-MODES.md) · [`docs/LAYER-GROUPS.md`](docs/LAYER-GROUPS.md)
-- **Headless CLI, Workchains & MCP** — Apply effect chains from the terminal (`--headless`), build reusable **Workchains** in the UI, or connect AI agents over stdio via `vpaint --mcp` (headless) and `vpaint --mcp-live` (live editor). → [`docs/HEADLESS.md`](docs/HEADLESS.md) · [`docs/MCP.md`](docs/MCP.md)
+- **Headless CLI, Workchains & MCP** — Apply effect chains from the terminal (`--headless`), build reusable **Workchains** in the UI, or connect AI agents over stdio via `vspell --mcp` / `vpaint --mcp` (headless) and `vspell --mcp-live` / `vpaint --mcp-live` (live editor). → [`docs/HEADLESS.md`](docs/HEADLESS.md) · [`docs/MCP.md`](docs/MCP.md)
 - **Flexible UI & Extras** — Sakura / Dark / Light themes, Docked / Floating / Radial window layouts, audio-reactive visualizer, color management (ICC), and `.so`/`.dll` plugins. → [`docs/PLUGINS.md`](docs/PLUGINS.md) · [`docs/COLOR-MANAGEMENT.md`](docs/COLOR-MANAGEMENT.md)
 
 ---
@@ -38,13 +38,13 @@ Vulkan Paint (`vpaint`) is a fast, Paint.NET-inspired raster editor with an egui
 
 ### Windows
 
-Download `vpaint-<version>-x86_64-windows.zip` from [GitHub Releases](https://github.com/4h2u/vulkan-paint/releases), extract it anywhere, and launch `vpaint.exe`. No installer or admin rights needed (`vpaint-mcp.exe`, `vpaint-mcp-live.exe`, `vpaint-ai-sidecar.exe`, and sample plugins are included).
+Download `vpaint-<version>-x86_64-windows.zip` from [GitHub Releases](https://github.com/4h2u/under_ur_spell/releases), extract it anywhere, and launch `vspell.exe` or `vpaint.exe`. No installer or admin rights needed (`vpaint-mcp.exe`, `vpaint-mcp-live.exe`, `vpaint-ai-sidecar.exe`, and sample plugins are included).
 
 To build and install user-local from source (requires Rust `1.98.1`, MSVC Build Tools, and `winget install NASM.NASM`):
 
 ```powershell
-git clone https://github.com/4h2u/vulkan-paint.git
-cd vulkan-paint
+git clone https://github.com/4h2u/under_ur_spell.git
+cd under_ur_spell
 .\install.ps1 -Run
 ```
 
@@ -52,11 +52,11 @@ Settings live in `%APPDATA%\vpaint`, AI models in `%LOCALAPPDATA%\vpaint`. Updat
 
 ### Linux
 
-Download the release tarball from [GitHub Releases](https://github.com/4h2u/vulkan-paint/releases) and run `bin/vpaint`, or install user-local into `~/.local` from source (no `sudo` required):
+Download the release tarball from [GitHub Releases](https://github.com/4h2u/under_ur_spell/releases) and run `bin/vspell` (or `bin/vpaint`), or install user-local into `~/.local` from source (no `sudo` required):
 
 ```bash
-git clone https://github.com/4h2u/vulkan-paint.git
-cd vulkan-paint
+git clone https://github.com/4h2u/under_ur_spell.git
+cd under_ur_spell
 ./install.sh --run
 ```
 
@@ -89,14 +89,16 @@ Full shortcut list: [`docs/HOTKEYS.md`](docs/HOTKEYS.md).
 
 ## Command line & MCP
 
+Both `vspell` and `vpaint` invoke the exact same binary:
+
 ```bash
-vpaint [PATH …]                          # open files in the editor
-vpaint --headless --input in.png --output out.png --workflow my-workchain
-vpaint --mcp                             # headless MCP server (stdio)
-vpaint --mcp-live                        # live GUI MCP server (stdio)
+vspell [PATH …]                          # open files in the editor (alias: vpaint)
+vspell --headless --input in.png --output out.png --workflow my-workchain
+vspell --mcp                             # headless MCP server (stdio)
+vspell --mcp-live                        # live GUI MCP server (stdio)
 ```
 
-Run `vpaint --help` for all flags, or see [`docs/HEADLESS.md`](docs/HEADLESS.md) and [`docs/MCP.md`](docs/MCP.md).
+Run `vspell --help` (or `vpaint --help`) for all flags, or see [`docs/HEADLESS.md`](docs/HEADLESS.md) and [`docs/MCP.md`](docs/MCP.md).
 
 ---
 

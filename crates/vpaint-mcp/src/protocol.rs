@@ -19,7 +19,7 @@ const ERR_INVALID_REQUEST: i64 = -32600;
 const ERR_METHOD_NOT_FOUND: i64 = -32601;
 const ERR_INVALID_PARAMS: i64 = -32602;
 
-const SERVER_INSTRUCTIONS: &str = "Vulkan Paint headless MCP server. Recommended workflow: \
+const SERVER_INSTRUCTIONS: &str = "under_ur_spell headless MCP server. Recommended workflow: \
 1) list_effects / list_workflows (or prompts/list) to discover classical & installed AI effects and saved Workchains; \
 2) session_open (existing image) or session_create (blank canvas, optionally with grid_overlay=true to read exact pixel coordinates); \
 3) draw to paint brush/eraser strokes, shapes, curves, gradients, or flood fills in one undoable batch; \
