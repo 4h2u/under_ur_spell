@@ -48,6 +48,14 @@
   </categories>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.6.1" date="2026-12-31">
+      <description>
+        <p>New heart application icon for Linux and Windows, plus brush-engine
+        improvements: split Wet/Burnt edges, watercolor meniscus, 16-bit
+        airbrush accumulation, organic texture/dynamics fixes, batched
+        multi-core brush rendering, and new tool/effect hotkeys.</p>
+      </description>
+    </release>
     <release version="0.6.0" date="2026-12-31">
       <description>
         <p>Rename and rebrand to 4nd3r_4r_sp3ll with a new application icon

@@ -19,7 +19,7 @@
 
 ![4nd3r_4r_sp3ll editor](assets/vpaint-screenshot.jpg)
 
-> **Latest release:** [v0.6.0](https://github.com/4h2u/under_ur_spell/releases/tag/v0.6.0) — prebuilt Linux tarballs and Windows portable zips (when available) live on [GitHub Releases](https://github.com/4h2u/under_ur_spell/releases); AI models and runtimes are centralized in the [`models` release](https://github.com/4h2u/under_ur_spell/releases/tag/models).
+> **Latest release:** [v0.6.1](https://github.com/4h2u/under_ur_spell/releases/tag/v0.6.1) — prebuilt Linux tarballs and Windows portable zips (when available) live on [GitHub Releases](https://github.com/4h2u/under_ur_spell/releases); AI models and runtimes are centralized in the [`models` release](https://github.com/4h2u/under_ur_spell/releases/tag/models).
 
 ---
 
