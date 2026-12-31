@@ -333,6 +333,8 @@ pub(crate) struct PasteTransform {
     /// `true` for a floating text stamp. Shape and paste transforms must not
     /// be rewritten by the text dialog.
     pub(crate) is_text: bool,
+    /// Existing selection to union with on commit when Auto-Select Drawn is in Add mode.
+    pub(crate) auto_select_add_base: Option<vpaint_core::Selection>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -509,6 +511,7 @@ impl PasteTransform {
             original_selection,
             content_origin: at,
             is_text: false,
+            auto_select_add_base: None,
         }
     }
 
@@ -750,6 +753,7 @@ pub(crate) struct FillLive {
     pub(crate) base_surface: Surface,
     pub(crate) base_composite: Option<Surface>,
     pub(crate) selection: Option<Selection>,
+    pub(crate) auto_select_prev_selection: Option<Selection>,
     pub(crate) recorded: bool,
 }
 
@@ -989,6 +993,7 @@ pub(crate) struct LiveEffectPreview {
 pub(crate) struct GradientPreview {
     pub(crate) active_path: Vec<usize>,
     pub(crate) base_surface: vpaint_core::Surface,
+    pub(crate) auto_select_prev_selection: Option<Selection>,
     pub(crate) last_update: std::time::Instant,
     pub(crate) last_endpoints: Option<(Point, Point)>,
 }
@@ -2726,7 +2731,9 @@ pub(crate) struct EditorApp {
     pub(crate) stroke_dab_nonce: u32,
     pub(crate) airbrush_last_spray: Instant,
     pub(crate) auto_select_drawn: bool,
+    pub(crate) auto_select_drawn_mode: crate::settings::AutoSelectDrawnMode,
     pub(crate) draw_select_before: Option<vpaint_core::Surface>,
+    pub(crate) draw_select_prev_selection: Option<vpaint_core::Selection>,
     pub(crate) saved_selections: Vec<(String, vpaint_core::Selection)>,
     pub(crate) view_rotation_deg: f32,
     pub(crate) view_mirror_x: bool,
@@ -3584,7 +3591,9 @@ impl EditorApp {
             stroke_dab_nonce: 0,
             airbrush_last_spray: Instant::now(),
             auto_select_drawn: settings.auto_select_drawn,
+            auto_select_drawn_mode: settings.auto_select_drawn_mode,
             draw_select_before: None,
+            draw_select_prev_selection: None,
             saved_selections: Vec::new(),
             view_rotation_deg: 0.0,
             view_mirror_x: false,
@@ -4468,6 +4477,7 @@ impl EditorApp {
             brush_dynamics_opacity: self.brush.dynamics_opacity,
             brush_v2: self.brush_v2.sanitized(),
             auto_select_drawn: self.auto_select_drawn,
+            auto_select_drawn_mode: self.auto_select_drawn_mode,
             brush_presets: self.brush_presets.clone(),
             shape_style: self.shape_style,
             shape_stroke_width: self.shape_stroke_width,

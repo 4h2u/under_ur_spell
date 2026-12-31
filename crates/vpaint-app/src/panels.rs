@@ -3761,18 +3761,48 @@ impl super::app::EditorApp {
         self.theme_color_picker(ui);
         self.selection_fill_transparency_slider(ui);
         ui.separator();
-        crate::theme::heading(ui, self.tool.label());
         if self.tool.is_drawing_tool() {
-            if ui
-                .checkbox(&mut self.auto_select_drawn, "Auto-select drawn pixels")
-                .on_hover_text(
-                    "Put everything you draw into the selection marquee automatically as soon as you finish each stroke or shape.",
-                )
-                .changed()
-            {
-                self.settings_dirty = true;
+            ui.horizontal_wrapped(|ui| {
+                crate::theme::heading(ui, self.tool.label());
+                ui.add_space(6.0);
+                if ui
+                    .checkbox(&mut self.auto_select_drawn, "Auto-select")
+                    .on_hover_text(
+                        "Put everything you draw into the selection marquee automatically as soon as you finish each stroke or shape.",
+                    )
+                    .changed()
+                {
+                    self.settings_dirty = true;
+                }
+            });
+            if self.auto_select_drawn {
+                ui.horizontal(|ui| {
+                    ui.label("Select mode:");
+                    for mode in crate::settings::AutoSelectDrawnMode::ALL {
+                        let tip = match mode {
+                            crate::settings::AutoSelectDrawnMode::Replace => {
+                                "Clear the previous selection and select only the newly drawn pixels."
+                            }
+                            crate::settings::AutoSelectDrawnMode::Add => {
+                                "Keep your existing selection and add newly drawn pixels to it."
+                            }
+                        };
+                        if crate::theme::selectable_value(
+                            ui,
+                            &mut self.auto_select_drawn_mode,
+                            mode,
+                            mode.label(),
+                        )
+                        .on_hover_text(tip)
+                        .changed()
+                        {
+                            self.settings_dirty = true;
+                        }
+                    }
+                });
             }
-            ui.add_space(2.0);
+        } else {
+            crate::theme::heading(ui, self.tool.label());
         }
         match self.tool {
             Tool::Brush

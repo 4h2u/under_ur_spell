@@ -840,6 +840,8 @@ pub(crate) struct PersistedSettings {
     pub(crate) brush_v2: vpaint_core::BrushEngineV2Options,
     #[serde(default)]
     pub(crate) auto_select_drawn: bool,
+    #[serde(default)]
+    pub(crate) auto_select_drawn_mode: AutoSelectDrawnMode,
     pub(crate) brush_presets: Vec<BrushPreset>,
     pub(crate) display_profile: Option<PathBuf>,
     pub(crate) softproof_profile: Option<PathBuf>,
@@ -887,6 +889,26 @@ pub(crate) struct PersistedSettings {
     /// Saved Action Macros with optional assigned custom hotkeys.
     #[serde(default)]
     pub(crate) saved_macros: Vec<vpaint_core::ActionMacro>,
+}
+
+/// How "Auto-select drawn pixels" combines newly drawn pixels with an existing selection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AutoSelectDrawnMode {
+    #[default]
+    Replace,
+    Add,
+}
+
+impl AutoSelectDrawnMode {
+    pub(crate) const ALL: [Self; 2] = [Self::Replace, Self::Add];
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Replace => "Replace",
+            Self::Add => "Add",
+        }
+    }
 }
 
 impl Default for PersistedSettings {
@@ -1007,6 +1029,7 @@ impl Default for PersistedSettings {
             brush_dynamics_opacity: false,
             brush_v2: vpaint_core::BrushEngineV2Options::default(),
             auto_select_drawn: false,
+            auto_select_drawn_mode: AutoSelectDrawnMode::Replace,
             brush_presets: default_brush_presets(),
             display_profile: None,
             softproof_profile: None,

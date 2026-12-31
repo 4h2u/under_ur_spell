@@ -924,48 +924,96 @@ impl EditorApp {
         self.krita_suite.stroke_origin_doc = Some((p.x as f32, p.y as f32));
     }
 
-    fn prepare_auto_select_drawn(&mut self, start_point: Option<Point>) {
+    fn prepare_auto_select_drawn(&mut self, _start_point: Option<Point>) {
         if !self.auto_select_drawn || self.edit_layer_mask || self.active_is_group() {
             self.draw_select_before = None;
+            self.draw_select_prev_selection = None;
             return;
         }
-        // If the user starts drawing outside an existing selection while
-        // Auto-Select is active, clear the stale marquee so the new stroke
-        // isn't silently clipped to the previously drawn object.
-        if let Some(p) = start_point
-            && let Some(sel) = self.doc.selection()
-            && sel.coverage(p) == 0
-        {
-            self.doc.clear_selection();
+        match self.auto_select_drawn_mode {
+            crate::settings::AutoSelectDrawnMode::Replace => {
+                // Replace mode deletes the old selection so the user can draw
+                // freely anywhere (even starting on top of the previous stroke)
+                // and replaces the marquee with only the newly drawn pixels.
+                self.draw_select_prev_selection = None;
+                if self.doc.selection().is_some() {
+                    self.doc.clear_selection();
+                }
+            }
+            crate::settings::AutoSelectDrawnMode::Add => {
+                // Stash the existing selection and temporarily lift clipping so the
+                // user can draw freely anywhere and union the new pixels back in on finish.
+                self.draw_select_prev_selection = self.doc.selection().cloned();
+                if self.draw_select_prev_selection.is_some() {
+                    self.doc.clear_selection();
+                }
+            }
         }
         self.draw_select_before = Some(self.doc.active_layer().surface.clone());
     }
 
+    fn apply_auto_select_result(
+        &mut self,
+        prev_sel: Option<vpaint_core::Selection>,
+        drawn_sel: Option<vpaint_core::Selection>,
+    ) {
+        match self.auto_select_drawn_mode {
+            crate::settings::AutoSelectDrawnMode::Replace => {
+                if let Some(sel) = drawn_sel {
+                    self.doc.set_selection(Some(sel));
+                    self.gpu_dirty = true;
+                }
+            }
+            crate::settings::AutoSelectDrawnMode::Add => {
+                let merged = match (prev_sel, drawn_sel) {
+                    (Some(mut base), Some(drawn)) => {
+                        base.combine(&drawn, vpaint_core::SelectionCombineMode::Add);
+                        Some(base)
+                    }
+                    (Some(base), None) => Some(base),
+                    (None, Some(drawn)) => Some(drawn),
+                    (None, None) => None,
+                };
+                if merged.is_some() {
+                    self.doc.set_selection(merged);
+                    self.gpu_dirty = true;
+                }
+            }
+        }
+    }
+
     fn finalize_auto_select_drawn(&mut self) {
+        let prev_sel = self.draw_select_prev_selection.take();
         let Some(before) = self.draw_select_before.take() else {
+            if let Some(prev) = prev_sel {
+                self.doc.set_selection(Some(prev));
+                self.gpu_dirty = true;
+            }
             return;
         };
         if !self.auto_select_drawn || self.edit_layer_mask || self.active_is_group() {
+            if let Some(prev) = prev_sel {
+                self.doc.set_selection(Some(prev));
+                self.gpu_dirty = true;
+            }
             return;
         }
-        if let Some(sel) =
-            vpaint_core::Selection::from_surface_diff(&before, &self.doc.active_layer().surface)
-        {
-            self.doc.set_selection(Some(sel));
-            self.gpu_dirty = true;
-        }
+        let drawn =
+            vpaint_core::Selection::from_surface_diff(&before, &self.doc.active_layer().surface);
+        self.apply_auto_select_result(prev_sel, drawn);
     }
 
     pub(crate) fn begin_paint(&mut self, p: Point, kind: BrushKind, color: Rgba8) {
         if self.active_bitmap_layer_mut("Paint").is_none() {
             return;
         }
+        self.record_before_labeled(crate::app::brush_history_label(kind));
         if kind == BrushKind::Paint {
             self.prepare_auto_select_drawn(Some(p));
         } else {
             self.draw_select_before = None;
+            self.draw_select_prev_selection = None;
         }
-        self.record_before_labeled(crate::app::brush_history_label(kind));
         self.init_stroke_stabilizer(p);
         self.airbrush_last_spray = Instant::now();
         self.stroke_alpha_snapshot =
@@ -1439,8 +1487,8 @@ impl EditorApp {
         if self.active_bitmap_layer_mut("Smudge").is_none() {
             return;
         }
-        self.prepare_auto_select_drawn(Some(p));
         self.record_before_labeled("Smudge");
+        self.prepare_auto_select_drawn(Some(p));
         self.init_stroke_stabilizer(p);
         self.stroke_opacity_acc = None;
         self.stroke = Some(crate::app::Stroke {
@@ -1468,8 +1516,8 @@ impl EditorApp {
         if self.active_bitmap_layer_mut(label).is_none() {
             return;
         }
-        self.prepare_auto_select_drawn(Some(p));
         self.record_before_labeled(label);
+        self.prepare_auto_select_drawn(Some(p));
         self.init_stroke_stabilizer(p);
         self.stroke_opacity_acc = None;
         self.stroke = Some(crate::app::Stroke {
@@ -1491,8 +1539,8 @@ impl EditorApp {
             return;
         }
         if self.healing_mode == crate::settings::HealingMode::Spot {
-            self.prepare_auto_select_drawn(Some(p));
             self.record_before_labeled("Spot Healing");
+            self.prepare_auto_select_drawn(Some(p));
             self.init_stroke_stabilizer(p);
             self.stroke_opacity_acc = None;
             self.stroke = Some(crate::app::Stroke {
@@ -1530,8 +1578,8 @@ impl EditorApp {
         } else {
             self.doc.active_layer().surface.clone()
         };
-        self.prepare_auto_select_drawn(Some(p));
         self.record_before_labeled("Healing");
+        self.prepare_auto_select_drawn(Some(p));
         self.init_stroke_stabilizer(p);
         self.stroke_opacity_acc = None;
         self.stroke = Some(crate::app::Stroke {
@@ -1562,8 +1610,8 @@ impl EditorApp {
             self.status = "Liquify: strength is 0.".to_owned();
             return;
         }
-        self.prepare_auto_select_drawn(Some(p));
         self.record_before_labeled("Liquify");
+        self.prepare_auto_select_drawn(Some(p));
         self.init_stroke_stabilizer(p);
         self.stroke_opacity_acc = None;
         self.stroke = Some(crate::app::Stroke {
@@ -1627,27 +1675,27 @@ impl EditorApp {
         if self.doc.active_layer().surface.get(p).is_none() {
             return;
         }
-        if self.auto_select_drawn
-            && !self.edit_layer_mask
-            && self.doc.selection().is_some_and(|s| s.coverage(p) == 0)
-        {
-            self.doc.clear_selection();
-        }
-        if self.doc.selection().is_some_and(|s| s.coverage(p) == 0) {
+        let auto_select_prev_selection = self.doc.selection().cloned();
+        let fill_selection = if self.auto_select_drawn && !self.edit_layer_mask {
+            None
+        } else {
+            auto_select_prev_selection.clone()
+        };
+        if fill_selection.as_ref().is_some_and(|s| s.coverage(p) == 0) {
             self.status = "Fill: start point is outside the selection.".to_owned();
             return;
         }
         let layer_path = self.active_path();
         let base_surface = self.doc.active_layer().surface.clone();
         let base_composite = self.fill_sample_all_layers.then(|| self.doc.composite());
-        let selection = self.doc.selection().cloned();
         self.fill_live = Some(crate::app::FillLive {
             layer_path,
             seed: p,
             color,
             base_surface,
             base_composite,
-            selection,
+            selection: fill_selection,
+            auto_select_prev_selection,
             recorded: false,
         });
         self.apply_fill_live(true);
@@ -1722,15 +1770,12 @@ impl EditorApp {
                     self.clear_partial_upload();
                 }
             }
-            if self.auto_select_drawn
-                && !self.edit_layer_mask
-                && let Some(sel) = vpaint_core::Selection::from_surface_diff(
+            if self.auto_select_drawn && !self.edit_layer_mask {
+                let drawn = vpaint_core::Selection::from_surface_diff(
                     &live.base_surface,
                     &self.doc.active_layer().surface,
-                )
-            {
-                self.doc.set_selection(Some(sel));
-                self.gpu_dirty = true;
+                );
+                self.apply_auto_select_result(live.auto_select_prev_selection.clone(), drawn);
             }
             if initial {
                 self.status = if self.fill_aggressive {
@@ -2837,19 +2882,22 @@ impl EditorApp {
         current: Point,
         points: Vec<Point>,
     ) {
-        let origin = points.first().copied().unwrap_or(start);
-        if self.auto_select_drawn
-            && !self.edit_layer_mask
-            && self.doc.selection().is_some_and(|s| s.coverage(origin) == 0)
-        {
-            self.doc.clear_selection();
-        }
+        let prev_selection = self.doc.selection().cloned();
+        let (shape_selection, auto_select_add_base) =
+            if self.auto_select_drawn && !self.edit_layer_mask {
+                match self.auto_select_drawn_mode {
+                    crate::settings::AutoSelectDrawnMode::Add => (None, prev_selection),
+                    crate::settings::AutoSelectDrawnMode::Replace => (None, None),
+                }
+            } else {
+                (prev_selection, None)
+            };
         let shape = crate::app::FloatingShape {
             tool,
             start,
             current,
             points,
-            selection: self.doc.selection().cloned(),
+            selection: shape_selection,
             key: self.floating_shape_key(),
         };
         let Some((content, selection, bounds)) = self.render_floating_shape(&shape) else {
@@ -2866,7 +2914,7 @@ impl EditorApp {
         self.gpu_dirty = true;
         self.clear_partial_upload();
         self.doc.set_selection(Some(selection.clone()));
-        self.paste_transform = Some(crate::app::PasteTransform::new(
+        let mut transform = crate::app::PasteTransform::new(
             content,
             &selection,
             layer_base,
@@ -2875,7 +2923,9 @@ impl EditorApp {
             tool,
             previous_dirty,
             history_undo_len,
-        ));
+        );
+        transform.auto_select_add_base = auto_select_add_base;
+        self.paste_transform = Some(transform);
         self.paste_drag = None;
         self.paste_move_pending = true;
         self.floating_shape = Some(shape);
@@ -3060,8 +3110,8 @@ impl EditorApp {
             return;
         }
         let size = self.pencil_size.clamp(1, 32);
-        self.prepare_auto_select_drawn(Some(point));
         self.record_before_labeled("Pencil");
+        self.prepare_auto_select_drawn(Some(point));
         let pairs = (self.symmetry_mode != vpaint_core::SymmetryMode::Off).then(|| {
             let axis = self.effective_symmetry_axis();
             vpaint_core::symmetry_segment_pairs(
@@ -3212,6 +3262,7 @@ impl EditorApp {
             self.path_smoothness,
             closed,
         );
+        self.record_before_labeled("Path");
         self.prepare_auto_select_drawn(points.first().copied());
         let selection = self.doc.selection().cloned();
         let color = self.color;
@@ -3225,7 +3276,6 @@ impl EditorApp {
             italic: self.path_italic,
         };
         let font_family = self.path_font_family.clone();
-        self.record_before_labeled("Path");
         if draw_stroke {
             let has_arrow = !closed && self.path_arrowhead != vpaint_core::ArrowheadStyle::None;
             let tangents = if has_arrow {
@@ -3506,8 +3556,17 @@ impl EditorApp {
                 Some("Text: embedded font (DejaVuSans.ttf) could not be loaded.".to_owned());
             return;
         }
-        let selection = self.doc.selection().cloned();
+        let prev_selection = self.doc.selection().cloned();
         let position = self.text_position;
+        let (selection, auto_select_add_base) =
+            if self.auto_select_drawn && !self.edit_layer_mask {
+                match self.auto_select_drawn_mode {
+                    crate::settings::AutoSelectDrawnMode::Add => (None, prev_selection),
+                    crate::settings::AutoSelectDrawnMode::Replace => (None, None),
+                }
+            } else {
+                (prev_selection, None)
+            };
         let previous_tool = self.tool;
         let previous_dirty = self.dirty;
         let history_undo_len = self.history.undo_len();
@@ -3563,7 +3622,7 @@ impl EditorApp {
         self.clear_partial_upload();
 
         self.doc.set_selection(Some(final_selection.clone()));
-        self.paste_transform = Some(crate::app::PasteTransform::with_original_selection(
+        let mut transform = crate::app::PasteTransform::with_original_selection(
             content,
             &final_selection,
             layer_base,
@@ -3573,7 +3632,9 @@ impl EditorApp {
             previous_dirty,
             history_undo_len,
             selection.clone(),
-        ));
+        );
+        transform.auto_select_add_base = auto_select_add_base;
+        self.paste_transform = Some(transform);
         self.paste_drag = None;
         self.paste_move_pending = true;
         self.tool = Tool::Move;
@@ -3749,9 +3810,10 @@ impl EditorApp {
         }
         let now = Instant::now();
         if self.gradient_preview.is_none() {
+            let auto_select_prev_selection = self.doc.selection().cloned();
             if self.auto_select_drawn
                 && !self.edit_layer_mask
-                && self.doc.selection().is_some_and(|s| s.coverage(from) == 0)
+                && auto_select_prev_selection.is_some()
             {
                 self.doc.clear_selection();
             }
@@ -3760,6 +3822,7 @@ impl EditorApp {
             self.gradient_preview = Some(crate::app::GradientPreview {
                 active_path,
                 base_surface,
+                auto_select_prev_selection,
                 last_update: now,
                 last_endpoints: None,
             });
@@ -3806,10 +3869,15 @@ impl EditorApp {
                     self.gpu_dirty = true;
                     self.clear_partial_upload();
                 }
+                if preview.auto_select_prev_selection.is_some() {
+                    self.doc.set_selection(preview.auto_select_prev_selection);
+                }
                 return;
             }
             let options = self.current_gradient_options();
             let degenerate = crate::app::gradient_is_degenerate(from, to);
+            let prev_sel = preview.auto_select_prev_selection;
+            let active_paint_sel = self.doc.selection().cloned();
             let before_for_sel = self
                 .auto_select_drawn
                 .then(|| preview.base_surface.clone());
@@ -3818,7 +3886,9 @@ impl EditorApp {
                     &mut self.doc.active_layer_mut().surface,
                     preview.base_surface,
                 );
+                self.doc.set_selection(prev_sel.clone());
                 self.record_before_labeled("Gradient");
+                self.doc.set_selection(active_paint_sel);
                 self.doc.active_layer_mut().surface = painted;
             } else {
                 if let Some(layer) =
@@ -3828,18 +3898,20 @@ impl EditorApp {
                 {
                     layer.surface = preview.base_surface;
                 }
+                self.doc.set_selection(prev_sel.clone());
                 self.record_before_labeled("Gradient");
+                self.doc.set_selection(active_paint_sel);
                 let (surface, selection) = self.doc.active_layer_surface_and_selection_mut();
                 paint_gradient(surface, selection, from, to, options);
             }
             if let Some(before) = before_for_sel
                 && !self.edit_layer_mask
-                && let Some(sel) = vpaint_core::Selection::from_surface_diff(
+            {
+                let drawn = vpaint_core::Selection::from_surface_diff(
                     &before,
                     &self.doc.active_layer().surface,
-                )
-            {
-                self.doc.set_selection(Some(sel));
+                );
+                self.apply_auto_select_result(prev_sel, drawn);
             }
             self.dirty = true;
             self.gpu_dirty = true;
@@ -3867,6 +3939,9 @@ impl EditorApp {
             {
                 layer.surface = preview.base_surface;
             }
+            if preview.auto_select_prev_selection.is_some() {
+                self.doc.set_selection(preview.auto_select_prev_selection);
+            }
             self.gpu_dirty = true;
             self.clear_partial_upload();
         }
@@ -3879,8 +3954,8 @@ impl EditorApp {
         }
         let options = self.current_gradient_options();
         let degenerate = crate::app::gradient_is_degenerate(from, to);
-        self.prepare_auto_select_drawn(Some(from));
         self.record_before_labeled("Gradient");
+        self.prepare_auto_select_drawn(Some(from));
         let (surface, selection) = self.doc.active_layer_surface_and_selection_mut();
         paint_gradient(surface, selection, from, to, options);
         self.finalize_auto_select_drawn();
@@ -3942,7 +4017,6 @@ impl EditorApp {
         let Some(anchor) = self.clone_source_anchor else {
             return;
         };
-        self.prepare_auto_select_drawn(Some(destination));
         let offset = if self.clone_aligned {
             if let Some(existing) = self.clone_aligned_offset {
                 existing
@@ -3962,6 +4036,7 @@ impl EditorApp {
         // Record the snapshot only when the stamp actually changes pixels
         // (out of bounds/opacity 0 -> no empty undo step).
         let before = self.doc.snapshot();
+        self.prepare_auto_select_drawn(Some(destination));
         let settings = self.brush.clone();
         let rect = {
             let (surface, selection) = self.doc.active_layer_surface_and_selection_mut();
@@ -4088,12 +4163,12 @@ impl EditorApp {
             self.status = "Replace color: paint color is transparent.".to_owned();
             return;
         }
+        let before = self.doc.snapshot();
         self.prepare_auto_select_drawn(Some(point));
         let settings = self.brush.clone();
         let selection = self.doc.selection().cloned();
         let layer_path = self.active_path();
         let base_surface = self.doc.active_layer().surface.clone();
-        let before = self.doc.snapshot();
         let tolerance = self.recolor_tolerance;
         let rect = {
             let (surface, sel) = self.doc.active_layer_surface_and_selection_mut();
@@ -5440,6 +5515,10 @@ impl EditorApp {
         self.drag = None;
         self.stroke = None;
         self.draw_select_before = None;
+        if let Some(prev_sel) = self.draw_select_prev_selection.take() {
+            self.doc.set_selection(Some(prev_sel));
+            self.gpu_dirty = true;
+        }
         self.clone_stroke = None;
         self.recolor_stroke = None;
         self.recolor_live = None;
@@ -5474,6 +5553,10 @@ impl EditorApp {
             self.dirty = true;
             self.gpu_dirty = true;
             self.clear_partial_upload();
+        }
+        if self.auto_select_drawn {
+            self.doc.set_selection(state.auto_select_prev_selection);
+            self.gpu_dirty = true;
         }
         self.status = "Fill live preview cancelled".to_owned();
         true
@@ -7031,7 +7114,14 @@ impl EditorApp {
             self.paste_drag = None;
             self.apply_paste_transform();
         }
-        if self.paste_transform.take().is_some() {
+        if let Some(state) = self.paste_transform.take() {
+            if let Some(mut base) = state.auto_select_add_base {
+                if let Some(current) = self.doc.selection().cloned() {
+                    base.combine(&current, vpaint_core::SelectionCombineMode::Add);
+                }
+                self.doc.set_selection(Some(base));
+                self.gpu_dirty = true;
+            }
             self.paste_drag = None;
             self.paste_move_pending = false;
             self.status = if was_shape {
@@ -16914,6 +17004,77 @@ mod tests {
             (center_paint.a as i32 - 77).abs() <= 8,
             "layer mask paint at 30% opacity should cap near ~77 (not stack to 255), got {}",
             center_paint.a
+        );
+    }
+
+    #[test]
+    fn auto_select_drawn_add_mode_preserves_and_unions_selection_with_undo_safety() {
+        let mut app = crate::app::EditorApp::test_new(Document::new(40, 40));
+        app.doc.active_layer_mut().surface.fill(Rgba8::TRANSPARENT);
+        app.auto_select_drawn = true;
+        app.auto_select_drawn_mode = crate::settings::AutoSelectDrawnMode::Add;
+        app.brush.radius = 2.0;
+        app.brush.hardness = 1.0;
+        app.brush.opacity = 1.0;
+
+        // 1. Pre-existing manual selection at (2..6, 2..6).
+        app.doc.select_rect(Rect::new(2, 2, 4, 4));
+
+        // 2. Brush stroke OUTSIDE existing selection at (20, 20) in Add mode:
+        // must draw freely AND union with the existing rectangle selection!
+        app.begin_paint(Point::new(20, 20), BrushKind::Paint, Rgba8::RED);
+        app.end_stroke();
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(20, 20)),
+            Some(Rgba8::RED)
+        );
+        let sel_after_brush = app.doc.selection().expect("selection must exist");
+        assert_eq!(sel_after_brush.coverage(Point::new(3, 3)), 255, "old rect kept");
+        assert_eq!(sel_after_brush.coverage(Point::new(20, 20)), 255, "new brush added");
+
+        // 3. Undo must restore the pre-stroke selection (rect only, brush gone).
+        app.undo();
+        let sel_after_undo = app.doc.selection().expect("undo must restore original selection");
+        assert_eq!(sel_after_undo.coverage(Point::new(3, 3)), 255);
+        assert_eq!(sel_after_undo.coverage(Point::new(20, 20)), 0);
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(20, 20)),
+            Some(Rgba8::TRANSPARENT)
+        );
+
+        // 4. Redraw brush at (20, 20), then commit a RectangleShape at (28..34, 28..34) in Add mode:
+        app.begin_paint(Point::new(20, 20), BrushKind::Paint, Rgba8::RED);
+        app.end_stroke();
+        app.tool = Tool::RectangleShape;
+        app.shape_style = ShapeStyle::Filled;
+        app.color = Rgba8::BLUE;
+        app.drag = Some(crate::app::DragState::Shape {
+            start: Point::new(28, 28),
+            current: Point::new(34, 34),
+        });
+        app.commit_shape();
+        app.commit_paste_transform();
+        let sel_after_shape = app.doc.selection().expect("selection after shape commit");
+        assert_eq!(sel_after_shape.coverage(Point::new(3, 3)), 255, "initial rect preserved");
+        assert_eq!(sel_after_shape.coverage(Point::new(20, 20)), 255, "brush stroke preserved");
+        assert_eq!(sel_after_shape.coverage(Point::new(31, 31)), 255, "shape added");
+
+        // 5. Switch to Replace mode -> next stroke clears all old markers and selects only itself.
+        app.auto_select_drawn_mode = crate::settings::AutoSelectDrawnMode::Replace;
+        app.begin_paint(Point::new(10, 30), BrushKind::Paint, Rgba8::GREEN);
+        app.end_stroke();
+        let sel_replace = app.doc.selection().expect("selection after replace stroke");
+        assert_eq!(sel_replace.coverage(Point::new(10, 30)), 255);
+        assert_eq!(sel_replace.coverage(Point::new(3, 3)), 0);
+        assert_eq!(sel_replace.coverage(Point::new(20, 20)), 0);
+        assert_eq!(sel_replace.coverage(Point::new(31, 31)), 0);
+
+        // 6. Settings persistence roundtrip.
+        app.auto_select_drawn_mode = crate::settings::AutoSelectDrawnMode::Add;
+        let persisted = app.current_settings();
+        assert_eq!(
+            persisted.auto_select_drawn_mode,
+            crate::settings::AutoSelectDrawnMode::Add
         );
     }
 }
