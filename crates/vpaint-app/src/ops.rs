@@ -846,6 +846,110 @@ pub(crate) fn snap_point_to_guides(point: Point, guides: &[crate::app::Guide], z
     result
 }
 
+/// Reference fast hand-sweep speed in screen pixels per second (`1.0` normalized speed).
+pub(crate) const MAX_DYNAMIC_SPEED_SCREEN_PX_PER_SEC: f32 = 1600.0;
+
+/// FPS- and zoom-independent per-stroke pointer speed tracker using true
+/// velocity (`screen_px / dt`) and an exponential moving average (EMA) filter.
+#[derive(Clone, Debug)]
+pub(crate) struct StrokeSpeedTracker {
+    last_raw_doc: Point,
+    last_time: std::time::Instant,
+    smoothed_speed: f32,
+    pub(crate) last_radius: f32,
+}
+
+impl Default for StrokeSpeedTracker {
+    fn default() -> Self {
+        Self {
+            last_raw_doc: Point::ZERO,
+            last_time: std::time::Instant::now(),
+            smoothed_speed: 0.0,
+            last_radius: 1.0,
+        }
+    }
+}
+
+impl StrokeSpeedTracker {
+    pub(crate) fn reset(&mut self, start_doc: Point, initial_radius: f32, now: std::time::Instant) {
+        self.last_raw_doc = start_doc;
+        self.last_time = now;
+        self.smoothed_speed = 0.0;
+        self.last_radius = initial_radius.max(0.5);
+    }
+
+    /// Samples a raw (pre-stabilizer) pointer move in document pixels and
+    /// returns the smoothed normalized speed in `[0.0, 1.0]`.
+    pub(crate) fn sample_move(
+        &mut self,
+        raw_doc: Point,
+        zoom: f32,
+        now: std::time::Instant,
+    ) -> f32 {
+        let dt = now
+            .saturating_duration_since(self.last_time)
+            .as_secs_f32()
+            .clamp(0.002, 0.25);
+        let doc_dist = ((raw_doc.x - self.last_raw_doc.x) as f32)
+            .hypot((raw_doc.y - self.last_raw_doc.y) as f32);
+        let screen_dist = doc_dist * zoom.clamp(0.05, 64.0);
+        let raw_speed = (screen_dist / dt) / MAX_DYNAMIC_SPEED_SCREEN_PX_PER_SEC;
+        let norm_speed = raw_speed.clamp(0.0, 1.0);
+        // Time-constant EMA (`tau = 45 ms`) keeps smoothing identical at 60/144/240 Hz.
+        let alpha = 1.0 - (-dt / 0.045_f32).exp();
+        self.smoothed_speed = (self.smoothed_speed + (norm_speed - self.smoothed_speed) * alpha)
+            .clamp(0.0, 1.0);
+        self.last_raw_doc = raw_doc;
+        self.last_time = now;
+        self.smoothed_speed
+    }
+
+    /// Gently decays smoothed speed toward `0.0` during stationary airbrush
+    /// spray ticks so radius ramps smoothly instead of popping to 100% on one tick.
+    pub(crate) fn sample_airbrush_decay(&mut self, now: std::time::Instant) -> f32 {
+        let dt = now
+            .saturating_duration_since(self.last_time)
+            .as_secs_f32()
+            .clamp(0.002, 0.25);
+        let decay = (-dt / 0.12_f32).exp();
+        self.smoothed_speed = (self.smoothed_speed * decay).clamp(0.0, 1.0);
+        self.last_time = now;
+        self.smoothed_speed
+    }
+
+    pub(crate) fn smoothed_speed(&self) -> f32 {
+        self.smoothed_speed
+    }
+
+    pub(crate) fn last_raw_doc(&self) -> Point {
+        self.last_raw_doc
+    }
+}
+
+pub(crate) fn dynamic_brush_settings_for_speed(
+    settings: &BrushSettings,
+    v2: &vpaint_core::BrushEngineV2Options,
+    normalized_speed: f32,
+) -> BrushSettings {
+    let mut result = settings.sanitized();
+    if result.airbrush {
+        result.spacing = result.spacing.min(0.05);
+    }
+    let speed = if normalized_speed.is_finite() {
+        normalized_speed.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let slowness = 1.0 - speed;
+    if result.dynamics_size {
+        result.radius = (result.radius * v2.size_curve.evaluate(slowness)).max(0.5);
+    }
+    if result.dynamics_opacity {
+        result.opacity = (result.opacity * v2.opacity_curve.evaluate(slowness)).clamp(0.01, 1.0);
+    }
+    result
+}
+
 pub(crate) fn dynamic_brush_settings(
     settings: &BrushSettings,
     from: Point,
@@ -865,20 +969,11 @@ pub(crate) fn dynamic_brush_settings_with_curves(
     from: Point,
     to: Point,
 ) -> BrushSettings {
-    let mut result = settings.sanitized();
-    if result.airbrush {
-        result.spacing = result.spacing.min(0.05);
-    }
+    // Radius-independent fallback assuming a nominal 60 Hz frame (~16.7 ms) at 100% zoom:
+    // 1600 px/s * (1/60 s) ~= 26.7 px/frame.
     let distance = ((to.x - from.x) as f32).hypot((to.y - from.y) as f32);
-    let speed = (distance / result.radius.max(1.0)).clamp(0.0, 1.0);
-    let slowness = 1.0 - speed;
-    if result.dynamics_size {
-        result.radius = (result.radius * v2.size_curve.evaluate(slowness)).max(0.5);
-    }
-    if result.dynamics_opacity {
-        result.opacity = (result.opacity * v2.opacity_curve.evaluate(slowness)).clamp(0.01, 1.0);
-    }
-    result
+    let speed = (distance / (MAX_DYNAMIC_SPEED_SCREEN_PX_PER_SEC / 60.0)).clamp(0.0, 1.0);
+    dynamic_brush_settings_for_speed(settings, v2, speed)
 }
 
 pub(crate) use vpaint_ai::colorize::split_external_command;
@@ -959,6 +1054,86 @@ mod tests {
         assert_eq!(
             split_external_command("cmd \"two words\""),
             vec!["cmd", "two words"]
+        );
+    }
+
+    #[test]
+    fn stroke_speed_tracker_is_fps_zoom_and_radius_independent_with_smooth_decay() {
+        let t0 = std::time::Instant::now();
+
+        // 1. FPS independence: 1000 screen-px/s over 64 ms at 60 Hz (4x 16ms, 16px)
+        // vs 240 Hz (16x 4ms, 4px) must converge to the same smoothed speed.
+        let mut t60 = StrokeSpeedTracker::default();
+        t60.reset(Point::ZERO, 10.0, t0);
+        for step in 1..=4 {
+            t60.sample_move(
+                Point::new(step * 16, 0),
+                1.0,
+                t0 + std::time::Duration::from_millis(step as u64 * 16),
+            );
+        }
+        let mut t240 = StrokeSpeedTracker::default();
+        t240.reset(Point::ZERO, 10.0, t0);
+        for step in 1..=16 {
+            t240.sample_move(
+                Point::new(step * 4, 0),
+                1.0,
+                t0 + std::time::Duration::from_millis(step as u64 * 4),
+            );
+        }
+        assert!(
+            (t60.smoothed_speed() - t240.smoothed_speed()).abs() < 0.03,
+            "60 Hz ({}) and 240 Hz ({}) should match for same hand speed",
+            t60.smoothed_speed(),
+            t240.smoothed_speed()
+        );
+
+        // 2. Zoom independence: 4 doc-px at 400% zoom == 16 doc-px at 100% zoom.
+        let mut tz1 = StrokeSpeedTracker::default();
+        tz1.reset(Point::ZERO, 10.0, t0);
+        let s_z1 = tz1.sample_move(
+            Point::new(16, 0),
+            1.0,
+            t0 + std::time::Duration::from_millis(16),
+        );
+        let mut tz4 = StrokeSpeedTracker::default();
+        tz4.reset(Point::ZERO, 10.0, t0);
+        let s_z4 = tz4.sample_move(
+            Point::new(4, 0),
+            4.0,
+            t0 + std::time::Duration::from_millis(16),
+        );
+        assert!(
+            (s_z1 - s_z4).abs() < 1e-4,
+            "zoom 100% ({s_z1}) and 400% ({s_z4}) must yield identical normalized speed"
+        );
+
+        // 3. Radius independence: small (2 px) and large (120 px) brush scale by the exact same ratio.
+        let v2 = vpaint_core::BrushEngineV2Options::default();
+        let small = BrushSettings {
+            radius: 2.0,
+            dynamics_size: true,
+            ..BrushSettings::default()
+        };
+        let large = BrushSettings {
+            radius: 120.0,
+            dynamics_size: true,
+            ..BrushSettings::default()
+        };
+        let r_small = dynamic_brush_settings_for_speed(&small, &v2, 0.5).radius / small.radius;
+        let r_large = dynamic_brush_settings_for_speed(&large, &v2, 0.5).radius / large.radius;
+        assert!(
+            (r_small - r_large).abs() < 1e-4,
+            "small ({r_small}) and large ({r_large}) brush must scale identically at same speed"
+        );
+
+        // 4. Smooth airbrush decay: after 45ms stationary tick, speed decays smoothly (not instant 0).
+        let before_decay = t60.smoothed_speed();
+        let after_decay =
+            t60.sample_airbrush_decay(t0 + std::time::Duration::from_millis(64 + 45));
+        assert!(
+            after_decay < before_decay && after_decay > before_decay * 0.5,
+            "airbrush decay should ramp smoothly: {before_decay} -> {after_decay}"
         );
     }
 

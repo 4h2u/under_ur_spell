@@ -579,7 +579,17 @@ pub fn paint_line(
     from: Point,
     to: Point,
 ) {
-    let _ = paint_line_impl(surface, selection, color, settings, kind, from, to, false);
+    let _ = paint_line_impl(
+        surface,
+        selection,
+        color,
+        settings,
+        kind,
+        from,
+        to,
+        settings.radius,
+        false,
+    );
 }
 
 /// Like [`paint_line`], but returns the union of the touched pixels.
@@ -592,7 +602,17 @@ pub fn paint_line_dirty(
     from: Point,
     to: Point,
 ) -> Option<Rect> {
-    paint_line_impl(surface, selection, color, settings, kind, from, to, false)
+    paint_line_impl(
+        surface,
+        selection,
+        color,
+        settings,
+        kind,
+        from,
+        to,
+        settings.radius,
+        false,
+    )
 }
 
 /// Like [`paint_line_dirty`], but skips stamping `from` when `from != to` so
@@ -606,7 +626,45 @@ pub fn paint_line_dirty_continue(
     from: Point,
     to: Point,
 ) -> Option<Rect> {
-    paint_line_impl(surface, selection, color, settings, kind, from, to, true)
+    paint_line_impl(
+        surface,
+        selection,
+        color,
+        settings,
+        kind,
+        from,
+        to,
+        settings.radius,
+        true,
+    )
+}
+
+/// Like [`paint_line_dirty`], linearly interpolating the dab radius from
+/// `radius_from` at `from` to `settings.radius` at `to` so speed-dynamic
+/// strokes taper smoothly without per-segment stair-stepping.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_line_dirty_tapered(
+    surface: &mut Surface,
+    selection: Option<&Selection>,
+    color: Rgba8,
+    settings: &BrushSettings,
+    kind: BrushKind,
+    from: Point,
+    to: Point,
+    radius_from: f32,
+    skip_first: bool,
+) -> Option<Rect> {
+    paint_line_impl(
+        surface,
+        selection,
+        color,
+        settings,
+        kind,
+        from,
+        to,
+        radius_from,
+        skip_first,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -618,6 +676,7 @@ fn paint_line_impl(
     kind: BrushKind,
     from: Point,
     to: Point,
+    radius_from: f32,
     skip_first: bool,
 ) -> Option<Rect> {
     if surface.is_empty() {
@@ -630,8 +689,14 @@ fn paint_line_impl(
     let dx = f64::from(to.x) - f64::from(from.x);
     let dy = f64::from(to.y) - f64::from(from.y);
     let distance = dx.hypot(dy);
-    let radius = settings.radius.max(MIN_RADIUS);
-    let step = f64::from((radius * settings.spacing).max(1.0));
+    let r_to = settings.radius.max(MIN_RADIUS);
+    let r_from = if radius_from.is_finite() {
+        radius_from.clamp(MIN_RADIUS, MAX_BRUSH_RADIUS)
+    } else {
+        r_to
+    };
+    let step_radius = r_from.min(r_to).max(MIN_RADIUS);
+    let step = f64::from((step_radius * settings.spacing).max(1.0));
     let requested = if distance.is_finite() && distance > 0.0 {
         (distance / step).ceil()
     } else {
@@ -643,18 +708,26 @@ fn paint_line_impl(
         0
     };
 
+    let tapered = (r_from - r_to).abs() > 1e-3 && steps > 0;
+    let mut dab_settings = settings.clone();
+    if tapered {
+        dab_settings.radius = r_from;
+    }
     let mut dirty = if skip_first && from != to {
         None
     } else {
-        stamp_impl(surface, selection, color, &settings, kind, from)
+        stamp_impl(surface, selection, color, &dab_settings, kind, from)
     };
     for i in 1..=steps {
         let t = i as f64 / steps as f64;
+        if tapered {
+            dab_settings.radius = (r_from + (r_to - r_from) * t as f32).max(MIN_RADIUS);
+        }
         let p = Point::new(
             (f64::from(from.x) + dx * t).round() as i32,
             (f64::from(from.y) + dy * t).round() as i32,
         );
-        if let Some(dab) = stamp_impl(surface, selection, color, &settings, kind, p) {
+        if let Some(dab) = stamp_impl(surface, selection, color, &dab_settings, kind, p) {
             dirty = Some(match dirty {
                 Some(acc) => acc.union(dab).unwrap_or(acc),
                 None => dab,
@@ -2298,6 +2371,37 @@ pub fn paint_line_v2_dirty_seeded(
     skip_first: bool,
     stroke_nonce: u32,
 ) -> Option<Rect> {
+    paint_line_v2_dirty_tapered(
+        surface,
+        selection,
+        color,
+        settings,
+        v2,
+        kind,
+        from,
+        to,
+        settings.radius,
+        skip_first,
+        stroke_nonce,
+    )
+}
+
+/// Seeded Brush Engine v2 line painter that smoothly interpolates dab radius
+/// from `radius_from` at `from` to `settings.radius` at `to`.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_line_v2_dirty_tapered(
+    surface: &mut Surface,
+    selection: Option<&Selection>,
+    color: Rgba8,
+    settings: &BrushSettings,
+    v2: &BrushEngineV2Options,
+    kind: BrushKind,
+    from: Point,
+    to: Point,
+    radius_from: f32,
+    skip_first: bool,
+    stroke_nonce: u32,
+) -> Option<Rect> {
     let settings = settings.sanitized();
     let v2 = v2.sanitized();
     let dx = (to.x - from.x) as f32;
@@ -2306,15 +2410,26 @@ pub fn paint_line_v2_dirty_seeded(
     if skip_first && dist <= 1e-4 {
         return None;
     }
-    let step = (settings.radius.max(MIN_RADIUS) * settings.spacing).max(0.5);
+    let r_to = settings.radius.max(MIN_RADIUS);
+    let r_from = if radius_from.is_finite() {
+        radius_from.clamp(MIN_RADIUS, MAX_BRUSH_RADIUS)
+    } else {
+        r_to
+    };
+    let step_radius = r_from.min(r_to).max(MIN_RADIUS);
+    let step = (step_radius * settings.spacing).max(0.5);
     let steps = ((dist / step).ceil() as u64).min(MAX_LINE_STAMPS);
     let stroke_angle = if dist > 1e-3 { dy.atan2(dx) } else { 0.0 };
-    let scatter_px = v2.scatter.clamp(0.0, 4.0) * settings.radius.max(MIN_RADIUS);
+    let scatter_factor = v2.scatter.clamp(0.0, 4.0);
 
     let mut dirty: Option<Rect> = None;
+    let mut dab_settings = settings;
     let start_i = if skip_first && steps > 0 { 1 } else { 0 };
     for i in start_i..=steps {
-        let t = if steps == 0 { 0.0 } else { i as f32 / steps as f32 };
+        let t = if steps == 0 { 1.0 } else { i as f32 / steps as f32 };
+        let dab_radius = (r_from + (r_to - r_from) * t).max(MIN_RADIUS);
+        dab_settings.radius = dab_radius;
+        let scatter_px = scatter_factor * dab_radius;
         let mut sx = from.x as f32 + dx * t;
         let mut sy = from.y as f32 + dy * t;
         let seed = (i as u32)
@@ -2332,7 +2447,7 @@ pub fn paint_line_v2_dirty_seeded(
             surface,
             selection,
             color,
-            &settings,
+            &dab_settings,
             &v2,
             kind,
             Point::new(sx.round() as i32, sy.round() as i32),
@@ -2448,6 +2563,39 @@ impl StrokeOpacityAccumulator {
         skip_first: bool,
         stroke_nonce: u32,
     ) -> Option<Rect> {
+        self.paint_line_dirty_tapered(
+            surface,
+            selection,
+            color,
+            settings,
+            v2,
+            kind,
+            from,
+            to,
+            settings.radius,
+            skip_first,
+            stroke_nonce,
+        )
+    }
+
+    /// Seeded and radius-tapered variant of [`Self::paint_line_dirty`],
+    /// interpolating dab radius smoothly from `radius_from` at `from` to
+    /// `settings.radius` at `to`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_line_dirty_tapered(
+        &mut self,
+        surface: &mut Surface,
+        selection: Option<&Selection>,
+        color: Rgba8,
+        settings: &BrushSettings,
+        v2: &BrushEngineV2Options,
+        kind: BrushKind,
+        from: Point,
+        to: Point,
+        radius_from: f32,
+        skip_first: bool,
+        stroke_nonce: u32,
+    ) -> Option<Rect> {
         let settings = settings.sanitized();
         let v2 = v2.sanitized();
         if settings.opacity <= 0.0
@@ -2462,11 +2610,17 @@ impl StrokeOpacityAccumulator {
         if skip_first && dist <= 1e-4 {
             return None;
         }
-        let radius = settings.radius.max(MIN_RADIUS);
-        let step = (radius * settings.spacing).max(0.5);
+        let r_to = settings.radius.max(MIN_RADIUS);
+        let r_from = if radius_from.is_finite() {
+            radius_from.clamp(MIN_RADIUS, MAX_BRUSH_RADIUS)
+        } else {
+            r_to
+        };
+        let step_radius = r_from.min(r_to).max(MIN_RADIUS);
+        let step = (step_radius * settings.spacing).max(0.5);
         let steps = ((dist / step).ceil() as u64).min(MAX_LINE_STAMPS);
         let stroke_angle = if dist > 1e-3 { dy.atan2(dx) } else { 0.0 };
-        let scatter_px = v2.scatter.clamp(0.0, 4.0) * radius;
+        let scatter_factor = v2.scatter.clamp(0.0, 4.0);
         let plain_round = v2.is_plain_round();
         let aspect = match v2.tip_shape {
             BrushTipShape::Calligraphy => v2.aspect_ratio.clamp(0.1, 0.35),
@@ -2480,7 +2634,6 @@ impl StrokeOpacityAccumulator {
                 0.0
             };
         let (sin_a, cos_a) = angle.sin_cos();
-        let reach = (radius.ceil() as i32).max(1);
         let surf_w = surface.width() as usize;
         let surf_h = surface.height() as usize;
         let surf_rect = Rect::new(0, 0, surface.width(), surface.height());
@@ -2493,7 +2646,10 @@ impl StrokeOpacityAccumulator {
         let start_i = if skip_first && steps > 0 { 1 } else { 0 };
 
         for i in start_i..=steps {
-            let t = if steps == 0 { 0.0 } else { i as f32 / steps as f32 };
+            let t = if steps == 0 { 1.0 } else { i as f32 / steps as f32 };
+            let radius = (r_from + (r_to - r_from) * t).max(MIN_RADIUS);
+            let reach = (radius.ceil() as i32).max(1);
+            let scatter_px = scatter_factor * radius;
             let mut sx = from.x as f32 + dx * t;
             let mut sy = from.y as f32 + dy * t;
             let seed = (i as u32)
@@ -4299,5 +4455,77 @@ mod tests {
             s1, s2,
             "stationary airbrush ticks with different nonces must produce distinct spray/scatter dabs"
         );
+    }
+
+    #[test]
+    fn tapered_line_interpolates_radius_smoothly_across_plain_v2_and_accumulator() {
+        let settings = BrushSettings {
+            radius: 2.0,
+            hardness: 1.0,
+            opacity: 0.75,
+            spacing: 0.15,
+            flow: 1.0,
+            airbrush: false,
+            dynamics_size: true,
+            dynamics_opacity: false,
+        };
+        let v2 = BrushEngineV2Options::default();
+
+        // 1. Plain tapered line: radius_from=10.0 at (12, 20) -> radius_to=2.0 at (52, 20).
+        let mut plain = Surface::transparent(64, 40);
+        paint_line_dirty_tapered(
+            &mut plain,
+            None,
+            Rgba8::RED,
+            &settings,
+            BrushKind::Paint,
+            Point::new(12, 20),
+            Point::new(52, 20),
+            10.0,
+            false,
+        );
+        // Start is thick (y=20+8 covered), end is thin (y=20+6 empty, y=20+1 covered).
+        assert!(plain.get(Point::new(12, 28)).unwrap().a > 0);
+        assert_eq!(plain.get(Point::new(52, 26)).unwrap().a, 0);
+        assert!(plain.get(Point::new(52, 21)).unwrap().a > 0);
+
+        // 2. Brush v2 tapered line.
+        let mut v2_surf = Surface::transparent(64, 40);
+        paint_line_v2_dirty_tapered(
+            &mut v2_surf,
+            None,
+            Rgba8::RED,
+            &settings,
+            &v2,
+            BrushKind::Paint,
+            Point::new(12, 20),
+            Point::new(52, 20),
+            10.0,
+            false,
+            1,
+        );
+        assert!(v2_surf.get(Point::new(12, 28)).unwrap().a > 0);
+        assert_eq!(v2_surf.get(Point::new(52, 26)).unwrap().a, 0);
+        assert!(v2_surf.get(Point::new(52, 21)).unwrap().a > 0);
+
+        // 3. StrokeOpacityAccumulator tapered line.
+        let mut acc_surf = Surface::transparent(64, 40);
+        let mut acc = StrokeOpacityAccumulator::new(64, 40);
+        acc.paint_line_dirty_tapered(
+            &mut acc_surf,
+            None,
+            Rgba8::RED,
+            &settings,
+            &v2,
+            BrushKind::Paint,
+            Point::new(12, 20),
+            Point::new(52, 20),
+            10.0,
+            false,
+            1,
+        );
+        assert!(acc_surf.get(Point::new(12, 28)).unwrap().a > 0);
+        assert_eq!(acc_surf.get(Point::new(52, 26)).unwrap().a, 0);
+        assert!(acc_surf.get(Point::new(52, 21)).unwrap().a > 0);
     }
 }

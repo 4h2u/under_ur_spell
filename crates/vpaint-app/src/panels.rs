@@ -6409,6 +6409,25 @@ impl super::app::EditorApp {
                             .fixed_decimals(2),
                     )
                     .on_hover_text("Response curve for 'Dynamics: size by speed'");
+                    ui.horizontal(|ui| {
+                        ui.label("Size range:");
+                        ui.add(
+                            egui::DragValue::new(&mut self.brush_v2.size_curve.min_out)
+                                .range(0.05..=1.0)
+                                .speed(0.01)
+                                .prefix("fast ")
+                                .fixed_decimals(2),
+                        )
+                        .on_hover_text("Size multiplier at fast sweep speed (set higher than slow to grow with speed)");
+                        ui.add(
+                            egui::DragValue::new(&mut self.brush_v2.size_curve.max_out)
+                                .range(0.05..=1.0)
+                                .speed(0.01)
+                                .prefix("slow ")
+                                .fixed_decimals(2),
+                        )
+                        .on_hover_text("Size multiplier at slow speed");
+                    });
                     crate::theme::note_slider(ui.ctx());
                     ui.add(
                         egui::Slider::new(&mut self.brush_v2.opacity_curve.gamma, 0.2..=3.0)
@@ -6416,6 +6435,25 @@ impl super::app::EditorApp {
                             .fixed_decimals(2),
                     )
                     .on_hover_text("Response curve for 'Dynamics: opacity by speed'");
+                    ui.horizontal(|ui| {
+                        ui.label("Opacity range:");
+                        ui.add(
+                            egui::DragValue::new(&mut self.brush_v2.opacity_curve.min_out)
+                                .range(0.05..=1.0)
+                                .speed(0.01)
+                                .prefix("fast ")
+                                .fixed_decimals(2),
+                        )
+                        .on_hover_text("Opacity multiplier at fast sweep speed");
+                        ui.add(
+                            egui::DragValue::new(&mut self.brush_v2.opacity_curve.max_out)
+                                .range(0.05..=1.0)
+                                .speed(0.01)
+                                .prefix("slow ")
+                                .fixed_decimals(2),
+                        )
+                        .on_hover_text("Opacity multiplier at slow speed");
+                    });
                     if crate::theme::small_button(ui, "Reset Brush v2").clicked() {
                         self.brush_v2 = vpaint_core::BrushEngineV2Options::default();
                     }

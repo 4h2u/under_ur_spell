@@ -13,8 +13,7 @@ use vpaint_core::{
     blend::BlendMode,
     brush::{
         BrushKind, FilterBrush, SmudgeCarry, paint_filter_line_continue,
-        paint_filter_line_with_options, paint_line_dirty, paint_line_dirty_continue,
-        paint_smudge_line_ex,
+        paint_filter_line_with_options, paint_smudge_line_ex,
     },
     clone_stamp, clone_stamp_line_continue,
     geom::Rect,
@@ -921,6 +920,13 @@ impl EditorApp {
             self.stabilizer_distance,
         );
         self.active_stabilizer.reset(p.x as f32, p.y as f32);
+        let initial_radius = crate::ops::dynamic_brush_settings_for_speed(
+            &self.brush,
+            &self.brush_v2.sanitized(),
+            0.0,
+        )
+        .radius;
+        self.stroke_speed.reset(p, initial_radius, Instant::now());
         self.krita_suite.stroke_origin_doc = Some((p.x as f32, p.y as f32));
     }
 
@@ -1037,12 +1043,13 @@ impl EditorApp {
                 self.doc.active_layer().surface.height(),
             )
         };
-        self.stroke_opacity_acc =
-            if !sanitized_brush.airbrush && sanitized_brush.opacity < 0.999 {
-                Some(vpaint_core::StrokeOpacityAccumulator::new(acc_w, acc_h))
-            } else {
-                None
-            };
+        self.stroke_opacity_acc = if !sanitized_brush.airbrush
+            && (sanitized_brush.opacity < 0.999 || sanitized_brush.dynamics_opacity)
+        {
+            Some(vpaint_core::StrokeOpacityAccumulator::new(acc_w, acc_h))
+        } else {
+            None
+        };
         self.stroke = Some(crate::app::Stroke {
             last: p,
             kind,
@@ -1087,7 +1094,9 @@ impl EditorApp {
         }
         if self.airbrush_last_spray.elapsed() >= Duration::from_millis(45) {
             let last = stroke.last;
-            self.airbrush_last_spray = Instant::now();
+            let now = Instant::now();
+            self.airbrush_last_spray = now;
+            self.stroke_speed.sample_airbrush_decay(now);
             self.paint_segment(last, last, false);
             return true;
         }
@@ -1160,7 +1169,13 @@ impl EditorApp {
         self.stroke_dab_nonce = self.stroke_dab_nonce.wrapping_add(1);
         let dab_nonce = self.stroke_dab_nonce;
         let v2 = self.brush_v2.sanitized();
-        let settings = crate::ops::dynamic_brush_settings_with_curves(&self.brush, &v2, from, to);
+        let radius_from = self.stroke_speed.last_radius;
+        let settings = crate::ops::dynamic_brush_settings_for_speed(
+            &self.brush,
+            &v2,
+            self.stroke_speed.smoothed_speed(),
+        );
+        self.stroke_speed.last_radius = settings.radius;
         let dirty_rect = if liquify {
             let (surface, selection) = self.doc.active_layer_surface_and_selection_mut();
             vpaint_core::liquify_line(
@@ -1195,7 +1210,7 @@ impl EditorApp {
             for (f, t) in segments {
                 let seg_skip = is_continuation && f != t;
                 let rect = if let Some(acc) = acc_opt.as_mut() {
-                    acc.paint_line_dirty_seeded(
+                    acc.paint_line_dirty_tapered(
                         &mut mask.surface,
                         selection,
                         mask_color,
@@ -1204,11 +1219,12 @@ impl EditorApp {
                         kind,
                         f,
                         t,
+                        radius_from,
                         seg_skip,
                         dab_nonce,
                     )
                 } else if use_v2 {
-                    vpaint_core::paint_line_v2_dirty_seeded(
+                    vpaint_core::paint_line_v2_dirty_tapered(
                         &mut mask.surface,
                         selection,
                         mask_color,
@@ -1217,21 +1233,12 @@ impl EditorApp {
                         kind,
                         f,
                         t,
+                        radius_from,
                         seg_skip,
                         dab_nonce,
                     )
-                } else if seg_skip {
-                    paint_line_dirty_continue(
-                        &mut mask.surface,
-                        selection,
-                        mask_color,
-                        &settings,
-                        kind,
-                        f,
-                        t,
-                    )
                 } else {
-                    paint_line_dirty(
+                    vpaint_core::paint_line_dirty_tapered(
                         &mut mask.surface,
                         selection,
                         mask_color,
@@ -1239,6 +1246,8 @@ impl EditorApp {
                         kind,
                         f,
                         t,
+                        radius_from,
+                        seg_skip,
                     )
                 };
                 dirty = union_dirty_rect(dirty, rect);
@@ -1418,17 +1427,45 @@ impl EditorApp {
             for (f, t) in segments {
                 let seg_skip = is_continuation && f != t;
                 let rect = if let Some(acc) = acc_opt.as_mut() {
-                    acc.paint_line_dirty_seeded(
-                        surface, selection, color, &settings, &v2, kind, f, t, seg_skip, dab_nonce,
+                    acc.paint_line_dirty_tapered(
+                        surface,
+                        selection,
+                        color,
+                        &settings,
+                        &v2,
+                        kind,
+                        f,
+                        t,
+                        radius_from,
+                        seg_skip,
+                        dab_nonce,
                     )
                 } else if use_v2 {
-                    vpaint_core::paint_line_v2_dirty_seeded(
-                        surface, selection, color, &settings, &v2, kind, f, t, seg_skip, dab_nonce,
+                    vpaint_core::paint_line_v2_dirty_tapered(
+                        surface,
+                        selection,
+                        color,
+                        &settings,
+                        &v2,
+                        kind,
+                        f,
+                        t,
+                        radius_from,
+                        seg_skip,
+                        dab_nonce,
                     )
-                } else if seg_skip {
-                    paint_line_dirty_continue(surface, selection, color, &settings, kind, f, t)
                 } else {
-                    paint_line_dirty(surface, selection, color, &settings, kind, f, t)
+                    vpaint_core::paint_line_dirty_tapered(
+                        surface,
+                        selection,
+                        color,
+                        &settings,
+                        kind,
+                        f,
+                        t,
+                        radius_from,
+                        seg_skip,
+                    )
                 };
                 dirty = union_dirty_rect(dirty, rect);
             }
@@ -1446,14 +1483,27 @@ impl EditorApp {
         self.accumulate_partial_upload(dirty_rect);
     }
 
-    pub(crate) fn continue_paint(&mut self, p: Point) {
+    pub(crate) fn continue_paint(&mut self, raw_p: Point) {
+        if self.stroke.is_none() {
+            return;
+        }
+        // Stationary pointer frames while holding the mouse button must NOT
+        // re-stamp at distance=0 (which would cause 100%-radius blobs under
+        // size dynamics and unintended airbrush-like flow buildup).
+        if raw_p == self.stroke_speed.last_raw_doc() {
+            return;
+        }
+        // Measure true hand velocity in screen-px/s BEFORE stabilizer damping so
+        // Weighted/LazyCord smoothing never suppresses speed dynamics.
+        self.stroke_speed
+            .sample_move(raw_p, self.zoom, Instant::now());
         let p = if self.stabilizer_mode != vpaint_core::StabilizerMode::Off {
-            let Some((sx, sy)) = self.active_stabilizer.push(p.x as f32, p.y as f32) else {
+            let Some((sx, sy)) = self.active_stabilizer.push(raw_p.x as f32, raw_p.y as f32) else {
                 return;
             };
             Point::new(sx.round() as i32, sy.round() as i32)
         } else {
-            p
+            raw_p
         };
         let p = if self.krita_suite.assistants_snap && !self.krita_suite.assistants.is_empty() {
             let origin = self
@@ -1472,6 +1522,9 @@ impl EditorApp {
         let Some(last) = self.stroke.as_ref().map(|s| s.last) else {
             return;
         };
+        if p == last {
+            return;
+        }
         if let Some(stroke) = self.stroke.as_mut() {
             stroke.last = p;
         }
@@ -17076,6 +17129,51 @@ mod tests {
             persisted.auto_select_drawn_mode,
             crate::settings::AutoSelectDrawnMode::Add
         );
+    }
+
+    #[test]
+    fn dynamics_size_causal_chain_stationary_hold_stabilizer_and_opacity_acc() {
+        let mut app = crate::app::EditorApp::test_new(Document::new(64, 64));
+        app.doc.active_layer_mut().surface.fill(Rgba8::TRANSPARENT);
+        app.brush.radius = 8.0;
+        app.brush.hardness = 1.0;
+        app.brush.opacity = 1.0;
+        app.brush.flow = 0.25;
+        app.brush.airbrush = false;
+        app.brush.dynamics_size = true;
+        app.brush.dynamics_opacity = true;
+
+        // 1. Opacity=100% with dynamics_opacity=true must STILL activate StrokeOpacityAccumulator.
+        app.begin_paint(Point::new(10, 32), BrushKind::Paint, Rgba8::RED);
+        assert!(
+            app.stroke_opacity_acc.is_some(),
+            "dynamics_opacity=true must enable StrokeOpacityAccumulator even at 100% base opacity"
+        );
+        let alpha_after_click = app.doc.active_layer().surface.get(Point::new(10, 32)).unwrap().a;
+
+        // 2. Stationary continue_paint(same_point) while Airbrush=false must NOT re-stamp or stack flow!
+        for _ in 0..5 {
+            app.continue_paint(Point::new(10, 32));
+        }
+        let alpha_after_hold = app.doc.active_layer().surface.get(Point::new(10, 32)).unwrap().a;
+        assert_eq!(
+            alpha_after_hold, alpha_after_click,
+            "stationary hold without airbrush must not re-stamp or stack flow"
+        );
+        app.end_stroke();
+
+        // 3. Weighted stabilizer with heavy damping (0.9) still measures true raw pointer speed.
+        app.stabilizer_mode = vpaint_core::StabilizerMode::Weighted;
+        app.stabilizer_strength = 0.9;
+        app.zoom = 1.0;
+        app.begin_paint(Point::new(8, 16), BrushKind::Paint, Rgba8::BLUE);
+        assert_eq!(app.stroke_speed.smoothed_speed(), 0.0);
+        app.continue_paint(Point::new(48, 16));
+        assert!(
+            app.stroke_speed.smoothed_speed() > 0.0,
+            "raw pre-stabilizer pointer move must register non-zero speed even under heavy stabilizer damping"
+        );
+        app.end_stroke();
     }
 }
 
