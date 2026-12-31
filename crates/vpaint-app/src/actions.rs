@@ -17676,7 +17676,7 @@ mod tests {
             ("soft_flow1", 0.23, 1.0, 0.25, vpaint_core::BrushTextureKind::None, Rgba8::new(28, 95, 165, 255)),
             ("hard_flow1", 1.00, 1.0, 0.25, vpaint_core::BrushTextureKind::None, Rgba8::new(175, 45, 70, 255)),
             ("mid_flow50", 0.40, 0.50, 0.25, vpaint_core::BrushTextureKind::None, Rgba8::new(35, 130, 90, 255)),
-            ("dense_s001", 0.23, 1.0, 0.01, vpaint_core::BrushTextureKind::None, Rgba8::new(120, 60, 165, 255)),
+            ("black_soft", 0.23, 1.0, 0.01, vpaint_core::BrushTextureKind::None, Rgba8::BLACK),
             ("wc_granul", 0.50, 0.90, 0.20, vpaint_core::BrushTextureKind::WatercolorBloom, Rgba8::new(22, 115, 130, 255)),
         ];
         for (i, &(_, hardness, flow, spacing, tex, col)) in cases.iter().enumerate() {

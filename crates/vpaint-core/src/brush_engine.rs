@@ -146,50 +146,75 @@ pub(crate) fn eval_height_map_transfer(load: f32, height: f32, strength: f32) ->
 }
 
 /// Effective inner flat-zone hardness when `wet_edges` is enabled.
-/// Clamping hard brushes (`hardness > 0.68`) ensures even `Hardness = 1.0`
-/// retains a smooth perimeter meniscus gradient where watercolor pigment pools.
+/// Clamping hard brushes (`hardness > 0.76`) ensures even `Hardness = 1.0`
+/// retains a delicate perimeter meniscus gradient where watercolor pigment pools.
 #[inline(always)]
 pub(crate) fn wet_edges_effective_inner(inner: f32, wet_edges: bool) -> f32 {
     if wet_edges {
-        inner.min(0.68)
+        inner.min(0.76)
     } else {
         inner
     }
 }
 
-/// Stroke-level watercolor wet-edges meniscus transfer.
+/// Stroke-level organic watercolor wet-edges transfer.
 ///
-/// Maps the smooth accumulated stroke coverage `load` (normalized by the
-/// stroke's single-pass target `ref_load`) so pigment pools along the outer
-/// perimeter (`u ≈ 0.34`, rich dark rim) while the interior (`u >= 0.78`)
-/// settles into a translucent watery wash (~54% of pass load). Works at every
-/// `Hardness`, `Flow`, and `Spacing` with zero internal fish-scale dab rings.
+/// Models real capillary pigment pooling ("coffee-ring" effect) on paper:
+/// - Soft feathered outer bleed (preserves brush softness instead of turning
+///   into a hard cartoon outline)
+/// - Delicate ~1.3× capillary pigment rim broken organically by canvas-locked
+///   paper fiber noise
+/// - Translucent watery interior (~72%) with subtle cloudy pigment settling
+/// - Zero start-cap circle artifact on non-airbrush strokes
 #[inline(always)]
-pub(crate) fn eval_wet_edges_transfer(load: f32, ref_load: f32) -> f32 {
+pub(crate) fn eval_wet_edges_transfer(
+    load: f32,
+    ref_load: f32,
+    px: i32,
+    py: i32,
+    allow_excess: bool,
+) -> f32 {
     if load <= 0.0 {
         return 0.0;
     }
-    const RIM_PEAK_U: f32 = 0.34;
-    const INTERIOR_U: f32 = 0.78;
-    const RIM_GAIN: f32 = 1.18;
-    const INTERIOR_LEVEL: f32 = 0.54;
+    const RIM_PEAK_U: f32 = 0.48;
+    const INTERIOR_U: f32 = 0.90;
 
     let ref_l = ref_load.clamp(0.05, 0.99);
     let u = (load / ref_l).clamp(0.0, 1.0);
-    let profile = if u < RIM_PEAK_U {
-        let t = u * (1.0 / RIM_PEAK_U);
-        let rise = t * t * (3.0 - 2.0 * t);
-        rise * RIM_GAIN
-    } else if u < INTERIOR_U {
-        let d = (u - RIM_PEAK_U) * (1.0 / (INTERIOR_U - RIM_PEAK_U));
+
+    // Canvas-locked two-scale capillary paper grain (macro wash clouds + fine fiber bleed).
+    let fx = px as f32;
+    let fy = py as f32;
+    let macro_wash = value_noise_2d(fx * 0.045, fy * 0.045, 731);
+    let fine_grain = value_noise_2d(fx * 0.22, fy * 0.22, 1907);
+    let edge_warp = (macro_wash * 0.60 + fine_grain * 0.40 - 0.50) * 0.22;
+    let wash_mottle = (macro_wash - 0.50) * 0.14 + (fine_grain - 0.50) * 0.08;
+
+    let uw = (u + edge_warp * (u * (1.0 - u) * 3.2)).clamp(0.0, 1.0);
+    let rim_peak = (0.94 + (fine_grain - 0.50) * 0.14).clamp(0.84, 1.02);
+    let interior = (0.72 + wash_mottle).clamp(0.58, 0.84);
+
+    let profile = if uw < RIM_PEAK_U {
+        let t = uw * (1.0 / RIM_PEAK_U);
+        // Gentle feathered outer bleed (never a hard black vector outline).
+        t.powf(1.25) * rim_peak
+    } else if uw < INTERIOR_U {
+        let d = (uw - RIM_PEAK_U) * (1.0 / (INTERIOR_U - RIM_PEAK_U));
         let fall = d * d * (3.0 - 2.0 * d);
-        RIM_GAIN + (INTERIOR_LEVEL - RIM_GAIN) * fall
+        rim_peak + (interior - rim_peak) * fall
     } else {
-        INTERIOR_LEVEL
+        interior
     };
+
     let base = (profile * ref_l).min(1.0);
-    let excess = ((load - ref_l) / (1.0 - ref_l).max(0.08)).clamp(0.0, 1.0);
-    (base + excess * 0.22 * ref_l).clamp(0.0, 1.0)
+    if allow_excess {
+        let excess_start = (ref_l * 1.25).min(0.995);
+        let excess = ((load - excess_start) / (1.0 - excess_start).max(0.08)).clamp(0.0, 1.0);
+        (base + excess * 0.22 * ref_l).clamp(0.0, 1.0)
+    } else {
+        base.clamp(0.0, 1.0)
+    }
 }
 
 /// Pre-hoisted procedural texture evaluator: computes trig, inverse scale,
@@ -2032,9 +2057,9 @@ pub fn paint_brush_segments_batched(
         let mut min_y = i32::MAX;
         let mut max_y = i32::MIN;
 
-        let eval_tex_cov_u16 = |load: f32, tex_u8: u8| -> u16 {
+        let eval_tex_cov_u16 = |load: f32, tex_u8: u8, px: i32, py: i32| -> u16 {
             let eff_load = if wet_edges {
-                eval_wet_edges_transfer(load, wet_ref_load)
+                eval_wet_edges_transfer(load, wet_ref_load, px, py, settings.airbrush)
             } else {
                 load
             };
@@ -2100,7 +2125,7 @@ pub fn paint_brush_segments_batched(
                             let eff_max_op_u16 = if tex_tile.is_none() && !wet_edges {
                                 max_op_u16
                             } else {
-                                eval_tex_cov_u16(1.0, tex_u8)
+                                eval_tex_cov_u16(1.0, tex_u8, px, py)
                             };
                             if eff_max_op_u16 == 0 {
                                 continue;
@@ -2159,7 +2184,7 @@ pub fn paint_brush_segments_batched(
                                 prev_acc
                             };
                             let load = (f32::from(new_acc) * INV_65535).max(disp_cov);
-                            let cand_cov = eval_tex_cov_u16(load, tex_u8);
+                            let cand_cov = eval_tex_cov_u16(load, tex_u8, px, py);
                             if cand_cov > 0 && fp_tile.is_some() {
                                 fp_word |= bit;
                             }
@@ -2215,7 +2240,7 @@ pub fn paint_brush_segments_batched(
                             let eff_max_op_u16 = if tex_tile.is_none() && !wet_edges {
                                 max_op_u16
                             } else {
-                                eval_tex_cov_u16(1.0, tex_u8)
+                                eval_tex_cov_u16(1.0, tex_u8, px, py)
                             };
                             if eff_max_op_u16 == 0 {
                                 continue;
@@ -2282,7 +2307,7 @@ pub fn paint_brush_segments_batched(
                                 prev_acc
                             };
                             let load = (f32::from(new_acc) * INV_65535).max(disp_cov);
-                            let cand_cov = eval_tex_cov_u16(load, tex_u8);
+                            let cand_cov = eval_tex_cov_u16(load, tex_u8, px, py);
                             if cand_cov > 0 && fp_tile.is_some() {
                                 fp_word |= bit;
                             }
@@ -2513,7 +2538,14 @@ pub fn paint_brush_segments_batched(
                         let tidx = tile_row + lx;
                         let mut cov = f32::from(local_cov[tidx]) * INV_65535;
                         if wet_edges {
-                            cov = eval_wet_edges_transfer(cov, direct_pass_cov).min(max_opacity);
+                            cov = eval_wet_edges_transfer(
+                                cov,
+                                direct_pass_cov,
+                                px,
+                                py,
+                                settings.airbrush,
+                            )
+                            .min(eff_ceiling);
                         }
                         if let Some(tt) = tex_tile {
                             let h = f32::from(tt[tidx]) * INV_255;
