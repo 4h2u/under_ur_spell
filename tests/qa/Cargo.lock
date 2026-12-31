@@ -1419,7 +1419,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vpaint-ai"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "serde_json",
  "thiserror 2.0.21",
@@ -1429,7 +1429,7 @@ dependencies = [
 
 [[package]]
 name = "vpaint-color"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "libloading",
  "thiserror 2.0.21",
@@ -1437,7 +1437,7 @@ dependencies = [
 
 [[package]]
 name = "vpaint-core"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "flate2",
  "serde",
@@ -1447,7 +1447,7 @@ dependencies = [
 
 [[package]]
 name = "vpaint-gpu"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "bytemuck",
  "pollster",
@@ -1458,7 +1458,7 @@ dependencies = [
 
 [[package]]
 name = "vpaint-io"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -1478,7 +1478,7 @@ dependencies = [
 
 [[package]]
 name = "vpaint-plugin"
-version = "0.5.1"
+version = "0.6.0"
 
 [[package]]
 name = "vpaint-qa"

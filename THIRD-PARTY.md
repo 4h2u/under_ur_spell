@@ -1,6 +1,6 @@
 # Third-Party Components
 
-Vulkan Paint is licensed under **AGPL-3.0-or-later** (see `LICENSE`).
+4nd3r_4r_sp3ll is licensed under **AGPL-3.0-or-later** (see `LICENSE`).
 
 Direct dependencies and their licenses:
 

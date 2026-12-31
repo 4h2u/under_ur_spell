@@ -1,6 +1,6 @@
-# Releasing under_ur_spell
+# Releasing 4nd3r_4r_sp3ll
 
-This document describes the release process for under_ur_spell. No files are
+This document describes the release process for 4nd3r_4r_sp3ll. No files are
 downloaded automatically; all tools must be available locally.
 
 ## 1. Set the Version Number

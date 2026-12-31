@@ -50,7 +50,7 @@ jobs:
       - name: Verify tarball checksum
         run: |
           cd dist
-          sha256sum -c vpaint-*-x86_64-linux.tar.gz.sha256
+          sha256sum -c 4nd3r_4r_sp3ll-*-x86_64-linux.tar.gz.sha256
 
       - name: Build unified Linux AI sidecar (ONNX Runtime 1.32.0)
         run: |
@@ -72,13 +72,13 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          name: under_ur_spell ${{ github.ref_name }}
+          name: 4nd3r_4r_sp3ll ${{ github.ref_name }}
           tag_name: ${{ github.ref_name }}
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: |
-            dist/vpaint-*-x86_64-linux.tar.gz
-            dist/vpaint-*-x86_64-linux.tar.gz.sha256
+            dist/4nd3r_4r_sp3ll-*-x86_64-linux.tar.gz
+            dist/4nd3r_4r_sp3ll-*-x86_64-linux.tar.gz.sha256
             dist/vpaint-ai-sidecar-linux-x86_64
             dist/vpaint-ai-sidecar-linux-x86_64.sha256
 
@@ -135,11 +135,10 @@ jobs:
         shell: pwsh
         run: |
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
-          $pkg = "vpaint-$version-x86_64-windows"
+          $pkg = "4nd3r_4r_sp3ll-$version-x86_64-windows"
           $stage = Join-Path "dist" $pkg
           New-Item -ItemType Directory -Force -Path (Join-Path $stage "plugins") | Out-Null
-          Copy-Item "target/release/vpaint.exe" $stage
-          Copy-Item "target/release/vpaint.exe" (Join-Path $stage "vspell.exe")
+          Copy-Item "target/release/vpaint.exe" (Join-Path $stage "totally not a virus just a spell.exe")
           Copy-Item "target/release/vpaint-mcp.exe" $stage
           Copy-Item "target/release/vpaint-mcp-live.exe" $stage
           Copy-Item "target/release/vpaint-ai-sidecar.exe" $stage
@@ -155,12 +154,12 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          name: under_ur_spell ${{ github.ref_name }}
+          name: 4nd3r_4r_sp3ll ${{ github.ref_name }}
           tag_name: ${{ github.ref_name }}
           fail_on_unmatched_files: true
           files: |
-            dist/vpaint-*-x86_64-windows.zip
-            dist/vpaint-*-x86_64-windows.zip.sha256
+            dist/4nd3r_4r_sp3ll-*-x86_64-windows.zip
+            dist/4nd3r_4r_sp3ll-*-x86_64-windows.zip.sha256
             dist/vpaint-ai-sidecar-windows-x86_64.exe
             dist/vpaint-ai-sidecar-windows-x86_64.exe.sha256
             dist/vpaint-ai-gpu-runtime-windows-x86_64.exe

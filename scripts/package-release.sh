@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds a under_ur_spell release tarball.
+# Builds a 4nd3r_4r_sp3ll release tarball.
 #
 #   scripts/package-release.sh            # build release + tarball + SHA256
 #   scripts/package-release.sh --help     # help
@@ -18,6 +18,7 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 DIST=${DIST:-"$REPO_ROOT/dist"}
 APP_NAME=vpaint
+PACKAGE_NAME=4nd3r_4r_sp3ll
 TARGET_TRIPLE=x86_64-linux
 CARGO=${CARGO:-cargo}
 SKIP_BUILD=${SKIP_BUILD:-0}
@@ -27,7 +28,7 @@ usage() {
 Usage: $0 [--help]
 
 Builds the release binary (cargo build --release -p vpaint-app) and packs
-dist/$APP_NAME-<version>-$TARGET_TRIPLE/ plus .tar.gz and .sha256.
+dist/$PACKAGE_NAME-<version>-$TARGET_TRIPLE/ plus .tar.gz and .sha256.
 
 Environment:
   DIST         Zielverzeichnis (Default: dist/)
@@ -90,7 +91,7 @@ else
     [ -x "$BIN" ] || fail "Release binary not found: $BIN"
 fi
 
-STAGE="$DIST/$APP_NAME-$VERSION-$TARGET_TRIPLE"
+STAGE="$DIST/$PACKAGE_NAME-$VERSION-$TARGET_TRIPLE"
 echo "[release] Erzeuge Layout: $STAGE"
 rm -rf "$STAGE"
 install -d -m 0755 \
@@ -100,10 +101,11 @@ install -d -m 0755 \
     "$STAGE/share/mime/packages" \
     "$STAGE/share/metainfo" \
     "$STAGE/share/thumbnailers" \
-    "$STAGE/share/doc/$APP_NAME"
+    "$STAGE/share/doc/$PACKAGE_NAME"
 
 install -m 0755 "$BIN" "$STAGE/bin/$APP_NAME"
 ln -sfn "$APP_NAME" "$STAGE/bin/vspell"
+ln -sfn "$APP_NAME" "$STAGE/bin/$PACKAGE_NAME"
 install -m 0644 "$REPO_ROOT/README.md" "$STAGE/README.md"
 install -m 0644 "$REPO_ROOT/assets/LICENSES.txt" "$STAGE/LICENSES-thirdparty.txt"
 install -m 0644 "$REPO_ROOT/assets/vpaint.svg" \
@@ -131,11 +133,11 @@ SELECTED_DOCS="HOTKEYS PACKAGING PORTABLE PLUGINS THUMBNAILER TABS EFFECTS"
 for doc in $SELECTED_DOCS; do
     source_doc="$REPO_ROOT/docs/$doc.md"
     [ -f "$source_doc" ] || fail "Documentation is missing: $source_doc"
-    install -m 0644 "$source_doc" "$STAGE/share/doc/$APP_NAME/$doc.md"
+    install -m 0644 "$source_doc" "$STAGE/share/doc/$PACKAGE_NAME/$doc.md"
 done
 
 {
-    printf 'name=%s\n' "$APP_NAME"
+    printf 'name=%s\n' "$PACKAGE_NAME"
     printf 'version=%s\n' "$VERSION"
     printf 'target=%s\n' "$TARGET_TRIPLE"
     printf 'built=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -148,9 +150,9 @@ done
 chmod 0644 "$STAGE/VERSION"
 
 install -d -m 0755 "$DIST"
-ARCHIVE="$DIST/$APP_NAME-$VERSION-$TARGET_TRIPLE.tar.gz"
+ARCHIVE="$DIST/$PACKAGE_NAME-$VERSION-$TARGET_TRIPLE.tar.gz"
 echo "[release] Erzeuge Tarball: $ARCHIVE"
-tar -C "$DIST" -czf "$ARCHIVE" "$APP_NAME-$VERSION-$TARGET_TRIPLE"
+tar -C "$DIST" -czf "$ARCHIVE" "$PACKAGE_NAME-$VERSION-$TARGET_TRIPLE"
 sha256sum "$ARCHIVE" | sed "s|$DIST/||" > "$ARCHIVE.sha256"
 
 echo "[release] Fertig:"

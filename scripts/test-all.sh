@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ---------------------------------------------------------------------------
-# Full QA run for under_ur_spell
+# Full QA run for 4nd3r_4r_sp3ll
 #
 # Runs, in order:
 #   1. cargo fmt --check        (workspace + QA integration package)
@@ -26,7 +26,7 @@ with_clippy=0
 
 usage() {
     cat <<'USAGE_EOF'
-Full QA run for under_ur_spell.
+Full QA run for 4nd3r_4r_sp3ll.
 
 Usage: scripts/test-all.sh [options]
 
@@ -108,7 +108,7 @@ run_step() {
 
 cd "$ROOT" || exit 1
 
-printf 'under_ur_spell — QA run\n'
+printf '4nd3r_4r_sp3ll — QA run\n'
 printf 'workspace: %s\n' "$ROOT"
 printf 'date     : %s\n' "$(date -Is)"
 printf 'cargo    : %s\n' "$(cargo --version 2>/dev/null || echo '<missing>')"

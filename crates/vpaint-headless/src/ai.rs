@@ -739,7 +739,7 @@ fn resolve_model(
             if !pack.path.is_file() {
                 return Err(HeadlessError::Effect(format!(
                     "AI model `{spec}` is recorded in {} but its file is missing at {}. \
-                     Re-install `{spec}` in under_ur_spell -> Model Installer (weights are never auto-downloaded).",
+                     Re-install `{spec}` in 4nd3r_4r_sp3ll -> Model Installer (weights are never auto-downloaded).",
                     installed_txt.display(),
                     pack.path.display()
                 )));
@@ -784,7 +784,7 @@ fn resolve_model(
                 .join(manifest.version);
             return Err(HeadlessError::Effect(format!(
                 "AI model `{spec}` for effect `{}` is not installed (searched {} and {}). \
-                 Open under_ur_spell -> Model Installer to install `{spec}` \
+                 Open 4nd3r_4r_sp3ll -> Model Installer to install `{spec}` \
                  (weights are never auto-downloaded).",
                 effect.as_str(),
                 installed_txt.display(),
@@ -797,7 +797,7 @@ fn resolve_model(
             return Err(HeadlessError::Effect(format!(
                 "AI model file `{spec}` for effect `{}` does not exist \
                  (also checked installed models in {}). \
-                 Provide a valid local model file or install a pack via under_ur_spell -> Model Installer.",
+                 Provide a valid local model file or install a pack via 4nd3r_4r_sp3ll -> Model Installer.",
                 effect.as_str(),
                 installed_txt.display(),
             )));
@@ -811,7 +811,7 @@ fn resolve_model(
         return Err(HeadlessError::Effect(format!(
             "AI model `{spec}` for effect `{}` is not installed and is not a known model ID \
              (searched {}). Known models for `{}`: {}. \
-             Open under_ur_spell -> Model Installer to install a model pack \
+             Open 4nd3r_4r_sp3ll -> Model Installer to install a model pack \
              (weights are never auto-downloaded).",
             effect.as_str(),
             installed_txt.display(),
@@ -836,7 +836,7 @@ fn resolve_model(
         if !pack.path.is_file() {
             return Err(HeadlessError::Effect(format!(
                 "AI model `{}` for effect `{}` is recorded in {} but its file is missing at {}. \
-                 Re-install it via under_ur_spell -> Model Installer.",
+                 Re-install it via 4nd3r_4r_sp3ll -> Model Installer.",
                 pack.id,
                 effect.as_str(),
                 installed_txt.display(),
@@ -858,7 +858,7 @@ fn resolve_model(
     let recommended = recommended_pack_ids(task);
     Err(HeadlessError::Effect(format!(
         "no AI model is installed for effect `{}` (searched {}). \
-         Recommended pack(s): {}. Open under_ur_spell -> Model Installer to install them \
+         Recommended pack(s): {}. Open 4nd3r_4r_sp3ll -> Model Installer to install them \
          (weights are never auto-downloaded).",
         effect.as_str(),
         installed_txt.display(),
@@ -886,7 +886,7 @@ fn resolve_sam_decoder(
         }
         return Err(HeadlessError::Effect(format!(
             "MobileSAM decoder `{spec}` for effect `segment` was not found \
-             (searched `{spec}` and {}). Install `mobilesam-decoder` via under_ur_spell -> Model Installer.",
+             (searched `{spec}` and {}). Install `mobilesam-decoder` via 4nd3r_4r_sp3ll -> Model Installer.",
             installed_txt.display()
         )));
     }
@@ -899,14 +899,14 @@ fn resolve_sam_decoder(
         }
         return Err(HeadlessError::Effect(format!(
             "AI model `mobilesam-decoder` is recorded in {} but its file is missing at {}. \
-             Re-install `mobilesam-decoder` via under_ur_spell -> Model Installer.",
+             Re-install `mobilesam-decoder` via 4nd3r_4r_sp3ll -> Model Installer.",
             installed_txt.display(),
             pack.path.display(),
         )));
     }
     Err(HeadlessError::Effect(format!(
         "AI model `mobilesam-decoder` for effect `segment` is not installed (searched {}). \
-         Open under_ur_spell -> Model Installer to install `mobilesam-decoder` \
+         Open 4nd3r_4r_sp3ll -> Model Installer to install `mobilesam-decoder` \
          (weights are never auto-downloaded).",
         installed_txt.display(),
     )))
@@ -1027,7 +1027,7 @@ fn resolve_sidecar_program(
 
     Err(HeadlessError::Effect(format!(
         "AI sidecar binary for effect `{}` was not found (searched: {}). \
-         Install `{runtime_id}` via under_ur_spell -> Model Installer, or set `{env_name}=/path/to/{bin_name}`.",
+         Install `{runtime_id}` via 4nd3r_4r_sp3ll -> Model Installer, or set `{env_name}=/path/to/{bin_name}`.",
         effect.as_str(),
         searched.join("; "),
     )))

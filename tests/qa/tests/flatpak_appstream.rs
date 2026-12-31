@@ -173,7 +173,7 @@ fn appstream_metainfo_and_flatpak_desktop_are_consistent() {
     // Identity/launchable/categories/releases.
     assert!(metainfo.contains("<component type=\"desktop-application\">"));
     assert!(metainfo.contains(&format!("<id>{APP_ID}</id>")));
-    assert!(metainfo.contains("<name>under_ur_spell</name>"));
+    assert!(metainfo.contains("<name>4nd3r_4r_sp3ll</name>"));
     assert!(metainfo.contains("<summary>Linux-native image editor"));
     assert!(metainfo.contains("<summary xml:lang=\"de\">"));
     assert!(metainfo.contains("<metadata_license>CC0-1.0</metadata_license>"));
@@ -215,7 +215,7 @@ fn appstream_metainfo_and_flatpak_desktop_are_consistent() {
     // Desktop file: Exec/TryExec/Icon/StartupWMClass bound to the app id.
     assert!(desktop.contains("[Desktop Entry]"));
     assert!(desktop.contains("Type=Application"));
-    assert!(desktop.contains("Name=under_ur_spell"));
+    assert!(desktop.contains("Name=4nd3r_4r_sp3ll"));
     assert!(desktop.contains("Exec=vpaint %F"));
     assert!(desktop.contains("TryExec=vpaint"));
     assert!(desktop.contains(&format!("Icon={APP_ID}")));

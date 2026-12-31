@@ -1,4 +1,4 @@
-//! Image import/export and `.vpaint` project serialization for under_ur_spell.
+//! Image import/export and `.vpaint` project serialization for 4nd3r_4r_sp3ll.
 //!
 //! The crate is the only place that touches image files; `vpaint-core` stays
 //! free of IO. Public API:

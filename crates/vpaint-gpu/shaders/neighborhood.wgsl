@@ -1,4 +1,4 @@
-// Neighborhood effects for under_ur_spell: Pixelate (mode 7), EdgeDetect (mode 8),
+// Neighborhood effects for 4nd3r_4r_sp3ll: Pixelate (mode 7), EdgeDetect (mode 8),
 // Sharpen (11), Emboss (12), OilPaint (15), MotionBlur (16),
 // PencilSketch (17), InkSketch (25), Outline mask dilation (28),
 // SharpenLaplacian (29), DirectionalEmboss (30), RadialBlur (31),

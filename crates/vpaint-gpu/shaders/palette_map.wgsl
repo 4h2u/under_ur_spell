@@ -1,4 +1,4 @@
-// GPU PaletteMap pass for under_ur_spell (mode 79).
+// GPU PaletteMap pass for 4nd3r_4r_sp3ll (mode 79).
 //
 // Kept in its own shader module/pipeline so the large pointwise effect shader
 // stays small enough for debug builds and Naga's compile stack. The CPU

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Installs under_ur_spell into a local prefix (default: ~/.local).
+# Installs 4nd3r_4r_sp3ll into a local prefix (default: ~/.local).
 #
 #   scripts/install-local.sh                 # build (if needed) and install
 #   PREFIX=/tmp/vpaint scripts/install-local.sh
@@ -55,7 +55,7 @@ path_is_inside() {
 reject_unsafe_prefix() {
     local settings
     if [ "${EUID:-1}" -eq 0 ]; then
-        echo "Error: Refusing to run as root. under_ur_spell installs user-local; do not use sudo." >&2
+        echo "Error: Refusing to run as root. 4nd3r_4r_sp3ll installs user-local; do not use sudo." >&2
         exit 1
     fi
     case "$PREFIX" in
@@ -403,6 +403,7 @@ echo "[install] Binary -> $PREFIX/lib/$APP_ID/$BIN_NAME"
 install_regular 0755 "$BIN_SRC" "$PREFIX/lib/$APP_ID/$BIN_NAME"
 ln -sfn "../lib/$APP_ID/$BIN_NAME" "$PREFIX/bin/$BIN_NAME"
 ln -sfn "../lib/$APP_ID/$BIN_NAME" "$PREFIX/bin/vspell"
+ln -sfn "../lib/$APP_ID/$BIN_NAME" "$PREFIX/bin/4nd3r_4r_sp3ll"
 echo "[install] ASCII Wake plugin -> $PREFIX/share/vpaint/plugins/libvpaint_plugin_ascii_wake.so"
 install_regular 0755 "$PLUGIN_SRC" "$PREFIX/share/vpaint/plugins/libvpaint_plugin_ascii_wake.so"
 if [ -f "$REPO_ROOT/update.sh" ] && [ ! -L "$REPO_ROOT/update.sh" ]; then
@@ -466,8 +467,8 @@ fi
 write_install_metadata
 
 echo
-echo "under_ur_spell installed at: $PREFIX"
-echo "  Start:    $PREFIX/bin/vspell [FILE]  (alias: $PREFIX/bin/$BIN_NAME)"
+echo "4nd3r_4r_sp3ll installed at: $PREFIX"
+echo "  Start:    $PREFIX/bin/4nd3r_4r_sp3ll [FILE]  (aliases: vspell, vpaint)"
 case ":$PATH:" in
     *":$PREFIX/bin:"*) ;;
     *)

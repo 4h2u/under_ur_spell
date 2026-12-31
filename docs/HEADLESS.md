@@ -1,6 +1,6 @@
 # Headless effect chains (`vpaint --headless`)
 
-`vpaint --headless` applies a chain of under_ur_spell effects to one image from
+`vpaint --headless` applies a chain of 4nd3r_4r_sp3ll effects to one image from
 the command line — no window, no display server (`DISPLAY`/`WAYLAND_DISPLAY`
 may be unset), no running editor, no single-instance socket. It uses the
 **same effect implementations as the editor** (`vpaint_core::EffectSpec`,
@@ -251,7 +251,7 @@ Headless uses the same installed runtime/model paths as the editor:
    `vpaint_core::ai_models::default_ai_dir()` (`~/.local/share/vpaint/ai` on
    Linux, `%LOCALAPPDATA%\vpaint\ai` on Windows). If a model is missing,
    `vpaint` exits with code 1 and prints the model ID, searched path(s), and
-   instructions to install it via under_ur_spell's **Model Installer** dialog.
+   instructions to install it via 4nd3r_4r_sp3ll's **Model Installer** dialog.
 2. **Sidecar binary:** resolved in order:
    1. `VPAINT_AI_SIDECAR` (or `VPAINT_DACON_SIDECAR` for `reference_colorize`)
    2. Installed runtime pack (`ai-sidecar`, `gpu-sidecar`, `cpu-sidecar`,

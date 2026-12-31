@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the under_ur_spell Flatpak repository in dist/flatpak.
+# Builds the 4nd3r_4r_sp3ll Flatpak repository in dist/flatpak.
 #
 #   scripts/build-flatpak.sh              # build the repo
 #   scripts/build-flatpak.sh --help       # help

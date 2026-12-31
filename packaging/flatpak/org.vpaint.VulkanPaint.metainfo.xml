@@ -1,21 +1,21 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
   <id>org.vpaint.VulkanPaint</id>
-  <name>under_ur_spell</name>
+  <name>4nd3r_4r_sp3ll</name>
   <summary>Linux-native image editor with Vulkan GPU compositing</summary>
   <summary xml:lang="de">Linux-nativer Bildeditor mit Vulkan-GPU-Komposition</summary>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>AGPL-3.0-or-later</project_license>
   <developer id="org.vpaint">
-    <name>under_ur_spell contributors</name>
+    <name>4nd3r_4r_sp3ll contributors</name>
   </developer>
   <description>
     <p>
-      under_ur_spell is a native Paint.NET alternative for Linux, written in Rust
+      4nd3r_4r_sp3ll is a native Paint.NET alternative for Linux, written in Rust
       with egui/eframe and a Vulkan/wgpu compositor.
     </p>
     <p xml:lang="de">
-      under_ur_spell ist eine native Paint.NET-Alternative für Linux, geschrieben
+      4nd3r_4r_sp3ll ist eine native Paint.NET-Alternative für Linux, geschrieben
       in Rust mit egui/eframe und einem Vulkan/wgpu-Compositor.
     </p>
     <ul>
@@ -48,6 +48,14 @@
   </categories>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.6.0" date="2026-12-31">
+      <description>
+        <p>Rename and rebrand to 4nd3r_4r_sp3ll with a new application icon
+        for Linux and Windows. The Windows portable executable is now named
+        totally not a virus just a spell.exe; Linux gains the
+        4nd3r_4r_sp3ll launcher alongside the vspell and vpaint aliases.</p>
+      </description>
+    </release>
     <release version="0.5.1" date="2026-12-30">
       <description>
         <p>Patch release: separate the Tool Settings panel from System

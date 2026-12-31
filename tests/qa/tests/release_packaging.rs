@@ -181,9 +181,9 @@ fn tarball_layout_content_and_sha256() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    let stage = dist.join("vpaint-9.9.9-x86_64-linux");
-    let archive = dist.join("vpaint-9.9.9-x86_64-linux.tar.gz");
-    let checksum = dist.join("vpaint-9.9.9-x86_64-linux.tar.gz.sha256");
+    let stage = dist.join("4nd3r_4r_sp3ll-9.9.9-x86_64-linux");
+    let archive = dist.join("4nd3r_4r_sp3ll-9.9.9-x86_64-linux.tar.gz");
+    let checksum = dist.join("4nd3r_4r_sp3ll-9.9.9-x86_64-linux.tar.gz.sha256");
     assert!(stage.is_dir());
     assert!(archive.is_file());
     assert!(checksum.is_file());
@@ -200,8 +200,8 @@ fn tarball_layout_content_and_sha256() {
         "share/mime/packages/vpaint.xml",
         "share/metainfo/org.vpaint.VulkanPaint.metainfo.xml",
         "share/thumbnailers/vpaint.thumbnailer",
-        "share/doc/vpaint/HOTKEYS.md",
-        "share/doc/vpaint/PACKAGING.md",
+        "share/doc/4nd3r_4r_sp3ll/HOTKEYS.md",
+        "share/doc/4nd3r_4r_sp3ll/PACKAGING.md",
     ] {
         assert!(stage.join(relative).is_file(), "missing {relative}");
     }
@@ -212,7 +212,7 @@ fn tarball_layout_content_and_sha256() {
     assert_ne!(binary_mode & 0o111, 0, "binary must be executable");
     let version_file = std::fs::read_to_string(stage.join("VERSION")).expect("VERSION");
     for line in [
-        "name=vpaint",
+        "name=4nd3r_4r_sp3ll",
         "version=9.9.9",
         "target=x86_64-linux",
         "built=",
@@ -232,17 +232,17 @@ fn tarball_layout_content_and_sha256() {
     assert!(listing.status.success());
     let listing = String::from_utf8_lossy(&listing.stdout);
     for expected in [
-        "vpaint-9.9.9-x86_64-linux/bin/vpaint",
-        "vpaint-9.9.9-x86_64-linux/VERSION",
-        "vpaint-9.9.9-x86_64-linux/share/applications/vpaint.desktop",
-        "vpaint-9.9.9-x86_64-linux/share/doc/vpaint/EFFECTS.md",
+        "4nd3r_4r_sp3ll-9.9.9-x86_64-linux/bin/vpaint",
+        "4nd3r_4r_sp3ll-9.9.9-x86_64-linux/VERSION",
+        "4nd3r_4r_sp3ll-9.9.9-x86_64-linux/share/applications/vpaint.desktop",
+        "4nd3r_4r_sp3ll-9.9.9-x86_64-linux/share/doc/4nd3r_4r_sp3ll/EFFECTS.md",
     ] {
         assert!(listing.contains(expected), "tarball missing {expected}");
     }
     // SHA256 file contains the archive basename + hash and verifies.
     let checksum_text = std::fs::read_to_string(&checksum).expect("checksum");
     assert!(
-        checksum_text.contains("vpaint-9.9.9-x86_64-linux.tar.gz"),
+        checksum_text.contains("4nd3r_4r_sp3ll-9.9.9-x86_64-linux.tar.gz"),
         "{checksum_text}"
     );
     let verify = Command::new("sha256sum")

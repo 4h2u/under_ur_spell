@@ -75,7 +75,7 @@ pub(crate) fn format_crash_log(
     backtrace: &Backtrace,
 ) -> String {
     format!(
-        "under_ur_spell crash log\n\
+        "4nd3r_4r_sp3ll crash log\n\
          =======================\n\
          Message: {message}\n\
          Location: {}\n\

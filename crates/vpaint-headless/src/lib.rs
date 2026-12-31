@@ -1,4 +1,4 @@
-//! Headless (window-less) effect chains for under_ur_spell.
+//! Headless (window-less) effect chains for 4nd3r_4r_sp3ll.
 //!
 //! `vpaint --headless --input in.png --output out.png --recipe chain.json`
 //! loads one image with `vpaint_io::load_image`, applies an ordered chain of

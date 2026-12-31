@@ -1,6 +1,6 @@
 # Tools Reference (36 Tools)
 
-under_ur_spell includes 36 tools organized into five groups in the Tools panel (`PAINT`, `SELECT`, `SHAPES`, `RETOUCH`, `NAVIGATE`). Most tool modes and sliders are saved automatically in `settings.json`.
+4nd3r_4r_sp3ll includes 36 tools organized into five groups in the Tools panel (`PAINT`, `SELECT`, `SHAPES`, `RETOUCH`, `NAVIGATE`). Most tool modes and sliders are saved automatically in `settings.json`.
 
 All tools respect active selection masks (and, when enabled, layer mask editing for `Brush` and `Eraser`). Hold **Space** at any time to pan the canvas temporarily.
 

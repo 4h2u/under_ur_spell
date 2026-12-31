@@ -1,4 +1,4 @@
-// Separable Gaussian blur pass for under_ur_spell (`EffectSpec::GaussianBlur`).
+// Separable Gaussian blur pass for 4nd3r_4r_sp3ll (`EffectSpec::GaussianBlur`).
 //
 // The blur runs as two dispatches of this shader (ping-pong textures):
 //   1. horizontal pass: direction = (1, 0)

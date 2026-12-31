@@ -1,4 +1,4 @@
-//! Native effect plugin ABI v1/v2 for under_ur_spell.
+//! Native effect plugin ABI v1/v2 for 4nd3r_4r_sp3ll.
 //!
 //! ABI v1 remains supported; ABI v2 adds typed parameters (up to 64),
 //! preview flags and a live-preview contract. This crate only defines the

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Automatic under_ur_spell installer: fetches build dependencies, builds the
+# Automatic 4nd3r_4r_sp3ll installer: fetches build dependencies, builds the
 # release binary and installs it locally.
 #
 #   ./install.sh                 # fetch dependencies, build, install to ~/.local
@@ -81,7 +81,7 @@ path_is_inside() {
 reject_unsafe_prefix() {
     local settings
     if [ "${EUID:-1}" -eq 0 ]; then
-        fail "Refusing to run as root. under_ur_spell installs user-local; do not use sudo."
+        fail "Refusing to run as root. 4nd3r_4r_sp3ll installs user-local; do not use sudo."
     fi
     case "$PREFIX" in
         ""|*$'\n'*|*$'\r'*|*settings.json*) fail "Refusing unsafe installation prefix." ;;
@@ -383,5 +383,5 @@ fi
 VPAINT_SKIP_BUILD=1 VPAINT_BUILD_PROFILE="$BUILD_PROFILE" PREFIX="$PREFIX" "$REPO_ROOT/scripts/install-local.sh"
 
 if [ "$RUN" -eq 1 ]; then
-    exec "$PREFIX/bin/vpaint"
+    exec "$PREFIX/bin/4nd3r_4r_sp3ll"
 fi

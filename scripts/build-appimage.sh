@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds an AppImage distribution of under_ur_spell.
+# Builds an AppImage distribution of 4nd3r_4r_sp3ll.
 #
 #   scripts/build-appimage.sh                 # build release + AppImage
 #   scripts/build-appimage.sh --help          # help

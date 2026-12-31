@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    User-local under_ur_spell installer for Windows.
+    User-local 4nd3r_4r_sp3ll installer for Windows.
 
 .DESCRIPTION
     Builds the release binary and plugins (unless -NoBuild is passed), installs
@@ -30,7 +30,7 @@ $ErrorActionPreference = 'Stop'
 
 $RepoRoot = [System.IO.Path]::GetFullPath($PSScriptRoot)
 $ProgId = 'VulkanPaint.Document'
-$ShortcutName = 'under_ur_spell.lnk'
+$ShortcutName = '4nd3r_4r_sp3ll.lnk'
 
 function Fail {
     param([string]$Message)
@@ -222,7 +222,7 @@ function Install-UserIntegration {
         $shortcut = $wsh.CreateShortcut($shortcutPath)
         $shortcut.TargetPath = $exePath
         $shortcut.WorkingDirectory = $InstallDir
-        $shortcut.Description = 'under_ur_spell'
+        $shortcut.Description = '4nd3r_4r_sp3ll'
         $shortcut.IconLocation = "$exePath,0"
         $shortcut.Save()
         Write-Output "[install] Created Start Menu shortcut at '$shortcutPath'."
@@ -240,7 +240,7 @@ function Install-UserIntegration {
     if (-not (Test-Path -LiteralPath $progIdKey)) {
         New-Item -Path $progIdKey -Force | Out-Null
     }
-    Set-ItemProperty -Path $progIdKey -Name '(default)' -Value 'under_ur_spell Document'
+    Set-ItemProperty -Path $progIdKey -Name '(default)' -Value '4nd3r_4r_sp3ll Document'
 
     $iconKey = "$progIdKey\DefaultIcon"
     if (-not (Test-Path -LiteralPath $iconKey)) {
@@ -286,7 +286,7 @@ function Uninstall-VulkanPaint {
             Remove-Item -LiteralPath $InstallDir -Recurse -Force -ErrorAction Stop
             Write-Output "[uninstall] Removed '$InstallDir'."
         } catch {
-            Write-Warning "Could not fully remove '$InstallDir': $($_.Exception.Message). Close under_ur_spell if it is running and remove any remaining files manually."
+            Write-Warning "Could not fully remove '$InstallDir': $($_.Exception.Message). Close 4nd3r_4r_sp3ll if it is running and remove any remaining files manually."
         }
     } else {
         Write-Output "[uninstall] Install directory '$InstallDir' does not exist."
@@ -494,7 +494,7 @@ if ($null -ne $headCommit) {
 }
 
 Install-UserIntegration -InstallDir $ResolvedPrefix
-Write-Output "[install] Done. under_ur_spell installed to '$ResolvedPrefix'."
+Write-Output "[install] Done. 4nd3r_4r_sp3ll installed to '$ResolvedPrefix'."
 
 if ($Run) {
     $installedExe = Join-Path $ResolvedPrefix 'vpaint.exe'

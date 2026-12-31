@@ -57,7 +57,7 @@ fn desktop_and_mime_entries_are_consistent() {
     assert_eq!(top, appimage, "AppImage uses the same desktop entry");
     let values = desktop_values(&appimage);
     assert_eq!(values.get("Type").map(String::as_str), Some("Application"));
-    assert_eq!(values.get("Name").map(String::as_str), Some("under_ur_spell"));
+    assert_eq!(values.get("Name").map(String::as_str), Some("4nd3r_4r_sp3ll"));
     assert_eq!(values.get("Exec").map(String::as_str), Some("vpaint %F"));
     assert_eq!(values.get("TryExec").map(String::as_str), Some("vpaint"));
     assert_eq!(values.get("Icon").map(String::as_str), Some("vpaint"));

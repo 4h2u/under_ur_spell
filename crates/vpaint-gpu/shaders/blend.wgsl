@@ -1,4 +1,4 @@
-// GPU compositor for under_ur_spell.
+// GPU compositor for 4nd3r_4r_sp3ll.
 //
 // One dispatch composites exactly one layer onto the ping-pong accumulator:
 //

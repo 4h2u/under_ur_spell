@@ -172,7 +172,7 @@ pub fn tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "list_effects",
-            "description": "List available classical under_ur_spell effects (with exact snake_case JSON examples) and all 11 AI sidecar effects with installed vs. available models.",
+            "description": "List available classical 4nd3r_4r_sp3ll effects (with exact snake_case JSON examples) and all 11 AI sidecar effects with installed vs. available models.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -801,7 +801,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "list_workflows",
-            "description": "List all saved user Workchains (classical and/or AI effect chains) from the shared under_ur_spell workflows directory.",
+            "description": "List all saved user Workchains (classical and/or AI effect chains) from the shared 4nd3r_4r_sp3ll workflows directory.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

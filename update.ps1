@@ -1,11 +1,11 @@
 <#
 .SYNOPSIS
-    Git-source updater for a user-local under_ur_spell Windows installation.
+    Git-source updater for a user-local 4nd3r_4r_sp3ll Windows installation.
 
 .DESCRIPTION
     Checks for updates, fast-forwards the source git checkout (never force-pulling,
     resetting, or stashing), rebuilds vpaint-app in release mode, and swaps the
-    installed vpaint.exe safely (even while under_ur_spell is running). Settings in
+    installed vpaint.exe safely (even while 4nd3r_4r_sp3ll is running). Settings in
     %APPDATA%\vpaint\settings.json are never read or modified.
 
 .EXAMPLE

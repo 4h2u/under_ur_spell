@@ -1,4 +1,4 @@
-// GPU GradientMap pass for under_ur_spell (mode 77).
+// GPU GradientMap pass for 4nd3r_4r_sp3ll (mode 77).
 //
 // Kept in its own shader module/pipeline so the large pointwise effect shader
 // stays small enough for debug builds and Naga's compile stack. The CPU

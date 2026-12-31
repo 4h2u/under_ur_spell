@@ -109,7 +109,7 @@ fn release_script_bundles_agpl_and_third_party() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    let stage = dist.join("vpaint-9.9.9-x86_64-linux");
+    let stage = dist.join("4nd3r_4r_sp3ll-9.9.9-x86_64-linux");
     for file in ["LICENSE", "THIRD-PARTY.md"] {
         let path = stage.join(file);
         assert!(path.is_file(), "stage missing {file}");
@@ -120,7 +120,7 @@ fn release_script_bundles_agpl_and_third_party() {
             "staged {file} differs from source"
         );
     }
-    let archive = dist.join("vpaint-9.9.9-x86_64-linux.tar.gz");
+    let archive = dist.join("4nd3r_4r_sp3ll-9.9.9-x86_64-linux.tar.gz");
     let listing = Command::new("tar")
         .args(["-tzf"])
         .arg(&archive)
@@ -130,7 +130,7 @@ fn release_script_bundles_agpl_and_third_party() {
     let listing = String::from_utf8_lossy(&listing.stdout);
     for file in ["LICENSE", "THIRD-PARTY.md"] {
         assert!(
-            listing.contains(&format!("vpaint-9.9.9-x86_64-linux/{file}")),
+            listing.contains(&format!("4nd3r_4r_sp3ll-9.9.9-x86_64-linux/{file}")),
             "tarball missing {file}"
         );
     }

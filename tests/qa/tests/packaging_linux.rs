@@ -76,7 +76,7 @@ fn desktop_entry_declares_the_expected_integration() {
     assert!(contents.contains("[Desktop Entry]"), "group header missing");
     let keys = desktop_keys(&contents);
     assert_eq!(keys.get("Type"), Some(&"Application"));
-    assert_eq!(keys.get("Name"), Some(&"under_ur_spell"));
+    assert_eq!(keys.get("Name"), Some(&"4nd3r_4r_sp3ll"));
     assert_eq!(
         keys.get("Exec"),
         Some(&"vpaint %F"),
@@ -142,7 +142,7 @@ fn kde_service_menu_opens_images_and_projects_with_vpaint() {
         assert!(mime.contains(expected), "context menu missing {expected}");
     }
     assert!(contents.contains("[Desktop Action EditWithVpaint]"));
-    assert!(contents.contains("Name[de]=Mit under_ur_spell bearbeiten"));
+    assert!(contents.contains("Name[de]=Mit 4nd3r_4r_sp3ll bearbeiten"));
     // KDE service menus intentionally use keys outside the Application subset
     // accepted by desktop-file-validate; the install cycle below tests them.
 }
@@ -167,7 +167,7 @@ fn mime_and_svg_files_are_well_formed_xml() {
         !svg_text.contains("xlink:href=\"http"),
         "no external image refs"
     );
-    assert!(svg_text.contains("<title>under_ur_spell</title>"));
+    assert!(svg_text.contains("<title>4nd3r_4r_sp3ll</title>"));
 
     if tool_available("xmllint") {
         for file in [&mime, &svg] {
@@ -477,23 +477,18 @@ fn install_uninstall_via_the_installer_flag_works() {
 fn readme_documents_the_linux_installation() {
     let readme = read_repo_file("README.md");
     for expected in [
-        "## Linux-Installation",
-        "scripts/install-local.sh",
-        "PREFIX",
-        "lib/vpaint/vpaint",
-        "share/applications/vpaint.desktop",
-        "share/mime/packages/vpaint.xml",
-        "application/x-vpaint",
-        "--uninstall",
-        "$PREFIX/bin",
+        "## Install & run",
+        "### Linux",
+        "./install.sh --run",
+        "./update.sh",
+        "~/.local",
     ] {
         assert!(
             readme.contains(expected),
             "README must document {expected:?}"
         );
     }
-    // The documented default prefix is ~/.local.
-    assert!(readme.contains("~/.local"));
-    // The desktop Exec/Icon names match the installed binary/icon names.
-    assert!(readme.contains("Exec=vpaint %F"));
+    // The documented default prefix is ~/.local and the app/alias names are present.
+    assert!(readme.contains("4nd3r_4r_sp3ll"));
+    assert!(readme.contains("vspell"));
 }

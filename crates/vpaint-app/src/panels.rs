@@ -1372,7 +1372,7 @@ impl super::app::EditorApp {
                             self.show_shortcuts = true;
                             ui.close_menu();
                         }
-                        if crate::theme::button(ui, "About under_ur_spell").clicked() {
+                        if crate::theme::button(ui, "About 4nd3r_4r_sp3ll").clicked() {
                             self.show_about = true;
                             ui.close_menu();
                         }
@@ -1380,7 +1380,7 @@ impl super::app::EditorApp {
                         if self.update_install_rx.is_some() {
                             ui.add_enabled(
                                 false,
-                                crate::theme::CornerButton::new("Updating under_ur_spell…"),
+                                crate::theme::CornerButton::new("Updating 4nd3r_4r_sp3ll…"),
                             );
                         } else if self.update_can_install {
                             if crate::theme::button(ui, "Install Update").clicked() {
@@ -1502,7 +1502,7 @@ impl super::app::EditorApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
             let pct = (snap.fraction.clamp(0.0, 1.0) * 100.0).round() as u8;
             let accent = self.accent_color();
-            let tooltip = format!("Updating under_ur_spell: {} ({pct}%)", snap.stage);
+            let tooltip = format!("Updating 4nd3r_4r_sp3ll: {} ({pct}%)", snap.stage);
             ui.add_space(14.0);
             ui.label(
                 egui::RichText::new(format!("Updating {pct}%"))
@@ -8333,7 +8333,7 @@ impl super::app::EditorApp {
         }
     }
 
-    /// Always-visible bar of folders recently opened in under_ur_spell.
+    /// Always-visible bar of folders recently opened in 4nd3r_4r_sp3ll.
     /// Returns the clicked folder when one was chosen.
     pub(crate) fn recent_folder_bar(&self, ui: &mut egui::Ui) -> Option<std::path::PathBuf> {
         let dirs: Vec<std::path::PathBuf> = self
@@ -8351,7 +8351,7 @@ impl super::app::EditorApp {
                 .color(ui.visuals().selection.stroke.color),
         );
         if dirs.is_empty() {
-            ui.weak("(no under_ur_spell folders yet)");
+            ui.weak("(no 4nd3r_4r_sp3ll folders yet)");
             return None;
         }
         ui.horizontal_wrapped(|ui| {
@@ -9782,13 +9782,13 @@ impl super::app::EditorApp {
 
     fn about_window(&mut self, ctx: &egui::Context) {
         let mut window_open = true;
-        egui::Window::new("About under_ur_spell")
+        egui::Window::new("About 4nd3r_4r_sp3ll")
             .collapsible(false)
             .resizable(false)
             .open(&mut window_open)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
-                crate::theme::heading(ui, "under_ur_spell");
+                crate::theme::heading(ui, "4nd3r_4r_sp3ll");
                 ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
                 ui.label("Native Paint.NET alternative built on Rust + egui/eframe + Vulkan/wgpu.");
                 ui.label("Document model: vpaint-core · compositing: vpaint-gpu · I/O: vpaint-io");

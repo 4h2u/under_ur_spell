@@ -145,7 +145,7 @@ fn crash_log_path_in(state_home: Option<&Path>, home: Option<&Path>, timestamp: 
 fn format_crash_log(message: &str, location: Option<&str>) -> String {
     let backtrace = std::backtrace::Backtrace::force_capture();
     format!(
-        "under_ur_spell crash log\n\
+        "4nd3r_4r_sp3ll crash log\n\
          =====================\n\
          Message: {message}\n\
          Location: {}\n\
@@ -311,7 +311,7 @@ fn crash_log_path_content_write_and_errors() {
     assert!(fallback.to_string_lossy().ends_with("crash-7.log"));
     // Content: message, location and backtrace (unknown location fallback).
     let content = format_crash_log("Test-Panic", Some("src/main.rs:42:7"));
-    assert!(content.contains("under_ur_spell crash log"));
+    assert!(content.contains("4nd3r_4r_sp3ll crash log"));
     assert!(content.contains("Message: Test-Panic"));
     assert!(content.contains("Location: src/main.rs:42:7"));
     assert!(content.contains("Time (unix):"));

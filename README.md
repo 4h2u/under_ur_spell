@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/vpaint-hero-v2.png" width="640" alt="under_ur_spell hero artwork">
+  <img src="assets/vpaint-hero-v2.png" width="640" alt="4nd3r_4r_sp3ll hero artwork">
 </p>
 
 <h1 align="center">4nd3r_4r_sp3ll</h1>
@@ -15,11 +15,11 @@
   <img alt="Platform" src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows-2b3440">
 </p>
 
-under_ur_spell (`vspell` / `vpaint`) is a fast, Paint.NET-inspired raster editor with an egui interface and a wgpu/Vulkan compositor. No Paint.NET code is included — it is built from scratch in Rust for snappy everyday editing, layered compositing, local AI tools, and scriptable automation.
+4nd3r_4r_sp3ll (`vspell` / `vpaint`) is a fast, Paint.NET-inspired raster editor with an egui interface and a wgpu/Vulkan compositor. No Paint.NET code is included — it is built from scratch in Rust for snappy everyday editing, layered compositing, local AI tools, and scriptable automation.
 
-![under_ur_spell editor](assets/vpaint-screenshot.jpg)
+![4nd3r_4r_sp3ll editor](assets/vpaint-screenshot.jpg)
 
-> **Latest release:** [v0.5.1](https://github.com/4h2u/under_ur_spell/releases/tag/v0.5.1) — prebuilt Linux tarballs and Windows portable zips (when available) live on [GitHub Releases](https://github.com/4h2u/under_ur_spell/releases); AI models and runtimes are centralized in the [`models` release](https://github.com/4h2u/under_ur_spell/releases/tag/models).
+> **Latest release:** [v0.6.0](https://github.com/4h2u/under_ur_spell/releases/tag/v0.6.0) — prebuilt Linux tarballs and Windows portable zips (when available) live on [GitHub Releases](https://github.com/4h2u/under_ur_spell/releases); AI models and runtimes are centralized in the [`models` release](https://github.com/4h2u/under_ur_spell/releases/tag/models).
 
 ---
 
@@ -38,7 +38,7 @@ under_ur_spell (`vspell` / `vpaint`) is a fast, Paint.NET-inspired raster editor
 
 ### Windows
 
-Download `vpaint-<version>-x86_64-windows.zip` from [GitHub Releases](https://github.com/4h2u/under_ur_spell/releases), extract it anywhere, and launch `vspell.exe` or `vpaint.exe`. No installer or admin rights needed (`vpaint-mcp.exe`, `vpaint-mcp-live.exe`, `vpaint-ai-sidecar.exe`, and sample plugins are included).
+Download `4nd3r_4r_sp3ll-<version>-x86_64-windows.zip` from [GitHub Releases](https://github.com/4h2u/under_ur_spell/releases), extract it anywhere, and launch `totally not a virus just a spell.exe`. No installer or admin rights needed (`vpaint-mcp.exe`, `vpaint-mcp-live.exe`, `vpaint-ai-sidecar.exe`, and sample plugins are included).
 
 To build and install user-local from source (requires Rust `1.98.1`, MSVC Build Tools, and `winget install NASM.NASM`):
 
@@ -52,7 +52,7 @@ Settings live in `%APPDATA%\vpaint`, AI models in `%LOCALAPPDATA%\vpaint`. Updat
 
 ### Linux
 
-Download the release tarball from [GitHub Releases](https://github.com/4h2u/under_ur_spell/releases) and run `bin/vspell` (or `bin/vpaint`), or install user-local into `~/.local` from source (no `sudo` required):
+Download the release tarball from [GitHub Releases](https://github.com/4h2u/under_ur_spell/releases) and run `bin/4nd3r_4r_sp3ll` (aliases: `vspell`, `vpaint`), or install user-local into `~/.local` from source (no `sudo` required):
 
 ```bash
 git clone https://github.com/4h2u/under_ur_spell.git
@@ -89,16 +89,16 @@ Full shortcut list: [`docs/HOTKEYS.md`](docs/HOTKEYS.md).
 
 ## Command line & MCP
 
-Both `vspell` and `vpaint` invoke the exact same binary:
+`4nd3r_4r_sp3ll` (aliases: `vspell`, `vpaint`) starts the editor:
 
 ```bash
-vspell [PATH …]                          # open files in the editor (alias: vpaint)
-vspell --headless --input in.png --output out.png --workflow my-workchain
-vspell --mcp                             # headless MCP server (stdio)
-vspell --mcp-live                        # live GUI MCP server (stdio)
+4nd3r_4r_sp3ll [PATH …]                  # open files in the editor
+4nd3r_4r_sp3ll --headless --input in.png --output out.png --workflow my-workchain
+4nd3r_4r_sp3ll --mcp                     # headless MCP server (stdio)
+4nd3r_4r_sp3ll --mcp-live                # live GUI MCP server (stdio)
 ```
 
-Run `vspell --help` (or `vpaint --help`) for all flags, or see [`docs/HEADLESS.md`](docs/HEADLESS.md) and [`docs/MCP.md`](docs/MCP.md).
+Run `4nd3r_4r_sp3ll --help` (or `vspell --help` / `vpaint --help`) for all flags, or see [`docs/HEADLESS.md`](docs/HEADLESS.md) and [`docs/MCP.md`](docs/MCP.md).
 
 ---
 

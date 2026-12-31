@@ -22,7 +22,7 @@ pub(crate) struct ClipboardImage {
     pub(crate) bytes: Vec<u8>,
 }
 
-/// under_ur_spell's internal equivalent of Paint.NET's `MaskedBitmap`: the external
+/// 4nd3r_4r_sp3ll's internal equivalent of Paint.NET's `MaskedBitmap`: the external
 /// RGBA image stays interoperable, while the original coverage geometry
 /// is kept for a later paste in the same application.
 #[derive(Clone, Debug, PartialEq, Eq)]

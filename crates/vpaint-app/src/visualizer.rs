@@ -498,7 +498,7 @@ impl AudioSession {
         if self.running {
             // A background probe checks whether the default sink/monitor
             // changed since capture started. This is common when a Bluetooth
-            // headset connects a moment after under_ur_spell starts.
+            // headset connects a moment after 4nd3r_4r_sp3ll starts.
             if self
                 .device_check
                 .as_ref()

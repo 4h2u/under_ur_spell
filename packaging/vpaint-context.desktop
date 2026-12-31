@@ -1,14 +1,14 @@
 [Desktop Entry]
 Type=Service
-Name=under_ur_spell context menu
-Name[de]=under_ur_spell-Kontextmenü
+Name=4nd3r_4r_sp3ll context menu
+Name[de]=4nd3r_4r_sp3ll-Kontextmenü
 X-KDE-ServiceTypes=KonqPopupMenu/Plugin
 X-KDE-Priority=TopLevel
 MimeType=application/x-vpaint;image/x-paintdotnet;image/png;image/jpeg;image/webp;image/bmp;image/gif;image/tiff;image/x-tga;image/x-qoi;image/vnd-ms.dds;image/avif;image/jxl;
 Actions=EditWithVpaint;
 
 [Desktop Action EditWithVpaint]
-Name=Edit with under_ur_spell
-Name[de]=Mit under_ur_spell bearbeiten
+Name=Edit with 4nd3r_4r_sp3ll
+Name[de]=Mit 4nd3r_4r_sp3ll bearbeiten
 Exec=vpaint %F
 Icon=vpaint

@@ -1,4 +1,4 @@
-//! ICC color management for under_ur_spell.
+//! ICC color management for 4nd3r_4r_sp3ll.
 //!
 //! The implementation talks to the system **liblcms2** (Little CMS 2) through
 //! [`libloading`], i.e. the library is loaded at runtime and there is no build-

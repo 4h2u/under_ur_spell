@@ -1,6 +1,6 @@
 # MCP Server (`vpaint --mcp` / `vpaint-mcp`)
 
-under_ur_spell includes a headless **Model Context Protocol (MCP)** server over `stdio` (newline-delimited JSON-RPC 2.0, `protocolVersion: "2024-11-05"`). It runs directly on `vpaint-headless`, `vpaint-core`, `vpaint-gpu`, `vpaint-io`, and `vpaint-ai` with **zero GUI dependencies** — no window, no display server (`DISPLAY`/`WAYLAND_DISPLAY` may be unset), and all diagnostics go strictly to `stderr`.
+4nd3r_4r_sp3ll includes a headless **Model Context Protocol (MCP)** server over `stdio` (newline-delimited JSON-RPC 2.0, `protocolVersion: "2024-11-05"`). It runs directly on `vpaint-headless`, `vpaint-core`, `vpaint-gpu`, `vpaint-io`, and `vpaint-ai` with **zero GUI dependencies** — no window, no display server (`DISPLAY`/`WAYLAND_DISPLAY` may be unset), and all diagnostics go strictly to `stderr`.
 
 Built for Vision-LLMs, it provides:
 - **Labeled Contact-Sheet sweeps (`sweep_effect`)**: run 1–16 classical parameter variants or installed AI models in one tool call, fused into a single PNG grid with `ORIG` and `V1`..`Vn` headers, optional 1:1 `crop`, automatic transparency checkerboard, and per-tile numerical metrics (`mean_luma`, `contrast_std`, `sharpness`, `clipped_*_pct`, `mean_abs_diff_vs_base`).
@@ -12,12 +12,12 @@ Built for Vision-LLMs, it provides:
 
 ## Two Separate MCP Servers: Headless vs. Live GUI
 
-under_ur_spell ships **two independent MCP servers** so you can load only what you need in your MCP client without cluttering the tool list:
+4nd3r_4r_sp3ll ships **two independent MCP servers** so you can load only what you need in your MCP client without cluttering the tool list:
 
 | Mode | Command / Standalone Binary | Tools | Use case |
 |---|---|---|---|
 | **Headless MCP** | `vpaint --mcp` / `vpaint-mcp` | 18 tools (`session_*`, `draw`, `sweep_effect`, `batch_apply`, AI sidecars, …) | Zero-window batch automation, headless pipelines, AI upscaling/matting/inpainting, contact-sheet sweeps on files. |
-| **Live GUI MCP** | `vpaint --mcp-live` / `vpaint-mcp-live` | 10 `live_*` tools | Interactive co-editing directly inside an open under_ur_spell desktop window (real GUI undo/redo, live layers, marching-ants selections, instant canvas updates). |
+| **Live GUI MCP** | `vpaint --mcp-live` / `vpaint-mcp-live` | 10 `live_*` tools | Interactive co-editing directly inside an open 4nd3r_4r_sp3ll desktop window (real GUI undo/redo, live layers, marching-ants selections, instant canvas updates). |
 
 ### Client configuration
 
@@ -51,7 +51,7 @@ Works with Claude Desktop, Cursor, Antigravity, Codex, or any stdio MCP client. 
 
 ### Enabling the Live MCP Bridge in the Editor
 
-1. Open under_ur_spell and load or create a document.
+1. Open 4nd3r_4r_sp3ll and load or create a document.
 2. In the top menu bar, click **MCP → Start Live MCP Bridge** (a green `LIVE MCP` indicator appears in the menu bar while active).
 3. The editor listens on a private (`0600`) local Unix domain socket (`$VPAINT_LIVE_SOCKET`, or `$XDG_RUNTIME_DIR/vpaint-mcp-live.sock`, fallback `/tmp/vpaint-mcp-live-<uid>.sock`).
 4. Click **MCP → Live MCP Bridge: On (click to stop)** at any time to disconnect and remove the socket cleanly.
@@ -73,7 +73,7 @@ Works with Claude Desktop, Cursor, Antigravity, Codex, or any stdio MCP client. 
 
 ### AI Work Zone (Co-Creation Sandbox)
 
-To let an AI co-edit part of a canvas without risking accidental edits elsewhere, under_ur_spell includes a dedicated **AI Work Zone** — completely separate from the human's normal selection (`doc.selection()`):
+To let an AI co-edit part of a canvas without risking accidental edits elsewhere, 4nd3r_4r_sp3ll includes a dedicated **AI Work Zone** — completely separate from the human's normal selection (`doc.selection()`):
 
 - **AI Work Zone Tool (`Tool::AiZone`)**: select it from the toolbar or **MCP → AI Work Zone → Select AI Zone Tool**. Draw, add to, or subtract from the AI Work Zone on the canvas using **Rect**, **Ellipse**, or **Lasso** shapes (`Replace` / `Add` / `Subtract` modes).
 - **Distinct Canvas Visuals**: protected areas outside the AI Work Zone are subtly shaded with a dark translucent veil, while the active zone is framed by a crisp Sakura dashed contour and an **`AI ZONE`** pill badge (never interfering with normal marching ants).
@@ -125,7 +125,7 @@ To let an AI co-edit part of a canvas without risking accidental edits elsewhere
 
 ## Editor Integration (`MCP` Menu)
 
-Inside the under_ur_spell desktop editor, the top menu bar includes an **MCP** menu next to **Help**:
+Inside the 4nd3r_4r_sp3ll desktop editor, the top menu bar includes an **MCP** menu next to **Help**:
 
 - **Start Live MCP Bridge / Live MCP Bridge: On (click to stop)** — toggles the local Unix socket bridge for `vpaint --mcp-live` (shows a green `LIVE MCP` indicator in the menu bar while listening).
 - **Workchains…** — opens the Workchain builder dialog where you can create, duplicate, reorder, edit, live-validate, save, delete, and test-run (`Run on Active Layer`) reusable classical + AI effect chains. Saved Workchains are written atomically to the shared workflows directory and are immediately available to `vpaint --mcp` and `live_apply_effect`.

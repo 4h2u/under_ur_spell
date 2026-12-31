@@ -123,7 +123,7 @@ pub fn get_prompt_in_dir(
             "Upscale an anime/illustration image and cut out the subject with clean alpha edges.",
             format!(
                 "{io_header}Goal: Upscale the anime/illustration image and produce a clean transparent cutout.\n\n\
-                 Step-by-step plan using under_ur_spell MCP tools:\n\
+                 Step-by-step plan using 4nd3r_4r_sp3ll MCP tools:\n\
                  1. Call `list_effects` with `query: \"upscale\"` and `query: \"matte\"` to verify which AI models are installed (e.g. `realesrgan-x4-anime`, `isnet-anime`, `birefnet-lite`).\n\
                  2. Call `session_open` on the input image (`grid_overlay: true` if you need coordinates) to inspect resolution and metrics.\n\
                  3. Upscale: call `sweep_effect` with installed anime upscale model(s) (e.g. `{{\"ai\": {{\"effect\": \"upscale\", \"model\": \"realesrgan-x4-anime\"}}}}`) and optionally a 1:1 `crop` around fine linework, then commit the cleanest result with `apply_step(variant_id)`.\n\
@@ -137,7 +137,7 @@ pub fn get_prompt_in_dir(
             "Isolate a portrait subject and apply natural selective background blur.",
             format!(
                 "{io_header}Goal: Keep the portrait subject crisp while applying a natural, smooth background blur.\n\n\
-                 Step-by-step plan using under_ur_spell MCP tools:\n\
+                 Step-by-step plan using 4nd3r_4r_sp3ll MCP tools:\n\
                  1. Call `session_open` with `grid_overlay: true` to inspect framing and subject bounds.\n\
                  2. Call `list_effects` with `query: \"depth\"` and `query: \"matte\"` to check installed AI models.\n\
                  3. Fast path (if a depth model is installed): call `sweep_effect` with `{{\"ai\": {{\"effect\": \"depth\", \"params\": {{\"bokeh\": true, \"depth_blur\": 8.0}}}}}}` across 2–3 blur strengths.\n\
@@ -150,7 +150,7 @@ pub fn get_prompt_in_dir(
             "Visually explore artistic stylize, retro, dither, or glitch looks.",
             format!(
                 "{io_header}Goal: Explore distinct artistic looks on the image and refine the best direction.\n\n\
-                 Step-by-step plan using under_ur_spell MCP tools:\n\
+                 Step-by-step plan using 4nd3r_4r_sp3ll MCP tools:\n\
                  1. Call `session_open` on the input image and optionally `sample_colors` to inspect the existing palette and luminance histogram.\n\
                  2. Call `preview_gallery` with `session_id` and a category (`\"stylize\"`, `\"retro\"`, `\"dither\"`, `\"color\"`, `\"distort\"`, `\"glitch\"`, or `\"blur\"`) to preview curated presets in one labeled contact sheet.\n\
                  3. Commit a favorite preset immediately via `apply_step(variant_id)` (zero recompute), OR call `sweep_effect` with 3–6 fine-tuned parameter variants around your chosen effect.\n\
@@ -162,7 +162,7 @@ pub fn get_prompt_in_dir(
             "Cut out a product photo and place it on a clean studio backdrop.",
             format!(
                 "{io_header}Goal: Produce a crisp e-commerce / studio product shot on a clean background.\n\n\
-                 Step-by-step plan using under_ur_spell MCP tools:\n\
+                 Step-by-step plan using 4nd3r_4r_sp3ll MCP tools:\n\
                  1. Call `session_open` with `grid_overlay: true` and `sample_colors` to inspect lighting and background colors.\n\
                  2. Cut out the product: call `sweep_effect` with installed AI matting models (`birefnet-lite`, `u2net-ncnn`, `isnet-anime`) and `checkerboard: \"always\"`. Commit the cleanest cutout via `apply_step(variant_id)`.\n\
                  3. Inspect edge quality with `inspect_compare(checkerboard: \"always\")` (use a 1:1 `crop` around product edges if needed).\n\
@@ -219,7 +219,7 @@ fn render_workflow_prompt(wf: &Workflow, io_header: &str) -> Value {
     };
 
     let text = format!(
-        "{io_header}Execute saved under_ur_spell Workchain **{}** (`id: {}`).\n\
+        "{io_header}Execute saved 4nd3r_4r_sp3ll Workchain **{}** (`id: {}`).\n\
          {desc_line}\n\
          Ordered steps ({}):\n\
          {steps_text}\n\n\

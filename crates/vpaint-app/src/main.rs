@@ -1,4 +1,4 @@
-//! under_ur_spell — a native Paint.NET alternative on Rust, egui/eframe and
+//! 4nd3r_4r_sp3ll — a native Paint.NET alternative on Rust, egui/eframe and
 //! Vulkan/wgpu.
 //!
 //! Start: `vspell [PATH]` or `vpaint [PATH]` opens an image or a `.vpaint` project. Without a path
@@ -81,7 +81,7 @@ use eframe::egui;
 use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
 use wgpu::Backends;
 
-const APP_NAME: &str = "under_ur_spell";
+const APP_NAME: &str = "4nd3r_4r_sp3ll";
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/vpaint.png");
 
 fn window_icon() -> Option<Arc<egui::IconData>> {
@@ -250,7 +250,7 @@ fn main() -> ExitCode {
     if let Err(err) = run(initial, instance_rx, portable) {
         eprintln!("vpaint: {err}");
         eprintln!(
-            "Note: under_ur_spell explicitly requests wgpu's Vulkan backend. \
+            "Note: 4nd3r_4r_sp3ll explicitly requests wgpu's Vulkan backend. \
              Check `vulkaninfo --summary` and install a Vulkan driver if needed \
              (AMD: RADV/Mesa, NVIDIA: proprietary driver)."
         );
@@ -420,7 +420,7 @@ fn run(
     eframe::run_native(APP_NAME, native_options, creator)
 }
 
-/// wgpu configuration for under_ur_spell.
+/// wgpu configuration for 4nd3r_4r_sp3ll.
 ///
 /// On Linux, `Backends::VULKAN` is set explicitly so startup fails cleanly
 /// instead of silently falling back to OpenGL. On Windows, `Backends::VULKAN |
@@ -441,7 +441,7 @@ fn vulkan_wgpu_config() -> WgpuConfiguration {
     setup.device_descriptor = std::sync::Arc::new(|adapter: &wgpu::Adapter| {
         let limits = adapter.limits();
         wgpu::DeviceDescriptor {
-            label: Some("under_ur_spell device"),
+            label: Some("4nd3r_4r_sp3ll device"),
             required_features: wgpu::Features::empty(),
             required_limits: wgpu::Limits {
                 // Documents may be up to 16384 px wide/tall; otherwise eframe
