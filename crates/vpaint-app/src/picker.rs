@@ -1064,6 +1064,12 @@ impl EditorApp {
                     FileDialog::ImportLayer => {
                         "Choose an image. Tab completes, double-click imports, Esc cancels."
                     }
+                    FileDialog::ReferenceDockerImage | FileDialog::ReferenceImage => {
+                        "Choose a reference image. Double-click adds it, Esc cancels."
+                    }
+                    FileDialog::ImportSpriteSheet => {
+                        "Choose a sprite sheet image. Double-click selects it, Esc cancels."
+                    }
                     _ => "Choose an image or project. Tab completes, double-click opens, Esc cancels.",
                 });
                 ui.weak(format!("Angezeigt: {}", kind.extensions().join(", ")));

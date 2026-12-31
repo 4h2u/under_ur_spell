@@ -5993,6 +5993,19 @@ impl EditorApp {
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
+            FileDialog::ReferenceDockerImage | FileDialog::LoadMacro | FileDialog::ImportSpriteSheet => {
+                String::new()
+            }
+            FileDialog::ExportSvg => format!("{}.svg", sanitize_stem(&self.doc.name)),
+            FileDialog::SaveMacro => "custom_macro.json".to_owned(),
+            FileDialog::ExportSpriteSheet => {
+                let p = self.sprite_sheet_export_path.trim();
+                if p.is_empty() {
+                    format!("{}_sheet.png", sanitize_stem(&self.doc.name))
+                } else {
+                    p.to_owned()
+                }
+            }
             FileDialog::ExportAnimation => self.default_animation_export_path(),
         };
         self.dialog = Some(kind);
@@ -6016,12 +6029,22 @@ impl EditorApp {
         self.browser_filename = crate::app::browser_file_name(&default);
         if self.browser_filename.is_empty() {
             self.browser_filename = match kind {
-                FileDialog::Open | FileDialog::ImportLayer => String::new(),
+                FileDialog::Open
+                | FileDialog::ImportLayer
+                | FileDialog::ImportFont
+                | FileDialog::ReferenceImage
+                | FileDialog::ReferenceDockerImage
+                | FileDialog::LoadMacro
+                | FileDialog::ImportSpriteSheet => String::new(),
                 FileDialog::SaveAs => format!("{}.png", sanitize_stem(&self.doc.name)),
                 FileDialog::Export => format!("{}.png", sanitize_stem(&self.doc.name)),
                 FileDialog::ExportPdf => format!("{}.pdf", sanitize_stem(&self.doc.name)),
                 FileDialog::SavePdn => format!("{}.pdn", sanitize_stem(&self.doc.name)),
-                FileDialog::ImportFont | FileDialog::ReferenceImage => String::new(),
+                FileDialog::ExportSvg => format!("{}.svg", sanitize_stem(&self.doc.name)),
+                FileDialog::SaveMacro => "custom_macro.json".to_owned(),
+                FileDialog::ExportSpriteSheet => {
+                    format!("{}_sheet.png", sanitize_stem(&self.doc.name))
+                }
                 FileDialog::ExportAnimation => format!("{}.gif", sanitize_stem(&self.doc.name)),
             };
         }
@@ -7139,10 +7162,28 @@ impl EditorApp {
                     path.set_extension("gif");
                 }
             }
+            FileDialog::ExportSvg => {
+                if path.extension().is_none() {
+                    path.set_extension("svg");
+                }
+            }
+            FileDialog::SaveMacro => {
+                if path.extension().is_none() {
+                    path.set_extension("json");
+                }
+            }
+            FileDialog::ExportSpriteSheet => {
+                if path.extension().is_none() {
+                    path.set_extension("png");
+                }
+            }
             FileDialog::Open
             | FileDialog::ImportLayer
             | FileDialog::ImportFont
-            | FileDialog::ReferenceImage => {}
+            | FileDialog::ReferenceImage
+            | FileDialog::ReferenceDockerImage
+            | FileDialog::LoadMacro
+            | FileDialog::ImportSpriteSheet => {}
         }
         if matches!(
             kind,
@@ -7151,6 +7192,9 @@ impl EditorApp {
                 | FileDialog::SavePdn
                 | FileDialog::ExportPdf
                 | FileDialog::ExportAnimation
+                | FileDialog::ExportSvg
+                | FileDialog::SaveMacro
+                | FileDialog::ExportSpriteSheet
         ) && path.exists()
         {
             self.pending_overwrite = Some((kind, path));
@@ -7191,6 +7235,74 @@ impl EditorApp {
             FileDialog::ReferenceImage => {
                 self.reference_image = Some(path);
                 self.ai_colorize_status = "Reference image selected.".to_owned();
+            }
+            FileDialog::ReferenceDockerImage => {
+                self.load_reference_from_path(&path);
+            }
+            FileDialog::ExportSvg => {
+                let svg = self
+                    .krita_suite
+                    .vector_layer
+                    .to_svg(self.doc.width(), self.doc.height());
+                match std::fs::write(&path, svg) {
+                    Ok(()) => {
+                        self.error = None;
+                        self.status = format!("Exported SVG to {}", path.display());
+                    }
+                    Err(e) => {
+                        self.error = Some(format!("SVG export failed: {e}"));
+                        self.status = "SVG export failed.".to_owned();
+                    }
+                }
+            }
+            FileDialog::SaveMacro => {
+                let macro_doc = vpaint_core::ActionMacro {
+                    name: "Custom Macro".to_owned(),
+                    steps: self.krita_suite.macro_steps.clone(),
+                };
+                match serde_json::to_string_pretty(&macro_doc)
+                    .map_err(|e| e.to_string())
+                    .and_then(|json| std::fs::write(&path, json).map_err(|e| e.to_string()))
+                {
+                    Ok(()) => {
+                        self.error = None;
+                        self.status = format!("Saved macro to {}", path.display());
+                    }
+                    Err(e) => {
+                        self.error = Some(format!("Failed to save macro: {e}"));
+                        self.status = "Macro save failed.".to_owned();
+                    }
+                }
+            }
+            FileDialog::LoadMacro => {
+                match std::fs::read_to_string(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|raw| {
+                        serde_json::from_str::<vpaint_core::ActionMacro>(&raw)
+                            .map_err(|e| e.to_string())
+                    }) {
+                    Ok(m) => {
+                        self.krita_suite.macro_steps = m.steps;
+                        self.error = None;
+                        self.status = format!(
+                            "Loaded macro '{}' ({} steps)",
+                            m.name,
+                            self.krita_suite.macro_steps.len()
+                        );
+                    }
+                    Err(e) => {
+                        self.error = Some(format!("Failed to load macro: {e}"));
+                        self.status = "Macro load failed.".to_owned();
+                    }
+                }
+            }
+            FileDialog::ExportSpriteSheet => {
+                self.sprite_sheet_export_path = path.display().to_string();
+                self.status = format!("Sprite sheet target: {}", path.display());
+            }
+            FileDialog::ImportSpriteSheet => {
+                self.sprite_sheet_import_path = path.display().to_string();
+                self.status = format!("Sprite sheet source: {}", path.display());
             }
             FileDialog::ExportAnimation => {
                 self.animation_export_path = path.display().to_string();

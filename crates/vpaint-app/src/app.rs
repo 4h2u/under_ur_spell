@@ -133,6 +133,12 @@ pub(crate) enum FileDialog {
     SavePdn,
     ImportFont,
     ReferenceImage,
+    ReferenceDockerImage,
+    ExportSvg,
+    SaveMacro,
+    LoadMacro,
+    ExportSpriteSheet,
+    ImportSpriteSheet,
     ExportAnimation,
 }
 
@@ -147,6 +153,12 @@ impl FileDialog {
             Self::SavePdn => "Save as Paint.NET (.pdn)",
             Self::ImportFont => "Add custom font",
             Self::ReferenceImage => "Choose reference image",
+            Self::ReferenceDockerImage => "Open reference image",
+            Self::ExportSvg => "Export Vector Layer as SVG",
+            Self::SaveMacro => "Save Action Macro",
+            Self::LoadMacro => "Load Action Macro",
+            Self::ExportSpriteSheet => "Export Sprite Sheet (PNG)",
+            Self::ImportSpriteSheet => "Import Sprite Sheet",
             Self::ExportAnimation => "Export Animation",
         }
     }
@@ -171,6 +183,14 @@ impl FileDialog {
             Self::ReferenceImage => {
                 "Path to a colored reference image (.png/.jpg/.jpeg/.webp) for DACoN (Enter = use)"
             }
+            Self::ReferenceDockerImage => {
+                "Choose an image (.png/.jpg/.jpeg/.webp/.bmp/.gif) to open in the Reference Images docker"
+            }
+            Self::ExportSvg => "Target path for the exported SVG vector layer (.svg)",
+            Self::SaveMacro => "Target path for the action macro file (.json)",
+            Self::LoadMacro => "Choose an action macro file (.json) to load",
+            Self::ExportSpriteSheet => "Target path for the exported sprite sheet (.png)",
+            Self::ImportSpriteSheet => "Choose a sprite sheet image to import into the timeline",
             Self::ExportAnimation => {
                 "Target path for an animated GIF, APNG, WebP, or PNG sequence (.png), default .gif (Enter = export)"
             }
@@ -189,14 +209,26 @@ impl FileDialog {
             Self::ExportPdf => &["pdf"],
             Self::SavePdn => &["pdn"],
             Self::ImportFont => &["ttf", "otf"],
-            Self::ReferenceImage => &["png", "jpg", "jpeg", "webp", "bmp", "gif"],
+            Self::ReferenceImage
+            | Self::ReferenceDockerImage
+            | Self::ImportSpriteSheet => &["png", "jpg", "jpeg", "webp", "bmp", "gif"],
+            Self::ExportSvg => &["svg"],
+            Self::SaveMacro | Self::LoadMacro => &["json"],
+            Self::ExportSpriteSheet => &["png"],
             Self::ExportAnimation => &["gif", "webp", "apng", "png"],
         }
     }
 
     /// Tiles, places and preview. Save/export stay as a list.
     pub(crate) fn shows_image_wizard(self) -> bool {
-        matches!(self, Self::Open | Self::ImportLayer | Self::ReferenceImage)
+        matches!(
+            self,
+            Self::Open
+                | Self::ImportLayer
+                | Self::ReferenceImage
+                | Self::ReferenceDockerImage
+                | Self::ImportSpriteSheet
+        )
     }
 
     pub(crate) fn confirm_label(self) -> &'static str {
@@ -209,6 +241,12 @@ impl FileDialog {
             Self::SavePdn => "Save",
             Self::ImportFont => "Add",
             Self::ReferenceImage => "Use reference",
+            Self::ReferenceDockerImage => "Add Reference",
+            Self::ExportSvg => "Export SVG",
+            Self::SaveMacro => "Save Macro",
+            Self::LoadMacro => "Load Macro",
+            Self::ExportSpriteSheet => "Export",
+            Self::ImportSpriteSheet => "Choose",
             Self::ExportAnimation => "Export",
         }
     }
@@ -5317,11 +5355,15 @@ impl EditorApp {
             || self.show_ai_colorize_dialog
             || self.show_reference_colorize_dialog
             || self.krita_suite.transform.open
+            || self.krita_suite.show_layer_styles
+            || self.krita_suite.show_color_studio
     }
 
     /// Drops the live preview and restores the base document.
     pub(crate) fn discard_live_effect_preview(&mut self) {
         self.discard_advanced_transform_preview();
+        self.discard_layer_styles_preview();
+        self.discard_color_studio_preview();
         if let Some(preview) = self.live_effect_preview.take() {
             let old_size = (self.doc.width(), self.doc.height());
             self.doc = preview.base;
@@ -5340,6 +5382,16 @@ impl EditorApp {
         }
         if !self.krita_suite.transform.open && self.krita_suite.transform.preview_base.is_some() {
             self.discard_advanced_transform_preview();
+        }
+        if !self.krita_suite.show_layer_styles
+            && self.krita_suite.layer_styles_preview_base.is_some()
+        {
+            self.discard_layer_styles_preview();
+        }
+        if !self.krita_suite.show_color_studio
+            && self.krita_suite.color_studio_preview_base.is_some()
+        {
+            self.discard_color_studio_preview();
         }
         if !matches!(self.drag, Some(DragState::Gradient { .. })) && self.gradient_preview.is_some()
         {
@@ -5391,6 +5443,10 @@ impl EditorApp {
     }
 
     pub(crate) fn close_transient_dialogs(&mut self) -> bool {
+        if self.krita_suite.ref_fullscreen {
+            self.krita_suite.ref_fullscreen = false;
+            return true;
+        }
         if self.selection_preview.is_some() {
             self.cancel_selection_preview();
         }
@@ -5402,8 +5458,18 @@ impl EditorApp {
         if transform_open {
             self.discard_advanced_transform_preview();
         }
+        let styles_open = self.krita_suite.show_layer_styles;
+        if styles_open {
+            self.discard_layer_styles_preview();
+        }
+        let color_studio_open = self.krita_suite.show_color_studio;
+        if color_studio_open {
+            self.discard_color_studio_preview();
+        }
         let any = scribble_open
             || transform_open
+            || styles_open
+            || color_studio_open
             || self.any_effect_dialog_open()
             || self.show_brightness_contrast
             || self.show_blur_dialog
@@ -5481,6 +5547,10 @@ impl EditorApp {
         if any {
             self.krita_suite.transform.open = false;
             self.discard_advanced_transform_preview();
+            self.krita_suite.show_layer_styles = false;
+            self.discard_layer_styles_preview();
+            self.krita_suite.show_color_studio = false;
+            self.discard_color_studio_preview();
             self.color_popup_pos = None;
             self.color_popup_drag_mode = 0;
             self.show_sprite_sheet_dialog = false;
@@ -5795,6 +5865,8 @@ impl EditorApp {
             || self.show_sprite_sheet_dialog
             || self.show_tween_dialog
             || self.krita_suite.transform.open
+            || self.krita_suite.show_layer_styles
+            || self.krita_suite.show_color_studio
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {

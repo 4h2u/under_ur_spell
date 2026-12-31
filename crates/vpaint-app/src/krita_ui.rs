@@ -2,20 +2,33 @@
 //! (Perspective / Warp Mesh / Cage), Drawing Assistants, Manga Pack, Layer
 //! Styles, Vector Layers, Gamut Masking, and Macro Recorder.
 
-use eframe::egui;
-use vpaint_core::{Rgba8, Surface};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::path::Path;
+use std::time::{Duration, Instant};
 
-use crate::app::EditorApp;
+use eframe::egui;
+use vpaint_core::{Point, Rect, Rgba8, Surface};
+
+use crate::app::{EditorApp, FileDialog};
+
+const LIVE_PREVIEW_THROTTLE: Duration = Duration::from_millis(33);
 
 #[derive(Clone)]
 pub(crate) struct ReferenceImageEntry {
+    pub(crate) id: u64,
     pub(crate) name: String,
     pub(crate) surface: Surface,
     pub(crate) texture: Option<egui::TextureHandle>,
     pub(crate) grayscale_texture: Option<egui::TextureHandle>,
     pub(crate) opacity: f32,
-    pub(crate) scale: f32,
+    /// Zoom multiplier relative to fit-to-window (`1.0` = fills the viewport).
+    pub(crate) zoom: f32,
+    /// Normalized pan offset in screen pixels when zoomed in.
+    pub(crate) pan: egui::Vec2,
     pub(crate) grayscale: bool,
+    pub(crate) flip_h: bool,
+    pub(crate) flip_v: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -54,7 +67,7 @@ pub(crate) struct AdvancedTransformState {
     /// Untransformed base snapshot `(layer_path, surface)` used for live preview and cancel/undo.
     pub(crate) preview_base: Option<(Vec<usize>, Surface)>,
     pub(crate) last_preview_sig: Option<u64>,
-    pub(crate) last_preview_at: Option<std::time::Instant>,
+    pub(crate) last_preview_at: Option<Instant>,
 }
 
 impl Default for AdvancedTransformState {
@@ -76,8 +89,7 @@ impl Default for AdvancedTransformState {
 
 impl AdvancedTransformState {
     pub(crate) fn params_signature(&self, path: &[usize]) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        let mut hasher = DefaultHasher::new();
         path.hash(&mut hasher);
         (self.mode as u8).hash(&mut hasher);
         for (x, y) in self.corners {
@@ -113,9 +125,19 @@ impl AdvancedTransformState {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum MangaStudioTab {
+    #[default]
+    Panels,
+    Screentone,
+    Bubble,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct MangaStudioState {
     pub(crate) open: bool,
+    pub(crate) tab: MangaStudioTab,
+    pub(crate) live_preview: bool,
     pub(crate) panel_template: vpaint_core::MangaPanelTemplate,
     pub(crate) panel_margin: u32,
     pub(crate) panel_border: u32,
@@ -131,6 +153,8 @@ impl Default for MangaStudioState {
     fn default() -> Self {
         Self {
             open: false,
+            tab: MangaStudioTab::Panels,
+            live_preview: true,
             panel_template: vpaint_core::MangaPanelTemplate::ShonenPage,
             panel_margin: 24,
             panel_border: 4,
@@ -144,31 +168,91 @@ impl Default for MangaStudioState {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ColorStudioMode {
+    #[default]
+    GamutMask,
+    LinearHdr,
+}
+
 pub(crate) struct KritaSuiteState {
     pub(crate) show_reference_docker: bool,
+    pub(crate) ref_fullscreen: bool,
+    pub(crate) ref_show_controls: bool,
+    pub(crate) next_reference_id: u64,
     pub(crate) references: Vec<ReferenceImageEntry>,
     pub(crate) active_reference: usize,
-    pub(crate) ref_path_input: String,
     pub(crate) transform: AdvancedTransformState,
     pub(crate) show_assistants_docker: bool,
     pub(crate) assistants: Vec<vpaint_core::DrawingAssistant>,
     pub(crate) assistants_snap: bool,
     pub(crate) stroke_origin_doc: Option<(f32, f32)>,
     pub(crate) manga: MangaStudioState,
+    pub(crate) manga_preview_sig: Option<u64>,
+    pub(crate) manga_preview_tex: Option<egui::TextureHandle>,
     pub(crate) show_layer_styles: bool,
+    pub(crate) layer_styles_live_preview: bool,
     pub(crate) layer_style_cfg: vpaint_core::LayerStyleConfig,
+    pub(crate) layer_styles_preview_base: Option<(Vec<usize>, Surface)>,
+    pub(crate) layer_styles_preview_sig: Option<u64>,
+    pub(crate) layer_styles_preview_at: Option<Instant>,
     pub(crate) show_vector_docker: bool,
+    pub(crate) vector_live_preview: bool,
     pub(crate) vector_layer: vpaint_core::VectorLayer,
     pub(crate) selected_vector_idx: usize,
-    pub(crate) vector_svg_export_path: String,
     pub(crate) show_color_studio: bool,
+    pub(crate) color_studio_mode: ColorStudioMode,
+    pub(crate) color_studio_live_preview: bool,
+    pub(crate) color_studio_preview_base: Option<(Vec<usize>, Surface)>,
+    pub(crate) color_studio_preview_sig: Option<u64>,
+    pub(crate) color_studio_preview_at: Option<Instant>,
     pub(crate) gamut_mask: vpaint_core::GamutMaskKind,
     pub(crate) gamut_anchor_hue: f32,
     pub(crate) hdr_exposure_ev: f32,
     pub(crate) show_macro_recorder: bool,
     pub(crate) macro_steps: Vec<vpaint_core::MacroStep>,
-    pub(crate) macro_json_path: String,
+}
+
+impl Default for KritaSuiteState {
+    fn default() -> Self {
+        Self {
+            show_reference_docker: false,
+            ref_fullscreen: false,
+            ref_show_controls: true,
+            next_reference_id: 1,
+            references: Vec::new(),
+            active_reference: 0,
+            transform: AdvancedTransformState::default(),
+            show_assistants_docker: false,
+            assistants: Vec::new(),
+            assistants_snap: false,
+            stroke_origin_doc: None,
+            manga: MangaStudioState::default(),
+            manga_preview_sig: None,
+            manga_preview_tex: None,
+            show_layer_styles: false,
+            layer_styles_live_preview: true,
+            layer_style_cfg: vpaint_core::LayerStyleConfig::default(),
+            layer_styles_preview_base: None,
+            layer_styles_preview_sig: None,
+            layer_styles_preview_at: None,
+            show_vector_docker: false,
+            vector_live_preview: true,
+            vector_layer: vpaint_core::VectorLayer::default(),
+            selected_vector_idx: 0,
+            show_color_studio: false,
+            color_studio_mode: ColorStudioMode::GamutMask,
+            color_studio_live_preview: true,
+            color_studio_preview_base: None,
+            color_studio_preview_sig: None,
+            color_studio_preview_at: None,
+            gamut_mask: vpaint_core::GamutMaskKind::default(),
+            gamut_anchor_hue: 0.0,
+            hdr_exposure_ev: 0.0,
+            show_macro_recorder: false,
+            macro_steps: Vec::new(),
+        }
+    }
 }
 
 fn surface_to_color_image(surface: &Surface, grayscale: bool) -> egui::ColorImage {
@@ -191,6 +275,81 @@ fn surface_to_color_image(surface: &Surface, grayscale: bool) -> egui::ColorImag
     }
 }
 
+fn layer_style_signature(path: &[usize], cfg: &vpaint_core::LayerStyleConfig) -> u64 {
+    let mut h = DefaultHasher::new();
+    path.hash(&mut h);
+    cfg.drop_shadow.enabled.hash(&mut h);
+    cfg.drop_shadow.offset_x.hash(&mut h);
+    cfg.drop_shadow.offset_y.hash(&mut h);
+    cfg.drop_shadow.radius.hash(&mut h);
+    cfg.drop_shadow.opacity.to_bits().hash(&mut h);
+    cfg.drop_shadow.color.hash(&mut h);
+    cfg.stroke.enabled.hash(&mut h);
+    cfg.stroke.width.hash(&mut h);
+    cfg.stroke.color.hash(&mut h);
+    cfg.outer_glow.enabled.hash(&mut h);
+    cfg.outer_glow.radius.hash(&mut h);
+    cfg.outer_glow.opacity.to_bits().hash(&mut h);
+    cfg.outer_glow.color.hash(&mut h);
+    cfg.color_overlay.enabled.hash(&mut h);
+    cfg.color_overlay.opacity.to_bits().hash(&mut h);
+    cfg.color_overlay.color.hash(&mut h);
+    h.finish()
+}
+
+fn color_studio_signature(
+    path: &[usize],
+    mode: ColorStudioMode,
+    gamut_mask: vpaint_core::GamutMaskKind,
+    anchor_hue: f32,
+    exposure_ev: f32,
+) -> u64 {
+    let mut h = DefaultHasher::new();
+    path.hash(&mut h);
+    (mode as u8).hash(&mut h);
+    (gamut_mask as u8).hash(&mut h);
+    anchor_hue.to_bits().hash(&mut h);
+    exposure_ev.to_bits().hash(&mut h);
+    h.finish()
+}
+
+fn rgba_to_rgb_array(c: Rgba8) -> [u8; 3] {
+    [c.r, c.g, c.b]
+}
+
+fn edit_rgba_swatch(ui: &mut egui::Ui, color: &mut Rgba8, tooltip: &str) -> bool {
+    let mut rgb = rgba_to_rgb_array(*color);
+    let resp = ui.color_edit_button_srgb(&mut rgb).on_hover_text(tooltip);
+    if resp.changed() {
+        *color = Rgba8::new(rgb[0], rgb[1], rgb[2], color.a);
+        return true;
+    }
+    false
+}
+
+/// Pure helper computing fit-to-viewport image dimensions (never hard-clamped to 512×420).
+pub(crate) fn compute_reference_display_size(
+    img_w: f32,
+    img_h: f32,
+    viewport_size: egui::Vec2,
+    zoom: f32,
+) -> egui::Vec2 {
+    let iw = img_w.max(1.0);
+    let ih = img_h.max(1.0);
+    let vw = viewport_size.x.max(1.0);
+    let vh = viewport_size.y.max(1.0);
+    let fit = (vw / iw).min(vh / ih);
+    let z = zoom.clamp(0.2, 8.0);
+    egui::vec2(iw * fit * z, ih * fit * z)
+}
+
+/// Pure helper computing the image UV rect for reference flip toggles.
+fn reference_uv(flip_h: bool, flip_v: bool) -> egui::Rect {
+    let (u0, u1) = if flip_h { (1.0, 0.0) } else { (0.0, 1.0) };
+    let (v0, v1) = if flip_v { (1.0, 0.0) } else { (0.0, 1.0) };
+    egui::Rect::from_min_max(egui::pos2(u0, v0), egui::pos2(u1, v1))
+}
+
 impl EditorApp {
     pub(crate) fn show_krita_suite_windows(&mut self, ctx: &egui::Context) {
         self.show_reference_images_docker(ctx);
@@ -204,147 +363,428 @@ impl EditorApp {
     }
 
     pub(crate) fn add_reference_surface(&mut self, name: impl Into<String>, surface: Surface) {
+        let id = self.krita_suite.next_reference_id;
+        self.krita_suite.next_reference_id = self.krita_suite.next_reference_id.wrapping_add(1);
         self.krita_suite.references.push(ReferenceImageEntry {
+            id,
             name: name.into(),
             surface,
             texture: None,
             grayscale_texture: None,
             opacity: 1.0,
-            scale: 1.0,
+            zoom: 1.0,
+            pan: egui::Vec2::ZERO,
             grayscale: false,
+            flip_h: false,
+            flip_v: false,
         });
         self.krita_suite.active_reference = self.krita_suite.references.len().saturating_sub(1);
         self.krita_suite.show_reference_docker = true;
+        // Collapse controls automatically so the reference image is immediately unobstructed.
+        self.krita_suite.ref_show_controls = false;
+    }
+
+    pub(crate) fn load_reference_from_path(&mut self, path: &Path) {
+        match vpaint_io::load_image(path) {
+            Ok(loaded) => {
+                let label = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Reference")
+                    .to_owned();
+                self.add_reference_surface(label, loaded.composite());
+                self.error = None;
+                self.status = format!("Reference loaded: {}", path.display());
+            }
+            Err(err) => {
+                self.error = Some(format!("Failed to load reference image: {err}"));
+                self.status = "Reference: failed to load image.".to_owned();
+            }
+        }
+    }
+
+    pub(crate) fn paste_reference_from_clipboard(&mut self) {
+        match self.read_clipboard_image() {
+            Ok(img) => match crate::clipboard::image_to_surface(&img) {
+                Some(surface) => {
+                    let n = self.krita_suite.references.len() + 1;
+                    self.add_reference_surface(format!("Clipboard Ref {n}"), surface);
+                    self.error = None;
+                    self.status = format!("Reference pasted ({}×{})", img.width, img.height);
+                }
+                None => {
+                    self.status = "Reference: invalid clipboard image.".to_owned();
+                }
+            },
+            Err(err) => {
+                self.status = format!("Reference paste: {err}");
+            }
+        }
+    }
+
+    fn render_reference_viewport(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, fullscreen: bool) {
+        let count = self.krita_suite.references.len();
+        if count == 0 {
+            ui.centered_and_justified(|ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(16.0);
+                    ui.weak("No reference image loaded.");
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if crate::theme::button(ui, "Open Image…").clicked() {
+                            self.open_dialog(FileDialog::ReferenceDockerImage);
+                        }
+                        if crate::theme::button(ui, "Paste Clipboard").clicked() {
+                            self.paste_reference_from_clipboard();
+                        }
+                        if crate::theme::button(ui, "Capture Canvas").clicked() {
+                            let comp = self.doc.composite();
+                            let n = self.krita_suite.references.len() + 1;
+                            self.add_reference_surface(format!("Canvas Ref {n}"), comp);
+                        }
+                    });
+                });
+            });
+            return;
+        }
+        if self.krita_suite.active_reference >= count {
+            self.krita_suite.active_reference = 0;
+        }
+        let idx = self.krita_suite.active_reference;
+        let accent = self.accent_color();
+        let avail = ui.available_size();
+        let viewport_size = egui::vec2(avail.x.max(64.0), avail.y.max(64.0));
+        let (viewport_rect, resp) =
+            ui.allocate_exact_size(viewport_size, egui::Sense::click_and_drag());
+
+        // Ensure textures exist and read metadata.
+        let (tex_id, img_w, img_h, opacity, flip_h, flip_v, zoom, pan, name, grayscale) = {
+            let entry = &mut self.krita_suite.references[idx];
+            // Mouse-wheel zoom right on the reference image.
+            if resp.hovered() {
+                let scroll = ui.input(|i| i.raw_scroll_delta.y);
+                if scroll.abs() > 0.01 {
+                    let factor = if scroll > 0.0 { 1.12 } else { 1.0 / 1.12 };
+                    entry.zoom = (entry.zoom * factor).clamp(0.2, 8.0);
+                }
+            }
+            // Pan with left or middle drag.
+            if resp.dragged_by(egui::PointerButton::Primary)
+                || resp.dragged_by(egui::PointerButton::Middle)
+            {
+                entry.pan += resp.drag_delta();
+            }
+            // Double-click toggles Fit (1.0x) <-> 2.0x and centers.
+            if resp.double_clicked() {
+                if (entry.zoom - 1.0).abs() < 0.05 && entry.pan.length_sq() < 4.0 {
+                    entry.zoom = 2.0;
+                } else {
+                    entry.zoom = 1.0;
+                    entry.pan = egui::Vec2::ZERO;
+                }
+            }
+            let tex_id = if entry.grayscale {
+                entry
+                    .grayscale_texture
+                    .get_or_insert_with(|| {
+                        ctx.load_texture(
+                            format!("vpaint_ref_gray_{}", entry.id),
+                            surface_to_color_image(&entry.surface, true),
+                            egui::TextureOptions::LINEAR,
+                        )
+                    })
+                    .id()
+            } else {
+                entry
+                    .texture
+                    .get_or_insert_with(|| {
+                        ctx.load_texture(
+                            format!("vpaint_ref_color_{}", entry.id),
+                            surface_to_color_image(&entry.surface, false),
+                            egui::TextureOptions::LINEAR,
+                        )
+                    })
+                    .id()
+            };
+            (
+                tex_id,
+                entry.surface.width().max(1) as f32,
+                entry.surface.height().max(1) as f32,
+                entry.opacity,
+                entry.flip_h,
+                entry.flip_v,
+                entry.zoom,
+                entry.pan,
+                entry.name.clone(),
+                entry.grayscale,
+            )
+        };
+
+        let draw_size = compute_reference_display_size(img_w, img_h, viewport_rect.size(), zoom);
+        let img_rect = egui::Rect::from_center_size(viewport_rect.center() + pan, draw_size);
+        let tint = egui::Color32::from_rgba_unmultiplied(
+            255,
+            255,
+            255,
+            (opacity.clamp(0.05, 1.0) * 255.0).round() as u8,
+        );
+
+        let painter = ui.painter_at(viewport_rect);
+        painter.rect_filled(viewport_rect, 2.0, egui::Color32::from_gray(20));
+        painter.image(tex_id, img_rect, reference_uv(flip_h, flip_v), tint);
+
+        // Right-click (or Alt+Left-click) samples the pixel color straight into primary color!
+        let alt_pick = resp.clicked_by(egui::PointerButton::Primary)
+            && ui.input(|i| i.modifiers.alt);
+        if resp.clicked_by(egui::PointerButton::Secondary) || alt_pick {
+            if let Some(pos) = resp.interact_pointer_pos()
+                && img_rect.contains(pos)
+            {
+                let mut u = ((pos.x - img_rect.left()) / img_rect.width().max(1.0)).clamp(0.0, 1.0);
+                let mut v = ((pos.y - img_rect.top()) / img_rect.height().max(1.0)).clamp(0.0, 1.0);
+                if flip_h {
+                    u = 1.0 - u;
+                }
+                if flip_v {
+                    v = 1.0 - v;
+                }
+                let entry = &self.krita_suite.references[idx];
+                let px = (u * (entry.surface.width().saturating_sub(1)) as f32).round() as i32;
+                let py = (v * (entry.surface.height().saturating_sub(1)) as f32).round() as i32;
+                if let Some(c) = entry.surface.get(Point::new(px, py)) {
+                    let picked = if grayscale {
+                        let l = ((0.299 * f32::from(c.r)
+                            + 0.587 * f32::from(c.g)
+                            + 0.114 * f32::from(c.b))
+                        .round()
+                        .clamp(0.0, 255.0)) as u8;
+                        Rgba8::new(l, l, l, 255)
+                    } else {
+                        Rgba8::new(c.r, c.g, c.b, 255)
+                    };
+                    self.color = picked;
+                    self.status = format!(
+                        "Reference eyedropper: #{:02X}{:02X}{:02X}",
+                        picked.r, picked.g, picked.b
+                    );
+                }
+            }
+        }
+
+        // Floating ultra-compact corner pill so the image stays 98% unobstructed!
+        let pill_area_id = if fullscreen {
+            egui::Id::new("vpaint_ref_pill_fs")
+        } else {
+            egui::Id::new("vpaint_ref_pill_win")
+        };
+        let pill_pos = viewport_rect.right_top() + egui::vec2(-8.0, 8.0);
+        egui::Area::new(pill_area_id)
+            .order(egui::Order::Foreground)
+            .pivot(egui::Align2::RIGHT_TOP)
+            .fixed_pos(pill_pos)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgba_unmultiplied(18, 18, 22, 185))
+                    .stroke(egui::Stroke::new(1.0_f32, accent.gamma_multiply(0.65)))
+                    .corner_radius(6.0)
+                    .inner_margin(egui::Margin::symmetric(5, 3))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            if count > 1 {
+                                if ui.small_button("‹").on_hover_text("Previous reference").clicked() {
+                                    self.krita_suite.active_reference = (idx + count - 1) % count;
+                                }
+                                ui.weak(format!("{}/{}", idx + 1, count));
+                                if ui.small_button("›").on_hover_text("Next reference").clicked() {
+                                    self.krita_suite.active_reference = (idx + 1) % count;
+                                }
+                            }
+                            let entry = &mut self.krita_suite.references[idx];
+                            if ui
+                                .selectable_label(entry.flip_h, "⇄")
+                                .on_hover_text("Flip horizontally")
+                                .clicked()
+                            {
+                                entry.flip_h = !entry.flip_h;
+                            }
+                            if ui
+                                .selectable_label(entry.flip_v, "⇅")
+                                .on_hover_text("Flip vertically")
+                                .clicked()
+                            {
+                                entry.flip_v = !entry.flip_v;
+                            }
+                            if ui
+                                .selectable_label(entry.grayscale, "G")
+                                .on_hover_text("Toggle grayscale value check")
+                                .clicked()
+                            {
+                                entry.grayscale = !entry.grayscale;
+                            }
+                            if !fullscreen {
+                                if ui
+                                    .selectable_label(self.krita_suite.ref_show_controls, "⚙")
+                                    .on_hover_text("Show/hide controls & settings")
+                                    .clicked()
+                                {
+                                    self.krita_suite.ref_show_controls =
+                                        !self.krita_suite.ref_show_controls;
+                                }
+                            }
+                            if ui
+                                .selectable_label(fullscreen, "⛶")
+                                .on_hover_text(if fullscreen {
+                                    "Exit fullscreen (Esc)"
+                                } else {
+                                    "Fullscreen reference image"
+                                })
+                                .clicked()
+                            {
+                                self.krita_suite.ref_fullscreen = !self.krita_suite.ref_fullscreen;
+                            }
+                            if fullscreen
+                                && ui
+                                    .small_button("✕")
+                                    .on_hover_text("Exit fullscreen (Esc)")
+                                    .clicked()
+                            {
+                                self.krita_suite.ref_fullscreen = false;
+                            }
+                        });
+                    });
+            });
+
+        // Subtle hover hint in bottom-left when controls are collapsed.
+        if !self.krita_suite.ref_show_controls || fullscreen {
+            let badge_pos = viewport_rect.left_bottom() + egui::vec2(8.0, -6.0);
+            painter.text(
+                badge_pos,
+                egui::Align2::LEFT_BOTTOM,
+                format!(
+                    "{name} · {:.0}% · Wheel zoom · Drag pan · Right-click pick",
+                    zoom * 100.0
+                ),
+                egui::FontId::proportional(10.5),
+                egui::Color32::from_rgba_unmultiplied(235, 235, 240, 150),
+            );
+        }
     }
 
     fn show_reference_images_docker(&mut self, ctx: &egui::Context) {
         if !self.krita_suite.show_reference_docker {
+            self.krita_suite.ref_fullscreen = false;
             return;
         }
+        // True full-viewport clean reference mode (Esc exits).
+        if self.krita_suite.ref_fullscreen && !self.krita_suite.references.is_empty() {
+            let screen = ctx.screen_rect();
+            egui::Area::new(egui::Id::new("vpaint_reference_fullscreen_area"))
+                .order(egui::Order::Middle)
+                .fixed_pos(screen.min)
+                .show(ctx, |ui| {
+                    ui.set_min_size(screen.size());
+                    ui.set_max_size(screen.size());
+                    egui::Frame::NONE
+                        .fill(egui::Color32::from_gray(16))
+                        .show(ui, |ui| {
+                            self.render_reference_viewport(ctx, ui, true);
+                        });
+                });
+            return;
+        }
+
         let mut open = true;
         let accent = self.accent_color();
         egui::Window::new("Reference Images")
             .id(egui::Id::new("vpaint_reference_images_docker"))
             .open(&mut open)
-            .default_width(300.0)
+            .default_size(egui::vec2(380.0, 440.0))
+            .min_size(egui::vec2(200.0, 160.0))
             .resizable(true)
             .frame(
                 egui::Frame::window(&ctx.style())
+                    .inner_margin(egui::Margin::same(6))
                     .stroke(egui::Stroke::new(1.5_f32, accent)),
             )
             .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    if crate::theme::small_button(ui, "Capture Canvas").clicked() {
-                        let comp = self.doc.composite();
-                        let n = self.krita_suite.references.len() + 1;
-                        self.add_reference_surface(format!("Canvas Ref {n}"), comp);
-                    }
-                    if !self.doc.active_layer().is_group()
-                        && crate::theme::small_button(ui, "Capture Layer").clicked()
-                    {
-                        let surf = self.doc.active_layer().surface.clone();
-                        let label = format!("Ref: {}", self.doc.active_layer().name);
-                        self.add_reference_surface(label, surf);
-                    }
-                    if !self.krita_suite.references.is_empty()
-                        && crate::theme::small_button(ui, "Clear All").clicked()
-                    {
-                        self.krita_suite.references.clear();
-                        self.krita_suite.active_reference = 0;
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.krita_suite.ref_path_input)
-                            .hint_text("Path to reference image…")
-                            .desired_width(180.0),
-                    );
-                    if crate::theme::small_button(ui, "Load").clicked() {
-                        let path = std::path::PathBuf::from(self.krita_suite.ref_path_input.trim());
-                        if let Ok(loaded) = vpaint_io::load_image(&path) {
-                            let label = path
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("Reference")
-                                .to_owned();
-                            self.add_reference_surface(label, loaded.composite());
-                        } else {
-                            self.status = "Reference: failed to load image.".to_owned();
+                let show_controls =
+                    self.krita_suite.ref_show_controls || self.krita_suite.references.is_empty();
+                if show_controls {
+                    ui.horizontal_wrapped(|ui| {
+                        if crate::theme::small_button(ui, "Open Image…").clicked() {
+                            self.open_dialog(FileDialog::ReferenceDockerImage);
+                        }
+                        if crate::theme::small_button(ui, "Paste").clicked() {
+                            self.paste_reference_from_clipboard();
+                        }
+                        if crate::theme::small_button(ui, "Canvas").clicked() {
+                            let comp = self.doc.composite();
+                            let n = self.krita_suite.references.len() + 1;
+                            self.add_reference_surface(format!("Canvas Ref {n}"), comp);
+                        }
+                        if !self.doc.active_layer().is_group()
+                            && crate::theme::small_button(ui, "Layer").clicked()
+                        {
+                            let surf = self.doc.active_layer().surface.clone();
+                            let label = format!("Ref: {}", self.doc.active_layer().name);
+                            self.add_reference_surface(label, surf);
+                        }
+                        if !self.krita_suite.references.is_empty()
+                            && crate::theme::small_button(ui, "Clear All").clicked()
+                        {
+                            self.krita_suite.references.clear();
+                            self.krita_suite.active_reference = 0;
+                        }
+                    });
+                    if !self.krita_suite.references.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            for i in 0..self.krita_suite.references.len() {
+                                let name = self.krita_suite.references[i].name.clone();
+                                let selected = i == self.krita_suite.active_reference;
+                                if ui.selectable_label(selected, name).clicked() {
+                                    self.krita_suite.active_reference = i;
+                                }
+                            }
+                        });
+                        let idx = self.krita_suite.active_reference.min(
+                            self.krita_suite.references.len().saturating_sub(1),
+                        );
+                        let mut remove_active = false;
+                        {
+                            let entry = &mut self.krita_suite.references[idx];
+                            ui.horizontal_wrapped(|ui| {
+                                ui.checkbox(&mut entry.grayscale, "Gray");
+                                ui.checkbox(&mut entry.flip_h, "Flip H");
+                                ui.checkbox(&mut entry.flip_v, "Flip V");
+                                crate::theme::note_slider(ui.ctx());
+                                ui.add(
+                                    egui::Slider::new(&mut entry.opacity, 0.1..=1.0)
+                                        .text("Alpha")
+                                        .fixed_decimals(2),
+                                );
+                                if crate::theme::small_button(ui, "Fit").clicked() {
+                                    entry.zoom = 1.0;
+                                    entry.pan = egui::Vec2::ZERO;
+                                }
+                                if crate::theme::small_button(ui, "Remove").clicked() {
+                                    remove_active = true;
+                                }
+                            });
+                        }
+                        if remove_active {
+                            self.krita_suite.references.remove(idx);
+                            self.krita_suite.active_reference =
+                                self.krita_suite.active_reference.saturating_sub(1);
                         }
                     }
-                });
-                ui.separator();
-                if self.krita_suite.references.is_empty() {
-                    ui.label("No reference images loaded. Click 'Capture Canvas' or 'Load File…'.");
-                    return;
+                    ui.separator();
                 }
-                if self.krita_suite.active_reference >= self.krita_suite.references.len() {
-                    self.krita_suite.active_reference = 0;
-                }
-                ui.horizontal_wrapped(|ui| {
-                    for i in 0..self.krita_suite.references.len() {
-                        let name = self.krita_suite.references[i].name.clone();
-                        let selected = i == self.krita_suite.active_reference;
-                        if ui.selectable_label(selected, name).clicked() {
-                            self.krita_suite.active_reference = i;
-                        }
-                    }
-                });
-                let idx = self.krita_suite.active_reference;
-                let entry = &mut self.krita_suite.references[idx];
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut entry.grayscale, "Grayscale");
-                    ui.add(
-                        egui::Slider::new(&mut entry.opacity, 0.1..=1.0)
-                            .text("Opacity")
-                            .fixed_decimals(2),
-                    );
-                });
-                ui.add(
-                    egui::Slider::new(&mut entry.scale, 0.25..=2.0)
-                        .text("Zoom")
-                        .fixed_decimals(2),
-                );
-                let tex_id = if entry.grayscale {
-                    let handle = entry.grayscale_texture.get_or_insert_with(|| {
-                        ctx.load_texture(
-                            format!("vpaint_ref_gray_{idx}"),
-                            surface_to_color_image(&entry.surface, true),
-                            egui::TextureOptions::LINEAR,
-                        )
-                    });
-                    handle.id()
-                } else {
-                    let handle = entry.texture.get_or_insert_with(|| {
-                        ctx.load_texture(
-                            format!("vpaint_ref_color_{idx}"),
-                            surface_to_color_image(&entry.surface, false),
-                            egui::TextureOptions::LINEAR,
-                        )
-                    });
-                    handle.id()
-                };
-                let w = entry.surface.width().max(1) as f32;
-                let h = entry.surface.height().max(1) as f32;
-                let avail_w = (ui.available_width() * entry.scale).clamp(64.0, 512.0);
-                let display_h = (avail_w * (h / w)).clamp(48.0, 420.0);
-                let tint = egui::Color32::from_rgba_unmultiplied(
-                    255,
-                    255,
-                    255,
-                    (entry.opacity * 255.0).round() as u8,
-                );
-                ui.add(
-                    egui::Image::new((tex_id, egui::vec2(avail_w, display_h))).tint(tint),
-                );
-                if crate::theme::small_button(ui, "Remove Reference").clicked() {
-                    self.krita_suite.references.remove(idx);
-                    self.krita_suite.active_reference =
-                        self.krita_suite.active_reference.saturating_sub(1);
-                }
+                self.render_reference_viewport(ctx, ui, false);
             });
         if !open {
             self.krita_suite.show_reference_docker = false;
+            self.krita_suite.ref_fullscreen = false;
         }
     }
 
@@ -491,15 +931,13 @@ impl EditorApp {
                         let mode = self.krita_suite.transform.mode;
                         let live_preview = self.krita_suite.transform.live_preview;
                         let preview_base = self.krita_suite.transform.preview_base.take();
-                        let last_preview_sig = None;
-                        let last_preview_at = None;
                         self.krita_suite.transform = AdvancedTransformState {
                             open: true,
                             mode,
                             live_preview,
                             preview_base,
-                            last_preview_sig,
-                            last_preview_at,
+                            last_preview_sig: None,
+                            last_preview_at: None,
                             ..Default::default()
                         };
                     }
@@ -509,18 +947,14 @@ impl EditorApp {
                 });
             });
         if apply_now {
-            // Restore original pixels before recording Undo so Undo reverts the whole transform.
             self.discard_advanced_transform_preview();
             self.apply_advanced_transform();
             open = false;
         } else if cancel_now || !open {
             self.discard_advanced_transform_preview();
             open = false;
-        } else {
-            let needs_followup = self.update_advanced_transform_preview(!is_dragging);
-            if needs_followup {
-                ctx.request_repaint_after(std::time::Duration::from_millis(33));
-            }
+        } else if self.update_advanced_transform_preview(!is_dragging) {
+            ctx.request_repaint_after(LIVE_PREVIEW_THROTTLE);
         }
         if !open {
             self.krita_suite.transform.open = false;
@@ -630,10 +1064,10 @@ impl EditorApp {
             return false;
         }
         let path = self.active_path();
-        if let Some((prev_path, _)) = &self.krita_suite.transform.preview_base {
-            if prev_path != &path {
-                self.discard_advanced_transform_preview();
-            }
+        if let Some((prev_path, _)) = &self.krita_suite.transform.preview_base
+            && prev_path != &path
+        {
+            self.discard_advanced_transform_preview();
         }
         if self.krita_suite.transform.preview_base.is_none() {
             let base = self.doc.active_layer().surface.clone();
@@ -643,10 +1077,10 @@ impl EditorApp {
         if self.krita_suite.transform.last_preview_sig == Some(sig) {
             return false;
         }
-        let now = std::time::Instant::now();
+        let now = Instant::now();
         if !force
             && let Some(last) = self.krita_suite.transform.last_preview_at
-            && now.duration_since(last) < std::time::Duration::from_millis(33)
+            && now.duration_since(last) < LIVE_PREVIEW_THROTTLE
         {
             return true;
         }
@@ -677,7 +1111,6 @@ impl EditorApp {
         }
         let src = self.doc.active_layer().surface.clone();
         let (label, result) = self.compute_advanced_transform_surface(&src);
-        let _ = Rgba8::TRANSPARENT;
         self.record_before_labeled(label);
         self.doc.active_layer_mut().surface = result;
         self.dirty = true;
@@ -697,7 +1130,7 @@ impl EditorApp {
         egui::Window::new("Drawing Assistants")
             .id(egui::Id::new("vpaint_drawing_assistants_docker"))
             .open(&mut open)
-            .default_width(300.0)
+            .default_width(330.0)
             .frame(
                 egui::Frame::window(&ctx.style())
                     .stroke(egui::Stroke::new(1.5_f32, accent)),
@@ -783,9 +1216,60 @@ impl EditorApp {
                     ui.horizontal(|ui| {
                         ui.checkbox(&mut a.visible, "");
                         ui.checkbox(&mut a.snap_enabled, "Snap");
-                        ui.label(format!("{} ({})", a.name, a.label()));
+                        ui.strong(format!("{} ({})", a.name, a.label()));
                         if crate::theme::small_button(ui, "✕").clicked() {
                             remove_idx = Some(i);
+                        }
+                    });
+                    // Live-editable coordinates so assistants can be positioned on the canvas.
+                    ui.indent(egui::Id::new(("vpaint_assistant_pos", i)), |ui| {
+                        match &mut a.kind {
+                            vpaint_core::AssistantKind::Ruler { a: pa, b: pb }
+                            | vpaint_core::AssistantKind::ParallelRuler { a: pa, b: pb } => {
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::DragValue::new(&mut pa.0).prefix("Ax ").speed(2.0));
+                                    ui.add(egui::DragValue::new(&mut pa.1).prefix("Ay ").speed(2.0));
+                                    ui.add(egui::DragValue::new(&mut pb.0).prefix("Bx ").speed(2.0));
+                                    ui.add(egui::DragValue::new(&mut pb.1).prefix("By ").speed(2.0));
+                                });
+                            }
+                            vpaint_core::AssistantKind::VanishingPoint { vp } => {
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::DragValue::new(&mut vp.0).prefix("X ").speed(2.0));
+                                    ui.add(egui::DragValue::new(&mut vp.1).prefix("Y ").speed(2.0));
+                                });
+                            }
+                            vpaint_core::AssistantKind::TwoPointPerspective {
+                                vp_left,
+                                vp_right,
+                            } => {
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::DragValue::new(&mut vp_left.0).prefix("Lx ").speed(2.0));
+                                    ui.add(egui::DragValue::new(&mut vp_left.1).prefix("Ly ").speed(2.0));
+                                    ui.add(egui::DragValue::new(&mut vp_right.0).prefix("Rx ").speed(2.0));
+                                    ui.add(egui::DragValue::new(&mut vp_right.1).prefix("Ry ").speed(2.0));
+                                });
+                            }
+                            vpaint_core::AssistantKind::Ellipse {
+                                center,
+                                rx,
+                                ry,
+                                angle_deg,
+                            } => {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.add(egui::DragValue::new(&mut center.0).prefix("X ").speed(2.0));
+                                    ui.add(egui::DragValue::new(&mut center.1).prefix("Y ").speed(2.0));
+                                    ui.add(egui::DragValue::new(rx).range(4.0..=w * 2.0).prefix("Rx ").speed(2.0));
+                                    ui.add(egui::DragValue::new(ry).range(4.0..=h * 2.0).prefix("Ry ").speed(2.0));
+                                    ui.add(egui::DragValue::new(angle_deg).range(-180.0..=180.0).suffix("°").speed(1.0));
+                                });
+                            }
+                            vpaint_core::AssistantKind::ConcentricCircles { center } => {
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::DragValue::new(&mut center.0).prefix("X ").speed(2.0));
+                                    ui.add(egui::DragValue::new(&mut center.1).prefix("Y ").speed(2.0));
+                                });
+                            }
                         }
                     });
                 }
@@ -803,8 +1287,143 @@ impl EditorApp {
         }
     }
 
+    fn manga_bubble_rect_and_tail(&self) -> (Rect, Option<Point>) {
+        let w = self.doc.width();
+        let h = self.doc.height();
+        let rect = self.doc.selection().and_then(|s| s.bounds()).unwrap_or_else(|| {
+            Rect::new(
+                (w / 4) as i32,
+                (h / 5) as i32,
+                (w / 2).max(32),
+                (h / 3).max(24),
+            )
+        });
+        let tail = (self.krita_suite.manga.bubble_style
+            != vpaint_core::SpeechBubbleStyle::NarrationBox)
+            .then_some(Point::new(
+                rect.x + (rect.width as i32 / 3),
+                rect.bottom() + (rect.height as i32 / 3),
+            ));
+        (rect, tail)
+    }
+
+    fn manga_preview_signature(&self) -> u64 {
+        let m = &self.krita_suite.manga;
+        let mut h = DefaultHasher::new();
+        self.doc.width().hash(&mut h);
+        self.doc.height().hash(&mut h);
+        (m.tab as u8).hash(&mut h);
+        self.color.hash(&mut h);
+        match m.tab {
+            MangaStudioTab::Panels => {
+                (m.panel_template as u8).hash(&mut h);
+                m.panel_margin.hash(&mut h);
+                m.panel_border.hash(&mut h);
+            }
+            MangaStudioTab::Screentone => {
+                (m.screentone_kind as u8).hash(&mut h);
+                m.screentone_spacing.to_bits().hash(&mut h);
+                m.screentone_density.to_bits().hash(&mut h);
+                m.screentone_angle.to_bits().hash(&mut h);
+            }
+            MangaStudioTab::Bubble => {
+                (m.bubble_style as u8).hash(&mut h);
+                m.bubble_border.hash(&mut h);
+                let (rect, _) = self.manga_bubble_rect_and_tail();
+                (rect.x, rect.y, rect.width, rect.height).hash(&mut h);
+            }
+        }
+        h.finish()
+    }
+
+    fn refresh_manga_preview_texture(&mut self, ctx: &egui::Context) {
+        if !self.krita_suite.manga.open || !self.krita_suite.manga.live_preview {
+            self.krita_suite.manga_preview_sig = None;
+            self.krita_suite.manga_preview_tex = None;
+            return;
+        }
+        let sig = self.manga_preview_signature();
+        if self.krita_suite.manga_preview_sig == Some(sig) {
+            return;
+        }
+        let w = self.doc.width().max(1);
+        let h = self.doc.height().max(1);
+        let surf = match self.krita_suite.manga.tab {
+            MangaStudioTab::Panels => vpaint_core::render_manga_panels(
+                w,
+                h,
+                self.krita_suite.manga.panel_template,
+                self.krita_suite.manga.panel_margin,
+                self.krita_suite.manga.panel_border,
+                self.color,
+                Rgba8::TRANSPARENT,
+            ),
+            MangaStudioTab::Screentone => vpaint_core::render_screentone(
+                w,
+                h,
+                self.krita_suite.manga.screentone_kind,
+                self.krita_suite.manga.screentone_spacing,
+                self.krita_suite.manga.screentone_density,
+                self.krita_suite.manga.screentone_angle,
+                self.color,
+            ),
+            MangaStudioTab::Bubble => {
+                let mut tmp = Surface::transparent(w, h);
+                let (rect, tail) = self.manga_bubble_rect_and_tail();
+                vpaint_core::render_speech_bubble(
+                    &mut tmp,
+                    rect,
+                    self.krita_suite.manga.bubble_style,
+                    tail,
+                    Rgba8::WHITE,
+                    self.color,
+                    self.krita_suite.manga.bubble_border,
+                );
+                tmp
+            }
+        };
+        let img = surface_to_color_image(&surf, false);
+        match &mut self.krita_suite.manga_preview_tex {
+            Some(tex) if tex.size() == img.size => tex.set(img, egui::TextureOptions::LINEAR),
+            _ => {
+                self.krita_suite.manga_preview_tex = Some(ctx.load_texture(
+                    "vpaint_manga_live_preview",
+                    img,
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
+        }
+        self.krita_suite.manga_preview_sig = Some(sig);
+    }
+
+    pub(crate) fn paint_manga_preview_overlay(
+        &self,
+        painter: &egui::Painter,
+        canvas_rect: egui::Rect,
+        image_rect: egui::Rect,
+    ) {
+        if !self.krita_suite.manga.open || !self.krita_suite.manga.live_preview {
+            return;
+        }
+        let Some(tex) = &self.krita_suite.manga_preview_tex else {
+            return;
+        };
+        let p = painter.with_clip_rect(canvas_rect);
+        let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        p.image(
+            tex.id(),
+            image_rect,
+            uv,
+            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 220),
+        );
+    }
+
     fn show_manga_studio_docker(&mut self, ctx: &egui::Context) {
         if !self.krita_suite.manga.open {
+            if self.krita_suite.manga_preview_tex.is_some() {
+                self.krita_suite.manga_preview_sig = None;
+                self.krita_suite.manga_preview_tex = None;
+            }
             return;
         }
         let mut open = true;
@@ -821,85 +1440,115 @@ impl EditorApp {
                     .stroke(egui::Stroke::new(1.5_f32, accent)),
             )
             .show(ctx, |ui| {
-                ui.strong("Panel Templates");
-                egui::ComboBox::from_id_salt("vpaint_manga_panel_tpl")
-                    .selected_text(self.krita_suite.manga.panel_template.label())
-                    .show_ui(ui, |ui| {
-                        for tpl in vpaint_core::MangaPanelTemplate::ALL {
-                            crate::theme::selectable_value(
-                                ui,
-                                &mut self.krita_suite.manga.panel_template,
-                                tpl,
-                                tpl.label(),
-                            );
-                        }
-                    });
-                ui.add(
-                    egui::Slider::new(&mut self.krita_suite.manga.panel_margin, 0..=120)
-                        .text("Page margin (px)"),
-                );
-                ui.add(
-                    egui::Slider::new(&mut self.krita_suite.manga.panel_border, 1..=16)
-                        .text("Frame border (px)"),
-                );
-                if crate::theme::button(ui, "Add Manga Panels Layer").clicked() {
-                    create_panels = true;
-                }
-
+                ui.horizontal(|ui| {
+                    ui.selectable_value(
+                        &mut self.krita_suite.manga.tab,
+                        MangaStudioTab::Panels,
+                        "Panels",
+                    );
+                    ui.selectable_value(
+                        &mut self.krita_suite.manga.tab,
+                        MangaStudioTab::Screentone,
+                        "Screentone",
+                    );
+                    ui.selectable_value(
+                        &mut self.krita_suite.manga.tab,
+                        MangaStudioTab::Bubble,
+                        "Speech Bubble",
+                    );
+                });
+                ui.checkbox(&mut self.krita_suite.manga.live_preview, "Live Preview on Canvas");
                 ui.separator();
-                ui.strong("Screentones & Speed Lines");
-                egui::ComboBox::from_id_salt("vpaint_manga_screentone_kind")
-                    .selected_text(self.krita_suite.manga.screentone_kind.label())
-                    .show_ui(ui, |ui| {
-                        for k in vpaint_core::ScreentoneKind::ALL {
-                            crate::theme::selectable_value(
-                                ui,
-                                &mut self.krita_suite.manga.screentone_kind,
-                                k,
-                                k.label(),
-                            );
+                match self.krita_suite.manga.tab {
+                    MangaStudioTab::Panels => {
+                        egui::ComboBox::from_id_salt("vpaint_manga_panel_tpl")
+                            .selected_text(self.krita_suite.manga.panel_template.label())
+                            .show_ui(ui, |ui| {
+                                for tpl in vpaint_core::MangaPanelTemplate::ALL {
+                                    crate::theme::selectable_value(
+                                        ui,
+                                        &mut self.krita_suite.manga.panel_template,
+                                        tpl,
+                                        tpl.label(),
+                                    );
+                                }
+                            });
+                        ui.add(
+                            egui::Slider::new(&mut self.krita_suite.manga.panel_margin, 0..=120)
+                                .text("Page margin (px)"),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut self.krita_suite.manga.panel_border, 1..=16)
+                                .text("Frame border (px)"),
+                        );
+                        if crate::theme::button(ui, "Add Manga Panels Layer").clicked() {
+                            create_panels = true;
                         }
-                    });
-                ui.add(
-                    egui::Slider::new(&mut self.krita_suite.manga.screentone_spacing, 3.0..=32.0)
-                        .text("Spacing")
-                        .fixed_decimals(1),
-                );
-                ui.add(
-                    egui::Slider::new(&mut self.krita_suite.manga.screentone_density, 0.1..=0.9)
-                        .text("Density")
-                        .fixed_decimals(2),
-                );
-                ui.add(
-                    egui::Slider::new(&mut self.krita_suite.manga.screentone_angle, -90.0..=90.0)
-                        .text("Angle")
-                        .suffix("°")
-                        .fixed_decimals(0),
-                );
-                if crate::theme::button(ui, "Add Screentone Layer").clicked() {
-                    create_screentone = true;
-                }
-
-                ui.separator();
-                ui.strong("Speech Bubbles");
-                egui::ComboBox::from_id_salt("vpaint_manga_bubble_style")
-                    .selected_text(self.krita_suite.manga.bubble_style.label())
-                    .show_ui(ui, |ui| {
-                        for s in vpaint_core::SpeechBubbleStyle::ALL {
-                            crate::theme::selectable_value(
-                                ui,
-                                &mut self.krita_suite.manga.bubble_style,
-                                s,
-                                s.label(),
-                            );
+                    }
+                    MangaStudioTab::Screentone => {
+                        egui::ComboBox::from_id_salt("vpaint_manga_screentone_kind")
+                            .selected_text(self.krita_suite.manga.screentone_kind.label())
+                            .show_ui(ui, |ui| {
+                                for k in vpaint_core::ScreentoneKind::ALL {
+                                    crate::theme::selectable_value(
+                                        ui,
+                                        &mut self.krita_suite.manga.screentone_kind,
+                                        k,
+                                        k.label(),
+                                    );
+                                }
+                            });
+                        ui.add(
+                            egui::Slider::new(
+                                &mut self.krita_suite.manga.screentone_spacing,
+                                3.0..=32.0,
+                            )
+                            .text("Spacing")
+                            .fixed_decimals(1),
+                        );
+                        ui.add(
+                            egui::Slider::new(
+                                &mut self.krita_suite.manga.screentone_density,
+                                0.1..=0.9,
+                            )
+                            .text("Density")
+                            .fixed_decimals(2),
+                        );
+                        ui.add(
+                            egui::Slider::new(
+                                &mut self.krita_suite.manga.screentone_angle,
+                                -90.0..=90.0,
+                            )
+                            .text("Angle")
+                            .suffix("°")
+                            .fixed_decimals(0),
+                        );
+                        if crate::theme::button(ui, "Add Screentone Layer").clicked() {
+                            create_screentone = true;
                         }
-                    });
-                ui.add(
-                    egui::Slider::new(&mut self.krita_suite.manga.bubble_border, 1..=12)
-                        .text("Outline (px)"),
-                );
-                if crate::theme::button(ui, "Stamp Speech Bubble on Active Layer").clicked() {
-                    create_bubble = true;
+                    }
+                    MangaStudioTab::Bubble => {
+                        egui::ComboBox::from_id_salt("vpaint_manga_bubble_style")
+                            .selected_text(self.krita_suite.manga.bubble_style.label())
+                            .show_ui(ui, |ui| {
+                                for s in vpaint_core::SpeechBubbleStyle::ALL {
+                                    crate::theme::selectable_value(
+                                        ui,
+                                        &mut self.krita_suite.manga.bubble_style,
+                                        s,
+                                        s.label(),
+                                    );
+                                }
+                            });
+                        ui.add(
+                            egui::Slider::new(&mut self.krita_suite.manga.bubble_border, 1..=12)
+                                .text("Outline (px)"),
+                        );
+                        if crate::theme::button(ui, "Stamp Speech Bubble on Active Layer").clicked()
+                        {
+                            create_bubble = true;
+                        }
+                    }
                 }
             });
 
@@ -948,22 +1597,7 @@ impl EditorApp {
             self.status = "Manga screentone layer added".to_owned();
         }
         if create_bubble && !self.doc.active_layer().is_group() {
-            let w = self.doc.width();
-            let h = self.doc.height();
-            let rect = self.doc.selection().and_then(|s| s.bounds()).unwrap_or_else(|| {
-                vpaint_core::Rect::new(
-                    (w / 4) as i32,
-                    (h / 5) as i32,
-                    (w / 2).max(32),
-                    (h / 3).max(24),
-                )
-            });
-            let tail = (self.krita_suite.manga.bubble_style
-                != vpaint_core::SpeechBubbleStyle::NarrationBox)
-                .then_some(vpaint_core::Point::new(
-                    rect.x + (rect.width as i32 / 3),
-                    rect.bottom() + (rect.height as i32 / 3),
-                ));
+            let (rect, tail) = self.manga_bubble_rect_and_tail();
             self.record_before_labeled("Manga: speech bubble");
             vpaint_core::render_speech_bubble(
                 &mut self.doc.active_layer_mut().surface,
@@ -980,6 +1614,10 @@ impl EditorApp {
         }
         if !open {
             self.krita_suite.manga.open = false;
+            self.krita_suite.manga_preview_sig = None;
+            self.krita_suite.manga_preview_tex = None;
+        } else {
+            self.refresh_manga_preview_texture(ctx);
         }
     }
 
@@ -1085,84 +1723,321 @@ impl EditorApp {
         }
     }
 
+    pub(crate) fn discard_layer_styles_preview(&mut self) {
+        self.krita_suite.layer_styles_preview_sig = None;
+        self.krita_suite.layer_styles_preview_at = None;
+        if let Some((path, base)) = self.krita_suite.layer_styles_preview_base.take() {
+            if let Some(layer) = crate::app::layer_at_path_mut(&mut self.doc, &path) {
+                layer.surface = base;
+            }
+            self.gpu_dirty = true;
+            self.clear_partial_upload();
+        }
+    }
+
+    pub(crate) fn update_layer_styles_preview(&mut self, force: bool) -> bool {
+        if !self.krita_suite.show_layer_styles
+            || !self.krita_suite.layer_styles_live_preview
+            || self.doc.active_layer().is_group()
+        {
+            self.discard_layer_styles_preview();
+            return false;
+        }
+        let path = self.active_path();
+        if let Some((prev_path, _)) = &self.krita_suite.layer_styles_preview_base
+            && prev_path != &path
+        {
+            self.discard_layer_styles_preview();
+        }
+        if self.krita_suite.layer_styles_preview_base.is_none() {
+            let base = self.doc.active_layer().surface.clone();
+            self.krita_suite.layer_styles_preview_base = Some((path.clone(), base));
+        }
+        let sig = layer_style_signature(&path, &self.krita_suite.layer_style_cfg);
+        if self.krita_suite.layer_styles_preview_sig == Some(sig) {
+            return false;
+        }
+        let now = Instant::now();
+        if !force
+            && let Some(last) = self.krita_suite.layer_styles_preview_at
+            && now.duration_since(last) < LIVE_PREVIEW_THROTTLE
+        {
+            return true;
+        }
+        let result = {
+            let Some((_, base)) = self.krita_suite.layer_styles_preview_base.as_ref() else {
+                return false;
+            };
+            let cfg = &self.krita_suite.layer_style_cfg;
+            if !cfg.drop_shadow.enabled
+                && !cfg.stroke.enabled
+                && !cfg.outer_glow.enabled
+                && !cfg.color_overlay.enabled
+            {
+                base.clone()
+            } else {
+                vpaint_core::apply_layer_styles(base, cfg)
+            }
+        };
+        if let Some(layer) = crate::app::layer_at_path_mut(&mut self.doc, &path) {
+            layer.surface = result;
+        }
+        self.krita_suite.layer_styles_preview_sig = Some(sig);
+        self.krita_suite.layer_styles_preview_at = Some(now);
+        self.gpu_dirty = true;
+        self.clear_partial_upload();
+        false
+    }
+
     fn show_layer_styles_dialog(&mut self, ctx: &egui::Context) {
         if !self.krita_suite.show_layer_styles {
+            if self.krita_suite.layer_styles_preview_base.is_some() {
+                self.discard_layer_styles_preview();
+            }
             return;
         }
         let mut open = true;
         let mut apply_now = false;
+        let mut cancel_now = false;
+        let mut is_dragging = false;
         let accent = self.accent_color();
-        egui::Window::new("Layer Styles (Drop Shadow / Stroke / Glow / Overlay)")
+        let primary = self.color;
+        egui::Window::new("Layer Styles (Shadow / Stroke / Glow / Overlay)")
             .id(egui::Id::new("vpaint_layer_styles_dialog"))
             .open(&mut open)
-            .default_width(320.0)
+            .default_width(330.0)
             .frame(
                 egui::Frame::window(&ctx.style())
                     .stroke(egui::Stroke::new(1.5_f32, accent)),
             )
             .show(ctx, |ui| {
+                ui.checkbox(
+                    &mut self.krita_suite.layer_styles_live_preview,
+                    "Live Preview",
+                );
+                ui.separator();
                 let cfg = &mut self.krita_suite.layer_style_cfg;
-                ui.checkbox(&mut cfg.drop_shadow.enabled, "Drop Shadow");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut cfg.drop_shadow.enabled, "Drop Shadow");
+                    edit_rgba_swatch(ui, &mut cfg.drop_shadow.color, "Shadow color");
+                    if crate::theme::small_button(ui, "Primary").clicked() {
+                        cfg.drop_shadow.color = primary;
+                    }
+                });
                 if cfg.drop_shadow.enabled {
-                    ui.add(egui::Slider::new(&mut cfg.drop_shadow.offset_x, -40..=40).text("Offset X"));
-                    ui.add(egui::Slider::new(&mut cfg.drop_shadow.offset_y, -40..=40).text("Offset Y"));
-                    ui.add(egui::Slider::new(&mut cfg.drop_shadow.radius, 0..=24).text("Blur Radius"));
-                    ui.add(
-                        egui::Slider::new(&mut cfg.drop_shadow.opacity, 0.05..=1.0)
-                            .text("Opacity")
-                            .fixed_decimals(2),
-                    );
+                    is_dragging |= ui
+                        .add(
+                            egui::Slider::new(&mut cfg.drop_shadow.offset_x, -40..=40)
+                                .text("Offset X"),
+                        )
+                        .dragged();
+                    is_dragging |= ui
+                        .add(
+                            egui::Slider::new(&mut cfg.drop_shadow.offset_y, -40..=40)
+                                .text("Offset Y"),
+                        )
+                        .dragged();
+                    is_dragging |= ui
+                        .add(
+                            egui::Slider::new(&mut cfg.drop_shadow.radius, 0..=24)
+                                .text("Blur Radius"),
+                        )
+                        .dragged();
+                    is_dragging |= ui
+                        .add(
+                            egui::Slider::new(&mut cfg.drop_shadow.opacity, 0.05..=1.0)
+                                .text("Opacity")
+                                .fixed_decimals(2),
+                        )
+                        .dragged();
                 }
                 ui.separator();
-                ui.checkbox(&mut cfg.stroke.enabled, "Outer Stroke");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut cfg.stroke.enabled, "Outer Stroke");
+                    edit_rgba_swatch(ui, &mut cfg.stroke.color, "Stroke color");
+                    if crate::theme::small_button(ui, "Primary").clicked() {
+                        cfg.stroke.color = primary;
+                    }
+                });
                 if cfg.stroke.enabled {
-                    ui.add(egui::Slider::new(&mut cfg.stroke.width, 1..=20).text("Width (px)"));
-                    if crate::theme::small_button(ui, "Use Primary Color for Stroke").clicked() {
-                        cfg.stroke.color = self.color;
-                    }
+                    is_dragging |= ui
+                        .add(egui::Slider::new(&mut cfg.stroke.width, 1..=20).text("Width (px)"))
+                        .dragged();
                 }
                 ui.separator();
-                ui.checkbox(&mut cfg.outer_glow.enabled, "Outer Glow");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut cfg.outer_glow.enabled, "Outer Glow");
+                    edit_rgba_swatch(ui, &mut cfg.outer_glow.color, "Glow color");
+                    if crate::theme::small_button(ui, "Primary").clicked() {
+                        cfg.outer_glow.color = primary;
+                    }
+                });
                 if cfg.outer_glow.enabled {
-                    ui.add(egui::Slider::new(&mut cfg.outer_glow.radius, 1..=24).text("Glow Radius"));
-                    ui.add(
-                        egui::Slider::new(&mut cfg.outer_glow.opacity, 0.05..=1.0)
-                            .text("Opacity")
-                            .fixed_decimals(2),
-                    );
-                    if crate::theme::small_button(ui, "Use Primary Color for Glow").clicked() {
-                        cfg.outer_glow.color = self.color;
-                    }
+                    is_dragging |= ui
+                        .add(
+                            egui::Slider::new(&mut cfg.outer_glow.radius, 1..=24)
+                                .text("Glow Radius"),
+                        )
+                        .dragged();
+                    is_dragging |= ui
+                        .add(
+                            egui::Slider::new(&mut cfg.outer_glow.opacity, 0.05..=1.0)
+                                .text("Opacity")
+                                .fixed_decimals(2),
+                        )
+                        .dragged();
                 }
                 ui.separator();
-                ui.checkbox(&mut cfg.color_overlay.enabled, "Color Overlay");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut cfg.color_overlay.enabled, "Color Overlay");
+                    edit_rgba_swatch(ui, &mut cfg.color_overlay.color, "Overlay color");
+                    if crate::theme::small_button(ui, "Primary").clicked() {
+                        cfg.color_overlay.color = primary;
+                    }
+                });
                 if cfg.color_overlay.enabled {
-                    ui.add(
-                        egui::Slider::new(&mut cfg.color_overlay.opacity, 0.05..=1.0)
-                            .text("Opacity")
-                            .fixed_decimals(2),
-                    );
-                    if crate::theme::small_button(ui, "Use Primary Color for Overlay").clicked() {
-                        cfg.color_overlay.color = self.color;
-                    }
+                    is_dragging |= ui
+                        .add(
+                            egui::Slider::new(&mut cfg.color_overlay.opacity, 0.05..=1.0)
+                                .text("Opacity")
+                                .fixed_decimals(2),
+                        )
+                        .dragged();
                 }
                 ui.separator();
-                if crate::theme::button(ui, "Apply Layer Styles to Active Layer").clicked() {
-                    apply_now = true;
-                }
+                ui.horizontal(|ui| {
+                    if crate::theme::button(ui, "Apply").clicked() {
+                        apply_now = true;
+                    }
+                    if crate::theme::small_button(ui, "Reset").clicked() {
+                        *cfg = vpaint_core::LayerStyleConfig::default();
+                    }
+                    if crate::theme::small_button(ui, "Cancel").clicked() {
+                        cancel_now = true;
+                    }
+                });
             });
         if apply_now && !self.doc.active_layer().is_group() {
+            self.discard_layer_styles_preview();
             let src = self.doc.active_layer().surface.clone();
             let styled = vpaint_core::apply_layer_styles(&src, &self.krita_suite.layer_style_cfg);
             self.record_before_labeled("Layer: Apply Layer Styles");
             self.doc.active_layer_mut().surface = styled;
             self.dirty = true;
             self.gpu_dirty = true;
+            self.clear_partial_upload();
             self.status = "Layer Styles applied".to_owned();
             open = false;
+        } else if cancel_now || !open {
+            self.discard_layer_styles_preview();
+            open = false;
+        } else if self.update_layer_styles_preview(!is_dragging) {
+            ctx.request_repaint_after(LIVE_PREVIEW_THROTTLE);
         }
         if !open {
             self.krita_suite.show_layer_styles = false;
+            self.discard_layer_styles_preview();
+        }
+    }
+
+    pub(crate) fn paint_vector_preview_overlay(
+        &self,
+        painter: &egui::Painter,
+        canvas_rect: egui::Rect,
+    ) {
+        if !self.krita_suite.show_vector_docker
+            || !self.krita_suite.vector_live_preview
+            || self.krita_suite.vector_layer.objects.is_empty()
+        {
+            return;
+        }
+        let p = painter.with_clip_rect(canvas_rect);
+        let to_c32 = |c: Rgba8| egui::Color32::from_rgba_unmultiplied(c.r, c.g, c.b, c.a);
+        for (i, obj) in self.krita_suite.vector_layer.objects.iter().enumerate() {
+            if !obj.visible {
+                continue;
+            }
+            let fill = obj.fill.map(to_c32).unwrap_or(egui::Color32::TRANSPARENT);
+            let stroke = obj
+                .stroke
+                .map(|c| egui::Stroke::new((obj.stroke_width * self.zoom).max(0.75), to_c32(c)))
+                .unwrap_or(egui::Stroke::NONE);
+            match &obj.kind {
+                vpaint_core::VectorObjectKind::Rect {
+                    x,
+                    y,
+                    width,
+                    height,
+                    corner_radius,
+                } => {
+                    let tl = self.doc_pos_to_screen(*x, *y);
+                    let br = self.doc_pos_to_screen(*x + *width, *y + *height);
+                    let rect = egui::Rect::from_two_pos(tl, br);
+                    let r = (*corner_radius * self.zoom).clamp(0.0, rect.width().min(rect.height()) * 0.5);
+                    p.rect(rect, r, fill, stroke, egui::StrokeKind::Middle);
+                }
+                vpaint_core::VectorObjectKind::Ellipse { cx, cy, rx, ry } => {
+                    let mut pts = Vec::with_capacity(48);
+                    for s in 0..48 {
+                        let a = (s as f32 / 48.0) * std::f32::consts::TAU;
+                        pts.push(self.doc_pos_to_screen(cx + rx * a.cos(), cy + ry * a.sin()));
+                    }
+                    p.add(egui::Shape::convex_polygon(pts, fill, stroke));
+                }
+                vpaint_core::VectorObjectKind::Line { x0, y0, x1, y1 } => {
+                    p.line_segment(
+                        [
+                            self.doc_pos_to_screen(*x0, *y0),
+                            self.doc_pos_to_screen(*x1, *y1),
+                        ],
+                        stroke,
+                    );
+                }
+                vpaint_core::VectorObjectKind::Polygon { points } => {
+                    if points.len() >= 2 {
+                        let pts: Vec<_> = points
+                            .iter()
+                            .map(|&(px, py)| self.doc_pos_to_screen(px, py))
+                            .collect();
+                        p.add(egui::Shape::convex_polygon(pts, fill, stroke));
+                    }
+                }
+            }
+            if i == self.krita_suite.selected_vector_idx {
+                let accent = self.accent_color();
+                let sel_stroke = egui::Stroke::new(
+                    1.0_f32,
+                    egui::Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 180),
+                );
+                let bbox = match &obj.kind {
+                    vpaint_core::VectorObjectKind::Rect {
+                        x,
+                        y,
+                        width,
+                        height,
+                        ..
+                    } => Some(egui::Rect::from_two_pos(
+                        self.doc_pos_to_screen(*x, *y),
+                        self.doc_pos_to_screen(*x + *width, *y + *height),
+                    )),
+                    vpaint_core::VectorObjectKind::Ellipse { cx, cy, rx, ry } => {
+                        Some(egui::Rect::from_two_pos(
+                            self.doc_pos_to_screen(*cx - *rx, *cy - *ry),
+                            self.doc_pos_to_screen(*cx + *rx, *cy + *ry),
+                        ))
+                    }
+                    vpaint_core::VectorObjectKind::Line { x0, y0, x1, y1 } => {
+                        Some(egui::Rect::from_two_pos(
+                            self.doc_pos_to_screen(*x0, *y0),
+                            self.doc_pos_to_screen(*x1, *y1),
+                        ))
+                    }
+                    vpaint_core::VectorObjectKind::Polygon { .. } => None,
+                };
+                if let Some(b) = bbox {
+                    p.rect_stroke(b.expand(2.0), 0.0, sel_stroke, egui::StrokeKind::Outside);
+                }
+            }
         }
     }
 
@@ -1172,6 +2047,7 @@ impl EditorApp {
         }
         let mut open = true;
         let mut rasterize_to_layer = false;
+        let mut open_svg_export = false;
         let accent = self.accent_color();
         let w = self.doc.width().max(1) as f32;
         let h = self.doc.height().max(1) as f32;
@@ -1181,12 +2057,16 @@ impl EditorApp {
         egui::Window::new("Vector Layer Studio")
             .id(egui::Id::new("vpaint_vector_layer_docker"))
             .open(&mut open)
-            .default_width(330.0)
+            .default_width(340.0)
             .frame(
                 egui::Frame::window(&ctx.style())
                     .stroke(egui::Stroke::new(1.5_f32, accent)),
             )
             .show(ctx, |ui| {
+                ui.checkbox(
+                    &mut self.krita_suite.vector_live_preview,
+                    "Live Preview on Canvas",
+                );
                 ui.horizontal_wrapped(|ui| {
                     if crate::theme::small_button(ui, "+ Rect").clicked() {
                         let n = self.krita_suite.vector_layer.objects.len() + 1;
@@ -1275,11 +2155,61 @@ impl EditorApp {
                 {
                     ui.separator();
                     ui.strong(format!("Edit: {}", obj.name));
+                    ui.horizontal(|ui| {
+                        let mut has_fill = obj.fill.is_some();
+                        if ui.checkbox(&mut has_fill, "Fill").changed() {
+                            obj.fill = has_fill.then_some(primary);
+                        }
+                        if let Some(fill) = &mut obj.fill {
+                            edit_rgba_swatch(ui, fill, "Fill color");
+                        }
+                        let mut has_stroke = obj.stroke.is_some();
+                        if ui.checkbox(&mut has_stroke, "Stroke").changed() {
+                            obj.stroke = has_stroke.then_some(secondary);
+                        }
+                        if let Some(stroke) = &mut obj.stroke {
+                            edit_rgba_swatch(ui, stroke, "Stroke color");
+                        }
+                    });
                     ui.add(
                         egui::Slider::new(&mut obj.stroke_width, 1.0..=32.0)
                             .text("Stroke width")
                             .fixed_decimals(1),
                     );
+                    match &mut obj.kind {
+                        vpaint_core::VectorObjectKind::Rect {
+                            x,
+                            y,
+                            width,
+                            height,
+                            corner_radius,
+                        } => {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add(egui::DragValue::new(x).prefix("X ").speed(2.0));
+                                ui.add(egui::DragValue::new(y).prefix("Y ").speed(2.0));
+                                ui.add(egui::DragValue::new(width).range(1.0..=w * 2.0).prefix("W ").speed(2.0));
+                                ui.add(egui::DragValue::new(height).range(1.0..=h * 2.0).prefix("H ").speed(2.0));
+                                ui.add(egui::DragValue::new(corner_radius).range(0.0..=120.0).prefix("R ").speed(1.0));
+                            });
+                        }
+                        vpaint_core::VectorObjectKind::Ellipse { cx, cy, rx, ry } => {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add(egui::DragValue::new(cx).prefix("Cx ").speed(2.0));
+                                ui.add(egui::DragValue::new(cy).prefix("Cy ").speed(2.0));
+                                ui.add(egui::DragValue::new(rx).range(1.0..=w * 2.0).prefix("Rx ").speed(2.0));
+                                ui.add(egui::DragValue::new(ry).range(1.0..=h * 2.0).prefix("Ry ").speed(2.0));
+                            });
+                        }
+                        vpaint_core::VectorObjectKind::Line { x0, y0, x1, y1 } => {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add(egui::DragValue::new(x0).prefix("X0 ").speed(2.0));
+                                ui.add(egui::DragValue::new(y0).prefix("Y0 ").speed(2.0));
+                                ui.add(egui::DragValue::new(x1).prefix("X1 ").speed(2.0));
+                                ui.add(egui::DragValue::new(y1).prefix("Y1 ").speed(2.0));
+                            });
+                        }
+                        vpaint_core::VectorObjectKind::Polygon { .. } => {}
+                    }
                     ui.horizontal(|ui| {
                         if crate::theme::small_button(ui, "←").clicked() {
                             obj.translate(-10.0, 0.0);
@@ -1293,33 +2223,27 @@ impl EditorApp {
                         if crate::theme::small_button(ui, "↓").clicked() {
                             obj.translate(0.0, 10.0);
                         }
-                        if crate::theme::small_button(ui, "Fill=Primary").clicked() {
-                            obj.fill = Some(primary);
-                        }
                     });
                 }
                 ui.separator();
-                if crate::theme::button(ui, "Rasterize Vector Objects to New Layer").clicked() {
-                    rasterize_to_layer = true;
-                }
                 ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.krita_suite.vector_svg_export_path)
-                            .hint_text("export.svg path…")
-                            .desired_width(180.0),
-                    );
-                    if crate::theme::small_button(ui, "Export SVG").clicked() {
-                        let path = self.krita_suite.vector_svg_export_path.trim();
-                        if !path.is_empty() {
-                            let svg = self
-                                .krita_suite
-                                .vector_layer
-                                .to_svg(self.doc.width(), self.doc.height());
-                            match std::fs::write(path, svg) {
-                                Ok(()) => self.status = format!("Exported SVG to {path}"),
-                                Err(e) => self.status = format!("SVG export failed: {e}"),
-                            }
-                        }
+                    if ui
+                        .add_enabled(
+                            !self.krita_suite.vector_layer.objects.is_empty(),
+                            crate::theme::CornerButton::new("Rasterize to New Layer"),
+                        )
+                        .clicked()
+                    {
+                        rasterize_to_layer = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.krita_suite.vector_layer.objects.is_empty(),
+                            crate::theme::CornerButton::new("Export SVG…"),
+                        )
+                        .clicked()
+                    {
+                        open_svg_export = true;
                     }
                 });
             });
@@ -1336,18 +2260,98 @@ impl EditorApp {
             self.gpu_dirty = true;
             self.status = "Vector layer rasterized".to_owned();
         }
+        if open_svg_export {
+            self.open_dialog(FileDialog::ExportSvg);
+        }
         if !open {
             self.krita_suite.show_vector_docker = false;
         }
     }
 
+    pub(crate) fn discard_color_studio_preview(&mut self) {
+        self.krita_suite.color_studio_preview_sig = None;
+        self.krita_suite.color_studio_preview_at = None;
+        if let Some((path, base)) = self.krita_suite.color_studio_preview_base.take() {
+            if let Some(layer) = crate::app::layer_at_path_mut(&mut self.doc, &path) {
+                layer.surface = base;
+            }
+            self.gpu_dirty = true;
+            self.clear_partial_upload();
+        }
+    }
+
+    pub(crate) fn update_color_studio_preview(&mut self, force: bool) -> bool {
+        if !self.krita_suite.show_color_studio
+            || !self.krita_suite.color_studio_live_preview
+            || self.doc.active_layer().is_group()
+        {
+            self.discard_color_studio_preview();
+            return false;
+        }
+        let path = self.active_path();
+        if let Some((prev_path, _)) = &self.krita_suite.color_studio_preview_base
+            && prev_path != &path
+        {
+            self.discard_color_studio_preview();
+        }
+        if self.krita_suite.color_studio_preview_base.is_none() {
+            let base = self.doc.active_layer().surface.clone();
+            self.krita_suite.color_studio_preview_base = Some((path.clone(), base));
+        }
+        let sig = color_studio_signature(
+            &path,
+            self.krita_suite.color_studio_mode,
+            self.krita_suite.gamut_mask,
+            self.krita_suite.gamut_anchor_hue,
+            self.krita_suite.hdr_exposure_ev,
+        );
+        if self.krita_suite.color_studio_preview_sig == Some(sig) {
+            return false;
+        }
+        let now = Instant::now();
+        if !force
+            && let Some(last) = self.krita_suite.color_studio_preview_at
+            && now.duration_since(last) < LIVE_PREVIEW_THROTTLE
+        {
+            return true;
+        }
+        let result = {
+            let Some((_, base)) = self.krita_suite.color_studio_preview_base.as_ref() else {
+                return false;
+            };
+            match self.krita_suite.color_studio_mode {
+                ColorStudioMode::GamutMask => vpaint_core::apply_gamut_mask_to_surface(
+                    base,
+                    self.krita_suite.gamut_mask,
+                    self.krita_suite.gamut_anchor_hue,
+                ),
+                ColorStudioMode::LinearHdr => {
+                    let hdr = vpaint_core::SurfaceF32::from_srgb_surface(base);
+                    hdr.to_srgb_surface_tonemapped(self.krita_suite.hdr_exposure_ev)
+                }
+            }
+        };
+        if let Some(layer) = crate::app::layer_at_path_mut(&mut self.doc, &path) {
+            layer.surface = result;
+        }
+        self.krita_suite.color_studio_preview_sig = Some(sig);
+        self.krita_suite.color_studio_preview_at = Some(now);
+        self.gpu_dirty = true;
+        self.clear_partial_upload();
+        false
+    }
+
     fn show_color_gamut_hdr_studio(&mut self, ctx: &egui::Context) {
         if !self.krita_suite.show_color_studio {
+            if self.krita_suite.color_studio_preview_base.is_some() {
+                self.discard_color_studio_preview();
+            }
             return;
         }
         let mut open = true;
-        let mut apply_gamut = false;
-        let mut apply_hdr = false;
+        let mut apply_now = false;
+        let mut cancel_now = false;
+        let mut is_dragging = false;
         let accent = self.accent_color();
         let cmyk = vpaint_core::rgba_to_cmyk(self.color);
 
@@ -1369,64 +2373,108 @@ impl EditorApp {
                     cmyk[3] * 100.0
                 ));
                 ui.separator();
-                ui.strong("Gamut Masking (Color Harmony)");
-                egui::ComboBox::from_id_salt("vpaint_gamut_mask_kind")
-                    .selected_text(self.krita_suite.gamut_mask.label())
-                    .show_ui(ui, |ui| {
-                        for m in vpaint_core::GamutMaskKind::ALL {
-                            crate::theme::selectable_value(
-                                ui,
-                                &mut self.krita_suite.gamut_mask,
-                                m,
-                                m.label(),
-                            );
-                        }
-                    });
-                ui.add(
-                    egui::Slider::new(&mut self.krita_suite.gamut_anchor_hue, 0.0..=360.0)
-                        .text("Anchor Hue")
-                        .suffix("°")
-                        .fixed_decimals(0),
+                ui.horizontal(|ui| {
+                    ui.selectable_value(
+                        &mut self.krita_suite.color_studio_mode,
+                        ColorStudioMode::GamutMask,
+                        "Gamut Mask",
+                    );
+                    ui.selectable_value(
+                        &mut self.krita_suite.color_studio_mode,
+                        ColorStudioMode::LinearHdr,
+                        "Linear HDR",
+                    );
+                });
+                ui.checkbox(
+                    &mut self.krita_suite.color_studio_live_preview,
+                    "Live Preview",
                 );
-                if crate::theme::button(ui, "Apply Gamut Mask to Active Layer").clicked() {
-                    apply_gamut = true;
+                ui.separator();
+                match self.krita_suite.color_studio_mode {
+                    ColorStudioMode::GamutMask => {
+                        egui::ComboBox::from_id_salt("vpaint_gamut_mask_kind")
+                            .selected_text(self.krita_suite.gamut_mask.label())
+                            .show_ui(ui, |ui| {
+                                for m in vpaint_core::GamutMaskKind::ALL {
+                                    crate::theme::selectable_value(
+                                        ui,
+                                        &mut self.krita_suite.gamut_mask,
+                                        m,
+                                        m.label(),
+                                    );
+                                }
+                            });
+                        is_dragging |= ui
+                            .add(
+                                egui::Slider::new(&mut self.krita_suite.gamut_anchor_hue, 0.0..=360.0)
+                                    .text("Anchor Hue")
+                                    .suffix("°")
+                                    .fixed_decimals(0),
+                            )
+                            .dragged();
+                    }
+                    ColorStudioMode::LinearHdr => {
+                        is_dragging |= ui
+                            .add(
+                                egui::Slider::new(&mut self.krita_suite.hdr_exposure_ev, -4.0..=4.0)
+                                    .text("Exposure")
+                                    .suffix(" EV")
+                                    .fixed_decimals(2),
+                            )
+                            .dragged();
+                    }
                 }
                 ui.separator();
-                ui.strong("32-bit Linear Float ACES HDR Tonemap");
-                ui.add(
-                    egui::Slider::new(&mut self.krita_suite.hdr_exposure_ev, -4.0..=4.0)
-                        .text("Exposure")
-                        .suffix(" EV")
-                        .fixed_decimals(2),
-                );
-                if crate::theme::button(ui, "Apply Linear ACES Tonemap").clicked() {
-                    apply_hdr = true;
-                }
+                ui.horizontal(|ui| {
+                    if crate::theme::button(ui, "Apply").clicked() {
+                        apply_now = true;
+                    }
+                    if crate::theme::small_button(ui, "Reset").clicked() {
+                        self.krita_suite.gamut_anchor_hue = 0.0;
+                        self.krita_suite.hdr_exposure_ev = 0.0;
+                    }
+                    if crate::theme::small_button(ui, "Cancel").clicked() {
+                        cancel_now = true;
+                    }
+                });
             });
 
-        if apply_gamut && !self.doc.active_layer().is_group() {
-            let out = vpaint_core::apply_gamut_mask_to_surface(
-                &self.doc.active_layer().surface,
-                self.krita_suite.gamut_mask,
-                self.krita_suite.gamut_anchor_hue,
-            );
-            self.record_before_labeled("Color: Gamut Mask");
+        if apply_now && !self.doc.active_layer().is_group() {
+            self.discard_color_studio_preview();
+            let src = &self.doc.active_layer().surface;
+            let (label, out) = match self.krita_suite.color_studio_mode {
+                ColorStudioMode::GamutMask => (
+                    "Color: Gamut Mask",
+                    vpaint_core::apply_gamut_mask_to_surface(
+                        src,
+                        self.krita_suite.gamut_mask,
+                        self.krita_suite.gamut_anchor_hue,
+                    ),
+                ),
+                ColorStudioMode::LinearHdr => {
+                    let hdr = vpaint_core::SurfaceF32::from_srgb_surface(src);
+                    (
+                        "Color: Linear HDR ACES Tonemap",
+                        hdr.to_srgb_surface_tonemapped(self.krita_suite.hdr_exposure_ev),
+                    )
+                }
+            };
+            self.record_before_labeled(label);
             self.doc.active_layer_mut().surface = out;
             self.dirty = true;
             self.gpu_dirty = true;
-            self.status = "Gamut Mask applied".to_owned();
-        }
-        if apply_hdr && !self.doc.active_layer().is_group() {
-            let hdr = vpaint_core::SurfaceF32::from_srgb_surface(&self.doc.active_layer().surface);
-            let out = hdr.to_srgb_surface_tonemapped(self.krita_suite.hdr_exposure_ev);
-            self.record_before_labeled("Color: Linear HDR ACES Tonemap");
-            self.doc.active_layer_mut().surface = out;
-            self.dirty = true;
-            self.gpu_dirty = true;
-            self.status = "Linear HDR ACES Tonemap applied".to_owned();
+            self.clear_partial_upload();
+            self.status = format!("{label} applied");
+            open = false;
+        } else if cancel_now || !open {
+            self.discard_color_studio_preview();
+            open = false;
+        } else if self.update_color_studio_preview(!is_dragging) {
+            ctx.request_repaint_after(LIVE_PREVIEW_THROTTLE);
         }
         if !open {
             self.krita_suite.show_color_studio = false;
+            self.discard_color_studio_preview();
         }
     }
 
@@ -1436,6 +2484,8 @@ impl EditorApp {
         }
         let mut open = true;
         let mut run_now = false;
+        let mut open_save = false;
+        let mut open_load = false;
         let accent = self.accent_color();
         egui::Window::new("Action Macro Recorder & Batch Runner")
             .id(egui::Id::new("vpaint_macro_recorder_docker"))
@@ -1459,15 +2509,19 @@ impl EditorApp {
                             .push(vpaint_core::MacroStep::FlipVertical);
                     }
                     if crate::theme::small_button(ui, "+ HDR Tonemap").clicked() {
-                        self.krita_suite.macro_steps.push(vpaint_core::MacroStep::HdrTonemap {
-                            exposure_ev: self.krita_suite.hdr_exposure_ev,
-                        });
+                        self.krita_suite
+                            .macro_steps
+                            .push(vpaint_core::MacroStep::HdrTonemap {
+                                exposure_ev: self.krita_suite.hdr_exposure_ev,
+                            });
                     }
                     if crate::theme::small_button(ui, "+ Gamut Mask").clicked() {
-                        self.krita_suite.macro_steps.push(vpaint_core::MacroStep::ApplyGamutMask {
-                            mask: self.krita_suite.gamut_mask,
-                            anchor_hue_deg: self.krita_suite.gamut_anchor_hue,
-                        });
+                        self.krita_suite
+                            .macro_steps
+                            .push(vpaint_core::MacroStep::ApplyGamutMask {
+                                mask: self.krita_suite.gamut_mask,
+                                anchor_hue_deg: self.krita_suite.gamut_anchor_hue,
+                            });
                     }
                     if crate::theme::small_button(ui, "+ Layer Styles").clicked() {
                         self.krita_suite.macro_steps.push(
@@ -1479,13 +2533,24 @@ impl EditorApp {
                 });
                 ui.separator();
                 let mut remove_idx = None;
+                let mut swap_pair = None;
+                let len = self.krita_suite.macro_steps.len();
                 for (i, step) in self.krita_suite.macro_steps.iter().enumerate() {
                     ui.horizontal(|ui| {
                         ui.label(format!("{}. {}", i + 1, step.label()));
+                        if i > 0 && crate::theme::small_button(ui, "↑").clicked() {
+                            swap_pair = Some((i, i - 1));
+                        }
+                        if i + 1 < len && crate::theme::small_button(ui, "↓").clicked() {
+                            swap_pair = Some((i, i + 1));
+                        }
                         if crate::theme::small_button(ui, "✕").clicked() {
                             remove_idx = Some(i);
                         }
                     });
+                }
+                if let Some((a, b)) = swap_pair {
+                    self.krita_suite.macro_steps.swap(a, b);
                 }
                 if let Some(i) = remove_idx {
                     self.krita_suite.macro_steps.remove(i);
@@ -1495,7 +2560,7 @@ impl EditorApp {
                     if ui
                         .add_enabled(
                             !self.krita_suite.macro_steps.is_empty(),
-                            crate::theme::CornerButton::new("Run Macro on Active Layer"),
+                            crate::theme::CornerButton::new("Run Macro"),
                         )
                         .clicked()
                     {
@@ -1506,34 +2571,17 @@ impl EditorApp {
                     {
                         self.krita_suite.macro_steps.clear();
                     }
-                });
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.krita_suite.macro_json_path)
-                            .hint_text("macro.json path…")
-                            .desired_width(160.0),
-                    );
-                    if crate::theme::small_button(ui, "Save").clicked() {
-                        let path = self.krita_suite.macro_json_path.trim();
-                        if !path.is_empty() {
-                            let m = vpaint_core::ActionMacro {
-                                name: "Custom Macro".to_owned(),
-                                steps: self.krita_suite.macro_steps.clone(),
-                            };
-                            if let Ok(json) = serde_json::to_string_pretty(&m) {
-                                let _ = std::fs::write(path, json);
-                                self.status = format!("Saved macro to {path}");
-                            }
-                        }
+                    if ui
+                        .add_enabled(
+                            !self.krita_suite.macro_steps.is_empty(),
+                            crate::theme::CornerButton::new("Save Macro…"),
+                        )
+                        .clicked()
+                    {
+                        open_save = true;
                     }
-                    if crate::theme::small_button(ui, "Load").clicked() {
-                        let path = self.krita_suite.macro_json_path.trim();
-                        if let Ok(raw) = std::fs::read_to_string(path)
-                            && let Ok(m) = serde_json::from_str::<vpaint_core::ActionMacro>(&raw)
-                        {
-                            self.krita_suite.macro_steps = m.steps;
-                            self.status = format!("Loaded macro from {path}");
-                        }
+                    if crate::theme::small_button(ui, "Load Macro…").clicked() {
+                        open_load = true;
                     }
                 });
             });
@@ -1547,13 +2595,77 @@ impl EditorApp {
             self.doc.active_layer_mut().surface = out;
             self.dirty = true;
             self.gpu_dirty = true;
+            self.clear_partial_upload();
             self.status = format!(
                 "Macro executed ({} steps)",
                 self.krita_suite.macro_steps.len()
             );
         }
+        if open_save {
+            self.open_dialog(FileDialog::SaveMacro);
+        }
+        if open_load {
+            self.open_dialog(FileDialog::LoadMacro);
+        }
         if !open {
             self.krita_suite.show_macro_recorder = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vpaint_core::Document;
+
+    #[test]
+    fn reference_display_size_fills_viewport_without_512_cap() {
+        let size = compute_reference_display_size(2000.0, 1000.0, egui::vec2(1600.0, 1000.0), 1.0);
+        assert!((size.x - 1600.0).abs() < 1e-3);
+        assert!((size.y - 800.0).abs() < 1e-3);
+
+        let zoomed = compute_reference_display_size(2000.0, 1000.0, egui::vec2(1600.0, 1000.0), 2.0);
+        assert!((zoomed.x - 3200.0).abs() < 1e-3);
+        assert!((zoomed.y - 1600.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn layer_styles_and_color_studio_live_preview_restore_and_undo_cleanly() {
+        let mut doc = Document::new(8, 8);
+        doc.active_layer_mut().surface.fill(Rgba8::opaque(220, 60, 40));
+        let original = doc.active_layer().surface.clone();
+        let mut app = EditorApp::test_new(doc);
+
+        app.krita_suite.show_layer_styles = true;
+        app.krita_suite.layer_styles_live_preview = true;
+        app.krita_suite.layer_style_cfg.color_overlay.enabled = true;
+        app.krita_suite.layer_style_cfg.color_overlay.opacity = 0.8;
+        app.krita_suite.layer_style_cfg.color_overlay.color = Rgba8::opaque(40, 120, 240);
+        let _ = app.update_layer_styles_preview(true);
+        assert_ne!(app.doc.active_layer().surface, original);
+        app.discard_layer_styles_preview();
+        assert_eq!(app.doc.active_layer().surface, original);
+
+        app.krita_suite.show_layer_styles = false;
+        app.krita_suite.show_color_studio = true;
+        app.krita_suite.color_studio_mode = ColorStudioMode::LinearHdr;
+        app.krita_suite.hdr_exposure_ev = 1.5;
+        let _ = app.update_color_studio_preview(true);
+        assert_ne!(app.doc.active_layer().surface, original);
+        app.discard_color_studio_preview();
+        assert_eq!(app.doc.active_layer().surface, original);
+    }
+
+    #[test]
+    fn add_reference_surface_collapses_controls_and_assigns_unique_ids() {
+        let mut app = EditorApp::test_new(Document::new(8, 8));
+        assert!(app.krita_suite.ref_show_controls);
+        app.add_reference_surface("First", Surface::new(4, 4, Rgba8::RED));
+        assert!(!app.krita_suite.ref_show_controls);
+        app.add_reference_surface("Second", Surface::new(4, 4, Rgba8::BLUE));
+        assert_ne!(
+            app.krita_suite.references[0].id,
+            app.krita_suite.references[1].id
+        );
     }
 }

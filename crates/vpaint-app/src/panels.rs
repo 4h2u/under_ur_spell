@@ -1135,18 +1135,36 @@ impl super::app::EditorApp {
                             &mut self.krita_suite.manga.open,
                             "Manga & Comic Studio (漫画)",
                         );
-                        ui.checkbox(
-                            &mut self.krita_suite.show_layer_styles,
-                            "Layer Styles (Shadow / Stroke / Glow)…",
-                        );
+                        let styles_allowed =
+                            !self.any_effect_or_ai_dialog_open() || self.krita_suite.show_layer_styles;
+                        if ui
+                            .add_enabled(
+                                styles_allowed,
+                                egui::Button::new("Layer Styles (Shadow / Stroke / Glow)…"),
+                            )
+                            .clicked()
+                        {
+                            self.krita_suite.show_layer_styles = true;
+                            self.krita_suite.layer_styles_live_preview = true;
+                            ui.close_menu();
+                        }
                         ui.checkbox(
                             &mut self.krita_suite.show_vector_docker,
                             "Vector Layer Studio (SVG)",
                         );
-                        ui.checkbox(
-                            &mut self.krita_suite.show_color_studio,
-                            "Gamut Masking, Linear HDR & CMYK",
-                        );
+                        let color_allowed =
+                            !self.any_effect_or_ai_dialog_open() || self.krita_suite.show_color_studio;
+                        if ui
+                            .add_enabled(
+                                color_allowed,
+                                egui::Button::new("Gamut Masking, Linear HDR & CMYK…"),
+                            )
+                            .clicked()
+                        {
+                            self.krita_suite.show_color_studio = true;
+                            self.krita_suite.color_studio_live_preview = true;
+                            ui.close_menu();
+                        }
                         ui.checkbox(
                             &mut self.krita_suite.show_macro_recorder,
                             "Action Macro Recorder",
@@ -6842,9 +6860,12 @@ impl super::app::EditorApp {
                     ui.label("Output:");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.sprite_sheet_export_path)
-                            .desired_width(240.0)
+                            .desired_width(200.0)
                             .hint_text("spritesheet.png"),
                     );
+                    if crate::theme::small_button(ui, "Browse…").clicked() {
+                        self.open_dialog(crate::app::FileDialog::ExportSpriteSheet);
+                    }
                 });
                 if crate::theme::button(ui, "Export Sprite Sheet (PNG)").clicked() {
                     trigger_export = true;
@@ -6860,9 +6881,12 @@ impl super::app::EditorApp {
                     ui.label("Source:");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.sprite_sheet_import_path)
-                            .desired_width(240.0)
-                            .hint_text("path/to/spritesheet.png"),
+                            .desired_width(200.0)
+                            .hint_text("Choose sprite sheet…"),
                     );
+                    if crate::theme::small_button(ui, "Browse…").clicked() {
+                        self.open_dialog(crate::app::FileDialog::ImportSpriteSheet);
+                    }
                 });
                 ui.horizontal(|ui| {
                     ui.label("Grid:");

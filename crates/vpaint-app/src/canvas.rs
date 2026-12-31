@@ -3578,6 +3578,8 @@ impl EditorApp {
             );
         }
         self.paint_assistants_overlay(painter, canvas_rect);
+        self.paint_manga_preview_overlay(painter, canvas_rect, image_rect);
+        self.paint_vector_preview_overlay(painter, canvas_rect);
         if !self.symmetry_active_for_tool() {
             return;
         }
