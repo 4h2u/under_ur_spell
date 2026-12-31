@@ -293,11 +293,12 @@ impl GpuEngine {
             }
             let blend_slot = push_layer_param(
                 params_list,
-                LayerParams::untinted(
+                LayerParams::for_layer(
                     layer.blend_mode.shader_id(),
                     u32::from(first),
                     1,
                     layer.opacity.clamp(0.0, 1.0),
+                    layer.greyout.then_some(layer.greyout_color),
                 ),
             );
             if top_level || layer.is_group() {

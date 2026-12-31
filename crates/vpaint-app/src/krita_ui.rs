@@ -49,6 +49,12 @@ pub(crate) struct AdvancedTransformState {
     pub(crate) warp_bulge: f32,
     /// Cage pull offsets for 4 cardinal cage handles.
     pub(crate) cage_pull: [(f32, f32); 4],
+    /// Live-preview the transform on the active canvas layer while the dialog is open.
+    pub(crate) live_preview: bool,
+    /// Untransformed base snapshot `(layer_path, surface)` used for live preview and cancel/undo.
+    pub(crate) preview_base: Option<(Vec<usize>, Surface)>,
+    pub(crate) last_preview_sig: Option<u64>,
+    pub(crate) last_preview_at: Option<std::time::Instant>,
 }
 
 impl Default for AdvancedTransformState {
@@ -60,6 +66,49 @@ impl Default for AdvancedTransformState {
             warp_center: (0.0, 0.0),
             warp_bulge: 0.0,
             cage_pull: [(0.0, 0.0); 4],
+            live_preview: true,
+            preview_base: None,
+            last_preview_sig: None,
+            last_preview_at: None,
+        }
+    }
+}
+
+impl AdvancedTransformState {
+    pub(crate) fn params_signature(&self, path: &[usize]) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        path.hash(&mut hasher);
+        (self.mode as u8).hash(&mut hasher);
+        for (x, y) in self.corners {
+            x.to_bits().hash(&mut hasher);
+            y.to_bits().hash(&mut hasher);
+        }
+        self.warp_center.0.to_bits().hash(&mut hasher);
+        self.warp_center.1.to_bits().hash(&mut hasher);
+        self.warp_bulge.to_bits().hash(&mut hasher);
+        for (x, y) in self.cage_pull {
+            x.to_bits().hash(&mut hasher);
+            y.to_bits().hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
+    pub(crate) fn is_identity(&self) -> bool {
+        match self.mode {
+            AdvancedTransformMode::Perspective => self
+                .corners
+                .iter()
+                .all(|&(x, y)| x.abs() <= 1e-6 && y.abs() <= 1e-6),
+            AdvancedTransformMode::WarpMesh => {
+                self.warp_center.0.abs() <= 1e-6
+                    && self.warp_center.1.abs() <= 1e-6
+                    && self.warp_bulge.abs() <= 1e-6
+            }
+            AdvancedTransformMode::Cage => self
+                .cage_pull
+                .iter()
+                .all(|&(x, y)| x.abs() <= 1e-6 && y.abs() <= 1e-6),
         }
     }
 }
@@ -301,10 +350,15 @@ impl EditorApp {
 
     fn show_advanced_transform_dialog(&mut self, ctx: &egui::Context) {
         if !self.krita_suite.transform.open {
+            if self.krita_suite.transform.preview_base.is_some() {
+                self.discard_advanced_transform_preview();
+            }
             return;
         }
         let mut open = true;
         let mut apply_now = false;
+        let mut cancel_now = false;
+        let mut is_dragging = false;
         let accent = self.accent_color();
         egui::Window::new("Advanced Transform (Perspective / Warp / Cage)")
             .id(egui::Id::new("vpaint_advanced_transform_dialog"))
@@ -330,6 +384,13 @@ impl EditorApp {
                             }
                         });
                 });
+                ui.checkbox(
+                    &mut self.krita_suite.transform.live_preview,
+                    "Live Preview",
+                )
+                .on_hover_text(
+                    "Preview perspective, warp, or cage changes directly on the canvas before applying.",
+                );
                 ui.separator();
                 match self.krita_suite.transform.mode {
                     AdvancedTransformMode::Perspective => {
@@ -337,72 +398,86 @@ impl EditorApp {
                         for (i, label) in names.iter().enumerate() {
                             ui.label(*label);
                             ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::Slider::new(
-                                        &mut self.krita_suite.transform.corners[i].0,
-                                        -0.45..=0.45,
+                                is_dragging |= ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut self.krita_suite.transform.corners[i].0,
+                                            -0.45..=0.45,
+                                        )
+                                        .text("dX")
+                                        .fixed_decimals(2),
                                     )
-                                    .text("dX")
-                                    .fixed_decimals(2),
-                                );
-                                ui.add(
-                                    egui::Slider::new(
-                                        &mut self.krita_suite.transform.corners[i].1,
-                                        -0.45..=0.45,
+                                    .dragged();
+                                is_dragging |= ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut self.krita_suite.transform.corners[i].1,
+                                            -0.45..=0.45,
+                                        )
+                                        .text("dY")
+                                        .fixed_decimals(2),
                                     )
-                                    .text("dY")
-                                    .fixed_decimals(2),
-                                );
+                                    .dragged();
                             });
                         }
                     }
                     AdvancedTransformMode::WarpMesh => {
-                        ui.add(
-                            egui::Slider::new(
-                                &mut self.krita_suite.transform.warp_center.0,
-                                -0.45..=0.45,
+                        is_dragging |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.krita_suite.transform.warp_center.0,
+                                    -0.45..=0.45,
+                                )
+                                .text("Center Shift X")
+                                .fixed_decimals(2),
                             )
-                            .text("Center Shift X")
-                            .fixed_decimals(2),
-                        );
-                        ui.add(
-                            egui::Slider::new(
-                                &mut self.krita_suite.transform.warp_center.1,
-                                -0.45..=0.45,
+                            .dragged();
+                        is_dragging |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.krita_suite.transform.warp_center.1,
+                                    -0.45..=0.45,
+                                )
+                                .text("Center Shift Y")
+                                .fixed_decimals(2),
                             )
-                            .text("Center Shift Y")
-                            .fixed_decimals(2),
-                        );
-                        ui.add(
-                            egui::Slider::new(
-                                &mut self.krita_suite.transform.warp_bulge,
-                                -0.35..=0.35,
+                            .dragged();
+                        is_dragging |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.krita_suite.transform.warp_bulge,
+                                    -0.35..=0.35,
+                                )
+                                .text("Edge Bulge")
+                                .fixed_decimals(2),
                             )
-                            .text("Edge Bulge")
-                            .fixed_decimals(2),
-                        );
+                            .dragged();
                     }
                     AdvancedTransformMode::Cage => {
                         let names = ["North", "East", "South", "West"];
                         for (i, label) in names.iter().enumerate() {
                             ui.label(*label);
                             ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::Slider::new(
-                                        &mut self.krita_suite.transform.cage_pull[i].0,
-                                        -0.4..=0.4,
+                                is_dragging |= ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut self.krita_suite.transform.cage_pull[i].0,
+                                            -0.4..=0.4,
+                                        )
+                                        .text("dX")
+                                        .fixed_decimals(2),
                                     )
-                                    .text("dX")
-                                    .fixed_decimals(2),
-                                );
-                                ui.add(
-                                    egui::Slider::new(
-                                        &mut self.krita_suite.transform.cage_pull[i].1,
-                                        -0.4..=0.4,
+                                    .dragged();
+                                is_dragging |= ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut self.krita_suite.transform.cage_pull[i].1,
+                                            -0.4..=0.4,
+                                        )
+                                        .text("dY")
+                                        .fixed_decimals(2),
                                     )
-                                    .text("dY")
-                                    .fixed_decimals(2),
-                                );
+                                    .dragged();
                             });
                         }
                     }
@@ -414,46 +489,87 @@ impl EditorApp {
                     }
                     if crate::theme::small_button(ui, "Reset").clicked() {
                         let mode = self.krita_suite.transform.mode;
+                        let live_preview = self.krita_suite.transform.live_preview;
+                        let preview_base = self.krita_suite.transform.preview_base.take();
+                        let last_preview_sig = None;
+                        let last_preview_at = None;
                         self.krita_suite.transform = AdvancedTransformState {
                             open: true,
                             mode,
+                            live_preview,
+                            preview_base,
+                            last_preview_sig,
+                            last_preview_at,
                             ..Default::default()
                         };
+                    }
+                    if crate::theme::small_button(ui, "Cancel").clicked() {
+                        cancel_now = true;
                     }
                 });
             });
         if apply_now {
+            // Restore original pixels before recording Undo so Undo reverts the whole transform.
+            self.discard_advanced_transform_preview();
             self.apply_advanced_transform();
             open = false;
+        } else if cancel_now || !open {
+            self.discard_advanced_transform_preview();
+            open = false;
+        } else {
+            let needs_followup = self.update_advanced_transform_preview(!is_dragging);
+            if needs_followup {
+                ctx.request_repaint_after(std::time::Duration::from_millis(33));
+            }
         }
         if !open {
             self.krita_suite.transform.open = false;
+            self.discard_advanced_transform_preview();
         }
     }
 
-    pub(crate) fn apply_advanced_transform(&mut self) {
-        if self.doc.active_layer().is_group() {
-            self.status = "Advanced Transform: select a bitmap layer.".to_owned();
-            return;
+    pub(crate) fn discard_advanced_transform_preview(&mut self) {
+        self.krita_suite.transform.last_preview_sig = None;
+        self.krita_suite.transform.last_preview_at = None;
+        if let Some((path, base)) = self.krita_suite.transform.preview_base.take() {
+            if let Some(layer) = crate::app::layer_at_path_mut(&mut self.doc, &path) {
+                layer.surface = base;
+            }
+            self.gpu_dirty = true;
+            self.clear_partial_upload();
         }
-        let src = self.doc.active_layer().surface.clone();
+    }
+
+    fn compute_advanced_transform_surface(&self, src: &Surface) -> (&'static str, Surface) {
         let w = src.width().max(1) as f32;
         let h = src.height().max(1) as f32;
         let wm1 = (src.width().saturating_sub(1)).max(1) as f32;
         let hm1 = (src.height().saturating_sub(1)).max(1) as f32;
-        let state = self.krita_suite.transform.clone();
-        let (label, result) = match state.mode {
+        let state = &self.krita_suite.transform;
+        match state.mode {
             AdvancedTransformMode::Perspective => {
                 let base = [(0.0, 0.0), (wm1, 0.0), (wm1, hm1), (0.0, hm1)];
                 let quad = [
-                    (base[0].0 + state.corners[0].0 * w, base[0].1 + state.corners[0].1 * h),
-                    (base[1].0 + state.corners[1].0 * w, base[1].1 + state.corners[1].1 * h),
-                    (base[2].0 + state.corners[2].0 * w, base[2].1 + state.corners[2].1 * h),
-                    (base[3].0 + state.corners[3].0 * w, base[3].1 + state.corners[3].1 * h),
+                    (
+                        base[0].0 + state.corners[0].0 * w,
+                        base[0].1 + state.corners[0].1 * h,
+                    ),
+                    (
+                        base[1].0 + state.corners[1].0 * w,
+                        base[1].1 + state.corners[1].1 * h,
+                    ),
+                    (
+                        base[2].0 + state.corners[2].0 * w,
+                        base[2].1 + state.corners[2].1 * h,
+                    ),
+                    (
+                        base[3].0 + state.corners[3].0 * w,
+                        base[3].1 + state.corners[3].1 * h,
+                    ),
                 ];
                 (
                     "Transform: Perspective",
-                    vpaint_core::perspective_transform(&src, quad),
+                    vpaint_core::perspective_transform(src, quad),
                 )
             }
             AdvancedTransformMode::WarpMesh => {
@@ -480,7 +596,7 @@ impl EditorApp {
                 }
                 (
                     "Transform: Warp Mesh",
-                    vpaint_core::warp_mesh_transform(&src, 2, 2, &grid),
+                    vpaint_core::warp_mesh_transform(src, 2, 2, &grid),
                 )
             }
             AdvancedTransformMode::Cage => {
@@ -497,15 +613,76 @@ impl EditorApp {
                     .collect();
                 (
                     "Transform: Cage",
-                    vpaint_core::cage_transform(&src, &src_cage, &dst_cage),
+                    vpaint_core::cage_transform(src, &src_cage, &dst_cage),
                 )
             }
+        }
+    }
+
+    /// Updates the live canvas preview for the open Advanced Transform dialog.
+    /// Returns `true` when throttled and a follow-up repaint should be scheduled.
+    pub(crate) fn update_advanced_transform_preview(&mut self, force: bool) -> bool {
+        if !self.krita_suite.transform.open
+            || !self.krita_suite.transform.live_preview
+            || self.doc.active_layer().is_group()
+        {
+            self.discard_advanced_transform_preview();
+            return false;
+        }
+        let path = self.active_path();
+        if let Some((prev_path, _)) = &self.krita_suite.transform.preview_base {
+            if prev_path != &path {
+                self.discard_advanced_transform_preview();
+            }
+        }
+        if self.krita_suite.transform.preview_base.is_none() {
+            let base = self.doc.active_layer().surface.clone();
+            self.krita_suite.transform.preview_base = Some((path.clone(), base));
+        }
+        let sig = self.krita_suite.transform.params_signature(&path);
+        if self.krita_suite.transform.last_preview_sig == Some(sig) {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        if !force
+            && let Some(last) = self.krita_suite.transform.last_preview_at
+            && now.duration_since(last) < std::time::Duration::from_millis(33)
+        {
+            return true;
+        }
+        let result = {
+            let Some((_, base)) = self.krita_suite.transform.preview_base.as_ref() else {
+                return false;
+            };
+            if self.krita_suite.transform.is_identity() {
+                base.clone()
+            } else {
+                self.compute_advanced_transform_surface(base).1
+            }
         };
+        if let Some(layer) = crate::app::layer_at_path_mut(&mut self.doc, &path) {
+            layer.surface = result;
+        }
+        self.krita_suite.transform.last_preview_sig = Some(sig);
+        self.krita_suite.transform.last_preview_at = Some(now);
+        self.gpu_dirty = true;
+        self.clear_partial_upload();
+        false
+    }
+
+    pub(crate) fn apply_advanced_transform(&mut self) {
+        if self.doc.active_layer().is_group() {
+            self.status = "Advanced Transform: select a bitmap layer.".to_owned();
+            return;
+        }
+        let src = self.doc.active_layer().surface.clone();
+        let (label, result) = self.compute_advanced_transform_surface(&src);
         let _ = Rgba8::TRANSPARENT;
         self.record_before_labeled(label);
         self.doc.active_layer_mut().surface = result;
         self.dirty = true;
         self.gpu_dirty = true;
+        self.clear_partial_upload();
         self.status = format!("{label} applied");
     }
 

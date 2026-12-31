@@ -437,6 +437,24 @@ pub fn blend_over(base: Rgba8, src: Rgba8, mode: BlendMode, opacity: f32) -> Rgb
     Rgba8::from_f32(blend_over_f32(base.to_f32(), src.to_f32(), mode, opacity))
 }
 
+/// Applies non-destructive layer greyout to a single straight-alpha RGBA8 pixel.
+///
+/// Exact integer Rec.601 luma + 65% `color` / 35% luma blend shared with the
+/// Vulkan `blend.wgsl` compute shader (`tint_enabled == 2u`): greys out black
+/// lines, white fills, and saturated colors while keeping sketch contrast
+/// readable and leaving alpha untouched.
+#[inline]
+pub const fn greyout_pixel(pixel: Rgba8, color: [u8; 3]) -> Rgba8 {
+    if pixel.a == 0 {
+        return pixel;
+    }
+    let luma = (pixel.r as u32 * 77 + pixel.g as u32 * 150 + pixel.b as u32 * 29 + 128) >> 8;
+    let r = ((luma * 89 + color[0] as u32 * 166 + 127) / 255) as u8;
+    let g = ((luma * 89 + color[1] as u32 * 166 + 127) / 255) as u8;
+    let b = ((luma * 89 + color[2] as u32 * 166 + 127) / 255) as u8;
+    Rgba8::new(r, g, b, pixel.a)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -856,5 +874,24 @@ mod tests {
                 1,
             );
         }
+    }
+
+    #[test]
+    fn greyout_pixel_preserves_alpha_and_desaturates_toward_tint() {
+        let transparent = Rgba8::new(255, 0, 0, 0);
+        assert_eq!(greyout_pixel(transparent, [100, 150, 200]), transparent);
+
+        let black = Rgba8::opaque(0, 0, 0);
+        let white = Rgba8::opaque(255, 255, 255);
+        let tint = [80, 140, 210];
+        let g_black = greyout_pixel(black, tint);
+        let g_white = greyout_pixel(white, tint);
+        assert_eq!(g_black.a, 255);
+        assert_eq!(g_white.a, 255);
+        // Contrast is preserved (white remains brighter than black) while pulled toward tint.
+        assert!(g_white.r > g_black.r);
+        assert!(g_white.g > g_black.g);
+        assert!(g_white.b > g_black.b);
+        assert!(g_black.b > g_black.r);
     }
 }

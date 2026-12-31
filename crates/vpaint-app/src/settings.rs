@@ -676,6 +676,8 @@ pub(crate) struct PersistedSettings {
     pub(crate) crop_aspect: CropAspect,
     #[serde(default = "default_true")]
     pub(crate) path_draw_stroke: bool,
+    #[serde(default = "default_true")]
+    pub(crate) paste_auto_select: bool,
     #[serde(default)]
     pub(crate) path_style: ShapeStyle,
     #[serde(default)]
@@ -906,6 +908,7 @@ impl Default for PersistedSettings {
             gradient_transparency_mode: false,
             crop_aspect: CropAspect::Free,
             path_draw_stroke: true,
+            paste_auto_select: true,
             path_style: ShapeStyle::Filled,
             path_line_mode: PathLineMode::Straight,
             path_smoothness: default_path_smoothness(),

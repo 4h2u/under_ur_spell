@@ -64,7 +64,7 @@ pub use ai_upscale::{
     ANIME4K_ATTRIBUTION, AiUpscaleError, AiUpscaleReport, AiUpscaleScope, AiUpscaleSpec,
     output_size as ai_upscale_output_size, upscale_surface,
 };
-pub use blend::{BlendMode, blend_channel, blend_over, blend_over_f32};
+pub use blend::{BlendMode, blend_channel, blend_over, blend_over_f32, greyout_pixel};
 pub use brush::{
     BrushDynamicsCurve, BrushEngineV2Options, BrushKind, BrushSettings, BrushTextureKind,
     BrushTipShape, DEFAULT_FILTER_STRENGTH, DEFAULT_TONAL_EXPOSURE, FilterBrush,
@@ -167,7 +167,8 @@ pub use healing::{
 };
 pub use history::{DEFAULT_HISTORY_LABEL, History};
 pub use layer::{
-    AdjustmentRevision, Layer, LayerId, LayerMask, LayerMaskRevision, LayerMeta, LayerRevision,
+    AdjustmentRevision, DEFAULT_LAYER_GREYOUT_COLOR, Layer, LayerId, LayerMask, LayerMaskRevision,
+    LayerMeta, LayerRevision,
 };
 pub use liquify::{LiquifyMode, LiquifyOptions, liquify_dab, liquify_line};
 pub use recolor::{recolor_line, recolor_line_continue, recolor_matches, recolor_stamp};

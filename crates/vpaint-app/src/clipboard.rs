@@ -318,6 +318,163 @@ pub(crate) fn local_path_from_text(text: &str) -> Option<PathBuf> {
     Some(PathBuf::from(String::from_utf8(bytes).ok()?))
 }
 
+/// Decodes encoded image bytes (PNG, JPEG, WebP, BMP, GIF) from clipboard MIME
+/// payloads while enforcing project canvas dimension and byte budgets.
+pub(crate) fn decode_encoded_image_bytes(bytes: &[u8]) -> Result<ClipboardImage, String> {
+    if bytes.is_empty() {
+        return Err("empty image clipboard payload".to_owned());
+    }
+    let reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|err| format!("failed to detect clipboard image format: {err}"))?;
+    let (w, h) = reader
+        .into_dimensions()
+        .map_err(|err| format!("invalid clipboard image header: {err}"))?;
+    let max_dim = vpaint_io::MAX_IMAGE_DIMENSION;
+    if w == 0 || h == 0 || w > max_dim || h > max_dim {
+        return Err(format!("clipboard image dimensions out of bounds: {w}×{h}"));
+    }
+    let byte_count = u64::from(w)
+        .checked_mul(u64::from(h))
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| "clipboard image byte size overflow".to_owned())?;
+    if byte_count > vpaint_io::MAX_DECODED_BYTES as u64 {
+        return Err("clipboard image exceeds decoded memory budget".to_owned());
+    }
+    let decoded = image::load_from_memory(bytes)
+        .map_err(|err| format!("failed to decode clipboard image: {err}"))?
+        .into_rgba8();
+    let width = decoded.width() as usize;
+    let height = decoded.height() as usize;
+    ClipboardImage::new(width, height, decoded.into_raw())
+        .ok_or_else(|| "decoded clipboard image buffer is invalid".to_owned())
+}
+
+/// Minimal RFC 4648 base64 decoder (ignores ASCII whitespace).
+fn decode_base64_bytes(input: &str) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' | b'-' => Some(62),
+            b'/' | b'_' => Some(63),
+            _ => None,
+        }
+    }
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            break;
+        }
+        let v = val(b)?;
+        buf = (buf << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Extracts and decodes an inline `data:image/...;base64,...` URI directly from
+/// plain text or from an HTML `<img src="data:image/...">` snippet.
+///
+/// Strictly local: never fetches remote `http://` or `https://` URLs.
+pub(crate) fn decode_data_uri_image(text: &str) -> Option<Result<ClipboardImage, String>> {
+    let trimmed = text.trim();
+    let uri = if trimmed.starts_with("data:image/") {
+        trimmed
+    } else {
+        let lower = trimmed.to_ascii_lowercase();
+        let idx = lower.find("data:image/")?;
+        let rest = &trimmed[idx..];
+        let end = rest
+            .find(|c: char| matches!(c, '"' | '\'' | ')' | '>' | ' ' | '\t' | '\r' | '\n'))
+            .unwrap_or(rest.len());
+        &rest[..end]
+    };
+    let marker = ";base64,";
+    let marker_idx = uri.find(marker)?;
+    let payload = &uri[marker_idx + marker.len()..];
+    let bytes = match decode_base64_bytes(payload) {
+        Some(bytes) => bytes,
+        None => return Some(Err("invalid base64 in clipboard data URI".to_owned())),
+    };
+    Some(decode_encoded_image_bytes(&bytes))
+}
+
+/// On Linux, tries `wl-paste` (Wayland) and `xclip` (X11) for common browser
+/// image MIME types when `arboard::Clipboard::get_image()` fails.
+///
+/// Skips spawning subprocesses when neither `WAYLAND_DISPLAY` nor `DISPLAY` is set
+/// (e.g., headless unit tests).
+#[cfg(target_os = "linux")]
+pub(crate) fn read_linux_external_clipboard_image() -> Option<ClipboardImage> {
+    let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let has_x11 = std::env::var_os("DISPLAY").is_some();
+    if !has_wayland && !has_x11 {
+        return None;
+    }
+
+    const IMAGE_MIMES: [&str; 4] = ["image/png", "image/webp", "image/jpeg", "image/bmp"];
+
+    let run_cmd = |program: &str, args: &[&str]| -> Option<Vec<u8>> {
+        let output = std::process::Command::new(program)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        if output.status.success() && !output.stdout.is_empty() {
+            Some(output.stdout)
+        } else {
+            None
+        }
+    };
+
+    if has_wayland {
+        for mime in IMAGE_MIMES {
+            if let Some(bytes) = run_cmd("wl-paste", &["--no-newline", "--type", mime])
+                && let Ok(img) = decode_encoded_image_bytes(&bytes)
+            {
+                return Some(img);
+            }
+        }
+        if let Some(bytes) = run_cmd("wl-paste", &["--no-newline", "--type", "text/html"])
+            && let Ok(html) = String::from_utf8(bytes)
+            && let Some(Ok(img)) = decode_data_uri_image(&html)
+        {
+            return Some(img);
+        }
+    }
+
+    if has_x11 {
+        for mime in IMAGE_MIMES {
+            if let Some(bytes) = run_cmd("xclip", &["-selection", "clipboard", "-o", "-t", mime])
+                && let Ok(img) = decode_encoded_image_bytes(&bytes)
+            {
+                return Some(img);
+            }
+        }
+        if let Some(bytes) =
+            run_cmd("xclip", &["-selection", "clipboard", "-o", "-t", "text/html"])
+            && let Ok(html) = String::from_utf8(bytes)
+            && let Some(Ok(img)) = decode_data_uri_image(&html)
+        {
+            return Some(img);
+        }
+    }
+
+    None
+}
+
 /// Copies a surface (optionally limited to the selection bounds and with the
 /// coverage multiplied) into a [`ClipboardImage`].
 ///
@@ -704,5 +861,56 @@ mod tests {
         qoi.extend_from_slice(&1u32.to_be_bytes());
         qoi.extend_from_slice(&[4, 0]);
         assert!(ClipboardImage::from_encoded(&qoi).is_none());
+    }
+
+    #[test]
+    fn decode_encoded_and_data_uri_images_work_without_network() {
+        let mut png_bytes = Vec::new();
+        let img = image::RgbaImage::from_pixel(3, 2, image::Rgba([20, 120, 220, 255]));
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .expect("encode png");
+
+        let direct = decode_encoded_image_bytes(&png_bytes).expect("decode png");
+        assert_eq!((direct.width, direct.height), (3, 2));
+        assert_eq!(&direct.bytes[..4], &[20, 120, 220, 255]);
+
+        // Encode base64 using a tiny local helper for the test.
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut b64 = String::new();
+        for chunk in png_bytes.chunks(3) {
+            let b0 = u32::from(chunk[0]);
+            let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
+            let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            b64.push(ALPHABET[((n >> 18) & 63) as usize] as char);
+            b64.push(ALPHABET[((n >> 12) & 63) as usize] as char);
+            b64.push(if chunk.len() > 1 {
+                ALPHABET[((n >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            b64.push(if chunk.len() > 2 {
+                ALPHABET[(n & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+
+        let plain_uri = format!("data:image/png;base64,{b64}");
+        let decoded_uri = decode_data_uri_image(&plain_uri)
+            .expect("recognized data uri")
+            .expect("decoded data uri");
+        assert_eq!((decoded_uri.width, decoded_uri.height), (3, 2));
+
+        let html = format!(r#"<meta charset="utf-8"><img src="data:image/png;base64,{b64}" alt="x">"#);
+        let decoded_html = decode_data_uri_image(&html)
+            .expect("recognized html data uri")
+            .expect("decoded html data uri");
+        assert_eq!((decoded_html.width, decoded_html.height), (3, 2));
+
+        // Remote URLs must never be treated as data URIs or fetched.
+        assert!(decode_data_uri_image("https://example.com/pic.png").is_none());
     }
 }

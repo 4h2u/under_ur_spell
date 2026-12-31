@@ -174,10 +174,26 @@ struct LayerIn {
     adjustment: Option<EffectSpec>,
     #[serde(default = "default_adjustment_enabled")]
     adjustment_enabled: bool,
+    #[serde(default)]
+    greyout: bool,
+    #[serde(default = "default_greyout_color")]
+    greyout_color: [u8; 3],
 }
 
 fn default_adjustment_enabled() -> bool {
     true
+}
+
+fn default_greyout_color() -> [u8; 3] {
+    vpaint_core::DEFAULT_LAYER_GREYOUT_COLOR
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn is_default_greyout_color(color: &[u8; 3]) -> bool {
+    *color == vpaint_core::DEFAULT_LAYER_GREYOUT_COLOR
 }
 
 #[derive(Debug, Deserialize)]
@@ -204,6 +220,10 @@ struct GroupIn {
     visible: bool,
     opacity: f32,
     blend_mode: BlendMode,
+    #[serde(default)]
+    greyout: bool,
+    #[serde(default = "default_greyout_color")]
+    greyout_color: [u8; 3],
     children: Vec<ChildIn>,
 }
 
@@ -289,6 +309,10 @@ struct LayerOut {
     #[serde(skip_serializing_if = "Option::is_none")]
     adjustment: Option<EffectSpec>,
     adjustment_enabled: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    greyout: bool,
+    #[serde(skip_serializing_if = "is_default_greyout_color")]
+    greyout_color: [u8; 3],
 }
 
 #[derive(Debug, Serialize)]
@@ -307,6 +331,10 @@ struct GroupOut {
     visible: bool,
     opacity: f32,
     blend_mode: BlendMode,
+    #[serde(skip_serializing_if = "is_false")]
+    greyout: bool,
+    #[serde(skip_serializing_if = "is_default_greyout_color")]
+    greyout_color: [u8; 3],
     children: Vec<LayerOut>,
 }
 
@@ -653,6 +681,8 @@ fn decode_entry(entry: EntryIn, path: &str, width: u32, height: u32) -> anyhow::
             layer.visible = group.visible;
             layer.opacity = opacity;
             layer.blend_mode = group.blend_mode;
+            layer.greyout = group.greyout;
+            layer.greyout_color = group.greyout_color;
             Ok(layer)
         }
     }
@@ -674,6 +704,8 @@ fn decode_bitmap_layer(
         mask,
         adjustment,
         adjustment_enabled,
+        greyout,
+        greyout_color,
     } = layer;
     let opacity = checked_opacity(opacity, path)?;
     let png = decode_base64(path, &png_base64)?;
@@ -683,6 +715,8 @@ fn decode_bitmap_layer(
     layer.visible = visible;
     layer.opacity = opacity;
     layer.blend_mode = blend_mode;
+    layer.greyout = greyout;
+    layer.greyout_color = greyout_color;
     layer.mask = match mask {
         Some(mask) => {
             let png = decode_base64(path, &mask.png_base64)?;
@@ -836,6 +870,8 @@ fn encode_entry(layer: &Layer, index: usize, target: &Path) -> anyhow::Result<En
             visible: layer.visible,
             opacity: layer.opacity.clamp(0.0, 1.0),
             blend_mode: layer.blend_mode,
+            greyout: layer.greyout,
+            greyout_color: layer.greyout_color,
             children,
         }))
     } else {
@@ -882,6 +918,8 @@ fn encode_layer(layer: &Layer, layer_path: &str, target: &Path) -> anyhow::Resul
             .transpose()?,
         adjustment: layer.adjustment,
         adjustment_enabled: layer.adjustment_enabled,
+        greyout: layer.greyout,
+        greyout_color: layer.greyout_color,
     })
 }
 
@@ -969,6 +1007,11 @@ mod tests {
                 expected.opacity
             );
             assert_eq!(actual.blend_mode, expected.blend_mode, "{path}: blend_mode");
+            assert_eq!(actual.greyout, expected.greyout, "{path}: greyout");
+            assert_eq!(
+                actual.greyout_color, expected.greyout_color,
+                "{path}: greyout_color"
+            );
             assert_eq!(actual.is_group(), expected.is_group(), "{path}: is_group");
             assert_eq!(actual.surface, expected.surface, "{path}: surface");
             assert_layers_equal(
@@ -1874,5 +1917,33 @@ mod tests {
         let legacy_anim = legacy_anim.expect("legacy animation present");
         assert_eq!(legacy_anim.frames.len(), 3);
         assert!(legacy_anim.tags.is_empty());
+    }
+
+    #[test]
+    fn layer_greyout_roundtrips_and_omits_defaults() {
+        let dir = TestDir::new("greyout-roundtrip");
+        let path = dir.file("greyout.vpaint");
+
+        let mut doc = Document::new(4, 4);
+        doc.layers_mut()[0].set_greyout(true);
+        doc.layers_mut()[0].set_greyout_color([80, 140, 210]);
+        let idx = doc.add_layer("Plain");
+        assert!(!doc.layers()[idx].greyout);
+
+        save_project(&doc, &path).expect("save greyout project");
+        let raw = read_json(&path);
+        assert_eq!(raw["layers"][0]["greyout"], json!(true));
+        assert_eq!(raw["layers"][0]["greyout_color"], json!([80, 140, 210]));
+        assert!(raw["layers"][1].get("greyout").is_none());
+        assert!(raw["layers"][1].get("greyout_color").is_none());
+
+        let loaded = load_project(&path).expect("reload greyout project");
+        assert!(loaded.layers()[0].greyout);
+        assert_eq!(loaded.layers()[0].greyout_color, [80, 140, 210]);
+        assert!(!loaded.layers()[1].greyout);
+        assert_eq!(
+            loaded.layers()[1].greyout_color,
+            vpaint_core::DEFAULT_LAYER_GREYOUT_COLOR
+        );
     }
 }

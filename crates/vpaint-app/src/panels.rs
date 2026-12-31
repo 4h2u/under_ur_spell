@@ -1112,6 +1112,11 @@ impl super::app::EditorApp {
                             ui.checkbox(&mut self.view_mirror_y, "Mirror View Vertically");
                             ui.checkbox(&mut self.wrap_around_mode, "Wrap-Around Tiling Mode");
                             ui.separator();
+                            ui.checkbox(&mut self.paste_auto_select, "Auto-select after paste")
+                                .on_hover_text(
+                                    "Automatically select pasted content and show transform handles (like newly drawn rectangles). Uncheck to paste directly without selecting.",
+                                );
+                            ui.separator();
                             if crate::theme::button(ui, "Reset View Transform").clicked() {
                                 self.reset_view_transform();
                                 ui.close_menu();
@@ -1146,8 +1151,17 @@ impl super::app::EditorApp {
                             &mut self.krita_suite.show_macro_recorder,
                             "Action Macro Recorder",
                         );
-                        if crate::theme::button(ui, "Advanced Transform (Perspective / Warp / Cage)…").clicked() {
+                        let adv_allowed =
+                            !self.any_effect_or_ai_dialog_open() || self.krita_suite.transform.open;
+                        if ui
+                            .add_enabled(
+                                adv_allowed,
+                                egui::Button::new("Advanced Transform (Perspective / Warp / Cage)…"),
+                            )
+                            .clicked()
+                        {
                             self.krita_suite.transform.open = true;
+                            self.krita_suite.transform.live_preview = true;
                             ui.close_menu();
                         }
                         ui.separator();
@@ -4768,32 +4782,117 @@ impl super::app::EditorApp {
                                     );
                                 }
                                 let mut visible = row.visible;
-                                if ui
-                                    .checkbox(&mut visible, "")
-                                    .on_hover_text("Visible")
-                                    .changed()
-                                {
-                                    self.record_before_labeled("Layer: visibility");
-                                    self.set_layer_visible_at(&row.path, visible);
-                                }
-                                let label = if row.is_group {
-                                    format!("{}  [group · {} children]", row.name, row.child_count)
-                                } else {
-                                    row.name.clone()
-                                };
-                                let response = crate::theme::selectable(ui, row.selected, label)
-                                    .on_hover_text(if row.is_group {
-                                        "Select group (bitmap actions disabled)"
-                                    } else {
-                                        "Select layer"
+                                let mut row_opacity_pct = row.opacity.clamp(0.0, 1.0) * 100.0;
+                                let mut greyout_rgb = row.greyout_color;
+                                let accent = self.accent_color();
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .checkbox(&mut visible, "")
+                                            .on_hover_text("Visible")
+                                            .changed()
+                                        {
+                                            self.record_before_labeled("Layer: visibility");
+                                            self.set_layer_visible_at(&row.path, visible);
+                                        }
+                                        let label = if row.is_group {
+                                            format!(
+                                                "{}  [group · {} children]",
+                                                row.name, row.child_count
+                                            )
+                                        } else {
+                                            row.name.clone()
+                                        };
+                                        let response =
+                                            crate::theme::selectable(ui, row.selected, label)
+                                                .on_hover_text(if row.is_group {
+                                                    "Select group (bitmap actions disabled)"
+                                                } else {
+                                                    "Select layer"
+                                                });
+                                        if response.clicked() {
+                                            self.set_active_path(&row.path);
+                                        }
+                                        if response.double_clicked() {
+                                            // Double-clicking the layer name opens properties.
+                                            self.open_layer_properties_for_path(&row.path);
+                                        }
                                     });
-                                if response.clicked() {
-                                    self.set_active_path(&row.path);
-                                }
-                                if response.double_clicked() {
-                                    // Double-clicking the layer name opens properties.
-                                    self.open_layer_properties_for_path(&row.path);
-                                }
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        crate::theme::note_slider(ui.ctx());
+                                        let slider_resp = ui
+                                            .add_sized(
+                                                [96.0, 16.0],
+                                                egui::Slider::new(
+                                                    &mut row_opacity_pct,
+                                                    0.0..=100.0,
+                                                )
+                                                .fixed_decimals(0)
+                                                .suffix("%"),
+                                            )
+                                            .on_hover_text("Layer opacity");
+                                        if slider_resp.changed() {
+                                            if self.row_opacity_edit != Some(row.id) {
+                                                self.record_before_labeled("Layer: opacity");
+                                                self.row_opacity_edit = Some(row.id);
+                                            }
+                                            self.set_layer_opacity_at(
+                                                &row.path,
+                                                (row_opacity_pct / 100.0).clamp(0.0, 1.0),
+                                            );
+                                        }
+                                        if !slider_resp.dragged()
+                                            && self.row_opacity_edit == Some(row.id)
+                                        {
+                                            self.row_opacity_edit = None;
+                                        }
+
+                                        let greyout_btn = egui::Button::new(
+                                            egui::RichText::new("Greyout")
+                                                .small()
+                                                .color(if row.greyout {
+                                                    accent
+                                                } else {
+                                                    egui::Color32::from_gray(190)
+                                                }),
+                                        )
+                                        .stroke(egui::Stroke::new(
+                                            1.0_f32,
+                                            if row.greyout {
+                                                accent
+                                            } else {
+                                                egui::Color32::from_gray(85)
+                                            },
+                                        ))
+                                        .selected(row.greyout);
+                                        if ui
+                                            .add(greyout_btn)
+                                            .on_hover_text("Non-destructive greyout tint")
+                                            .clicked()
+                                        {
+                                            self.set_layer_greyout_at(&row.path, !row.greyout);
+                                        }
+
+                                        let color_resp = ui
+                                            .color_edit_button_srgb(&mut greyout_rgb)
+                                            .on_hover_text("Greyout color");
+                                        if color_resp.changed() {
+                                            if self.greyout_color_edit != Some(row.id) {
+                                                self.record_before_labeled("Layer: greyout color");
+                                                self.greyout_color_edit = Some(row.id);
+                                            }
+                                            self.set_layer_greyout_color_at(&row.path, greyout_rgb);
+                                        }
+                                        if !color_resp.has_focus()
+                                            && !color_resp.clicked()
+                                            && self.greyout_color_edit == Some(row.id)
+                                        {
+                                            self.greyout_color_edit = None;
+                                        }
+                                    });
+                                });
                             });
                         });
                     if let Some(source) = dropped {
@@ -4969,6 +5068,35 @@ impl super::app::EditorApp {
                 self.set_active_layer_alpha_lock(alpha_lock);
             }
         }
+        let active_path = self.active_path();
+        let active_id = self.doc.active_layer().id;
+        let mut greyout = self.doc.active_layer().greyout;
+        let mut greyout_color = self.doc.active_layer().greyout_color;
+        ui.horizontal(|ui| {
+            if ui
+                .checkbox(&mut greyout, "Greyout")
+                .on_hover_text("Non-destructive greyout tint over this layer")
+                .changed()
+            {
+                self.set_layer_greyout_at(&active_path, greyout);
+            }
+            let color_resp = ui
+                .color_edit_button_srgb(&mut greyout_color)
+                .on_hover_text("Greyout color");
+            if color_resp.changed() {
+                if self.greyout_color_edit != Some(active_id) {
+                    self.record_before_labeled("Layer: greyout color");
+                    self.greyout_color_edit = Some(active_id);
+                }
+                self.set_layer_greyout_color_at(&active_path, greyout_color);
+            }
+            if !color_resp.has_focus()
+                && !color_resp.clicked()
+                && self.greyout_color_edit == Some(active_id)
+            {
+                self.greyout_color_edit = None;
+            }
+        });
     }
 
     fn history_section(&mut self, ui: &mut egui::Ui) {

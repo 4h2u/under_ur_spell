@@ -1200,7 +1200,7 @@ pub(crate) fn image_info_rows(doc: &Document, gpu_backend: &str) -> Vec<(&'stati
 // ------------------------------------------------------------ Layer tree
 
 /// One row of the layers panel (top-level first at the top, children indented).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct LayerTreeRow {
     pub(crate) path: Vec<usize>,
     /// Stable layer id (also for group children) for the thumbnail cache.
@@ -1210,6 +1210,9 @@ pub(crate) struct LayerTreeRow {
     pub(crate) is_group: bool,
     pub(crate) group_collapsed: bool,
     pub(crate) visible: bool,
+    pub(crate) opacity: f32,
+    pub(crate) greyout: bool,
+    pub(crate) greyout_color: [u8; 3],
     pub(crate) selected: bool,
     pub(crate) child_count: usize,
 }
@@ -1234,6 +1237,9 @@ pub(crate) fn layer_tree_rows(
             is_group: layer.is_group(),
             group_collapsed: collapsed,
             visible: layer.visible,
+            opacity: layer.opacity,
+            greyout: layer.greyout,
+            greyout_color: layer.greyout_color,
             selected: active.len() == 1 && active[0] == top,
             child_count: layer.children().len(),
         });
@@ -1248,6 +1254,9 @@ pub(crate) fn layer_tree_rows(
                     is_group: false,
                     group_collapsed: false,
                     visible: child_layer.visible,
+                    opacity: child_layer.opacity,
+                    greyout: child_layer.greyout,
+                    greyout_color: child_layer.greyout_color,
                     selected: active.len() == 2 && active[0] == top && active[1] == child,
                     child_count: 0,
                 });
@@ -2784,6 +2793,7 @@ pub(crate) struct EditorApp {
     pub(crate) path_cursor: Option<Point>,
     pub(crate) path_stroke_width: f32,
     pub(crate) path_draw_stroke: bool,
+    pub(crate) paste_auto_select: bool,
     pub(crate) path_style: ShapeStyle,
     pub(crate) path_line_mode: vpaint_core::PathLineMode,
     pub(crate) path_smoothness: f32,
@@ -3263,6 +3273,10 @@ pub(crate) struct EditorApp {
 
     /// Prevents a slider drag from creating many history entries.
     pub(crate) opacity_edit: bool,
+    /// Layer ID currently dragging its inline opacity slider in the layers list.
+    pub(crate) row_opacity_edit: Option<LayerId>,
+    /// Layer ID currently editing its greyout color picker.
+    pub(crate) greyout_color_edit: Option<LayerId>,
     /// Allows the window to close (after a confirmed discard).
     pub(crate) allow_close: bool,
     pub(crate) window_title: String,
@@ -3595,6 +3609,7 @@ impl EditorApp {
             path_cursor: None,
             path_stroke_width: settings.path_stroke_width,
             path_draw_stroke: settings.path_draw_stroke,
+            paste_auto_select: settings.paste_auto_select,
             path_style: settings.path_style,
             path_line_mode: settings.path_line_mode,
             path_smoothness: settings.path_smoothness,
@@ -3990,6 +4005,8 @@ impl EditorApp {
             layer_transform_scale: 1.0,
             selection_mode: SelectionCombineMode::Replace,
             opacity_edit: false,
+            row_opacity_edit: None,
+            greyout_color_edit: None,
             allow_close: false,
             window_title: String::new(),
             sessions: Vec::new(),
@@ -4285,6 +4302,7 @@ impl EditorApp {
             gradient_transparency_mode: self.gradient_transparency_mode,
             crop_aspect: self.crop_aspect,
             path_draw_stroke: self.path_draw_stroke,
+            paste_auto_select: self.paste_auto_select,
             path_style: self.path_style,
             path_line_mode: self.path_line_mode,
             path_smoothness: self.path_smoothness,
@@ -5298,10 +5316,12 @@ impl EditorApp {
             || self.show_ai_interpolate_dialog
             || self.show_ai_colorize_dialog
             || self.show_reference_colorize_dialog
+            || self.krita_suite.transform.open
     }
 
     /// Drops the live preview and restores the base document.
     pub(crate) fn discard_live_effect_preview(&mut self) {
+        self.discard_advanced_transform_preview();
         if let Some(preview) = self.live_effect_preview.take() {
             let old_size = (self.doc.width(), self.doc.height());
             self.doc = preview.base;
@@ -5317,6 +5337,9 @@ impl EditorApp {
     pub(crate) fn finish_live_effect_preview(&mut self) {
         if !self.any_effect_dialog_open() && self.live_effect_preview.is_some() {
             self.discard_live_effect_preview();
+        }
+        if !self.krita_suite.transform.open && self.krita_suite.transform.preview_base.is_some() {
+            self.discard_advanced_transform_preview();
         }
         if !matches!(self.drag, Some(DragState::Gradient { .. })) && self.gradient_preview.is_some()
         {
@@ -5375,7 +5398,12 @@ impl EditorApp {
         if scribble_open {
             self.discard_scribble();
         }
+        let transform_open = self.krita_suite.transform.open;
+        if transform_open {
+            self.discard_advanced_transform_preview();
+        }
         let any = scribble_open
+            || transform_open
             || self.any_effect_dialog_open()
             || self.show_brightness_contrast
             || self.show_blur_dialog
@@ -5451,6 +5479,8 @@ impl EditorApp {
             || self.show_tween_dialog
             || self.color_popup_pos.is_some();
         if any {
+            self.krita_suite.transform.open = false;
+            self.discard_advanced_transform_preview();
             self.color_popup_pos = None;
             self.color_popup_drag_mode = 0;
             self.show_sprite_sheet_dialog = false;
@@ -5764,6 +5794,7 @@ impl EditorApp {
             || self.show_reference_colorize_dialog
             || self.show_sprite_sheet_dialog
             || self.show_tween_dialog
+            || self.krita_suite.transform.open
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
@@ -6626,23 +6657,25 @@ impl EditorApp {
 
     /// Pixel size of the newest clipboard image, if one is available.
     ///
-    /// Prefers the in-app copy (it keeps the original mask), then a test/system
-    /// clipboard image. Invalid or oversized images are ignored.
+    /// Prefers an explicit test override or the live OS clipboard (so copying an
+    /// image from a browser or external app always overrides an earlier in-app
+    /// copy). Falls back to `self.copied_from` when the OS clipboard cannot be
+    /// read or holds no image. Invalid or oversized images are ignored.
     pub(crate) fn clipboard_image_size(&mut self) -> Option<(u32, u32)> {
         let max = vpaint_io::MAX_IMAGE_DIMENSION as usize;
         let size = self
-            .copied_from
+            .clipboard_image_override
             .as_ref()
-            .map(|copied| (copied.image.width, copied.image.height))
-            .or_else(|| {
-                self.clipboard_image_override
-                    .as_ref()
-                    .map(|image| (image.width, image.height))
-            })
+            .map(|image| (image.width, image.height))
             .or_else(|| {
                 self.read_clipboard_image()
                     .ok()
                     .map(|image| (image.width, image.height))
+            })
+            .or_else(|| {
+                self.copied_from
+                    .as_ref()
+                    .map(|copied| (copied.image.width, copied.image.height))
             });
         size.and_then(|(width, height)| {
             if width == 0 || height == 0 || width > max || height > max {
@@ -9354,6 +9387,91 @@ mod tests {
         );
         assert!(app.paste_transform.is_none());
         assert!(app.status.contains("clipboard size"), "{}", app.status);
+    }
+
+    #[test]
+    fn external_clipboard_image_overrides_stale_in_app_copy_for_plus_tab() {
+        let mut app = EditorApp::test_new(Document::new(16, 16));
+        let in_app = crate::clipboard::ClipboardImage::new(5, 3, vec![1; 5 * 3 * 4]).expect("in-app");
+        app.copied_from = crate::clipboard::ClipboardCopy::new(in_app, None);
+        let external =
+            crate::clipboard::ClipboardImage::new(320, 240, vec![2; 320 * 240 * 4]).expect("ext");
+        app.clipboard_image_override = Some(external);
+        app.new_empty_tab();
+        assert_eq!((app.doc.width(), app.doc.height()), (320, 240));
+    }
+
+    #[test]
+    fn paste_auto_select_checkbox_controls_selection_and_tool_switch() {
+        let mut app = EditorApp::test_new(Document::new(32, 32));
+        let img = crate::clipboard::ClipboardImage::new(4, 4, vec![255; 4 * 4 * 4]).expect("img");
+        app.clipboard_image_override = Some(img);
+        app.tool = Tool::Brush;
+        app.paste_auto_select = false;
+        app.paste_layer_from_clipboard();
+        assert!(app.doc.selection().is_none());
+        assert!(app.paste_transform.is_none());
+        assert!(!app.paste_move_pending);
+        assert_eq!(app.tool, Tool::Brush);
+
+        app.paste_auto_select = true;
+        app.paste_layer_from_clipboard();
+        assert!(app.doc.selection().is_some());
+        assert!(app.paste_transform.is_some());
+        assert!(app.paste_move_pending);
+        assert_eq!(app.tool, Tool::Move);
+    }
+
+    #[test]
+    fn advanced_transform_live_preview_updates_cancels_and_applies_with_undo() {
+        let mut doc = Document::new(16, 16);
+        doc.active_layer_mut().surface.fill(Rgba8::TRANSPARENT);
+        for y in 4..12 {
+            for x in 4..12 {
+                doc.active_layer_mut()
+                    .surface
+                    .set(Point::new(x, y), Rgba8::opaque(220, 40, 40));
+            }
+        }
+        let original = doc.active_layer().surface.clone();
+        let mut app = EditorApp::test_new(doc);
+        app.krita_suite.transform.open = true;
+        app.krita_suite.transform.live_preview = true;
+        app.krita_suite.transform.mode = crate::krita_ui::AdvancedTransformMode::WarpMesh;
+        app.krita_suite.transform.warp_center = (0.25, 0.15);
+
+        let _ = app.update_advanced_transform_preview(true);
+        assert_ne!(app.doc.active_layer().surface, original);
+
+        // Cancel restores exact original pixels.
+        app.discard_advanced_transform_preview();
+        assert_eq!(app.doc.active_layer().surface, original);
+
+        // Preview again, then apply: Undo restores exact original pixels.
+        let _ = app.update_advanced_transform_preview(true);
+        assert_ne!(app.doc.active_layer().surface, original);
+        app.discard_advanced_transform_preview();
+        app.apply_advanced_transform();
+        assert_ne!(app.doc.active_layer().surface, original);
+        app.undo();
+        assert_eq!(app.doc.active_layer().surface, original);
+    }
+
+    #[test]
+    fn per_layer_opacity_and_greyout_actions_target_any_layer_with_undo() {
+        let mut app = EditorApp::test_new(Document::new(8, 8));
+        app.add_layer();
+        assert_eq!(app.active_path(), vec![1]);
+        app.set_layer_opacity_at(&[0], 0.42);
+        assert!((app.doc.layers()[0].opacity - 0.42).abs() < 1e-6);
+
+        app.set_layer_greyout_at(&[0], true);
+        assert!(app.doc.layers()[0].greyout);
+        app.set_layer_greyout_color_at(&[0], [90, 130, 210]);
+        assert_eq!(app.doc.layers()[0].greyout_color, [90, 130, 210]);
+
+        app.undo();
+        assert!(!app.doc.layers()[0].greyout);
     }
 
     #[test]

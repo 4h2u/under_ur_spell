@@ -152,6 +152,28 @@ impl LayerParams {
             None => Self::untinted(mode, first, has_layer, opacity),
         }
     }
+
+    const fn for_layer(
+        mode: u32,
+        first: u32,
+        has_layer: u32,
+        opacity: f32,
+        greyout: Option<[u8; 3]>,
+    ) -> Self {
+        match greyout {
+            Some([r, g, b]) => Self {
+                mode,
+                first,
+                has_layer,
+                opacity,
+                tint_r: r as u32,
+                tint_g: g as u32,
+                tint_b: b as u32,
+                tint_enabled: 2,
+            },
+            None => Self::untinted(mode, first, has_layer, opacity),
+        }
+    }
 }
 
 /// `std140`-compatible uniform block; must match `EffectParams` in effect.wgsl.
@@ -3820,11 +3842,12 @@ impl GpuEngine {
         let stride = self.uniform_stride as usize;
         let mut uniform_bytes = vec![0u8; pass_count * stride];
         for (slot, layer) in visible.iter().enumerate() {
-            let params = LayerParams::untinted(
+            let params = LayerParams::for_layer(
                 layer.blend_mode.shader_id(),
                 u32::from(slot == 0),
                 1,
                 layer.opacity.clamp(0.0, 1.0),
+                layer.greyout.then_some(layer.greyout_color),
             );
             let start = slot * stride;
             uniform_bytes[start..start + PARAMS_SIZE as usize]

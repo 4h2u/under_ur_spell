@@ -620,26 +620,40 @@ fn composite_layers(layers: &[Layer], width: u32, height: u32) -> Surface {
             && let Some(spec) = layer.adjustment
         {
             let adjusted = crate::effects::apply_effect(&out, &spec);
-            composite_over(&mut out, &adjusted, BlendMode::Normal, layer.opacity);
+            composite_over(&mut out, &adjusted, BlendMode::Normal, layer.opacity, None);
             continue;
         }
         if !layer.visible || !layer.opacity.is_finite() || layer.opacity <= 0.0 {
             continue;
         }
+        let greyout = layer.greyout.then_some(layer.greyout_color);
         if layer.is_group() {
             let group_surface = composite_layers(&layer.children, width, height);
-            composite_over(&mut out, &group_surface, layer.blend_mode, layer.opacity);
+            composite_over(
+                &mut out,
+                &group_surface,
+                layer.blend_mode,
+                layer.opacity,
+                greyout,
+            );
         } else if layer.mask.as_ref().is_some_and(|m| m.enabled) {
             let masked = layer.masked_surface();
-            composite_over(&mut out, &masked, layer.blend_mode, layer.opacity);
+            composite_over(&mut out, &masked, layer.blend_mode, layer.opacity, greyout);
         } else {
-            composite_over(&mut out, &layer.surface, layer.blend_mode, layer.opacity);
+            composite_over(
+                &mut out,
+                &layer.surface,
+                layer.blend_mode,
+                layer.opacity,
+                greyout,
+            );
         }
     }
     out
 }
 
-/// Blend `source` over `destination` with the layer's blend mode/opacity.
+/// Blend `source` over `destination` with the layer's blend mode/opacity and
+/// optional non-destructive greyout tint.
 /// Uses multi-core row parallelism plus fast paths for transparent pixels,
 /// transparent destination backdrops (`dst.a == 0`), and opaque Normal blends.
 fn composite_over(
@@ -647,6 +661,7 @@ fn composite_over(
     source: &Surface,
     blend_mode: BlendMode,
     opacity: f32,
+    greyout: Option<[u8; 3]>,
 ) {
     let opacity = if opacity.is_finite() {
         opacity.clamp(0.0, 1.0)
@@ -659,11 +674,15 @@ fn composite_over(
     let w = destination.width() as usize;
     let h = destination.height() as usize;
     if w != source.width() as usize || h != source.height() as usize {
-        for (dst, src) in destination.pixels_mut().iter_mut().zip(source.pixels()) {
-            if src.a == 0 {
+        for (dst, &raw_src) in destination.pixels_mut().iter_mut().zip(source.pixels()) {
+            if raw_src.a == 0 {
                 continue;
             }
-            *dst = blend_over(*dst, *src, blend_mode, opacity);
+            let src = match greyout {
+                Some(color) => crate::blend::greyout_pixel(raw_src, color),
+                None => raw_src,
+            };
+            *dst = blend_over(*dst, src, blend_mode, opacity);
         }
         return;
     }
@@ -672,10 +691,14 @@ fn composite_over(
     let opaque_normal = blend_mode == BlendMode::Normal && full_opacity;
     crate::parallel::par_rows_mut(destination.pixels_mut(), w, h, |y, dst_row| {
         let src_row = &src_px[y * w..(y + 1) * w];
-        for (dst, &src) in dst_row.iter_mut().zip(src_row) {
-            if src.a == 0 {
+        for (dst, &raw_src) in dst_row.iter_mut().zip(src_row) {
+            if raw_src.a == 0 {
                 continue;
             }
+            let src = match greyout {
+                Some(color) => crate::blend::greyout_pixel(raw_src, color),
+                None => raw_src,
+            };
             if (opaque_normal && src.a == 255) || (full_opacity && dst.a == 0) {
                 *dst = src;
             } else if dst.a == 0 {
@@ -856,6 +879,14 @@ impl<'a> RenderLayerRef<'a> {
         self.layer.blend_mode
     }
 
+    pub fn greyout(&self) -> bool {
+        self.layer.greyout
+    }
+
+    pub fn greyout_color(&self) -> [u8; 3] {
+        self.layer.greyout_color
+    }
+
     pub fn revision(&self) -> crate::layer::LayerRevision {
         self.layer.render_revision()
     }
@@ -870,6 +901,8 @@ impl<'a> RenderLayerRef<'a> {
             layer.visible = self.layer.visible;
             layer.opacity = self.layer.opacity;
             layer.blend_mode = self.layer.blend_mode;
+            layer.greyout = self.layer.greyout;
+            layer.greyout_color = self.layer.greyout_color;
             layer
         } else {
             let mut layer = self.layer.clone();
@@ -2174,11 +2207,21 @@ impl Document {
         };
         let mut merged = Surface::transparent(self.width, self.height);
         for (position, slot) in merged.pixels_mut().iter_mut().enumerate() {
-            let Some(lower_pixel) = lower_surface.pixels().get(position).copied() else {
+            let Some(lower_raw) = lower_surface.pixels().get(position).copied() else {
                 break;
             };
-            let Some(upper_pixel) = upper_surface.pixels().get(position).copied() else {
+            let Some(upper_raw) = upper_surface.pixels().get(position).copied() else {
                 break;
+            };
+            let lower_pixel = if lower.greyout {
+                crate::blend::greyout_pixel(lower_raw, lower.greyout_color)
+            } else {
+                lower_raw
+            };
+            let upper_pixel = if upper.greyout {
+                crate::blend::greyout_pixel(upper_raw, upper.greyout_color)
+            } else {
+                upper_raw
             };
             let base = lower_pixel.scaled_alpha(lower.opacity);
             *slot = blend_over(base, upper_pixel, upper.blend_mode, upper.opacity);
@@ -2189,6 +2232,8 @@ impl Document {
         lower.reduce_to_bitmap();
         lower.blend_mode = BlendMode::Normal;
         lower.opacity = 1.0;
+        lower.greyout = false;
+        lower.greyout_color = crate::layer::DEFAULT_LAYER_GREYOUT_COLOR;
         self.layers.remove(index);
         if self.active_path[0] >= index {
             if self.active_path[0] == index {
@@ -5475,6 +5520,53 @@ mod advanced_feature_tests {
             (preview.0.width(), preview.0.height()),
             freeform_output_dimensions_xy(7, 5, 17.0, 1.5, 0.75, 0.2, -0.1, 0.2).unwrap()
         );
+    }
+
+    #[test]
+    fn layer_greyout_affects_composite_merge_delta_and_thumbnail() {
+        let mut doc = Document::new(4, 4);
+        doc.layers_mut()[0].surface.fill(Rgba8::opaque(20, 40, 60));
+        let top = doc.add_layer("Lineart");
+        doc.layers_mut()[top].surface.fill(Rgba8::opaque(240, 10, 10));
+        let before_snap = doc.snapshot();
+        let plain_composite = doc.composite();
+
+        let tint = [80, 140, 210];
+        doc.layers_mut()[top].set_greyout(true);
+        doc.layers_mut()[top].set_greyout_color(tint);
+        let after_snap = doc.snapshot();
+        let greyed_composite = doc.composite();
+        let expected_top = crate::blend::greyout_pixel(Rgba8::opaque(240, 10, 10), tint);
+        assert_ne!(greyed_composite, plain_composite);
+        assert_eq!(greyed_composite.get(Point::new(0, 0)), Some(expected_top));
+
+        // Thumbnail fast path applies greyout identically.
+        let thumb = crate::onion::composite_thumbnail_fast(&doc, 2, 2);
+        assert_eq!(thumb.get(Point::new(0, 0)), Some(expected_top));
+
+        // History delta tracks greyout and greyout_color changes cleanly.
+        let mut history = crate::history::History::new(16);
+        history.record_transition_labeled(before_snap, after_snap, "greyout");
+        let undone = history.undo(&doc).expect("undo greyout");
+        assert!(!undone.layers[top].greyout);
+        assert_eq!(
+            undone.layers[top].greyout_color,
+            crate::layer::DEFAULT_LAYER_GREYOUT_COLOR
+        );
+        let mut undone_doc = doc.clone();
+        undone_doc.restore(undone);
+        let redone = history.redo(&undone_doc).expect("redo greyout");
+        assert!(redone.layers[top].greyout);
+        assert_eq!(redone.layers[top].greyout_color, tint);
+
+        // merge_down bakes greyout into the resulting bitmap and clears greyout metadata.
+        assert!(doc.merge_down(top));
+        assert!(!doc.layers()[0].greyout);
+        assert_eq!(
+            doc.layers()[0].greyout_color,
+            crate::layer::DEFAULT_LAYER_GREYOUT_COLOR
+        );
+        assert_eq!(doc.layers()[0].surface.get(Point::new(0, 0)), Some(expected_top));
     }
 }
 use std::borrow::Cow;

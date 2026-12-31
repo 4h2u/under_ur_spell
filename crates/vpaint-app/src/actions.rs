@@ -4677,6 +4677,49 @@ impl EditorApp {
         }
     }
 
+    /// Set the opacity of any tree node (the caller records history).
+    pub(crate) fn set_layer_opacity_at(&mut self, path: &[usize], opacity: f32) {
+        if let Some(layer) = crate::app::layer_at_path_mut(&mut self.doc, path) {
+            layer.set_opacity(opacity);
+            self.dirty = true;
+            self.gpu_dirty = true;
+        }
+    }
+
+    /// Toggle non-destructive greyout on any tree node (records undo on change).
+    pub(crate) fn set_layer_greyout_at(&mut self, path: &[usize], greyout: bool) {
+        let Some(current) = crate::app::layer_at_path(&self.doc, path).map(|l| l.greyout) else {
+            return;
+        };
+        if current == greyout {
+            return;
+        }
+        self.record_before_labeled(if greyout {
+            "Layer: greyout on"
+        } else {
+            "Layer: greyout off"
+        });
+        if let Some(layer) = crate::app::layer_at_path_mut(&mut self.doc, path) {
+            layer.set_greyout(greyout);
+            self.dirty = true;
+            self.gpu_dirty = true;
+        }
+        self.status = if greyout {
+            "Layer greyout enabled".to_owned()
+        } else {
+            "Layer greyout disabled".to_owned()
+        };
+    }
+
+    /// Set the greyout tint color on any tree node (the caller records history).
+    pub(crate) fn set_layer_greyout_color_at(&mut self, path: &[usize], color: [u8; 3]) {
+        if let Some(layer) = crate::app::layer_at_path_mut(&mut self.doc, path) {
+            layer.set_greyout_color(color);
+            self.dirty = true;
+            self.gpu_dirty = true;
+        }
+    }
+
     /// Set the opacity of the active node (group or bitmap).
     pub(crate) fn set_active_layer_opacity(&mut self, opacity: f32) {
         let path = self.active_path();
@@ -6125,15 +6168,30 @@ impl EditorApp {
         if let Some(image) = self.clipboard_image_override.clone() {
             return Ok(image);
         }
-        let mut clipboard =
-            arboard::Clipboard::new().map_err(|err| format!("Clipboard not available: {err}"))?;
+        let mut clipboard = match arboard::Clipboard::new() {
+            Ok(clipboard) => clipboard,
+            Err(err) => {
+                #[cfg(target_os = "linux")]
+                if let Some(image) = crate::clipboard::read_linux_external_clipboard_image() {
+                    return Ok(image);
+                }
+                return Err(format!("Clipboard not available: {err}"));
+            }
+        };
         match clipboard.get_image() {
             Ok(image) => crate::clipboard::ClipboardImage::from_arboard(&image)
                 .ok_or_else(|| "invalid image data in the clipboard".to_owned()),
             Err(image_error) => {
+                #[cfg(target_os = "linux")]
+                if let Some(image) = crate::clipboard::read_linux_external_clipboard_image() {
+                    return Ok(image);
+                }
                 let Ok(text) = clipboard.get_text() else {
                     return Err(format!("no image in the clipboard ({image_error})"));
                 };
+                if let Some(result) = crate::clipboard::decode_data_uri_image(&text) {
+                    return result;
+                }
                 let Some(path) = crate::clipboard::local_path_from_text(&text) else {
                     return Err(format!(
                         "no image; clipboard contains text or a non-local URL ({image_error})"
@@ -6250,8 +6308,6 @@ impl EditorApp {
         }
         let width = self.doc.width();
         let height = self.doc.height();
-        let selection =
-            crate::clipboard::pasted_selection(copied.as_ref(), &image, at, width, height);
         let layer_path = self.active_path();
         let layer_base = self.doc.active_layer().surface.clone();
         self.record_before_labeled("Paste");
@@ -6259,35 +6315,56 @@ impl EditorApp {
             .active_layer_mut()
             .surface
             .blit(&content, at, BlendMode::Normal, 1.0);
-        self.doc.set_selection(Some(selection));
-        self.paste_transform = Some(crate::app::PasteTransform::new(
-            content.clone(),
-            self.doc.selection().expect("paste selection"),
-            layer_base,
-            layer_path,
-            at,
-            previous_tool,
-            previous_dirty,
-            history_undo_len,
-        ));
-        self.paste_drag = None;
-        self.tool = Tool::Move;
-        self.paste_move_pending = true;
+        if self.paste_auto_select {
+            let selection =
+                crate::clipboard::pasted_selection(copied.as_ref(), &image, at, width, height);
+            self.doc.set_selection(Some(selection));
+            self.paste_transform = Some(crate::app::PasteTransform::new(
+                content.clone(),
+                self.doc.selection().expect("paste selection"),
+                layer_base,
+                layer_path,
+                at,
+                previous_tool,
+                previous_dirty,
+                history_undo_len,
+            ));
+            self.paste_drag = None;
+            self.tool = Tool::Move;
+            self.paste_move_pending = true;
+            self.status = format!(
+                "Pasted into {} ({}×{}) at ({}, {}) — Paste/Move: drag = move, corners/edges = scale, top handle = rotate; Esc = cancel",
+                if into_new_layer {
+                    "new layer"
+                } else {
+                    "active layer"
+                },
+                content.width(),
+                content.height(),
+                at.x,
+                at.y,
+            );
+        } else {
+            self.paste_transform = None;
+            self.paste_drag = None;
+            self.paste_move_pending = false;
+            self.status = format!(
+                "Pasted into {} ({}×{}) at ({}, {})",
+                if into_new_layer {
+                    "new layer"
+                } else {
+                    "active layer"
+                },
+                content.width(),
+                content.height(),
+                at.x,
+                at.y,
+            );
+        }
         self.dirty = true;
         self.gpu_dirty = true;
+        self.clear_partial_upload();
         self.error = None;
-        self.status = format!(
-            "Pasted into {} ({}×{}) at ({}, {}) — Paste/Move: drag = move, corners/edges = scale, top handle = rotate; Esc = cancel",
-            if into_new_layer {
-                "new layer"
-            } else {
-                "active layer"
-            },
-            content.width(),
-            content.height(),
-            at.x,
-            at.y,
-        );
     }
 
     /// Renders the current paste transform from the original data. Move/scale/rotate

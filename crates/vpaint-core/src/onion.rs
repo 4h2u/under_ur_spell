@@ -279,6 +279,8 @@ fn hash_layer_render_state(hasher: &mut DefaultHasher, layer: &Layer) {
     layer.visible.hash(hasher);
     layer.opacity.to_bits().hash(hasher);
     (layer.blend_mode as u8).hash(hasher);
+    layer.greyout.hash(hasher);
+    layer.greyout_color.hash(hasher);
     layer.adjustment_enabled.hash(hasher);
     let rev = layer.surface.revision();
     rev.identity.hash(hasher);
@@ -332,12 +334,17 @@ fn composite_layers_at_thumb_size(
             continue;
         }
         let opacity = layer.opacity.clamp(0.0, 1.0);
+        let greyout = layer.greyout.then_some(layer.greyout_color);
         if layer.is_group() {
             let group_thumb = composite_layers_at_thumb_size(layer.children(), thumb_w, thumb_h);
-            for (dst, &src) in out.pixels_mut().iter_mut().zip(group_thumb.pixels()) {
-                if src.a == 0 {
+            for (dst, &raw_src) in out.pixels_mut().iter_mut().zip(group_thumb.pixels()) {
+                if raw_src.a == 0 {
                     continue;
                 }
+                let src = match greyout {
+                    Some(color) => crate::blend::greyout_pixel(raw_src, color),
+                    None => raw_src,
+                };
                 if dst.a == 0 && opacity >= 1.0 {
                     *dst = src;
                 } else {
@@ -369,10 +376,14 @@ fn composite_layers_at_thumb_size(
                 layer_thumb = scaled_mask.apply(&layer_thumb);
             }
             debug_assert_eq!(layer_thumb.pixels().len(), w * h);
-            for (dst, &src) in out.pixels_mut().iter_mut().zip(layer_thumb.pixels()) {
-                if src.a == 0 {
+            for (dst, &raw_src) in out.pixels_mut().iter_mut().zip(layer_thumb.pixels()) {
+                if raw_src.a == 0 {
                     continue;
                 }
+                let src = match greyout {
+                    Some(color) => crate::blend::greyout_pixel(raw_src, color),
+                    None => raw_src,
+                };
                 if dst.a == 0 && opacity >= 1.0 {
                     *dst = src;
                 } else {

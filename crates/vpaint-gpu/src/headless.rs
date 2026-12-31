@@ -7209,3 +7209,63 @@ fn onion_cache_skips_ghost_uploads_across_partial_brush_dabs_and_playback_loops(
     assert_eq!(engine.last_upload_bytes(), 0);
 }
 
+#[test]
+fn gpu_layer_greyout_matches_cpu_reference_with_zero_reuploads() {
+    let Some(mut engine) = headless_engine() else {
+        return;
+    };
+    let mut doc = Document::new(9, 7);
+    doc.layers_mut()[0].surface = Surface::new(9, 7, Rgba8::opaque(25, 45, 70));
+    let top = doc.add_layer("Ink");
+    for y in 0..7 {
+        for x in 0..9 {
+            let idx = (y * 9 + x) as u32;
+            let a = match idx % 3 {
+                0 => 0,
+                1 => 255,
+                _ => 150,
+            };
+            doc.layers_mut()[top].surface.set(
+                Point::new(x, y),
+                Rgba8::new((idx * 29) as u8, (idx * 67) as u8, (idx * 113) as u8, a),
+            );
+        }
+    }
+
+    // Initial untinted composite uploads both layers.
+    engine.composite(&doc);
+    assert_eq!(engine.last_layer_uploads(), 2);
+
+    // Enabling greyout and changing color runs in uniform shader with ZERO texture re-uploads.
+    let tint = [80, 140, 210];
+    doc.layers_mut()[top].set_greyout(true);
+    doc.layers_mut()[top].set_greyout_color(tint);
+    doc.layers_mut()[top].set_opacity(0.75);
+    engine.composite(&doc);
+    assert_eq!(engine.last_layer_uploads(), 0);
+
+    let gpu_rgba = engine.read_display_rgba();
+    let cpu_expected = doc.composite();
+    for (i, (gpu_px, cpu_px)) in gpu_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(cpu_expected.pixels())
+        .enumerate()
+    {
+        let diff = |a: u8, b: u8| (i32::from(a) - i32::from(b)).abs();
+        assert!(
+            diff(gpu_px[0], cpu_px.r) <= 1
+                && diff(gpu_px[1], cpu_px.g) <= 1
+                && diff(gpu_px[2], cpu_px.b) <= 1
+                && diff(gpu_px[3], cpu_px.a) <= 1,
+            "pixel {i}: gpu={gpu_px:?} cpu={cpu_px:?}"
+        );
+    }
+
+    // Changing greyout color again also triggers 0 uploads.
+    doc.layers_mut()[top].set_greyout_color([220, 120, 60]);
+    engine.composite(&doc);
+    assert_eq!(engine.last_layer_uploads(), 0);
+}
+

@@ -15,8 +15,16 @@ pub(crate) const MAX_THUMBNAIL_SIZE: u32 = 48;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ThumbnailRevision {
-    Bitmap(SurfaceRevision),
-    Group(Vec<(LayerId, SurfaceRevision, bool, u32, BlendMode)>),
+    Bitmap {
+        surface: SurfaceRevision,
+        greyout: bool,
+        greyout_color: [u8; 3],
+    },
+    Group {
+        greyout: bool,
+        greyout_color: [u8; 3],
+        children: Vec<(LayerId, SurfaceRevision, bool, u32, BlendMode, bool, [u8; 3])>,
+    },
 }
 
 struct CachedThumbnail {
@@ -71,16 +79,29 @@ pub(crate) fn thumbnail_dimensions(width: u32, height: u32) -> (u32, u32) {
 }
 
 /// Builds the thumbnail as unpremultiplied RGBA (bilinearly downscaled).
+#[cfg(test)]
 pub(crate) fn thumbnail_image(surface: &Surface) -> Option<egui::ColorImage> {
+    thumbnail_image_with_greyout(surface, None)
+}
+
+pub(crate) fn thumbnail_image_with_greyout(
+    surface: &Surface,
+    greyout: Option<[u8; 3]>,
+) -> Option<egui::ColorImage> {
     let (width, height) = thumbnail_dimensions(surface.width(), surface.height());
     if width == 0 || height == 0 {
         return None;
     }
-    let thumb = if (width, height) == (surface.width(), surface.height()) {
+    let mut thumb = if (width, height) == (surface.width(), surface.height()) {
         surface.clone()
     } else {
         surface.resampled(width, height, ResampleFilter::Bilinear)
     };
+    if let Some(color) = greyout {
+        for pixel in thumb.pixels_mut() {
+            *pixel = vpaint_core::greyout_pixel(*pixel, color);
+        }
+    }
     Some(egui::ColorImage::from_rgba_unmultiplied(
         [width as usize, height as usize],
         thumb.as_bytes(),
@@ -88,8 +109,10 @@ pub(crate) fn thumbnail_image(surface: &Surface) -> Option<egui::ColorImage> {
 }
 
 fn group_thumbnail_revision(layer: &Layer) -> ThumbnailRevision {
-    ThumbnailRevision::Group(
-        layer
+    ThumbnailRevision::Group {
+        greyout: layer.greyout,
+        greyout_color: layer.greyout_color,
+        children: layer
             .children()
             .iter()
             .map(|child| {
@@ -99,10 +122,12 @@ fn group_thumbnail_revision(layer: &Layer) -> ThumbnailRevision {
                     child.visible,
                     child.opacity.to_bits(),
                     child.blend_mode,
+                    child.greyout,
+                    child.greyout_color,
                 )
             })
             .collect(),
-    )
+    }
 }
 
 fn upsert_thumbnail(
@@ -111,8 +136,9 @@ fn upsert_thumbnail(
     id: LayerId,
     revision: ThumbnailRevision,
     surface: &Surface,
+    greyout: Option<[u8; 3]>,
 ) -> bool {
-    let Some(image) = thumbnail_image(surface) else {
+    let Some(image) = thumbnail_image_with_greyout(surface, greyout) else {
         return false;
     };
     let size = [image.size[0], image.size[1]];
@@ -170,28 +196,46 @@ pub(crate) fn refresh_thumbnail_cache(
             if group_cached {
                 keep.insert(layer.id);
             } else if let Some(composite) = doc.composite_group(top)
-                && upsert_thumbnail(ctx, cache, layer.id, group_rev, &composite)
+                && upsert_thumbnail(
+                    ctx,
+                    cache,
+                    layer.id,
+                    group_rev,
+                    &composite,
+                    layer.greyout.then_some(layer.greyout_color),
+                )
             {
                 keep.insert(layer.id);
             }
             for child in layer.children() {
-                let child_rev = ThumbnailRevision::Bitmap(child.surface.revision());
+                let child_greyout = child.greyout.then_some(child.greyout_color);
+                let child_rev = ThumbnailRevision::Bitmap {
+                    surface: child.surface.revision(),
+                    greyout: child.greyout,
+                    greyout_color: child.greyout_color,
+                };
                 let child_cached = cache
                     .textures
                     .get(&child.id)
                     .is_some_and(|entry| entry.revision == child_rev);
-                if child_cached || upsert_thumbnail(ctx, cache, child.id, child_rev, &child.surface)
+                if child_cached
+                    || upsert_thumbnail(ctx, cache, child.id, child_rev, &child.surface, child_greyout)
                 {
                     keep.insert(child.id);
                 }
             }
         } else {
-            let rev = ThumbnailRevision::Bitmap(layer.surface.revision());
+            let greyout = layer.greyout.then_some(layer.greyout_color);
+            let rev = ThumbnailRevision::Bitmap {
+                surface: layer.surface.revision(),
+                greyout: layer.greyout,
+                greyout_color: layer.greyout_color,
+            };
             let cached = cache
                 .textures
                 .get(&layer.id)
                 .is_some_and(|entry| entry.revision == rev);
-            if cached || upsert_thumbnail(ctx, cache, layer.id, rev, &layer.surface) {
+            if cached || upsert_thumbnail(ctx, cache, layer.id, rev, &layer.surface, greyout) {
                 keep.insert(layer.id);
             }
         }

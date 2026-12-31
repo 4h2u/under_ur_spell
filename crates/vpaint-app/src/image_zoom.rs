@@ -106,6 +106,8 @@ fn hash_layer(layer: &vpaint_core::Layer, hasher: &mut DefaultHasher) {
     layer.visible.hash(hasher);
     layer.opacity.to_bits().hash(hasher);
     std::mem::discriminant(&layer.blend_mode).hash(hasher);
+    layer.greyout.hash(hasher);
+    layer.greyout_color.hash(hasher);
     if layer.is_group() {
         for child in layer.children() {
             hash_layer(child, hasher);

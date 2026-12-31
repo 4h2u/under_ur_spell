@@ -287,7 +287,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     var src_rgb = raw_src.rgb;
-    if (params.tint_enabled != 0u) {
+    if (params.tint_enabled == 1u) {
         let pr = u32(round(clamp(raw_src.r, 0.0, 1.0) * 255.0));
         let pg = u32(round(clamp(raw_src.g, 0.0, 1.0) * 255.0));
         let pb = u32(round(clamp(raw_src.b, 0.0, 1.0) * 255.0));
@@ -295,6 +295,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             f32((pr * 64u + params.tint_r * 191u + 127u) / 255u) / 255.0,
             f32((pg * 64u + params.tint_g * 191u + 127u) / 255u) / 255.0,
             f32((pb * 64u + params.tint_b * 191u + 127u) / 255u) / 255.0,
+        );
+    } else if (params.tint_enabled == 2u) {
+        let pr = u32(round(clamp(raw_src.r, 0.0, 1.0) * 255.0));
+        let pg = u32(round(clamp(raw_src.g, 0.0, 1.0) * 255.0));
+        let pb = u32(round(clamp(raw_src.b, 0.0, 1.0) * 255.0));
+        let luma = (pr * 77u + pg * 150u + pb * 29u + 128u) >> 8u;
+        src_rgb = vec3<f32>(
+            f32((luma * 89u + params.tint_r * 166u + 127u) / 255u) / 255.0,
+            f32((luma * 89u + params.tint_g * 166u + 127u) / 255u) / 255.0,
+            f32((luma * 89u + params.tint_b * 166u + 127u) / 255u) / 255.0,
         );
     }
 

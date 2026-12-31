@@ -138,6 +138,9 @@ impl std::io::Write for SpecFingerprintWriter {
     }
 }
 
+/// Default neutral gray tint for non-destructive per-layer greyout.
+pub const DEFAULT_LAYER_GREYOUT_COLOR: [u8; 3] = [140, 140, 140];
+
 /// One layer: either a bitmap (pixels with `opacity`/`blend_mode` applied by the
 /// compositor) or a group of bitmap children (one nesting level in v0.4).
 ///
@@ -155,6 +158,11 @@ pub struct Layer {
     /// When true, painting tools preserve each pixel's existing alpha channel
     /// (Krita / Photoshop "Alpha Lock" / "Preserve Alpha").
     pub alpha_lock: bool,
+    /// When true, the compositor non-destructively greys out this layer toward
+    /// [`Self::greyout_color`] while keeping alpha and contrast readable.
+    pub greyout: bool,
+    /// RGB tint color used when [`Self::greyout`] is enabled.
+    pub greyout_color: [u8; 3],
     pub surface: Surface,
     pub mask: Option<LayerMask>,
     pub adjustment: Option<EffectSpec>,
@@ -202,6 +210,8 @@ impl Layer {
             opacity: 1.0,
             blend_mode: BlendMode::Normal,
             alpha_lock: false,
+            greyout: false,
+            greyout_color: DEFAULT_LAYER_GREYOUT_COLOR,
             surface,
             mask: None,
             adjustment: None,
@@ -232,6 +242,8 @@ impl Layer {
             opacity: 1.0,
             blend_mode: BlendMode::Normal,
             alpha_lock: false,
+            greyout: false,
+            greyout_color: DEFAULT_LAYER_GREYOUT_COLOR,
             surface: Surface::transparent(width, height),
             mask: None,
             adjustment: None,
@@ -280,6 +292,14 @@ impl Layer {
 
     pub fn set_alpha_lock(&mut self, locked: bool) {
         self.alpha_lock = locked;
+    }
+
+    pub fn set_greyout(&mut self, greyout: bool) {
+        self.greyout = greyout;
+    }
+
+    pub fn set_greyout_color(&mut self, color: [u8; 3]) {
+        self.greyout_color = color;
     }
 
     /// A layer contributes to the composite only if it is visible and has
