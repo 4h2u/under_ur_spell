@@ -4501,7 +4501,9 @@ impl EditorApp {
         }
 
         if self.paste_transform.is_some() {
-            self.interact_paste_transform(ctx, response);
+            if self.color_popup_pos.is_none() {
+                self.interact_paste_transform(ctx, response);
+            }
             return;
         }
 

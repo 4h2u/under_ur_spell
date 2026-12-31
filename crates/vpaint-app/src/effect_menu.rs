@@ -1093,12 +1093,51 @@ impl EditorApp {
         let button_width = effect_row_button_width(ui, ids);
         let accent = self.accent_color();
         let dialog_open = self.any_effect_or_ai_dialog_open();
+        let menu_right_x = ui.max_rect().right();
         for &id in ids {
             ui.push_id(id.as_str(), |ui| {
                 let row_id = ui.id();
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let can_invoke = !dialog_open && (has_active || !id.is_favoritable());
+                let can_invoke = !dialog_open && (has_active || !id.is_favoritable());
+                if always_show_icons {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let effect_resp = ui
+                            .add_enabled(
+                                can_invoke,
+                                crate::theme::CornerButton::new(id.label())
+                                    .no_wrap()
+                                    .min_width(button_width),
+                            )
+                            .on_disabled_hover_text(if dialog_open {
+                                "Close the active effect dialog first."
+                            } else {
+                                "Requires an active bitmap layer."
+                            });
+                        if effect_resp.clicked() {
+                            self.invoke_effect_menu(id);
+                            ui.close_menu();
+                        }
+                        if id.is_favoritable() {
+                            let is_fav = self.is_favorite_effect(id);
+                            let icon = CategoryIcon::for_category(id.category());
+                            if favorite_icon_toggle_button(
+                                ui,
+                                row_id,
+                                icon,
+                                is_fav,
+                                true,
+                                effect_resp.rect,
+                                effect_resp.hovered() || effect_resp.has_focus(),
+                                accent,
+                                id.label(),
+                            )
+                            .clicked()
+                            {
+                                self.toggle_favorite_effect(id);
+                            }
+                        }
+                    });
+                } else {
                     let effect_resp = ui
                         .add_enabled(
                             can_invoke,
@@ -1118,26 +1157,22 @@ impl EditorApp {
                     if id.is_favoritable() {
                         let is_fav = self.is_favorite_effect(id);
                         let icon = CategoryIcon::for_category(id.category());
-                        // Keep the menu open when toggling favorites so users can
-                        // star or unstar multiple effects in one pass, and allow
-                        // organizing favorites even while a layer group is selected.
-                        if favorite_icon_toggle_button(
+                        let anchor_x = effect_resp.rect.max.x.max(menu_right_x);
+                        if favorite_icon_hover_popout(
                             ui,
                             row_id,
                             icon,
                             is_fav,
-                            always_show_icons,
                             effect_resp.rect,
+                            anchor_x,
                             effect_resp.hovered() || effect_resp.has_focus(),
                             accent,
                             id.label(),
-                        )
-                        .clicked()
-                        {
+                        ) {
                             self.toggle_favorite_effect(id);
                         }
                     }
-                });
+                }
             });
         }
     }
@@ -1760,6 +1795,104 @@ fn favorite_icon_toggle_button(
         format!("Add {clean_name} to Favorites")
     };
     response.on_hover_text(tooltip)
+}
+
+/// Floating per-row favorite icon tab rendered directly beside the hovered
+/// effect row so normal categories never reserve an empty black side column.
+#[allow(clippy::too_many_arguments)]
+fn favorite_icon_hover_popout(
+    ui: &mut egui::Ui,
+    row_id: egui::Id,
+    icon: CategoryIcon,
+    is_favorite: bool,
+    effect_rect: egui::Rect,
+    anchor_right_x: f32,
+    effect_hovered: bool,
+    accent: egui::Color32,
+    label: &str,
+) -> bool {
+    let tab_w = 32.0;
+    let tab_h = effect_rect.height().max(26.0);
+    let screen = ui.ctx().screen_rect();
+    let tab_x = if anchor_right_x + 4.0 + tab_w <= screen.max.x {
+        anchor_right_x + 4.0
+    } else {
+        (effect_rect.min.x - 4.0 - tab_w).max(screen.min.x)
+    };
+    let tab_rect = egui::Rect::from_min_size(
+        egui::pos2(tab_x, effect_rect.min.y),
+        egui::vec2(tab_w, tab_h),
+    );
+    // Bridge between the effect button and the popout tab so moving the pointer
+    // horizontally onto the like icon never drops hover.
+    let hover_bridge = effect_rect.union(tab_rect).expand2(egui::vec2(2.0, 0.0));
+    let pointer_in_row = ui
+        .ctx()
+        .input(|i| i.pointer.hover_pos())
+        .is_some_and(|pos| hover_bridge.contains(pos));
+    let show_icon = effect_hovered || pointer_in_row;
+    let visibility = ui
+        .ctx()
+        .animate_bool_with_time(row_id.with("fav_icon_reveal"), show_icon, 0.10);
+
+    if visibility <= 0.01 {
+        return false;
+    }
+
+    let bg = ui.visuals().window_fill().gamma_multiply(visibility);
+    let mut clicked = false;
+    egui::Area::new(row_id.with("fav_popout"))
+        .order(egui::Order::Tooltip)
+        .fixed_pos(tab_rect.min)
+        .interactable(true)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::NONE
+                .fill(bg)
+                .corner_radius(egui::CornerRadius::same(7))
+                .shadow(egui::epaint::Shadow {
+                    offset: [2, 2],
+                    blur: 6,
+                    spread: 0,
+                    color: egui::Color32::from_black_alpha((70.0 * visibility).round() as u8),
+                })
+                .show(ui, |ui| {
+                    let (rect, response) =
+                        ui.allocate_exact_size(egui::vec2(tab_w, tab_h), egui::Sense::click());
+                    let icon_hovered = response.hovered() || response.highlighted();
+                    let pressed = response.is_pointer_button_down_on();
+                    let scale = if pressed {
+                        0.92
+                    } else if icon_hovered {
+                        1.08
+                    } else {
+                        1.0
+                    };
+                    let base_color = if is_favorite || icon_hovered || pressed {
+                        accent
+                    } else if ui.visuals().dark_mode {
+                        egui::Color32::WHITE
+                    } else {
+                        ui.visuals().text_color()
+                    };
+                    paint_category_icon(
+                        ui.painter(),
+                        icon,
+                        rect.center(),
+                        8.4 * scale,
+                        base_color.gamma_multiply(visibility),
+                    );
+                    let clean_name = clean_effect_name(label);
+                    let tooltip = if is_favorite {
+                        format!("Remove {clean_name} from Favorites")
+                    } else {
+                        format!("Add {clean_name} to Favorites")
+                    };
+                    if response.on_hover_text(tooltip).clicked() {
+                        clicked = true;
+                    }
+                });
+        });
+    clicked
 }
 
 #[cfg(test)]

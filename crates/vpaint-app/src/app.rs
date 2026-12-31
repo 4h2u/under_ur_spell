@@ -5802,12 +5802,54 @@ impl EditorApp {
 
     /// Updates the currently targeted color (`color` or `color2`) and syncs `color_hex_input`.
     pub(crate) fn set_active_popup_color(&mut self, color: Rgba8) {
-        match self.color_target {
-            crate::color_ui::ColorTarget::Primary => self.color = color,
-            crate::color_ui::ColorTarget::Secondary => self.color2 = color,
-        }
+        let changed = match self.color_target {
+            crate::color_ui::ColorTarget::Primary => {
+                let c = self.color != color;
+                self.color = color;
+                c
+            }
+            crate::color_ui::ColorTarget::Secondary => {
+                let c = self.color2 != color;
+                self.color2 = color;
+                c
+            }
+        };
         self.color_hex_input = crate::color_ui::format_hex(color);
         self.color_hex_invalid = false;
+        if changed {
+            self.sync_live_previews_after_color_change();
+        }
+    }
+
+    /// Refreshes any active live canvas preview (floating shape, floating text,
+    /// live flood-fill, or live recolor) immediately when the user edits color
+    /// via the middle-click popup or color swap.
+    pub(crate) fn sync_live_previews_after_color_change(&mut self) {
+        if self.floating_shape.is_some() {
+            self.refresh_floating_shape();
+        }
+        if self.paste_transform.as_ref().is_some_and(|s| s.is_text) {
+            if self.color_target == crate::color_ui::ColorTarget::Primary
+                && self.text_params.color != self.color
+            {
+                self.text_params.color = self.color;
+            }
+            let _ = self.update_text_transform();
+        }
+        if self.color_target == crate::color_ui::ColorTarget::Primary {
+            if let Some(live) = self.fill_live.as_mut()
+                && live.color != self.color
+            {
+                live.color = self.color;
+                self.refresh_fill_preview();
+            }
+            if let Some(live) = self.recolor_live.as_mut()
+                && live.color != self.color
+            {
+                live.color = self.color;
+                self.refresh_recolor_preview();
+            }
+        }
     }
 
     // -------------------------------------------------------- Koordinaten

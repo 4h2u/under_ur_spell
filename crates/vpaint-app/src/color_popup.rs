@@ -426,6 +426,7 @@ impl EditorApp {
                         {
                             self.swap_colors();
                             self.color_popup_hue = rgb_to_hsv(self.active_popup_color()).h;
+                            self.sync_live_previews_after_color_change();
                         }
 
                         let secondary_resp = paint_swatch_button(
@@ -525,14 +526,19 @@ impl EditorApp {
                                             );
                                         }
                                         PopupSizeTarget::ShapeStrokeWidth => {
-                                            ui.add(
-                                                egui::Slider::new(
-                                                    &mut self.shape_stroke_width,
-                                                    1.0..=64.0,
+                                            if ui
+                                                .add(
+                                                    egui::Slider::new(
+                                                        &mut self.shape_stroke_width,
+                                                        1.0..=64.0,
+                                                    )
+                                                    .fixed_decimals(1)
+                                                    .suffix(" px"),
                                                 )
-                                                .fixed_decimals(1)
-                                                .suffix(" px"),
-                                            );
+                                                .changed()
+                                            {
+                                                self.refresh_floating_shape();
+                                            }
                                         }
                                         PopupSizeTarget::PathStrokeWidth => {
                                             ui.add(
@@ -555,15 +561,20 @@ impl EditorApp {
                                             );
                                         }
                                         PopupSizeTarget::TextSize => {
-                                            ui.add(
-                                                egui::Slider::new(
-                                                    &mut self.text_params.size,
-                                                    crate::text::MIN_TEXT_SIZE
-                                                        ..=crate::text::MAX_TEXT_SIZE,
+                                            if ui
+                                                .add(
+                                                    egui::Slider::new(
+                                                        &mut self.text_params.size,
+                                                        crate::text::MIN_TEXT_SIZE
+                                                            ..=crate::text::MAX_TEXT_SIZE,
+                                                    )
+                                                    .fixed_decimals(0)
+                                                    .suffix(" px"),
                                                 )
-                                                .fixed_decimals(0)
-                                                .suffix(" px"),
-                                            );
+                                                .changed()
+                                            {
+                                                let _ = self.update_text_transform();
+                                            }
                                         }
                                     }
                                     ui.end_row();
@@ -640,6 +651,7 @@ impl EditorApp {
                                                     as u8;
                                                 self.text_params.color =
                                                     Rgba8::new(cur.r, cur.g, cur.b, alpha);
+                                                let _ = self.update_text_transform();
                                             }
                                         }
                                     }
@@ -712,6 +724,9 @@ impl EditorApp {
         if dismiss_outside {
             self.color_popup_pos = None;
             self.color_popup_drag_mode = DRAG_NONE;
+        }
+        if self.gpu_dirty {
+            ctx.request_repaint();
         }
     }
 }
@@ -1077,5 +1092,73 @@ mod tests {
             run_frame(&mut app, &ctx, Vec::new());
             assert!(app.color_popup_pos.is_some());
         }
+    }
+
+    #[test]
+    fn color_popup_updates_floating_shape_and_fill_live_without_committing() {
+        let (mut app, ctx) = setup_canvas_app();
+        app.doc.active_layer_mut().surface.fill(Rgba8::TRANSPARENT);
+        app.tool = Tool::RectangleShape;
+        app.shape_style = vpaint_core::ShapeStyle::Filled;
+        app.color = Rgba8::RED;
+        app.drag = Some(crate::app::DragState::Shape {
+            start: vpaint_core::Point::new(10, 10),
+            current: vpaint_core::Point::new(26, 26),
+        });
+        app.commit_shape();
+        assert!(app.floating_shape.is_some());
+        assert_eq!(
+            app.doc.active_layer().surface.get(vpaint_core::Point::new(18, 18)),
+            Some(Rgba8::RED)
+        );
+
+        // Open color popup while shape is floating and change color via set_active_popup_color:
+        app.color_popup_pos = Some(egui::pos2(300.0, 300.0));
+        run_frame(&mut app, &ctx, Vec::new());
+        app.set_active_popup_color(Rgba8::BLUE);
+        assert!(
+            app.floating_shape.is_some() && app.paste_transform.is_some(),
+            "changing color in popup must keep floating shape active"
+        );
+        assert_eq!(
+            app.doc.active_layer().surface.get(vpaint_core::Point::new(18, 18)),
+            Some(Rgba8::BLUE),
+            "floating shape must update immediately to the new popup color"
+        );
+
+        // Pressing Escape while popup is open closes ONLY the popup, NOT the floating shape!
+        run_frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(app.color_popup_pos.is_none());
+        assert!(
+            app.floating_shape.is_some(),
+            "Escape while color popup is open must close the popup without cancelling the floating shape"
+        );
+
+        // Commit shape, clear selection, then verify live Flood Fill also reacts to popup color changes!
+        app.commit_paste_transform();
+        app.doc.clear_selection();
+        app.tool = Tool::Fill;
+        app.color = Rgba8::GREEN;
+        app.flood_fill_at(vpaint_core::Point::new(2, 2));
+        assert_eq!(
+            app.doc.active_layer().surface.get(vpaint_core::Point::new(2, 2)),
+            Some(Rgba8::GREEN)
+        );
+        app.set_active_popup_color(Rgba8::opaque(255, 160, 0));
+        assert_eq!(
+            app.doc.active_layer().surface.get(vpaint_core::Point::new(2, 2)),
+            Some(Rgba8::opaque(255, 160, 0)),
+            "live flood-fill preview must update immediately on popup color change"
+        );
     }
 }
