@@ -269,12 +269,12 @@ impl Tool {
             Self::SharpenBrush => Some('a'),
             Self::Dodge => Some('d'),
             Self::Burn => Some('q'),
-            Self::Measure => None,
-            Self::Healing => None,
-            Self::Path => None,
-            Self::Liquify => None,
+            Self::Measure => Some('i'),
+            Self::Healing => Some('v'),
+            Self::Path => Some('u'),
+            Self::Liquify => Some('w'),
             Self::AiZone => None,
-            Self::Sponge => None,
+            Self::Sponge => Some('y'),
         }
     }
 
@@ -349,6 +349,11 @@ impl Tool {
             'a' => Some(Self::SharpenBrush),
             'd' => Some(Self::Dodge),
             'q' => Some(Self::Burn),
+            'i' => Some(Self::Measure),
+            'v' => Some(Self::Healing),
+            'u' => Some(Self::Path),
+            'w' => Some(Self::Liquify),
+            'y' => Some(Self::Sponge),
             _ => None,
         }
     }
@@ -429,7 +434,7 @@ mod tests {
         assert!(!Tool::Sponge.is_shape());
         assert!(!Tool::Sponge.is_text());
         assert_eq!(Tool::Sponge.label(), "Sponge");
-        assert_eq!(Tool::Sponge.shortcut(), None);
+        assert_eq!(Tool::Sponge.shortcut(), Some('y'));
         assert!(Tool::PolygonShape.is_shape());
         assert!(!Tool::PolygonShape.is_paint());
         assert!(!Tool::PolygonShape.is_selection());
@@ -455,7 +460,11 @@ mod tests {
             );
         }
         assert_eq!(Tool::from_shortcut('x'), None);
-        assert_eq!(Tool::from_shortcut('i'), None, "K is the colour picker");
+        assert_eq!(Tool::from_shortcut('i'), Some(Tool::Measure));
+        assert_eq!(Tool::from_shortcut('v'), Some(Tool::Healing));
+        assert_eq!(Tool::from_shortcut('u'), Some(Tool::Path));
+        assert_eq!(Tool::from_shortcut('w'), Some(Tool::Liquify));
+        assert_eq!(Tool::from_shortcut('y'), Some(Tool::Sponge));
         assert_eq!(Tool::default(), Tool::Brush);
         // Paint.NET group contents and order.
         assert_eq!(

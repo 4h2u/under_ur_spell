@@ -1424,7 +1424,7 @@ pub(crate) fn can_merge_down_path(layers: &[Layer], path: &[usize]) -> Option<&'
 }
 
 /// Keys that select a tool (Paint.NET mapping v1.51).
-pub(crate) const TOOL_SHORTCUT_KEYS: [egui::Key; 20] = [
+pub(crate) const TOOL_SHORTCUT_KEYS: [egui::Key; 25] = [
     egui::Key::B,
     egui::Key::E,
     egui::Key::F,
@@ -1445,6 +1445,11 @@ pub(crate) const TOOL_SHORTCUT_KEYS: [egui::Key; 20] = [
     egui::Key::A,
     egui::Key::D,
     egui::Key::Q,
+    egui::Key::V,
+    egui::Key::W,
+    egui::Key::U,
+    egui::Key::I,
+    egui::Key::Y,
 ];
 
 /// Character of a tool key (for the group cycle).
@@ -1470,6 +1475,11 @@ pub(crate) fn tool_key_char(key: egui::Key) -> Option<char> {
         egui::Key::A => 'a',
         egui::Key::D => 'd',
         egui::Key::Q => 'q',
+        egui::Key::V => 'v',
+        egui::Key::W => 'w',
+        egui::Key::U => 'u',
+        egui::Key::I => 'i',
+        egui::Key::Y => 'y',
         _ => return None,
     };
     Some(shortcut)
@@ -6227,6 +6237,30 @@ impl EditorApp {
                 timeline_add_frame: alt && !cmd && !ctrl && !shift && key(egui::Key::N),
                 timeline_duplicate_frame: alt && !cmd && !ctrl && !shift && key(egui::Key::D),
                 timeline_play_toggle: shift && !cmd && !ctrl && !alt && key(egui::Key::Space),
+                effect_hotkey: if alt && shift && !ctrl && !cmd {
+                    [
+                        (egui::Key::B, crate::effect_menu::EffectMenuId::Blur),
+                        (egui::Key::U, crate::effect_menu::EffectMenuId::UnsharpMask),
+                        (egui::Key::S, crate::effect_menu::EffectMenuId::Sharpen),
+                        (egui::Key::D, crate::effect_menu::EffectMenuId::DropShadow),
+                        (egui::Key::G, crate::effect_menu::EffectMenuId::Glow),
+                        (egui::Key::V, crate::effect_menu::EffectMenuId::Vignette),
+                        (egui::Key::C, crate::effect_menu::EffectMenuId::ColorBalance),
+                        (egui::Key::E, crate::effect_menu::EffectMenuId::Exposure),
+                        (egui::Key::M, crate::effect_menu::EffectMenuId::GradientMap),
+                        (
+                            egui::Key::A,
+                            crate::effect_menu::EffectMenuId::ChromaticAberration,
+                        ),
+                        (egui::Key::T, crate::effect_menu::EffectMenuId::Threshold),
+                        (egui::Key::F, crate::effect_menu::EffectMenuId::FilmGrain),
+                    ]
+                    .into_iter()
+                    .find(|(candidate, _)| key(*candidate))
+                    .map(|(_, id)| id)
+                } else {
+                    None
+                },
                 tool_key,
                 tool_shift: shift,
             }
@@ -6462,6 +6496,11 @@ impl EditorApp {
         }
         if shortcut.repeat_effect {
             self.repeat_last_effect();
+        }
+        if let Some(effect_id) = shortcut.effect_hotkey
+            && !self.any_effect_or_ai_dialog_open()
+        {
+            self.invoke_effect_menu(effect_id);
         }
         if shortcut.print_dialog {
             self.open_print_dialog();
@@ -7109,6 +7148,18 @@ pub(crate) const PAINTNET_MENU_SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+Shift+E", "Sepia"),
     ("Ctrl+Shift+I", "Invert colors"),
     ("Ctrl+Alt+I", "Invert alpha"),
+    ("Alt+Shift+B", "Gaussian Blur"),
+    ("Alt+Shift+U", "Unsharp Mask"),
+    ("Alt+Shift+S", "Sharpen"),
+    ("Alt+Shift+D", "Drop Shadow"),
+    ("Alt+Shift+G", "Glow"),
+    ("Alt+Shift+V", "Vignette"),
+    ("Alt+Shift+C", "Color Balance"),
+    ("Alt+Shift+E", "Exposure"),
+    ("Alt+Shift+M", "Gradient Map"),
+    ("Alt+Shift+A", "Chromatic Aberration"),
+    ("Alt+Shift+T", "Threshold"),
+    ("Alt+Shift+F", "Film Grain"),
     ("Ctrl+B", "Zoom to window"),
     ("Ctrl+Shift+B", "Zoom to selection"),
     ("Ctrl+0", "Zoom 100 %"),
@@ -7243,6 +7294,7 @@ struct Shortcuts {
     timeline_add_frame: bool,
     timeline_duplicate_frame: bool,
     timeline_play_toggle: bool,
+    effect_hotkey: Option<crate::effect_menu::EffectMenuId>,
     tool_key: Option<char>,
     tool_shift: bool,
 }
@@ -8068,6 +8120,11 @@ mod tests {
             (egui::Key::T, Tool::Text),
             (egui::Key::Z, Tool::Zoom),
             (egui::Key::H, Tool::Pan),
+            (egui::Key::V, Tool::Healing),
+            (egui::Key::W, Tool::Liquify),
+            (egui::Key::U, Tool::Path),
+            (egui::Key::I, Tool::Measure),
+            (egui::Key::Y, Tool::Sponge),
         ] {
             let character = tool_key_char(key).expect("tool key");
             assert_eq!(Tool::from_shortcut(character), Some(tool));
@@ -8080,11 +8137,14 @@ mod tests {
         assert_eq!(Tool::from_shortcut('o'), Some(Tool::LineShape));
         assert_eq!(Tool::from_shortcut('m'), Some(Tool::Move));
 
-        // Old keys (U/I/W) are no longer tool shortcuts.
-        assert_eq!(tool_key_char(egui::Key::U), None);
-        assert_eq!(tool_key_char(egui::Key::I), None);
-        assert_eq!(tool_key_char(egui::Key::W), None);
-        assert_eq!(Tool::from_shortcut('u'), None);
+        // Ensure no duplicate shortcuts in PAINTNET_MENU_SHORTCUTS.
+        let mut seen_menu = std::collections::HashSet::new();
+        for (keys, action) in PAINTNET_MENU_SHORTCUTS {
+            assert!(
+                seen_menu.insert(*keys),
+                "duplicate menu shortcut {keys} for {action}"
+            );
+        }
 
         // Group S: Rect → Lasso → Ellipse → Magic Wand (and backwards).
         assert_eq!(

@@ -11270,11 +11270,14 @@ impl super::app::EditorApp {
                     crate::theme::heading(ui, "Tools");
                     for (keys, action) in [
                         ("B/E/F/G/P/L/R/K/T", "Brush/Eraser/Fill/Gradient/Pencil/Clone Stamp/Recolor/Eyedropper/Text"),
+                        ("C/N/J/A/D/Q", "Crop / Smudge / Blur / Sharpen / Dodge / Burn"),
+                        ("V/W/U/I/Y", "Healing / Liquify / Path / Measure / Sponge"),
                         ("Z/H", "Zoom (left in, right out) / Pan"),
                         ("S (repeatedly)", "Rectangle → Lasso → Ellipse → Magic Wand"),
-                        ("O (repeatedly)", "Line → Rectangle → Ellipse → Freeform"),
+                        ("O (repeatedly)", "Line → Curve → Rectangle → Ellipse → Freeform → Rounded Rect → Polygon"),
                         ("M (repeatedly)", "Move → Move Selection"),
                         ("Shift + key", "Cycle group backwards"),
+                        ("AI Zone", "Unassigned (bindable via Macro menu)"),
                     ] {
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new(keys).monospace().strong());
@@ -13010,7 +13013,7 @@ mod tests {
         assert_eq!(no_hover_hotkey.as_deref(), Some("B"));
 
         // Hovering shortcut-less tools must return None, never "B".
-        for tool in [Tool::Sponge, Tool::AiZone] {
+        for tool in [Tool::AiZone] {
             assert_eq!(tool.shortcut(), None);
             let index = ORDERED_TOOLS
                 .iter()
