@@ -25,12 +25,13 @@
 
 ## What's inside
 
-- **36 Paint, Select, Shape & Retouch tools** — Brush (with Symmetry), Magic Eraser, Spot Healing, Liquify, Sponge, Polygonal Lasso, interactive Crop, Path / Text on path, Shapes with `Filled + Outline` & arrowheads, and **AI Work Zone**. → [`docs/TOOLS.md`](docs/TOOLS.md)
-- **112 Classical Effects + Favorites** — Color, Tone, Blur, Photo, Stylize, Glitch, Dither, Line Art, Distort & Render with live previews, selection masking, and a persistent **Favorites** category. → [`docs/EFFECTS.md`](docs/EFFECTS.md)
+- **36 Paint, Select, Shape & Retouch tools** — Brush Engine v2 (tip shapes, textures, scatter, wet edges, dynamics), stroke stabilizer, Symmetry, drawing assistants, Magic Eraser, Spot Healing, Liquify, Sponge, Polygonal Lasso, interactive Crop, Path / Text on path, shapes with arrowheads, and **AI Work Zone**. → [`docs/TOOLS.md`](docs/TOOLS.md)
+- **112 Classical Effects + Favorites** — Color, Tone, Blur, Photo, Stylize, Glitch, Dither, Line Art, Distort & Render with live previews, selection masking, GPU-accelerated photo effects, and a persistent **Favorites** category. → [`docs/EFFECTS.md`](docs/EFFECTS.md)
 - **Local AI Effects (on demand)** — GPU shader tools (AI Upscale, Denoise, Sharpen) plus one-click sidecars for Object Eraser, Background Removal, Colorize, Real-ESRGAN, MobileSAM, Depth/Bokeh, Deblur, Face Restore & RIFE frame interpolation via **Effects → AI Effects → Model Installer…**. → [`docs/SCRIBBLE-AND-AI-COLORIZE.md`](docs/SCRIBBLE-AND-AI-COLORIZE.md)
-- **Layers, Masks & Animation** — Layer groups, 21 blend modes, adjustment layers, free transform, and a multi-frame animation timeline with onion skin & GIF/WebP export. → [`docs/BLEND-MODES.md`](docs/BLEND-MODES.md) · [`docs/LAYER-GROUPS.md`](docs/LAYER-GROUPS.md)
+- **Layers, Vector & Transform** — Layer groups, **32 blend modes**, layer styles (stroke, shadow, glow, overlay), alpha-lock, editable vector layers with SVG export, adjustment layers, perspective/warp/cage transforms, live transform preview, masks, and reference-image dockers. → [`docs/BLEND-MODES.md`](docs/BLEND-MODES.md) · [`docs/LAYER-GROUPS.md`](docs/LAYER-GROUPS.md)
+- **Animation Timeline** — Multi-frame timeline with tinted GPU onion skin (wrap), frame tweening, multi-select batch edits, tags, easing, cel support, per-frame undo/redo, sprite-sheet import/export, APNG, GIF and PNG-sequence export. → [`docs/TABS.md`](docs/TABS.md)
 - **Headless CLI, Workchains & MCP** — Apply effect chains from the terminal (`--headless`), build reusable **Workchains** in the UI, or connect AI agents over stdio via `vspell --mcp` / `vpaint --mcp` (headless) and `vspell --mcp-live` / `vpaint --mcp-live` (live editor). → [`docs/HEADLESS.md`](docs/HEADLESS.md) · [`docs/MCP.md`](docs/MCP.md)
-- **Flexible UI & Extras** — Sakura / Dark / Light themes, Docked / Floating / Radial window layouts, audio-reactive visualizer, color management (ICC), and `.so`/`.dll` plugins. → [`docs/PLUGINS.md`](docs/PLUGINS.md) · [`docs/COLOR-MANAGEMENT.md`](docs/COLOR-MANAGEMENT.md)
+- **Flexible UI & Extras** — Sakura / Dark / Light themes, Docked / Floating / Radial window layouts, fullscreen Reference viewer, clean View dockers and real file pickers, Action Macro Recorder with custom hotkeys, pop-up color palette, view rotation/mirror/wrap-around, gamut/HDR tools, audio-reactive visualizer, ICC color management, and `.so`/`.dll` plugins. → [`docs/PLUGINS.md`](docs/PLUGINS.md) · [`docs/COLOR-MANAGEMENT.md`](docs/COLOR-MANAGEMENT.md)
 
 ---
 
