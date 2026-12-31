@@ -2564,7 +2564,11 @@ impl super::app::EditorApp {
                     pages
                 ));
                 model.items = items;
-                model.center_action = RadialAction::NextPage;
+                model.center_action = if pages > 1 {
+                    RadialAction::NextPage
+                } else {
+                    RadialAction::NoAction
+                };
                 model.top_title = "COLORS 色";
                 model.bottom_title = "PRIMARY / SECONDARY";
                 model
@@ -2887,7 +2891,7 @@ impl super::app::EditorApp {
                 let text = ui.visuals().text_color();
                 painter.circle_filled(center, outer, base);
                 painter.circle_filled(center, content_outer, surface);
-                let pointer = response.hover_pos().or_else(|| ctx.pointer_hover_pos());
+                let pointer = response.hover_pos();
                 let outer_count = model
                     .items
                     .iter()
@@ -2897,6 +2901,7 @@ impl super::app::EditorApp {
                 let hovered = pointer.and_then(|point| {
                     crate::radial::radial_ring_hit(content_wheel, point, outer_count, inner_count)
                 });
+                let current_page = self.radial_pages[panel_index];
                 for (index, item) in model.items.iter().enumerate() {
                     let ring_index = model.items[..index]
                         .iter()
@@ -2914,8 +2919,9 @@ impl super::app::EditorApp {
                         egui::Id::new((
                             "vpaint_radial_segment_fill",
                             panel as usize,
+                            current_page,
                             item.ring,
-                            item.label.clone(),
+                            ring_index,
                         )),
                         hot || item.selected,
                         0.30,
@@ -4859,12 +4865,12 @@ impl super::app::EditorApp {
                                             self.open_layer_properties_for_path(&row.path);
                                         }
                                     });
-                                    ui.horizontal(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
                                         ui.spacing_mut().item_spacing.x = 4.0;
                                         crate::theme::note_slider(ui.ctx());
                                         let slider_resp = ui
                                             .add_sized(
-                                                [96.0, 16.0],
+                                                [92.0, 16.0],
                                                 egui::Slider::new(
                                                     &mut row_opacity_pct,
                                                     0.0..=100.0,
