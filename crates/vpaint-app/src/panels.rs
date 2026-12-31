@@ -1111,6 +1111,17 @@ impl super::app::EditorApp {
                             ui.checkbox(&mut self.view_mirror_x, "Mirror View Horizontally");
                             ui.checkbox(&mut self.view_mirror_y, "Mirror View Vertically");
                             ui.checkbox(&mut self.wrap_around_mode, "Wrap-Around Tiling Mode");
+                            if self.wrap_around_mode {
+                                ui.indent("wrap_draw_mirrors_submenu", |ui| {
+                                    ui.checkbox(
+                                        &mut self.wrap_around_draw_mirrors,
+                                        "Draw on mirror tiles",
+                                    )
+                                    .on_hover_text(
+                                        "Allow drawing directly on the surrounding tiled copies. When unchecked, only the center tile accepts input and the others remain mirrors.",
+                                    );
+                                });
+                            }
                             ui.separator();
                             ui.checkbox(&mut self.paste_auto_select, "Auto-select after paste")
                                 .on_hover_text(
@@ -1123,6 +1134,17 @@ impl super::app::EditorApp {
                             }
                         });
                         ui.checkbox(&mut self.wrap_around_mode, "Wrap-Around Tiling Mode");
+                        if self.wrap_around_mode {
+                            ui.indent("wrap_draw_mirrors_view", |ui| {
+                                ui.checkbox(
+                                    &mut self.wrap_around_draw_mirrors,
+                                    "Draw on mirror tiles",
+                                )
+                                .on_hover_text(
+                                    "Allow drawing directly on the surrounding tiled copies. When unchecked, only the center tile accepts input and the others remain mirrors.",
+                                );
+                            });
+                        }
                         ui.checkbox(
                             &mut self.krita_suite.show_reference_docker,
                             "Reference Images Docker",

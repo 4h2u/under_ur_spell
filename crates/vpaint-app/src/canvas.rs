@@ -4526,18 +4526,34 @@ impl EditorApp {
             return;
         };
         let pointer_doc_point = self.screen_to_doc(pointer);
-        let point_inside = crate::ops::document_contains_point(
-            pointer_doc_point,
-            self.doc.width(),
-            self.doc.height(),
-        );
+        let doc_w_i = self.doc.width().max(1) as i32;
+        let doc_h_i = self.doc.height().max(1) as i32;
+        let wrap_mirrors_active = self.wrap_around_mode && self.wrap_around_draw_mirrors;
+        let point_inside = if wrap_mirrors_active {
+            pointer_doc_point.x >= -doc_w_i
+                && pointer_doc_point.x < doc_w_i * 2
+                && pointer_doc_point.y >= -doc_h_i
+                && pointer_doc_point.y < doc_h_i * 2
+        } else {
+            crate::ops::document_contains_point(
+                pointer_doc_point,
+                self.doc.width(),
+                self.doc.height(),
+            )
+        };
         let raw_doc_point = if self.snap_to_guides {
             crate::ops::snap_point_to_guides(pointer_doc_point, &self.guides, self.zoom)
         } else {
             pointer_doc_point
         };
-        let doc_point =
-            crate::ops::clamp_point_to_document(raw_doc_point, self.doc.width(), self.doc.height());
+        let doc_point = if wrap_mirrors_active && point_inside {
+            Point::new(
+                raw_doc_point.x.rem_euclid(doc_w_i),
+                raw_doc_point.y.rem_euclid(doc_h_i),
+            )
+        } else {
+            crate::ops::clamp_point_to_document(raw_doc_point, self.doc.width(), self.doc.height())
+        };
         let selection_mode = self.current_selection_mode(ctx);
 
         let primary = egui::PointerButton::Primary;

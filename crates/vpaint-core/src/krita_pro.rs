@@ -7,10 +7,13 @@
 
 use serde::{Deserialize, Serialize};
 
+use std::sync::OnceLock;
+
 use crate::{
     color::Rgba8,
-    effects::{EffectSpec, apply_effect, hsl_to_rgb, rgb_to_hsl},
+    effects::{EffectSpec, apply_effect},
     layer_styles::{LayerStyleConfig, apply_layer_styles},
+    parallel::par_rows_mut,
     surface::Surface,
 };
 
@@ -45,49 +48,143 @@ impl GamutMaskKind {
             Self::WarmCool => "Warm / Cool Split",
         }
     }
+
+    #[inline]
+    const fn centers_and_half_width(self) -> (&'static [f32], f32) {
+        match self {
+            Self::AtmosphericTriad => (&[0.0, 120.0, 240.0], 26.0),
+            Self::Complementary => (&[0.0, 180.0], 24.0),
+            Self::SplitComplementary => (&[0.0, 150.0, 210.0], 22.0),
+            Self::Analogous => (&[0.0], 35.0),
+            Self::WarmCool => (&[30.0, 210.0], 40.0),
+        }
+    }
 }
 
-fn hue_distance_deg(a: f32, b: f32) -> f32 {
-    let d = (a - b).rem_euclid(360.0);
-    d.min(360.0 - d)
+#[derive(Clone, Copy)]
+struct CompiledGamutMask {
+    centers: [f32; 3],
+    center_count: usize,
+    half_width: f32,
+}
+
+impl CompiledGamutMask {
+    #[inline]
+    fn new(mask: GamutMaskKind, anchor_hue_deg: f32) -> Self {
+        let anchor = anchor_hue_deg.rem_euclid(360.0);
+        let (offsets, half_width) = mask.centers_and_half_width();
+        let mut centers = [0.0_f32; 3];
+        for (i, &off) in offsets.iter().enumerate() {
+            let mut c = anchor + off;
+            if c >= 360.0 {
+                c -= 360.0;
+            }
+            centers[i] = c;
+        }
+        Self {
+            centers,
+            center_count: offsets.len(),
+            half_width,
+        }
+    }
+
+    #[inline]
+    fn sat_scale_for_hue_deg(self, h_deg: f32) -> f32 {
+        let mut min_dist = 360.0_f32;
+        for &c in &self.centers[..self.center_count] {
+            let mut d = (h_deg - c).abs();
+            if d > 180.0 {
+                d = 360.0 - d;
+            }
+            if d < min_dist {
+                min_dist = d;
+            }
+        }
+        if min_dist <= self.half_width {
+            1.0
+        } else {
+            (1.0 - ((min_dist - self.half_width) * (1.0 / 45.0)).clamp(0.0, 0.88)).clamp(0.12, 1.0)
+        }
+    }
+
+    /// Exact branchless gamut mask on a single pixel.
+    /// Scaling HSL saturation by `k` while preserving hue `h` and lightness `l`
+    /// is algebraically identical to `c' = l + (c - l) * k` — zero `hsl_to_rgb`,
+    /// zero `rem_euclid`, and zero division for neutral/transparent pixels.
+    #[inline]
+    fn apply_pixel(self, color: Rgba8) -> Rgba8 {
+        if color.a == 0 {
+            return color;
+        }
+        let max_u8 = color.r.max(color.g).max(color.b);
+        let min_u8 = color.r.min(color.g).min(color.b);
+        if max_u8 == min_u8 {
+            return color;
+        }
+        let r = f32::from(color.r);
+        let g = f32::from(color.g);
+        let b = f32::from(color.b);
+        let max = f32::from(max_u8);
+        let min = f32::from(min_u8);
+        let delta = max - min;
+
+        let mut h_deg = if max_u8 == color.r {
+            60.0 * ((g - b) / delta)
+        } else if max_u8 == color.g {
+            60.0 * (((b - r) / delta) + 2.0)
+        } else {
+            60.0 * (((r - g) / delta) + 4.0)
+        };
+        if h_deg < 0.0 {
+            h_deg += 360.0;
+        }
+
+        let sat_scale = self.sat_scale_for_hue_deg(h_deg);
+        if sat_scale >= 1.0 {
+            return color;
+        }
+        let l = 0.5 * (max + min);
+        Rgba8::new(
+            (l + (r - l) * sat_scale).round().clamp(0.0, 255.0) as u8,
+            (l + (g - l) * sat_scale).round().clamp(0.0, 255.0) as u8,
+            (l + (b - l) * sat_scale).round().clamp(0.0, 255.0) as u8,
+            color.a,
+        )
+    }
 }
 
 /// Constrain `color` into the chosen color-harmony gamut mask centered around
 /// `anchor_hue_deg`. Hues outside the mask smoothly desaturate toward neutral.
+#[inline]
 pub fn apply_gamut_mask(color: Rgba8, mask: GamutMaskKind, anchor_hue_deg: f32) -> Rgba8 {
-    if color.a == 0 {
-        return color;
+    CompiledGamutMask::new(mask, anchor_hue_deg).apply_pixel(color)
+}
+
+/// Apply a gamut mask from `src` into `dst` (reusing `dst`'s allocation when sized
+/// identically). Runs across worker threads for large canvases.
+pub fn apply_gamut_mask_into(
+    src: &Surface,
+    dst: &mut Surface,
+    mask: GamutMaskKind,
+    anchor_hue_deg: f32,
+) {
+    let w = src.width() as usize;
+    let h = src.height() as usize;
+    if dst.width() != src.width() || dst.height() != src.height() {
+        *dst = Surface::transparent(src.width(), src.height());
     }
-    let anchor = anchor_hue_deg.rem_euclid(360.0);
-    let [h_norm, s, l] = rgb_to_hsl(
-        f32::from(color.r) / 255.0,
-        f32::from(color.g) / 255.0,
-        f32::from(color.b) / 255.0,
-    );
-    let h = h_norm * 360.0;
-    let (centers, half_width): (&[f32], f32) = match mask {
-        GamutMaskKind::AtmosphericTriad => (&[0.0, 120.0, 240.0], 26.0),
-        GamutMaskKind::Complementary => (&[0.0, 180.0], 24.0),
-        GamutMaskKind::SplitComplementary => (&[0.0, 150.0, 210.0], 22.0),
-        GamutMaskKind::Analogous => (&[0.0], 35.0),
-        GamutMaskKind::WarmCool => (&[30.0, 210.0], 40.0),
-    };
-    let min_dist = centers
-        .iter()
-        .map(|&off| hue_distance_deg(h, (anchor + off).rem_euclid(360.0)))
-        .fold(360.0_f32, f32::min);
-    let sat_scale = if min_dist <= half_width {
-        1.0
-    } else {
-        (1.0 - ((min_dist - half_width) / 45.0).clamp(0.0, 0.88)).clamp(0.12, 1.0)
-    };
-    let [r, g, b] = hsl_to_rgb(h_norm, (s * sat_scale).clamp(0.0, 1.0), l);
-    Rgba8::new(
-        (r * 255.0).round().clamp(0.0, 255.0) as u8,
-        (g * 255.0).round().clamp(0.0, 255.0) as u8,
-        (b * 255.0).round().clamp(0.0, 255.0) as u8,
-        color.a,
-    )
+    if w == 0 || h == 0 {
+        return;
+    }
+    let compiled = CompiledGamutMask::new(mask, anchor_hue_deg);
+    let src_pixels = src.pixels();
+    par_rows_mut(dst.pixels_mut(), w, h, |y, dst_row| {
+        let row_start = y * w;
+        let src_row = &src_pixels[row_start..row_start + w];
+        for (out, &px) in dst_row.iter_mut().zip(src_row) {
+            *out = compiled.apply_pixel(px);
+        }
+    });
 }
 
 pub fn apply_gamut_mask_to_surface(
@@ -95,14 +192,14 @@ pub fn apply_gamut_mask_to_surface(
     mask: GamutMaskKind,
     anchor_hue_deg: f32,
 ) -> Surface {
-    let mut out = surface.clone();
-    for px in out.pixels_mut() {
-        *px = apply_gamut_mask(*px, mask, anchor_hue_deg);
-    }
+    let mut out = Surface::transparent(surface.width(), surface.height());
+    apply_gamut_mask_into(surface, &mut out, mask, anchor_hue_deg);
     out
 }
 
 // ------------------------------------------------------ Linear Float HDR + CMYK
+
+const LINEAR_TO_SRGB_LUT_SIZE: usize = 4096;
 
 #[inline]
 fn srgb_to_linear(c: f32) -> f32 {
@@ -123,10 +220,64 @@ fn linear_to_srgb(c: f32) -> f32 {
     }
 }
 
+fn srgb_to_linear_lut() -> &'static [f32; 256] {
+    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    LUT.get_or_init(|| std::array::from_fn(|i| srgb_to_linear(i as f32 / 255.0)))
+}
+
+fn linear_to_srgb_lut() -> &'static [u8; LINEAR_TO_SRGB_LUT_SIZE + 1] {
+    static LUT: OnceLock<[u8; LINEAR_TO_SRGB_LUT_SIZE + 1]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let lin = i as f32 / LINEAR_TO_SRGB_LUT_SIZE as f32;
+            (linear_to_srgb(lin) * 255.0).round().clamp(0.0, 255.0) as u8
+        })
+    })
+}
+
 #[inline]
 fn aces_tonemap(x: f32) -> f32 {
     let x = x.max(0.0);
     ((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)).clamp(0.0, 1.0)
+}
+
+/// Fast parallel ACES Filmic Linear-HDR tonemap directly from sRGB `src` into
+/// `dst` using precomputed sRGB<->linear LUTs (zero intermediate `SurfaceF32` allocation).
+pub fn apply_hdr_tonemap_into(src: &Surface, dst: &mut Surface, exposure_ev: f32) {
+    let w = src.width() as usize;
+    let h = src.height() as usize;
+    if dst.width() != src.width() || dst.height() != src.height() {
+        *dst = Surface::transparent(src.width(), src.height());
+    }
+    if w == 0 || h == 0 {
+        return;
+    }
+    let gain = 2.0_f32.powf(exposure_ev.clamp(-8.0, 8.0));
+    let s2l = srgb_to_linear_lut();
+    let l2s = linear_to_srgb_lut();
+    let mut tone_u8: [u8; 256] = [0; 256];
+    for (i, slot) in tone_u8.iter_mut().enumerate() {
+        let mapped = aces_tonemap(s2l[i] * gain);
+        let idx = (mapped * LINEAR_TO_SRGB_LUT_SIZE as f32).round() as usize;
+        *slot = l2s[idx.min(LINEAR_TO_SRGB_LUT_SIZE)];
+    }
+    let src_pixels = src.pixels();
+    par_rows_mut(dst.pixels_mut(), w, h, |y, dst_row| {
+        let row_start = y * w;
+        let src_row = &src_pixels[row_start..row_start + w];
+        for (out, &px) in dst_row.iter_mut().zip(src_row) {
+            *out = if px.a == 0 {
+                px
+            } else {
+                Rgba8::new(
+                    tone_u8[px.r as usize],
+                    tone_u8[px.g as usize],
+                    tone_u8[px.b as usize],
+                    px.a,
+                )
+            };
+        }
+    });
 }
 
 /// 32-bit Linear Float HDR image surface (foundation for 16-bit/32-bit HDR workflows).
@@ -139,14 +290,15 @@ pub struct SurfaceF32 {
 
 impl SurfaceF32 {
     pub fn from_srgb_surface(surface: &Surface) -> Self {
+        let s2l = srgb_to_linear_lut();
         let pixels = surface
             .pixels()
             .iter()
             .map(|p| {
                 [
-                    srgb_to_linear(f32::from(p.r) / 255.0),
-                    srgb_to_linear(f32::from(p.g) / 255.0),
-                    srgb_to_linear(f32::from(p.b) / 255.0),
+                    s2l[p.r as usize],
+                    s2l[p.g as usize],
+                    s2l[p.b as usize],
                     f32::from(p.a) / 255.0,
                 ]
             })
@@ -162,18 +314,27 @@ impl SurfaceF32 {
     pub fn to_srgb_surface_tonemapped(&self, exposure_ev: f32) -> Surface {
         let mut out = Surface::transparent(self.width, self.height);
         let gain = 2.0_f32.powf(exposure_ev.clamp(-8.0, 8.0));
-        for (dst, &p) in out.pixels_mut().iter_mut().zip(&self.pixels) {
-            let r = linear_to_srgb(aces_tonemap(p[0] * gain));
-            let g = linear_to_srgb(aces_tonemap(p[1] * gain));
-            let b = linear_to_srgb(aces_tonemap(p[2] * gain));
-            let a = p[3].clamp(0.0, 1.0);
-            *dst = Rgba8::new(
-                (r * 255.0).round() as u8,
-                (g * 255.0).round() as u8,
-                (b * 255.0).round() as u8,
-                (a * 255.0).round() as u8,
-            );
-        }
+        let l2s = linear_to_srgb_lut();
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let src_pixels = &self.pixels;
+        par_rows_mut(out.pixels_mut(), w, h, |y, dst_row| {
+            let row_start = y * w;
+            let src_row = &src_pixels[row_start..row_start + w];
+            for (dst, &p) in dst_row.iter_mut().zip(src_row) {
+                let r = l2s[((aces_tonemap(p[0] * gain) * LINEAR_TO_SRGB_LUT_SIZE as f32).round()
+                    as usize)
+                    .min(LINEAR_TO_SRGB_LUT_SIZE)];
+                let g = l2s[((aces_tonemap(p[1] * gain) * LINEAR_TO_SRGB_LUT_SIZE as f32).round()
+                    as usize)
+                    .min(LINEAR_TO_SRGB_LUT_SIZE)];
+                let b = l2s[((aces_tonemap(p[2] * gain) * LINEAR_TO_SRGB_LUT_SIZE as f32).round()
+                    as usize)
+                    .min(LINEAR_TO_SRGB_LUT_SIZE)];
+                let a = (p[3].clamp(0.0, 1.0) * 255.0).round() as u8;
+                *dst = Rgba8::new(r, g, b, a);
+            }
+        });
         out
     }
 }
@@ -304,7 +465,9 @@ pub fn run_macro_on_surface(surface: &Surface, steps: &[MacroStep]) -> Surface {
             } => apply_gamut_mask_to_surface(&cur, *mask, *anchor_hue_deg),
             MacroStep::ApplyLayerStyles(cfg) => apply_layer_styles(&cur, cfg),
             MacroStep::HdrTonemap { exposure_ev } => {
-                SurfaceF32::from_srgb_surface(&cur).to_srgb_surface_tonemapped(*exposure_ev)
+                let mut out = Surface::transparent(cur.width(), cur.height());
+                apply_hdr_tonemap_into(&cur, &mut out, *exposure_ev);
+                out
             }
             MacroStep::FlipHorizontal => cur.flipped_horizontal(),
             MacroStep::FlipVertical => cur.flipped_vertical(),
@@ -348,5 +511,77 @@ mod tests {
         assert_eq!(parsed, macro_rec);
         let out = run_macro_on_surface(&s, &parsed.steps);
         assert_eq!(out.width(), 8);
+    }
+
+    #[test]
+    fn gamut_mask_matches_hsl_reference_and_hdr_lut_matches_float() {
+        for mask in GamutMaskKind::ALL {
+            for &anchor in &[0.0_f32, 37.5, 180.0, 315.0] {
+                for &(r, g, b, a) in &[
+                    (240, 30, 30, 255),
+                    (30, 220, 90, 200),
+                    (40, 70, 230, 255),
+                    (128, 128, 128, 255),
+                    (200, 100, 50, 0),
+                ] {
+                    let px = Rgba8::new(r, g, b, a);
+                    let fast = apply_gamut_mask(px, mask, anchor);
+                    let [h_deg, s, l] = crate::effects::rgb_to_hsl(
+                        f32::from(r) / 255.0,
+                        f32::from(g) / 255.0,
+                        f32::from(b) / 255.0,
+                    );
+                    let (offsets, hw) = mask.centers_and_half_width();
+                    let a_norm = anchor.rem_euclid(360.0);
+                    let min_d = offsets
+                        .iter()
+                        .map(|&off| {
+                            let d = (h_deg - (a_norm + off).rem_euclid(360.0))
+                                .rem_euclid(360.0);
+                            d.min(360.0 - d)
+                        })
+                        .fold(360.0_f32, f32::min);
+                    let k = if min_d <= hw {
+                        1.0
+                    } else {
+                        (1.0 - ((min_d - hw) / 45.0).clamp(0.0, 0.88)).clamp(0.12, 1.0)
+                    };
+                    let [rr, gg, bb] = crate::effects::hsl_to_rgb(h_deg, (s * k).clamp(0.0, 1.0), l);
+                    let ref_px = if a == 0 {
+                        px
+                    } else {
+                        Rgba8::new(
+                            (rr * 255.0).round().clamp(0.0, 255.0) as u8,
+                            (gg * 255.0).round().clamp(0.0, 255.0) as u8,
+                            (bb * 255.0).round().clamp(0.0, 255.0) as u8,
+                            a,
+                        )
+                    };
+                    assert!(
+                        fast.r.abs_diff(ref_px.r) <= 1
+                            && fast.g.abs_diff(ref_px.g) <= 1
+                            && fast.b.abs_diff(ref_px.b) <= 1
+                            && fast.a == ref_px.a,
+                        "mismatch {mask:?} anchor={anchor} px={px:?} fast={fast:?} ref={ref_px:?}"
+                    );
+                }
+            }
+        }
+
+        let mut src = Surface::transparent(16, 16);
+        for (i, px) in src.pixels_mut().iter_mut().enumerate() {
+            *px = Rgba8::new((i * 13) as u8, (i * 29) as u8, (i * 7) as u8, 255);
+        }
+        let mut fast_hdr = Surface::transparent(16, 16);
+        apply_hdr_tonemap_into(&src, &mut fast_hdr, 1.25);
+        let ref_hdr = SurfaceF32::from_srgb_surface(&src).to_srgb_surface_tonemapped(1.25);
+        for (f, r) in fast_hdr.pixels().iter().zip(ref_hdr.pixels()) {
+            assert!(
+                f.r.abs_diff(r.r) <= 1
+                    && f.g.abs_diff(r.g) <= 1
+                    && f.b.abs_diff(r.b) <= 1
+                    && f.a == r.a
+            );
+        }
     }
 }

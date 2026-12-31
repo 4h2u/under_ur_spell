@@ -198,6 +198,7 @@ pub(crate) struct KritaSuiteState {
     pub(crate) layer_styles_preview_at: Option<Instant>,
     pub(crate) show_vector_docker: bool,
     pub(crate) vector_live_preview: bool,
+    pub(crate) vector_select_after_rasterize: bool,
     pub(crate) vector_layer: vpaint_core::VectorLayer,
     pub(crate) selected_vector_idx: usize,
     pub(crate) show_color_studio: bool,
@@ -238,6 +239,7 @@ impl Default for KritaSuiteState {
             layer_styles_preview_at: None,
             show_vector_docker: false,
             vector_live_preview: true,
+            vector_select_after_rasterize: true,
             vector_layer: vpaint_core::VectorLayer::default(),
             selected_vector_idx: 0,
             show_color_studio: false,
@@ -571,7 +573,8 @@ impl EditorApp {
             }
         }
 
-        // Floating ultra-compact corner pill so the image stays 98% unobstructed!
+        // Floating ultra-compact corner pill so the image stays unobstructed inside the panel.
+        let mut remove_current = false;
         let pill_area_id = if fullscreen {
             egui::Id::new("vpaint_ref_pill_fs")
         } else {
@@ -622,6 +625,13 @@ impl EditorApp {
                             {
                                 entry.grayscale = !entry.grayscale;
                             }
+                            if ui
+                                .small_button("✕")
+                                .on_hover_text("Remove this reference image")
+                                .clicked()
+                            {
+                                remove_current = true;
+                            }
                             if !fullscreen {
                                 if ui
                                     .selectable_label(self.krita_suite.ref_show_controls, "⚙")
@@ -635,25 +645,28 @@ impl EditorApp {
                             if ui
                                 .selectable_label(fullscreen, "⛶")
                                 .on_hover_text(if fullscreen {
-                                    "Exit fullscreen (Esc)"
+                                    "Show controls inside window (Esc)"
                                 } else {
-                                    "Fullscreen reference image"
+                                    "Fill Reference window (hide controls)"
                                 })
                                 .clicked()
                             {
                                 self.krita_suite.ref_fullscreen = !self.krita_suite.ref_fullscreen;
                             }
-                            if fullscreen
-                                && ui
-                                    .small_button("✕")
-                                    .on_hover_text("Exit fullscreen (Esc)")
-                                    .clicked()
-                            {
-                                self.krita_suite.ref_fullscreen = false;
-                            }
                         });
                     });
             });
+        if remove_current {
+            self.krita_suite.references.remove(idx);
+            if self.krita_suite.references.is_empty() {
+                self.krita_suite.active_reference = 0;
+                self.krita_suite.ref_fullscreen = false;
+            } else {
+                self.krita_suite.active_reference =
+                    self.krita_suite.active_reference.min(self.krita_suite.references.len() - 1);
+            }
+            return;
+        }
 
         // Subtle hover hint in bottom-left when controls are collapsed.
         if !self.krita_suite.ref_show_controls || fullscreen {
@@ -676,26 +689,15 @@ impl EditorApp {
             self.krita_suite.ref_fullscreen = false;
             return;
         }
-        // True full-viewport clean reference mode (Esc exits).
-        if self.krita_suite.ref_fullscreen && !self.krita_suite.references.is_empty() {
-            let screen = ctx.screen_rect();
-            egui::Area::new(egui::Id::new("vpaint_reference_fullscreen_area"))
-                .order(egui::Order::Middle)
-                .fixed_pos(screen.min)
-                .show(ctx, |ui| {
-                    ui.set_min_size(screen.size());
-                    ui.set_max_size(screen.size());
-                    egui::Frame::NONE
-                        .fill(egui::Color32::from_gray(16))
-                        .show(ui, |ui| {
-                            self.render_reference_viewport(ctx, ui, true);
-                        });
-                });
-            return;
+        let fill_window =
+            self.krita_suite.ref_fullscreen && !self.krita_suite.references.is_empty();
+        if self.krita_suite.references.is_empty() {
+            self.krita_suite.ref_fullscreen = false;
         }
 
         let mut open = true;
         let accent = self.accent_color();
+        let inner_margin = if fill_window { 0 } else { 6 };
         egui::Window::new("Reference Images")
             .id(egui::Id::new("vpaint_reference_images_docker"))
             .open(&mut open)
@@ -704,10 +706,14 @@ impl EditorApp {
             .resizable(true)
             .frame(
                 egui::Frame::window(&ctx.style())
-                    .inner_margin(egui::Margin::same(6))
+                    .inner_margin(egui::Margin::same(inner_margin))
                     .stroke(egui::Stroke::new(1.5_f32, accent)),
             )
             .show(ctx, |ui| {
+                if fill_window {
+                    self.render_reference_viewport(ctx, ui, true);
+                    return;
+                }
                 let show_controls =
                     self.krita_suite.ref_show_controls || self.krita_suite.references.is_empty();
                 if show_controls {
@@ -738,15 +744,42 @@ impl EditorApp {
                         }
                     });
                     if !self.krita_suite.references.is_empty() {
+                        let mut remove_idx = None;
                         ui.horizontal_wrapped(|ui| {
                             for i in 0..self.krita_suite.references.len() {
                                 let name = self.krita_suite.references[i].name.clone();
                                 let selected = i == self.krita_suite.active_reference;
-                                if ui.selectable_label(selected, name).clicked() {
-                                    self.krita_suite.active_reference = i;
-                                }
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 1.0;
+                                    if ui.selectable_label(selected, &name).clicked() {
+                                        self.krita_suite.active_reference = i;
+                                    }
+                                    if ui
+                                        .small_button("✕")
+                                        .on_hover_text(format!("Remove {name}"))
+                                        .clicked()
+                                    {
+                                        remove_idx = Some(i);
+                                    }
+                                });
                             }
                         });
+                        if let Some(rm) = remove_idx {
+                            self.krita_suite.references.remove(rm);
+                            if self.krita_suite.references.is_empty() {
+                                self.krita_suite.active_reference = 0;
+                                self.krita_suite.ref_fullscreen = false;
+                            } else if rm < self.krita_suite.active_reference {
+                                self.krita_suite.active_reference -= 1;
+                            } else {
+                                self.krita_suite.active_reference = self
+                                    .krita_suite
+                                    .active_reference
+                                    .min(self.krita_suite.references.len() - 1);
+                            }
+                        }
+                    }
+                    if !self.krita_suite.references.is_empty() {
                         let idx = self.krita_suite.active_reference.min(
                             self.krita_suite.references.len().saturating_sub(1),
                         );
@@ -774,8 +807,15 @@ impl EditorApp {
                         }
                         if remove_active {
                             self.krita_suite.references.remove(idx);
-                            self.krita_suite.active_reference =
-                                self.krita_suite.active_reference.saturating_sub(1);
+                            if self.krita_suite.references.is_empty() {
+                                self.krita_suite.active_reference = 0;
+                                self.krita_suite.ref_fullscreen = false;
+                            } else {
+                                self.krita_suite.active_reference = self
+                                    .krita_suite
+                                    .active_reference
+                                    .min(self.krita_suite.references.len() - 1);
+                            }
                         }
                     }
                     ui.separator();
@@ -2226,6 +2266,13 @@ impl EditorApp {
                     });
                 }
                 ui.separator();
+                ui.checkbox(
+                    &mut self.krita_suite.vector_select_after_rasterize,
+                    "Put in selector",
+                )
+                .on_hover_text(
+                    "Select the rasterized vector content and switch to the Move tool so you can immediately move, scale, or rotate it.",
+                );
                 ui.horizontal(|ui| {
                     if ui
                         .add_enabled(
@@ -2249,16 +2296,57 @@ impl EditorApp {
             });
 
         if rasterize_to_layer && !self.krita_suite.vector_layer.objects.is_empty() {
-            let surf = self
-                .krita_suite
-                .vector_layer
-                .rasterize(self.doc.width(), self.doc.height());
+            let doc_w = self.doc.width();
+            let doc_h = self.doc.height();
+            let surf = self.krita_suite.vector_layer.rasterize(doc_w, doc_h);
+            let select_after = self.krita_suite.vector_select_after_rasterize;
+            let bounds = if select_after {
+                let mut min_x = doc_w;
+                let mut min_y = doc_h;
+                let mut max_x = 0u32;
+                let mut max_y = 0u32;
+                let mut found = false;
+                let pixels = surf.pixels();
+                let w_usize = doc_w as usize;
+                for y in 0..doc_h {
+                    let row = &pixels[y as usize * w_usize..(y as usize + 1) * w_usize];
+                    for (x, px) in row.iter().enumerate() {
+                        if px.a > 0 {
+                            let xu = x as u32;
+                            found = true;
+                            min_x = min_x.min(xu);
+                            min_y = min_y.min(y);
+                            max_x = max_x.max(xu);
+                            max_y = max_y.max(y);
+                        }
+                    }
+                }
+                found.then(|| {
+                    Rect::new(
+                        min_x as i32,
+                        min_y as i32,
+                        max_x - min_x + 1,
+                        max_y - min_y + 1,
+                    )
+                })
+            } else {
+                None
+            };
             self.record_before_labeled("Vector: Rasterize Layer");
             let idx = self.doc.add_layer("Vector Layer".to_owned());
             self.doc.layers_mut()[idx].surface = surf;
+            if let Some(rect) = bounds {
+                let sel = vpaint_core::Selection::rectangle(doc_w, doc_h, rect);
+                self.doc.set_selection(Some(sel));
+                self.krita_suite.vector_live_preview = false;
+                self.tool = vpaint_core::Tool::Move;
+                let _ = self.start_selection_transform();
+                self.status = "Vector layer rasterized and selected (Move ready)".to_owned();
+            } else {
+                self.status = "Vector layer rasterized".to_owned();
+            }
             self.dirty = true;
             self.gpu_dirty = true;
-            self.status = "Vector layer rasterized".to_owned();
         }
         if open_svg_export {
             self.open_dialog(FileDialog::ExportSvg);
@@ -2315,24 +2403,26 @@ impl EditorApp {
         {
             return true;
         }
-        let result = {
-            let Some((_, base)) = self.krita_suite.color_studio_preview_base.as_ref() else {
-                return false;
-            };
-            match self.krita_suite.color_studio_mode {
-                ColorStudioMode::GamutMask => vpaint_core::apply_gamut_mask_to_surface(
-                    base,
-                    self.krita_suite.gamut_mask,
-                    self.krita_suite.gamut_anchor_hue,
-                ),
-                ColorStudioMode::LinearHdr => {
-                    let hdr = vpaint_core::SurfaceF32::from_srgb_surface(base);
-                    hdr.to_srgb_surface_tonemapped(self.krita_suite.hdr_exposure_ev)
-                }
-            }
+        let mode = self.krita_suite.color_studio_mode;
+        let gamut_mask = self.krita_suite.gamut_mask;
+        let gamut_anchor = self.krita_suite.gamut_anchor_hue;
+        let exposure_ev = self.krita_suite.hdr_exposure_ev;
+        let (Some((_, base)), Some(layer)) = (
+            self.krita_suite.color_studio_preview_base.as_ref(),
+            crate::app::layer_at_path_mut(&mut self.doc, &path),
+        ) else {
+            return false;
         };
-        if let Some(layer) = crate::app::layer_at_path_mut(&mut self.doc, &path) {
-            layer.surface = result;
+        match mode {
+            ColorStudioMode::GamutMask => vpaint_core::apply_gamut_mask_into(
+                base,
+                &mut layer.surface,
+                gamut_mask,
+                gamut_anchor,
+            ),
+            ColorStudioMode::LinearHdr => {
+                vpaint_core::apply_hdr_tonemap_into(base, &mut layer.surface, exposure_ev);
+            }
         }
         self.krita_suite.color_studio_preview_sig = Some(sig);
         self.krita_suite.color_studio_preview_at = Some(now);
@@ -2440,27 +2530,57 @@ impl EditorApp {
             });
 
         if apply_now && !self.doc.active_layer().is_group() {
-            self.discard_color_studio_preview();
-            let src = &self.doc.active_layer().surface;
-            let (label, out) = match self.krita_suite.color_studio_mode {
-                ColorStudioMode::GamutMask => (
-                    "Color: Gamut Mask",
-                    vpaint_core::apply_gamut_mask_to_surface(
+            let path = self.active_path();
+            let sig = color_studio_signature(
+                &path,
+                self.krita_suite.color_studio_mode,
+                self.krita_suite.gamut_mask,
+                self.krita_suite.gamut_anchor_hue,
+                self.krita_suite.hdr_exposure_ev,
+            );
+            let label = match self.krita_suite.color_studio_mode {
+                ColorStudioMode::GamutMask => "Color: Gamut Mask",
+                ColorStudioMode::LinearHdr => "Color: Linear HDR ACES Tonemap",
+            };
+            let reused_preview = if self.krita_suite.color_studio_preview_sig == Some(sig)
+                && self
+                    .krita_suite
+                    .color_studio_preview_base
+                    .as_ref()
+                    .is_some_and(|(p, _)| p == &path)
+            {
+                let Some((_, base)) = self.krita_suite.color_studio_preview_base.take() else {
+                    unreachable!()
+                };
+                self.krita_suite.color_studio_preview_sig = None;
+                self.krita_suite.color_studio_preview_at = None;
+                let preview = std::mem::replace(&mut self.doc.active_layer_mut().surface, base);
+                self.record_before_labeled(label);
+                self.doc.active_layer_mut().surface = preview;
+                true
+            } else {
+                false
+            };
+            if !reused_preview {
+                self.discard_color_studio_preview();
+                let mut out = Surface::transparent(self.doc.width(), self.doc.height());
+                let src = &self.doc.active_layer().surface;
+                match self.krita_suite.color_studio_mode {
+                    ColorStudioMode::GamutMask => vpaint_core::apply_gamut_mask_into(
                         src,
+                        &mut out,
                         self.krita_suite.gamut_mask,
                         self.krita_suite.gamut_anchor_hue,
                     ),
-                ),
-                ColorStudioMode::LinearHdr => {
-                    let hdr = vpaint_core::SurfaceF32::from_srgb_surface(src);
-                    (
-                        "Color: Linear HDR ACES Tonemap",
-                        hdr.to_srgb_surface_tonemapped(self.krita_suite.hdr_exposure_ev),
-                    )
+                    ColorStudioMode::LinearHdr => vpaint_core::apply_hdr_tonemap_into(
+                        src,
+                        &mut out,
+                        self.krita_suite.hdr_exposure_ev,
+                    ),
                 }
-            };
-            self.record_before_labeled(label);
-            self.doc.active_layer_mut().surface = out;
+                self.record_before_labeled(label);
+                self.doc.active_layer_mut().surface = out;
+            }
             self.dirty = true;
             self.gpu_dirty = true;
             self.clear_partial_upload();
