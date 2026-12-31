@@ -2125,7 +2125,7 @@ impl EditorApp {
     }
 
     fn spacebar_pan_active(&self, ctx: &egui::Context) -> bool {
-        ctx.input(|i| i.key_down(egui::Key::Space))
+        ctx.input(|i| i.key_down(egui::Key::Space) && !i.modifiers.shift)
             && !ctx.wants_keyboard_input()
             && !self.show_text_dialog
             && !self.any_non_text_dialog_open()

@@ -6299,260 +6299,248 @@ impl super::app::EditorApp {
         let checker_size = self.checker_texture.size();
         let checker_w = (checker_size[0] as f32).max(1.0);
         let checker_h = (checker_size[1] as f32).max(1.0);
+        let prev_onion_color = egui::Color32::from_rgb(
+            vpaint_core::PREV_ONION_TINT[0],
+            vpaint_core::PREV_ONION_TINT[1],
+            vpaint_core::PREV_ONION_TINT[2],
+        );
+        let next_onion_color = egui::Color32::from_rgb(
+            vpaint_core::NEXT_ONION_TINT[0],
+            vpaint_core::NEXT_ONION_TINT[1],
+            vpaint_core::NEXT_ONION_TINT[2],
+        );
+
+        #[derive(Clone, Copy)]
+        enum CardContextAction {
+            Duplicate,
+            InsertBlankCelAfter,
+            InsertWhiteAfter,
+            MoveLeft,
+            MoveRight,
+            Delete,
+        }
 
         egui::TopBottomPanel::bottom("vpaint_timeline")
             .resizable(true)
-            .default_height(156.0)
+            .default_height(152.0)
             .show(ctx, |ui| {
-                // Row 1: Frame editing & reordering actions
+                // Subtle theme-accent top rule separating timeline from canvas.
+                let panel_rect = ui.max_rect();
+                ui.painter().hline(
+                    panel_rect.x_range(),
+                    panel_rect.top(),
+                    egui::Stroke::new(1.5_f32, accent.gamma_multiply(0.75)),
+                );
+
                 let frame_count = self.animation_frames.len();
-                ui.horizontal_wrapped(|ui| {
-                    if crate::theme::small_button(ui, "+ Add").clicked() {
-                        self.add_animation_frame();
-                    }
-                    if crate::theme::small_button(ui, "Duplicate").clicked() {
-                        self.duplicate_animation_frame();
-                    }
-                    if ui
-                        .add_enabled(
-                            frame_count > 1,
-                            crate::theme::CornerButton::new("Delete").small(),
-                        )
-                        .clicked()
-                    {
-                        self.delete_animation_frame();
-                    }
-                    ui.separator();
-                    if ui
-                        .add_enabled(
-                            self.animation_index > 0 && frame_count > 1,
-                            crate::theme::CornerButton::new("←").small(),
-                        )
-                        .on_hover_text("Move frame left")
-                        .clicked()
-                    {
-                        self.move_animation_frame_left();
-                    }
-                    if ui
-                        .add_enabled(
-                            self.animation_index + 1 < frame_count,
-                            crate::theme::CornerButton::new("→").small(),
-                        )
-                        .on_hover_text("Move frame right")
-                        .clicked()
-                    {
-                        self.move_animation_frame_right();
-                    }
-                    if ui
-                        .add_enabled(
-                            frame_count > 1,
-                            crate::theme::CornerButton::new("Reverse").small(),
-                        )
-                        .on_hover_text("Reverse frame order")
-                        .clicked()
-                    {
-                        self.reverse_animation_frames();
-                    }
-                    if ui
-                        .add_enabled(
-                            frame_count >= 3,
-                            crate::theme::CornerButton::new("Ping-Pong").small(),
-                        )
-                        .on_hover_text("Append reversed intermediate frames for a smooth bounce loop")
-                        .clicked()
-                    {
-                        self.ping_pong_animation_frames();
-                    }
-                    ui.separator();
-                    if ui
-                        .add_enabled(
-                            frame_count >= 2,
-                            crate::theme::CornerButton::new("Tween…").small(),
-                        )
-                        .on_hover_text("Insert premultiplied-alpha interpolated frames between the current and next frame")
-                        .clicked()
-                    {
-                        self.show_tween_dialog = true;
-                    }
-                    if ui
-                        .add_enabled(
-                            frame_count >= 2,
-                            crate::theme::CornerButton::new("AI Interpolate (RIFE)…").small(),
-                        )
-                        .clicked()
-                    {
-                        self.show_ai_interpolate_dialog = true;
-                    }
-                    if crate::theme::small_button(ui, "Sprite Sheet…")
-                        .on_hover_text("Export timeline as a PNG sprite sheet or slice a sprite sheet into frames")
-                        .clicked()
-                    {
-                        self.show_sprite_sheet_dialog = true;
-                    }
-                    if frame_count >= 2 {
-                        ui.separator();
-                        if crate::theme::small_button(ui, "Select All")
-                            .on_hover_text("Select all frames (Ctrl+Click toggles, Shift+Click selects range)")
-                            .clicked()
-                        {
-                            self.select_all_animation_frames();
-                        }
-                        let selected_count = self.animation_selected_frames.len();
-                        if selected_count > 1 {
-                            let cur_delay = self.animation_frames[self.animation_index].delay_ms;
-                            if crate::theme::small_button(ui, "Batch Delay")
-                                .on_hover_text(format!(
-                                    "Apply current delay ({cur_delay} ms) to all {selected_count} selected frames"
-                                ))
-                                .clicked()
-                            {
-                                self.apply_delay_to_selected_frames(cur_delay);
-                            }
-                            if crate::theme::small_button(
-                                ui,
-                                format!("Delete Selected ({selected_count})"),
-                            )
-                            .on_hover_text("Delete all selected frames (always keeps at least 1 frame)")
-                            .clicked()
-                            {
-                                self.delete_selected_animation_frames();
-                            }
-                        }
-                        let mut stamp_action: Option<bool> = None;
-                        ui.menu_button("Stamp Layer → All", |ui| {
-                            if ui
-                                .button("As Overlay (Top)")
-                                .on_hover_text("Copy active layer onto the top of every other frame")
-                                .clicked()
-                            {
-                                stamp_action = Some(true);
-                                ui.close_menu();
-                            }
-                            if ui
-                                .button("As Background (Bottom)")
-                                .on_hover_text("Copy active layer onto the bottom of every other frame")
-                                .clicked()
-                            {
-                                stamp_action = Some(false);
-                                ui.close_menu();
-                            }
-                        });
-                        if let Some(as_overlay) = stamp_action {
-                            self.stamp_active_layer_to_all_frames(as_overlay);
-                        }
-                    }
-                });
+                let active_tag_range = self.active_animation_tag_range();
+                let (dur_start, dur_end) =
+                    active_tag_range.unwrap_or((0, frame_count.saturating_sub(1)));
+                let total_ms: u64 = self.animation_frames[dur_start..=dur_end]
+                    .iter()
+                    .map(|f| f.delay_ms.max(10) as u64)
+                    .sum();
+                let total_secs = total_ms as f64 / 1000.0;
 
-                // Tags bar: colored loop sections
-                let mut toggle_tag: Option<usize> = None;
-                let mut delete_tag: Option<usize> = None;
-                let mut add_tag_clicked = false;
+                // Zone 1: Transport · Timing · Onion Skin · Export button
                 ui.horizontal_wrapped(|ui| {
-                    ui.weak("Tags:");
-                    for (idx, tag) in self.animation_tags.iter().enumerate() {
-                        let is_selected = self.animation_active_tag == Some(idx);
-                        let [r, g, b] = tag.color;
-                        let bg = if is_selected {
-                            egui::Color32::from_rgba_unmultiplied(r, g, b, 90)
-                        } else {
-                            egui::Color32::from_rgba_unmultiplied(r, g, b, 42)
-                        };
-                        let stroke = if is_selected {
-                            egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(r, g, b))
-                        } else {
-                            egui::Stroke::new(
-                                1.0_f32,
-                                egui::Color32::from_rgba_unmultiplied(r, g, b, 140),
-                            )
-                        };
-                        let pill_text = format!("{} {}-{}", tag.name, tag.start + 1, tag.end + 1);
-                        let button = egui::Button::new(egui::RichText::new(pill_text).small())
-                            .fill(bg)
-                            .stroke(stroke)
-                            .corner_radius(8.0);
-                        if ui
-                            .add(button)
-                            .on_hover_text("Click to loop playback inside this tag (click again to clear)")
-                            .clicked()
-                        {
-                            toggle_tag = Some(idx);
-                        }
-                    }
-                    if crate::theme::small_button(ui, "+ Tag")
-                        .on_hover_text("Add a named frame-range loop tag")
+                    if ui
+                        .add_enabled(
+                            frame_count > 1,
+                            crate::theme::CornerButton::new("⏮").small(),
+                        )
+                        .on_hover_text("First frame")
                         .clicked()
                     {
-                        add_tag_clicked = true;
+                        self.jump_animation_first();
                     }
-                    if let Some(active_idx) = self.animation_active_tag
-                        && let Some(tag) = self.animation_tags.get_mut(active_idx)
+                    if ui
+                        .add_enabled(
+                            frame_count > 1,
+                            crate::theme::CornerButton::new("◀").small(),
+                        )
+                        .on_hover_text("Previous frame (,)")
+                        .clicked()
                     {
-                        ui.separator();
-                        ui.add(
-                            egui::TextEdit::singleline(&mut tag.name)
-                                .desired_width(72.0)
-                                .hint_text("Tag name"),
-                        );
-                        let mut start_1 = tag.start + 1;
-                        let mut end_1 = tag.end + 1;
-                        if ui
-                            .add(
-                                egui::DragValue::new(&mut start_1)
-                                    .range(1..=frame_count)
-                                    .prefix("Start "),
-                            )
-                            .changed()
-                        {
-                            tag.start = start_1.saturating_sub(1);
-                            if tag.end < tag.start {
-                                tag.end = tag.start;
-                            }
-                        }
-                        if ui
-                            .add(
-                                egui::DragValue::new(&mut end_1)
-                                    .range(1..=frame_count)
-                                    .prefix("End "),
-                            )
-                            .changed()
-                        {
-                            tag.end = end_1.saturating_sub(1);
-                            if tag.start > tag.end {
-                                tag.start = tag.end;
-                            }
-                        }
-                        if crate::theme::small_button(ui, "×")
-                            .on_hover_text("Delete active tag")
-                            .clicked()
-                        {
-                            delete_tag = Some(active_idx);
-                        }
+                        self.step_animation_prev();
                     }
-                });
-                if let Some(idx) = toggle_tag {
-                    if self.animation_active_tag == Some(idx) {
-                        self.animation_active_tag = None;
+                    let play_label = if self.animation_playing {
+                        "⏸ Pause"
                     } else {
-                        self.animation_active_tag = Some(idx);
-                        if let Some((start, end)) = self.active_animation_tag_range()
-                            && (self.animation_index < start || self.animation_index > end)
+                        "▶ Play"
+                    };
+                    let play_btn = egui::Button::new(
+                        egui::RichText::new(play_label).small().strong().color(
+                            if self.animation_playing {
+                                egui::Color32::WHITE
+                            } else {
+                                ui.visuals().strong_text_color()
+                            },
+                        ),
+                    )
+                    .fill(if self.animation_playing {
+                        accent
+                    } else {
+                        accent.gamma_multiply(0.22)
+                    })
+                    .stroke(egui::Stroke::new(1.2_f32, accent))
+                    .corner_radius(4.0);
+                    if ui
+                        .add_enabled(frame_count > 1, play_btn)
+                        .on_hover_text("Play / Pause timeline (Shift+Space)")
+                        .clicked()
+                    {
+                        self.toggle_animation_playback();
+                    }
+                    if ui
+                        .add_enabled(
+                            frame_count > 1,
+                            crate::theme::CornerButton::new("▶").small(),
+                        )
+                        .on_hover_text("Next frame (.)")
+                        .clicked()
+                    {
+                        self.step_animation_next();
+                    }
+                    if ui
+                        .add_enabled(
+                            frame_count > 1,
+                            crate::theme::CornerButton::new("⏭").small(),
+                        )
+                        .on_hover_text("Last frame")
+                        .clicked()
+                    {
+                        self.jump_animation_last();
+                    }
+
+                    let readout = format!(
+                        "Frame {}/{} · {:.2}s",
+                        self.animation_index + 1,
+                        frame_count,
+                        total_secs
+                    );
+                    ui.label(egui::RichText::new(readout).small().monospace().strong());
+                    ui.checkbox(&mut self.animation_looped, "Loop");
+
+                    ui.separator();
+                    ui.add(
+                        egui::DragValue::new(&mut self.animation_fps)
+                            .range(1..=60)
+                            .prefix("FPS "),
+                    )
+                    .on_hover_text("Target FPS (click Apply All to set every frame's delay)");
+                    if crate::theme::small_button(ui, "Apply All")
+                        .on_hover_text("Set every frame's delay from the FPS value")
+                        .clicked()
+                    {
+                        self.apply_fps_to_all_frames();
+                    }
+                    let delay = &mut self.animation_frames[self.animation_index].delay_ms;
+                    ui.add(
+                        egui::DragValue::new(delay)
+                            .range(10..=10_000)
+                            .prefix("Delay ")
+                            .suffix(" ms"),
+                    );
+
+                    ui.separator();
+                    if ui
+                        .checkbox(&mut self.onion_skin, "Onion")
+                        .on_hover_text("Show semi-transparent neighboring frames while drawing")
+                        .changed()
+                    {
+                        self.gpu_dirty = true;
+                    }
+                    if self.onion_skin {
+                        let alpha_changed = ui
+                            .scope(|ui| {
+                                ui.spacing_mut().slider_width = 70.0;
+                                crate::theme::note_slider(ui.ctx());
+                                ui.add(
+                                    egui::Slider::new(&mut self.onion_opacity, 0.0..=1.0)
+                                        .show_value(false),
+                                )
+                                .on_hover_text(format!(
+                                    "Onion opacity: {:.0}%",
+                                    self.onion_opacity * 100.0
+                                ))
+                                .changed()
+                            })
+                            .inner;
+                        if alpha_changed {
+                            self.gpu_dirty = true;
+                        }
+                        ui.label(egui::RichText::new("●").small().color(prev_onion_color))
+                            .on_hover_text("Previous onion-skin ghost tint");
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut self.onion_prev_frames)
+                                    .range(0..=3)
+                                    .prefix("Prev "),
+                            )
+                            .on_hover_text("Previous onion-skin frames (0..=3)")
+                            .changed()
                         {
-                            self.switch_animation_frame(start);
+                            self.gpu_dirty = true;
+                        }
+                        ui.label(egui::RichText::new("●").small().color(next_onion_color))
+                            .on_hover_text("Next onion-skin ghost tint");
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut self.onion_next_frames)
+                                    .range(0..=3)
+                                    .prefix("Next "),
+                            )
+                            .on_hover_text("Next onion-skin frames (0..=3)")
+                            .changed()
+                        {
+                            self.gpu_dirty = true;
+                        }
+                        if ui
+                            .checkbox(&mut self.onion_tint, "Tint")
+                            .on_hover_text("Tint previous frames warm rose and next frames cool cyan")
+                            .changed()
+                        {
+                            self.gpu_dirty = true;
+                        }
+                        if ui
+                            .checkbox(&mut self.onion_loop_wrap, "Wrap")
+                            .on_hover_text(
+                                "Wrap onion-skin frames cleanly around the loop (respects active tag range)",
+                            )
+                            .changed()
+                        {
+                            self.gpu_dirty = true;
                         }
                     }
-                }
-                if add_tag_clicked {
-                    let start = self.animation_index;
-                    let end = (start + 1).min(frame_count.saturating_sub(1));
-                    let name = format!("Tag {}", self.animation_tags.len() + 1);
-                    self.add_animation_tag(name, start, end);
-                }
-                if let Some(idx) = delete_tag {
-                    self.delete_animation_tag(idx);
-                }
 
-                // Row 2: Viewport-virtualized horizontal filmstrip (O(visible) widgets)
+                    ui.separator();
+                    if crate::theme::small_button(ui, "Export…")
+                        .on_hover_text("Export GIF, APNG, WebP, or PNG sequence")
+                        .clicked()
+                    {
+                        self.show_animation_export_dialog = true;
+                    }
+                    if let Some(bytes) = self.animation_last_export_bytes {
+                        ui.weak(format!(
+                            "({})",
+                            crate::actions::format_byte_size(bytes)
+                        ));
+                    }
+                    if self.animation_playing {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                    }
+                });
+
+                // Zone 2: Viewport-virtualized horizontal filmstrip (O(visible) widgets)
+                let ghost_roles = if self.onion_skin && !self.animation_playing {
+                    self.active_onion_ghost_roles()
+                } else {
+                    Vec::new()
+                };
                 let mut switch_to: Option<usize> = None;
+                let mut scrub_to: Option<usize> = None;
+                let mut card_ctx_action: Option<(usize, CardContextAction)> = None;
                 let total_frames = self.animation_frames.len();
                 egui::ScrollArea::horizontal()
                     .id_salt("vpaint_timeline_strip")
@@ -6560,8 +6548,8 @@ impl super::app::EditorApp {
                     .show_viewport(ui, |ui, viewport| {
                         const THUMB_W: f32 = 56.0;
                         const THUMB_H: f32 = 44.0;
-                        const CARD_W: f32 = 66.0;
-                        const CARD_H: f32 = 66.0;
+                        const CARD_W: f32 = 68.0;
+                        const CARD_H: f32 = 68.0;
                         const CARD_GAP: f32 = 6.0;
                         const STEP: f32 = CARD_W + CARD_GAP;
 
@@ -6578,6 +6566,16 @@ impl super::app::EditorApp {
                             return;
                         }
 
+                        if self.timeline_scroll_to_active {
+                            let active_x = strip_rect.min.x + self.animation_index as f32 * STEP;
+                            let active_rect = egui::Rect::from_min_size(
+                                egui::pos2(active_x, strip_rect.min.y),
+                                egui::vec2(CARD_W, CARD_H),
+                            );
+                            ui.scroll_to_rect(active_rect.expand(12.0), None);
+                            self.timeline_scroll_to_active = false;
+                        }
+
                         let first_vis = ((viewport.min.x / STEP).floor().max(0.0) as usize)
                             .saturating_sub(1)
                             .min(total_frames - 1);
@@ -6585,7 +6583,9 @@ impl super::app::EditorApp {
                             .min(total_frames - 1);
 
                         let font_id = egui::TextStyle::Small.resolve(ui.style());
+                        let tiny_font = egui::FontId::proportional(9.0);
                         let text_color = ui.visuals().text_color();
+                        let mods = ctx.input(|i| i.modifiers);
 
                         for index in first_vis..=last_vis {
                             let card_min = egui::pos2(
@@ -6597,15 +6597,76 @@ impl super::app::EditorApp {
                             let card_resp = ui.interact(
                                 card_rect,
                                 ui.id().with(("vpaint_anim_card", index)),
-                                egui::Sense::click(),
+                                egui::Sense::click_and_drag(),
                             );
                             if card_resp.clicked() {
                                 switch_to = Some(index);
                             }
+                            if card_resp.dragged_by(egui::PointerButton::Primary)
+                                && !mods.command
+                                && !mods.ctrl
+                                && !mods.shift
+                                && let Some(pos) = ctx.pointer_interact_pos()
+                            {
+                                let target = ((pos.x - strip_rect.min.x) / STEP)
+                                    .floor()
+                                    .clamp(0.0, (total_frames - 1) as f32)
+                                    as usize;
+                                scrub_to = Some(target);
+                            }
+                            card_resp.context_menu(|ui| {
+                                if ui.button("Duplicate Frame").clicked() {
+                                    card_ctx_action = Some((index, CardContextAction::Duplicate));
+                                    ui.close_menu();
+                                }
+                                if ui.button("Insert Blank Cel After").clicked() {
+                                    card_ctx_action =
+                                        Some((index, CardContextAction::InsertBlankCelAfter));
+                                    ui.close_menu();
+                                }
+                                if ui.button("Insert White Frame After").clicked() {
+                                    card_ctx_action =
+                                        Some((index, CardContextAction::InsertWhiteAfter));
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui
+                                    .add_enabled(index > 0, egui::Button::new("Move Left"))
+                                    .clicked()
+                                {
+                                    card_ctx_action = Some((index, CardContextAction::MoveLeft));
+                                    ui.close_menu();
+                                }
+                                if ui
+                                    .add_enabled(
+                                        index + 1 < total_frames,
+                                        egui::Button::new("Move Right"),
+                                    )
+                                    .clicked()
+                                {
+                                    card_ctx_action = Some((index, CardContextAction::MoveRight));
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui
+                                    .add_enabled(
+                                        total_frames > 1,
+                                        egui::Button::new("Delete Frame"),
+                                    )
+                                    .clicked()
+                                {
+                                    card_ctx_action = Some((index, CardContextAction::Delete));
+                                    ui.close_menu();
+                                }
+                            });
 
                             let is_active = index == self.animation_index;
                             let is_selected = self.animation_selected_frames.contains(&index);
                             let delay_ms = self.animation_frames[index].delay_ms;
+                            let ghost_role = ghost_roles
+                                .iter()
+                                .find(|(fi, _)| *fi == index)
+                                .map(|(_, is_next)| *is_next);
                             let tag_color = self
                                 .animation_tags
                                 .iter()
@@ -6621,6 +6682,8 @@ impl super::app::EditorApp {
                                 egui::Stroke::new(2.0_f32, accent)
                             } else if is_selected {
                                 egui::Stroke::new(1.5_f32, accent.gamma_multiply(0.75))
+                            } else if card_resp.hovered() {
+                                egui::Stroke::new(1.0_f32, accent.gamma_multiply(0.55))
                             } else {
                                 ui.visuals().widgets.noninteractive.bg_stroke
                             };
@@ -6686,6 +6749,33 @@ impl super::app::EditorApp {
                                 );
                                 painter.rect_filled(bar, 0.0, color);
                             }
+                            if let Some(is_next) = ghost_role {
+                                let gcol = if is_next {
+                                    next_onion_color
+                                } else {
+                                    prev_onion_color
+                                };
+                                let bar = egui::Rect::from_min_max(
+                                    egui::pos2(preview_rect.min.x, preview_rect.max.y - 3.0),
+                                    preview_rect.max,
+                                );
+                                painter.rect_filled(bar, 0.0, gcol);
+                                let badge_rect = egui::Rect::from_min_size(
+                                    egui::pos2(
+                                        preview_rect.max.x - 12.0,
+                                        preview_rect.max.y - 13.0,
+                                    ),
+                                    egui::vec2(11.0, 11.0),
+                                );
+                                painter.rect_filled(badge_rect, 2.0, gcol);
+                                painter.text(
+                                    badge_rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    if is_next { "N" } else { "P" },
+                                    tiny_font.clone(),
+                                    egui::Color32::from_rgb(16, 18, 22),
+                                );
+                            }
                             painter.rect_stroke(
                                 preview_rect,
                                 1.0,
@@ -6694,7 +6784,7 @@ impl super::app::EditorApp {
                             );
                             let label_text = format!("#{} · {}ms", index + 1, delay_ms);
                             painter.text(
-                                egui::pos2(card_rect.center().x, preview_rect.max.y + 9.0),
+                                egui::pos2(card_rect.center().x, preview_rect.max.y + 10.0),
                                 egui::Align2::CENTER_CENTER,
                                 label_text,
                                 font_id.clone(),
@@ -6702,7 +6792,15 @@ impl super::app::EditorApp {
                             );
                         }
                     });
-                if let Some(index) = switch_to {
+                if let Some(target) = scrub_to {
+                    if target != self.animation_index {
+                        self.animation_selected_frames.clear();
+                        self.animation_selected_frames.insert(target);
+                        self.switch_animation_frame(target);
+                        // Avoid fighting the user's pointer while scrubbing.
+                        self.timeline_scroll_to_active = false;
+                    }
+                } else if let Some(index) = switch_to {
                     let mods = ctx.input(|i| i.modifiers);
                     if mods.command || mods.ctrl {
                         if self.animation_selected_frames.is_empty() && index != self.animation_index
@@ -6722,113 +6820,353 @@ impl super::app::EditorApp {
                         self.switch_animation_frame(index);
                     }
                 }
+                if let Some((idx, action)) = card_ctx_action {
+                    if idx != self.animation_index && idx < self.animation_frames.len() {
+                        self.animation_selected_frames.clear();
+                        self.animation_selected_frames.insert(idx);
+                        self.switch_animation_frame(idx);
+                    }
+                    match action {
+                        CardContextAction::Duplicate => self.duplicate_animation_frame(),
+                        CardContextAction::InsertBlankCelAfter => {
+                            self.add_transparent_animation_frame()
+                        }
+                        CardContextAction::InsertWhiteAfter => self.add_animation_frame(),
+                        CardContextAction::MoveLeft => self.move_animation_frame_left(),
+                        CardContextAction::MoveRight => self.move_animation_frame_right(),
+                        CardContextAction::Delete => self.delete_animation_frame(),
+                    }
+                }
 
-                // Row 3: Timing & playback
+                // Zone 3: Compact Frame Actions & Inline Tags
+                let frame_count = self.animation_frames.len();
+                let mut toggle_tag: Option<usize> = None;
+                let mut delete_tag: Option<usize> = None;
+                let mut add_tag_clicked = false;
                 ui.horizontal_wrapped(|ui| {
-                    crate::theme::note_slider(ui.ctx());
-                    ui.add(egui::Slider::new(&mut self.animation_fps, 1..=60).text("FPS"));
-                    if crate::theme::small_button(ui, "Apply to all")
-                        .on_hover_text("Set every frame's delay from the FPS slider")
+                    if crate::theme::small_button(ui, "+ Cel")
+                        .on_hover_text(
+                            "Insert new transparent cel after current frame (ideal for onion-skinning)",
+                        )
                         .clicked()
                     {
-                        self.apply_fps_to_all_frames();
+                        self.add_transparent_animation_frame();
                     }
-                    let delay = &mut self.animation_frames[self.animation_index].delay_ms;
-                    ui.add(
-                        egui::DragValue::new(delay)
-                            .range(10..=10_000)
-                            .prefix("Delay ms "),
-                    );
-                    ui.checkbox(&mut self.animation_looped, "Loop");
-                    crate::theme::note_slider(ui.ctx());
-                    if ui.checkbox(&mut self.onion_skin, "Onion skin").changed() {
-                        self.gpu_dirty = true;
+                    if crate::theme::small_button(ui, "+ White")
+                        .on_hover_text("Insert new white frame after current frame (Alt+N)")
+                        .clicked()
+                    {
+                        self.add_animation_frame();
+                    }
+                    if crate::theme::small_button(ui, "Dup")
+                        .on_hover_text("Duplicate current frame (Alt+D)")
+                        .clicked()
+                    {
+                        self.duplicate_animation_frame();
                     }
                     if ui
-                        .add(
-                            egui::Slider::new(&mut self.onion_opacity, 0.0..=1.0)
-                                .text("Onion opacity"),
+                        .add_enabled(
+                            frame_count > 1,
+                            crate::theme::CornerButton::new("Del").small(),
                         )
-                        .changed()
-                        && self.onion_skin
+                        .on_hover_text("Delete current frame (Undoable)")
+                        .clicked()
                     {
-                        self.gpu_dirty = true;
+                        self.delete_animation_frame();
                     }
-                    if self.onion_skin {
+                    if ui
+                        .add_enabled(
+                            self.animation_index > 0 && frame_count > 1,
+                            crate::theme::CornerButton::new("←").small(),
+                        )
+                        .on_hover_text("Move frame left")
+                        .clicked()
+                    {
+                        self.move_animation_frame_left();
+                    }
+                    if ui
+                        .add_enabled(
+                            self.animation_index + 1 < frame_count,
+                            crate::theme::CornerButton::new("→").small(),
+                        )
+                        .on_hover_text("Move frame right")
+                        .clicked()
+                    {
+                        self.move_animation_frame_right();
+                    }
+                    if ui
+                        .add_enabled(
+                            frame_count > 1,
+                            crate::theme::CornerButton::new("Reverse").small(),
+                        )
+                        .on_hover_text("Reverse frame order (Undoable)")
+                        .clicked()
+                    {
+                        self.reverse_animation_frames();
+                    }
+                    if ui
+                        .add_enabled(
+                            frame_count >= 3,
+                            crate::theme::CornerButton::new("Ping-Pong").small(),
+                        )
+                        .on_hover_text(
+                            "Append reversed intermediate frames for a smooth bounce loop (Undoable)",
+                        )
+                        .clicked()
+                    {
+                        self.ping_pong_animation_frames();
+                    }
+                    ui.separator();
+                    if ui
+                        .add_enabled(
+                            frame_count >= 2,
+                            crate::theme::CornerButton::new("Tween…").small(),
+                        )
+                        .on_hover_text("Insert eased premultiplied-alpha tween frames")
+                        .clicked()
+                    {
+                        self.show_tween_dialog = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            frame_count >= 2,
+                            crate::theme::CornerButton::new("AI RIFE…").small(),
+                        )
+                        .on_hover_text("AI frame interpolation (RIFE)")
+                        .clicked()
+                    {
+                        self.show_ai_interpolate_dialog = true;
+                    }
+                    if crate::theme::small_button(ui, "Sheet…")
+                        .on_hover_text("Export or import PNG sprite sheets")
+                        .clicked()
+                    {
+                        self.show_sprite_sheet_dialog = true;
+                    }
+                    if frame_count >= 2 {
+                        let mut stamp_action: Option<bool> = None;
+                        ui.menu_button("Stamp → All", |ui| {
+                            if ui
+                                .button("As Overlay (Top)")
+                                .on_hover_text("Copy active layer onto the top of every other frame")
+                                .clicked()
+                            {
+                                stamp_action = Some(true);
+                                ui.close_menu();
+                            }
+                            if ui
+                                .button("As Background (Bottom)")
+                                .on_hover_text(
+                                    "Copy active layer onto the bottom of every other frame",
+                                )
+                                .clicked()
+                            {
+                                stamp_action = Some(false);
+                                ui.close_menu();
+                            }
+                        });
+                        if let Some(as_overlay) = stamp_action {
+                            self.stamp_active_layer_to_all_frames(as_overlay);
+                        }
+                        if crate::theme::small_button(ui, "Select All")
+                            .on_hover_text(
+                                "Select all frames (Ctrl+Click toggles, Shift+Click selects range)",
+                            )
+                            .clicked()
+                        {
+                            self.select_all_animation_frames();
+                        }
+                        let selected_count = self.animation_selected_frames.len();
+                        if selected_count > 1 {
+                            let cur_delay = self.animation_frames[self.animation_index].delay_ms;
+                            if crate::theme::small_button(ui, "Batch Delay")
+                                .on_hover_text(format!(
+                                    "Apply current delay ({cur_delay} ms) to all {selected_count} selected frames"
+                                ))
+                                .clicked()
+                            {
+                                self.apply_delay_to_selected_frames(cur_delay);
+                            }
+                            if crate::theme::small_button(ui, format!("Del ({selected_count})"))
+                                .on_hover_text("Delete all selected frames (Undoable)")
+                                .clicked()
+                            {
+                                self.delete_selected_animation_frames();
+                            }
+                        }
+                    }
+
+                    ui.separator();
+                    ui.weak("Tags:");
+                    for (idx, tag) in self.animation_tags.iter().enumerate() {
+                        let is_selected = self.animation_active_tag == Some(idx);
+                        let [r, g, b] = tag.color;
+                        let bg = if is_selected {
+                            egui::Color32::from_rgba_unmultiplied(r, g, b, 90)
+                        } else {
+                            egui::Color32::from_rgba_unmultiplied(r, g, b, 42)
+                        };
+                        let stroke = if is_selected {
+                            egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(r, g, b))
+                        } else {
+                            egui::Stroke::new(
+                                1.0_f32,
+                                egui::Color32::from_rgba_unmultiplied(r, g, b, 140),
+                            )
+                        };
+                        let pill_text = format!("{} {}-{}", tag.name, tag.start + 1, tag.end + 1);
+                        let button = egui::Button::new(egui::RichText::new(pill_text).small())
+                            .fill(bg)
+                            .stroke(stroke)
+                            .corner_radius(8.0);
+                        if ui
+                            .add(button)
+                            .on_hover_text(
+                                "Click to loop playback & onion wrap inside this tag (click again to clear)",
+                            )
+                            .clicked()
+                        {
+                            toggle_tag = Some(idx);
+                        }
+                    }
+                    if crate::theme::small_button(ui, "+ Tag")
+                        .on_hover_text(
+                            "Add a loop tag (uses multi-frame selection range when 2+ frames are selected)",
+                        )
+                        .clicked()
+                    {
+                        add_tag_clicked = true;
+                    }
+                    if let Some(active_idx) = self.animation_active_tag
+                        && let Some(tag) = self.animation_tags.get_mut(active_idx)
+                    {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut tag.name)
+                                .desired_width(68.0)
+                                .hint_text("Tag name"),
+                        );
+                        let mut start_1 = tag.start + 1;
+                        let mut end_1 = tag.end + 1;
                         if ui
                             .add(
-                                egui::DragValue::new(&mut self.onion_prev_frames)
-                                    .range(0..=3)
-                                    .prefix("Prev "),
+                                egui::DragValue::new(&mut start_1)
+                                    .range(1..=frame_count)
+                                    .prefix("Start "),
                             )
-                            .on_hover_text("Previous onion-skin frames (0..=3)")
                             .changed()
                         {
+                            tag.start = start_1.saturating_sub(1);
+                            if tag.end < tag.start {
+                                tag.end = tag.start;
+                            }
                             self.gpu_dirty = true;
                         }
                         if ui
                             .add(
-                                egui::DragValue::new(&mut self.onion_next_frames)
-                                    .range(0..=3)
-                                    .prefix("Next "),
+                                egui::DragValue::new(&mut end_1)
+                                    .range(1..=frame_count)
+                                    .prefix("End "),
                             )
-                            .on_hover_text("Next onion-skin frames (0..=3)")
                             .changed()
                         {
+                            tag.end = end_1.saturating_sub(1);
+                            if tag.start > tag.end {
+                                tag.start = tag.end;
+                            }
                             self.gpu_dirty = true;
                         }
-                        if ui
-                            .checkbox(&mut self.onion_tint, "Tint")
-                            .on_hover_text("Tint previous frames warm red/magenta and next frames cool cyan/blue")
-                            .changed()
+                        ui.color_edit_button_srgb(&mut tag.color)
+                            .on_hover_text("Tag color");
+                        if crate::theme::small_button(ui, "×")
+                            .on_hover_text("Delete active tag")
+                            .clicked()
                         {
-                            self.gpu_dirty = true;
+                            delete_tag = Some(active_idx);
                         }
-                        if ui
-                            .checkbox(&mut self.onion_loop_wrap, "Wrap")
-                            .on_hover_text("Wrap onion-skin frames across the start/end of the timeline")
-                            .changed()
-                        {
-                            self.gpu_dirty = true;
-                        }
-                    }
-                    let label = if self.animation_playing {
-                        "Pause"
-                    } else {
-                        "Play"
-                    };
-                    if crate::theme::button(ui, label).clicked() {
-                        self.animation_playing = !self.animation_playing;
-                        self.animation_last_tick = std::time::Instant::now();
-                        if !self.animation_playing {
-                            self.gpu_dirty = true;
-                            self.thumbnails_dirty = true;
-                            self.animation_thumbnails_dirty = true;
-                        }
-                    }
-                    if self.animation_playing {
-                        ctx.request_repaint_after(std::time::Duration::from_millis(16));
                     }
                 });
+                if let Some(idx) = toggle_tag {
+                    if self.animation_active_tag == Some(idx) {
+                        self.animation_active_tag = None;
+                        self.gpu_dirty = true;
+                    } else {
+                        self.animation_active_tag = Some(idx);
+                        self.gpu_dirty = true;
+                        if let Some((start, end)) = self.active_animation_tag_range()
+                            && (self.animation_index < start || self.animation_index > end)
+                        {
+                            self.switch_animation_frame(start);
+                        }
+                    }
+                }
+                if add_tag_clicked {
+                    let (start, end) = if self.animation_selected_frames.len() >= 2 {
+                        let lo = *self
+                            .animation_selected_frames
+                            .iter()
+                            .min()
+                            .unwrap_or(&self.animation_index);
+                        let hi = *self
+                            .animation_selected_frames
+                            .iter()
+                            .max()
+                            .unwrap_or(&self.animation_index);
+                        (lo, hi.min(frame_count.saturating_sub(1)))
+                    } else {
+                        let s = self.animation_index;
+                        (s, (s + 1).min(frame_count.saturating_sub(1)))
+                    };
+                    let name = format!("Tag {}", self.animation_tags.len() + 1);
+                    self.add_animation_tag(name, start, end);
+                    self.gpu_dirty = true;
+                }
+                if let Some(idx) = delete_tag {
+                    self.delete_animation_tag(idx);
+                    self.gpu_dirty = true;
+                }
+            });
+    }
 
-                // Row 4: Export path, Browse…, GIF quality / repeat / dedupe options & size badge
-                ui.horizontal_wrapped(|ui| {
+    pub(crate) fn animation_export_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_animation_export_dialog;
+        let accent = self.accent_color();
+        let mut trigger_export = false;
+        let mut trigger_browse = false;
+        egui::Window::new("Export Animation")
+            .id(egui::Id::new("vpaint_animation_export_dialog"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(390.0)
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .stroke(egui::Stroke::new(1.5_f32, accent)),
+            )
+            .show(ctx, |ui| {
+                ui.weak("Supports .gif, .apng, .webp, or .png (numbered PNG sequence).");
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("Output:");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.animation_export_path)
-                            .desired_width(210.0)
-                            .hint_text("animation.gif / .apng / .webp / .png (sequence)"),
+                            .desired_width(230.0)
+                            .hint_text("animation.gif / .apng / .webp / .png"),
                     );
                     if crate::theme::small_button(ui, "Browse…").clicked() {
-                        self.open_dialog(FileDialog::ExportAnimation);
+                        trigger_browse = true;
                     }
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("GIF Quality:");
                     let quality_label = match self.animation_gif_speed {
                         ..=4 => "Best",
                         5..=14 => "Balanced",
                         _ => "Fast",
                     };
                     egui::ComboBox::from_id_salt("vpaint_gif_quality")
-                        .width(86.0)
-                        .selected_text(format!("Quality: {quality_label}"))
+                        .width(110.0)
+                        .selected_text(quality_label)
                         .show_ui(ui, |ui| {
                             if crate::theme::selectable(
                                 ui,
@@ -6858,13 +7196,15 @@ impl super::app::EditorApp {
                                 self.animation_gif_speed = 20;
                             }
                         });
+                    ui.add_space(8.0);
+                    ui.label("Repeat:");
                     let repeat_label = match self.animation_repeat_mode {
                         vpaint_io::GifRepeatMode::Infinite => "Loop ∞",
                         vpaint_io::GifRepeatMode::Once => "Once",
                         vpaint_io::GifRepeatMode::Count(_) => "Count",
                     };
                     egui::ComboBox::from_id_salt("vpaint_gif_repeat")
-                        .width(78.0)
+                        .width(84.0)
                         .selected_text(repeat_label)
                         .show_ui(ui, |ui| {
                             if crate::theme::selectable(
@@ -6901,8 +7241,9 @@ impl super::app::EditorApp {
                             )
                             .clicked()
                             {
-                                self.animation_repeat_mode =
-                                    vpaint_io::GifRepeatMode::Count(self.animation_repeat_count.max(1));
+                                self.animation_repeat_mode = vpaint_io::GifRepeatMode::Count(
+                                    self.animation_repeat_count.max(1),
+                                );
                             }
                         });
                     if matches!(
@@ -6919,25 +7260,42 @@ impl super::app::EditorApp {
                         self.animation_repeat_mode =
                             vpaint_io::GifRepeatMode::Count(self.animation_repeat_count.max(1));
                     }
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
                     ui.checkbox(&mut self.animation_dedupe_frames, "Optimize duplicates");
                     if self.active_animation_tag_range().is_some() {
-                        ui.checkbox(&mut self.animation_export_active_tag_only, "Active tag only");
+                        ui.checkbox(
+                            &mut self.animation_export_active_tag_only,
+                            "Active tag only",
+                        );
                     }
-                    if crate::theme::button(ui, "Export animation").clicked() {
-                        self.export_animation();
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if crate::theme::button(ui, "Export Animation").clicked() {
+                        trigger_export = true;
                     }
                     if let Some(bytes) = self.animation_last_export_bytes {
                         ui.weak(format!(
-                            "({})",
+                            "Last export: {}",
                             crate::actions::format_byte_size(bytes)
                         ));
                     }
                 });
             });
+        self.show_animation_export_dialog = open;
+        if trigger_browse {
+            self.open_dialog(FileDialog::ExportAnimation);
+        }
+        if trigger_export {
+            self.export_animation();
+        }
     }
 
     pub(crate) fn sprite_sheet_dialog(&mut self, ctx: &egui::Context) {
         let mut open = self.show_sprite_sheet_dialog;
+        let accent = self.accent_color();
         let frame_count = self.animation_frames.len();
         let mut trigger_export = false;
         let mut trigger_import = false;
@@ -6946,6 +7304,10 @@ impl super::app::EditorApp {
             .collapsible(false)
             .resizable(false)
             .default_width(380.0)
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .stroke(egui::Stroke::new(1.5_f32, accent)),
+            )
             .show(ctx, |ui| {
                 ui.strong("Export Timeline to Sprite Sheet (PNG)");
                 ui.add_space(4.0);
@@ -7023,6 +7385,7 @@ impl super::app::EditorApp {
 
     pub(crate) fn tween_dialog(&mut self, ctx: &egui::Context) {
         let mut open = self.show_tween_dialog;
+        let accent = self.accent_color();
         let mut trigger_tween = false;
         let len = self.animation_frames.len();
         let next_label = if len < 2 {
@@ -7036,11 +7399,25 @@ impl super::app::EditorApp {
         };
         let can_tween =
             len >= 2 && (self.animation_index + 1 < len || self.animation_looped);
+        let easing_name = |e: vpaint_core::EasingCurve| -> &'static str {
+            match e {
+                vpaint_core::EasingCurve::Linear => "Linear",
+                vpaint_core::EasingCurve::EaseIn => "Ease In",
+                vpaint_core::EasingCurve::EaseOut => "Ease Out",
+                vpaint_core::EasingCurve::EaseInOut => "Ease In-Out",
+                vpaint_core::EasingCurve::Step => "Step",
+                vpaint_core::EasingCurve::CubicBezier { .. } => "Cubic Bezier",
+            }
+        };
         egui::Window::new("Tween Frames")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .default_width(300.0)
+            .default_width(310.0)
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .stroke(egui::Stroke::new(1.5_f32, accent)),
+            )
             .show(ctx, |ui| {
                 ui.weak(format!(
                     "Blend from frame #{} → {}",
@@ -7054,6 +7431,30 @@ impl super::app::EditorApp {
                         egui::DragValue::new(&mut self.tween_frame_count)
                             .range(1..=20),
                     );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Easing:");
+                    egui::ComboBox::from_id_salt("vpaint_tween_easing")
+                        .width(120.0)
+                        .selected_text(easing_name(self.tween_easing))
+                        .show_ui(ui, |ui| {
+                            for curve in [
+                                vpaint_core::EasingCurve::Linear,
+                                vpaint_core::EasingCurve::EaseIn,
+                                vpaint_core::EasingCurve::EaseOut,
+                                vpaint_core::EasingCurve::EaseInOut,
+                            ] {
+                                if crate::theme::selectable(
+                                    ui,
+                                    self.tween_easing == curve,
+                                    easing_name(curve),
+                                )
+                                .clicked()
+                                {
+                                    self.tween_easing = curve;
+                                }
+                            }
+                        });
                 });
                 ui.horizontal(|ui| {
                     ui.label("Delay (ms):");
@@ -7843,6 +8244,9 @@ impl super::app::EditorApp {
         }
         if self.show_tween_dialog {
             self.tween_dialog(ctx);
+        }
+        if self.show_animation_export_dialog {
+            self.animation_export_dialog(ctx);
         }
         if self.show_ai_models_dialog {
             self.ai_models_dialog(ctx);
@@ -9877,6 +10281,19 @@ impl super::app::EditorApp {
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new(*keys).monospace().strong());
                             ui.label(*action);
+                        });
+                    }
+                    ui.separator();
+                    ui.label(egui::RichText::new("Timeline").strong());
+                    for (keys, action) in [
+                        ("Shift+Space", "Play / Pause timeline"),
+                        (", / .", "Previous / Next frame (respects active tag)"),
+                        ("Alt+N", "Add new frame"),
+                        ("Alt+D", "Duplicate current frame"),
+                    ] {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(keys).monospace().strong());
+                            ui.label(action);
                         });
                     }
                     ui.separator();

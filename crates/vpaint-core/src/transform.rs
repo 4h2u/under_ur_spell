@@ -193,30 +193,37 @@ pub fn warp_mesh_transform(
             let Some(inv) = solve_homography(dst_cell, src_cell) else {
                 continue;
             };
-            let min_x = dst_cell
+            let min_x_f = dst_cell
                 .iter()
                 .map(|p| p.0)
                 .fold(f32::INFINITY, f32::min)
                 .floor()
-                .max(0.0) as u32;
-            let max_x = dst_cell
+                .max(0.0);
+            let max_x_f = dst_cell
                 .iter()
                 .map(|p| p.0)
                 .fold(f32::NEG_INFINITY, f32::max)
                 .ceil()
-                .min((w - 1) as f32) as u32;
-            let min_y = dst_cell
+                .min((w - 1) as f32);
+            let min_y_f = dst_cell
                 .iter()
                 .map(|p| p.1)
                 .fold(f32::INFINITY, f32::min)
                 .floor()
-                .max(0.0) as u32;
-            let max_y = dst_cell
+                .max(0.0);
+            let max_y_f = dst_cell
                 .iter()
                 .map(|p| p.1)
                 .fold(f32::NEG_INFINITY, f32::max)
                 .ceil()
-                .min((h - 1) as f32) as u32;
+                .min((h - 1) as f32);
+            if min_x_f > max_x_f || min_y_f > max_y_f {
+                continue;
+            }
+            let min_x = min_x_f as u32;
+            let max_x = max_x_f as u32;
+            let min_y = min_y_f as u32;
+            let max_y = max_y_f as u32;
 
             for y in min_y..=max_y {
                 let yf = y as f64;

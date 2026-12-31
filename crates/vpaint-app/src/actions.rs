@@ -751,6 +751,11 @@ impl EditorApp {
                     if let Some(frame) = self.animation_frames.get_mut(self.animation_index) {
                         frame.document = self.doc.clone();
                     }
+                    self.ensure_animation_frame_histories();
+                    self.animation_thumbs.clear();
+                    self.animation_thumbnails_dirty = true;
+                    self.clamp_animation_tags();
+                    self.timeline_scroll_to_active = true;
                 }
                 self.prune_animation_history();
                 self.collapsed_groups.clear();
@@ -796,16 +801,19 @@ impl EditorApp {
                     if let Some(frame) = self.animation_frames.get_mut(self.animation_index) {
                         frame.document = self.doc.clone();
                     }
+                    self.ensure_animation_frame_histories();
+                    self.animation_thumbs.clear();
+                    self.animation_thumbnails_dirty = true;
+                    self.clamp_animation_tags();
+                    self.timeline_scroll_to_active = true;
                 }
                 self.prune_animation_history();
                 self.collapsed_groups.clear();
                 self.dirty = true;
                 self.gpu_dirty = true;
                 self.fit_pending = old_size != (self.doc.width(), self.doc.height());
-                self.status = label.map_or_else(
-                    || "Wiederhergestellt".to_owned(),
-                    |label| format!("Wiederhergestellt: {label}"),
-                );
+                self.status =
+                    label.map_or_else(|| "Redo".to_owned(), |label| format!("Redo: {label}"));
                 self.error = None;
             }
             None => self.status = "Nothing to redo.".to_owned(),
@@ -7680,15 +7688,90 @@ impl EditorApp {
         };
     }
 
+    /// Records an atomic Undo/Redo timeline snapshot pair for destructive frame
+    /// edits (Delete, Reverse, Ping-Pong, Tween, Stamp Layer -> All).
+    fn record_timeline_transition(
+        &mut self,
+        label: impl Into<String>,
+        before_doc: vpaint_core::DocumentSnapshot,
+        before_frames: Vec<crate::app::AnimationFrame>,
+        before_index: usize,
+    ) {
+        self.sync_animation_frame();
+        let after_doc = self.doc.snapshot();
+        let after_frames = self.animation_frames.clone();
+        let after_index = self.animation_index;
+        self.history
+            .record_transition_labeled(before_doc, after_doc, label);
+        let tag = self.alloc_animation_history_tag();
+        self.history.set_last_undo_tag(tag);
+        self.animation_history.insert(
+            tag,
+            crate::ai_sidecar_job::AnimationHistoryTransition {
+                before_frames,
+                before_index,
+                after_frames,
+                after_index,
+            },
+        );
+        self.prune_animation_history();
+    }
+
+    pub(crate) fn toggle_animation_playback(&mut self) {
+        if self.animation_frames.len() < 2 {
+            self.animation_playing = false;
+            return;
+        }
+        self.animation_playing = !self.animation_playing;
+        self.animation_last_tick = Instant::now();
+        self.gpu_dirty = true;
+        if !self.animation_playing {
+            self.thumbnails_dirty = true;
+            self.animation_thumbnails_dirty = true;
+        }
+    }
+
+    pub(crate) fn jump_animation_first(&mut self) {
+        let target = self
+            .active_animation_tag_range()
+            .map_or(0, |(start, _)| start);
+        self.animation_selected_frames.clear();
+        self.animation_selected_frames.insert(target);
+        self.switch_animation_frame(target);
+    }
+
+    pub(crate) fn jump_animation_last(&mut self) {
+        let last = self.animation_frames.len().saturating_sub(1);
+        let target = self
+            .active_animation_tag_range()
+            .map_or(last, |(_, end)| end);
+        self.animation_selected_frames.clear();
+        self.animation_selected_frames.insert(target);
+        self.switch_animation_frame(target);
+    }
+
     pub(crate) fn step_animation_prev(&mut self) {
         let len = self.animation_frames.len();
         if len <= 1 {
             return;
         }
-        if self.animation_index > 0 {
-            self.switch_animation_frame(self.animation_index - 1);
+        let (start, end) = match self.active_animation_tag_range() {
+            Some((s, e)) if self.animation_index >= s && self.animation_index <= e && e > s => {
+                (s, e)
+            }
+            _ => (0, len - 1),
+        };
+        let target = if self.animation_index > start {
+            Some(self.animation_index - 1)
         } else if self.animation_looped {
-            self.switch_animation_frame(len - 1);
+            Some(end)
+        } else {
+            None
+        };
+        if let Some(next) = target {
+            self.animation_selected_frames.clear();
+            self.animation_selected_frames.insert(next);
+            self.switch_animation_frame(next);
         }
     }
 
@@ -7697,10 +7780,23 @@ impl EditorApp {
         if len <= 1 {
             return;
         }
-        if self.animation_index + 1 < len {
-            self.switch_animation_frame(self.animation_index + 1);
+        let (start, end) = match self.active_animation_tag_range() {
+            Some((s, e)) if self.animation_index >= s && self.animation_index <= e && e > s => {
+                (s, e)
+            }
+            _ => (0, len - 1),
+        };
+        let target = if self.animation_index < end {
+            Some(self.animation_index + 1)
         } else if self.animation_looped {
-            self.switch_animation_frame(0);
+            Some(start)
+        } else {
+            None
+        };
+        if let Some(next) = target {
+            self.animation_selected_frames.clear();
+            self.animation_selected_frames.insert(next);
+            self.switch_animation_frame(next);
         }
     }
 
@@ -7723,11 +7819,21 @@ impl EditorApp {
         std::mem::swap(&mut self.history, &mut self.animation_frame_histories[index]);
         self.animation_index = index;
         self.doc = self.animation_frames[index].document.clone();
+        self.timeline_scroll_to_active = true;
         self.gpu_dirty = true;
         self.status = format!("Frame {}/{}", index + 1, self.animation_frames.len());
     }
 
     pub(crate) fn add_animation_frame(&mut self) {
+        self.add_animation_frame_with_bg(false);
+    }
+
+    /// Inserts a blank transparent cel frame (ideal for clean onion skinning).
+    pub(crate) fn add_transparent_animation_frame(&mut self) {
+        self.add_animation_frame_with_bg(true);
+    }
+
+    fn add_animation_frame_with_bg(&mut self, transparent: bool) {
         if let Some(lock_label) = self.active_ai_lock_on_current_session() {
             self.status = format!(
                 "AI job running ({lock_label}) — cancel in the top bar before editing frames."
@@ -7737,14 +7843,21 @@ impl EditorApp {
         self.ensure_animation_frame_histories();
         self.sync_animation_frame();
         let next = self.animation_index + 1;
-        let document = Document::new(self.doc.width(), self.doc.height());
-        let white_surface = document.active_layer().surface.clone();
+        let (document, surface) = if transparent {
+            let surf = Surface::transparent(self.doc.width(), self.doc.height());
+            let doc = Document::from_surface(surf.clone(), self.doc.name.clone());
+            (doc, surf)
+        } else {
+            let doc = Document::new(self.doc.width(), self.doc.height());
+            let surf = doc.active_layer().surface.clone();
+            (doc, surf)
+        };
         self.animation_frames.insert(
             next,
             crate::app::AnimationFrame::with_cached_surface(
                 document,
                 (1000 / self.animation_fps.max(1)).max(10),
-                white_surface,
+                surface,
             ),
         );
         let fresh = self.fresh_history();
@@ -7754,6 +7867,8 @@ impl EditorApp {
         }
         self.animation_thumbnails_dirty = true;
         self.clamp_animation_tags();
+        self.animation_selected_frames.clear();
+        self.animation_selected_frames.insert(next);
         self.switch_animation_frame(next);
     }
 
@@ -7776,6 +7891,8 @@ impl EditorApp {
         }
         self.animation_thumbnails_dirty = true;
         self.clamp_animation_tags();
+        self.animation_selected_frames.clear();
+        self.animation_selected_frames.insert(next);
         self.switch_animation_frame(next);
     }
 
@@ -7792,6 +7909,11 @@ impl EditorApp {
         self.commit_paste_transform();
         self.cancel_canvas_transients();
         self.ensure_animation_frame_histories();
+        self.sync_animation_frame();
+        let before_doc = self.doc.snapshot();
+        let before_frames = self.animation_frames.clone();
+        let before_index = self.animation_index;
+
         let removed = self.animation_index;
         self.animation_frames.remove(removed);
         self.animation_frame_histories.remove(removed);
@@ -7814,6 +7936,13 @@ impl EditorApp {
             &mut self.history,
             &mut self.animation_frame_histories[self.animation_index],
         );
+        self.record_timeline_transition(
+            "Timeline: Delete Frame",
+            before_doc,
+            before_frames,
+            before_index,
+        );
+        self.timeline_scroll_to_active = true;
         self.gpu_dirty = true;
     }
 
@@ -7836,7 +7965,10 @@ impl EditorApp {
             self.animation_thumbs.swap(index - 1, index);
         }
         self.animation_index = index - 1;
+        self.animation_selected_frames.clear();
+        self.animation_selected_frames.insert(self.animation_index);
         self.clamp_animation_tags();
+        self.timeline_scroll_to_active = true;
         self.gpu_dirty = true;
         self.status = format!(
             "Moved frame to {}/{}",
@@ -7864,7 +7996,10 @@ impl EditorApp {
             self.animation_thumbs.swap(index, index + 1);
         }
         self.animation_index = index + 1;
+        self.animation_selected_frames.clear();
+        self.animation_selected_frames.insert(self.animation_index);
         self.clamp_animation_tags();
+        self.timeline_scroll_to_active = true;
         self.gpu_dirty = true;
         self.status = format!(
             "Moved frame to {}/{}",
@@ -7886,6 +8021,9 @@ impl EditorApp {
         }
         self.ensure_animation_frame_histories();
         self.sync_animation_frame();
+        let before_doc = self.doc.snapshot();
+        let before_frames = self.animation_frames.clone();
+        let before_index = self.animation_index;
         self.animation_frames.reverse();
         self.animation_frame_histories.reverse();
         if self.animation_thumbs.len() == len {
@@ -7902,6 +8040,13 @@ impl EditorApp {
         }
         self.clamp_animation_tags();
         self.animation_index = len - 1 - self.animation_index;
+        self.record_timeline_transition(
+            "Timeline: Reverse Frames",
+            before_doc,
+            before_frames,
+            before_index,
+        );
+        self.timeline_scroll_to_active = true;
         self.gpu_dirty = true;
         self.status = format!("Reversed {len} frames");
     }
@@ -7919,6 +8064,9 @@ impl EditorApp {
         }
         self.ensure_animation_frame_histories();
         self.sync_animation_frame();
+        let before_doc = self.doc.snapshot();
+        let before_frames = self.animation_frames.clone();
+        let before_index = self.animation_index;
         let mirror: Vec<crate::app::AnimationFrame> = (1..len - 1)
             .rev()
             .map(|idx| self.animation_frames[idx].clone())
@@ -7933,12 +8081,19 @@ impl EditorApp {
         }
         self.animation_thumbnails_dirty = true;
         self.clamp_animation_tags();
+        self.record_timeline_transition(
+            "Timeline: Ping-Pong Loop",
+            before_doc,
+            before_frames,
+            before_index,
+        );
         self.gpu_dirty = true;
         self.status = format!("Ping-pong: {} frames", self.animation_frames.len());
     }
 
     /// Inserts `steps` premultiplied-alpha interpolated frames between the current
-    /// frame and the next frame (wrapping to frame 0 when looped on the last frame).
+    /// frame and the next frame (wrapping to frame 0 when looped on the last frame),
+    /// shaped by `self.tween_easing`.
     pub(crate) fn tween_animation_frames(&mut self, steps: usize) {
         if let Some(lock_label) = self.active_ai_lock_on_current_session() {
             self.status = format!(
@@ -7963,6 +8118,9 @@ impl EditorApp {
 
         self.ensure_animation_frame_histories();
         self.sync_animation_frame();
+        let before_doc = self.doc.snapshot();
+        let before_frames = self.animation_frames.clone();
+        let before_index = self.animation_index;
 
         let frame_a = self.animation_frames[self.animation_index].composite_cached();
         let frame_b = self.animation_frames[next_idx].composite_cached();
@@ -7980,8 +8138,10 @@ impl EditorApp {
 
         let mut inserted_frames = Vec::with_capacity(steps);
         let base_name = self.doc.name.clone();
+        let easing = self.tween_easing;
         for k in 1..=steps {
-            let t = k as f32 / (steps + 1) as f32;
+            let linear_t = k as f32 / (steps + 1) as f32;
+            let t = easing.evaluate(linear_t);
             let surface = vpaint_core::tween_surfaces_premultiplied(&frame_a, &frame_b, t);
             let doc = Document::from_surface(surface.clone(), base_name.clone());
             inserted_frames.push(crate::app::AnimationFrame::with_cached_surface(
@@ -8008,6 +8168,12 @@ impl EditorApp {
             }
         }
         self.clamp_animation_tags();
+        self.record_timeline_transition(
+            format!("Timeline: Insert {steps} Tween Frame(s)"),
+            before_doc,
+            before_frames,
+            before_index,
+        );
         self.dirty = true;
         self.gpu_dirty = true;
         self.animation_thumbnails_dirty = true;
@@ -8026,7 +8192,11 @@ impl EditorApp {
         let delay_ms = delay_ms.clamp(10, 10_000);
         if self.animation_selected_frames.is_empty() {
             self.animation_frames[self.animation_index].delay_ms = delay_ms;
-            self.status = format!("Set frame #{} delay to {} ms", self.animation_index + 1, delay_ms);
+            self.status = format!(
+                "Set frame #{} delay to {} ms",
+                self.animation_index + 1,
+                delay_ms
+            );
             return;
         }
         let count = self.animation_selected_frames.len();
@@ -8069,6 +8239,9 @@ impl EditorApp {
         self.cancel_canvas_transients();
         self.ensure_animation_frame_histories();
         self.sync_animation_frame();
+        let before_doc = self.doc.snapshot();
+        let before_frames = self.animation_frames.clone();
+        let before_index = self.animation_index;
         std::mem::swap(
             &mut self.history,
             &mut self.animation_frame_histories[self.animation_index],
@@ -8102,6 +8275,13 @@ impl EditorApp {
         );
         self.animation_selected_frames.clear();
         self.clamp_animation_tags();
+        self.record_timeline_transition(
+            format!("Timeline: Delete {removed_count} Frame(s)"),
+            before_doc,
+            before_frames,
+            before_index,
+        );
+        self.timeline_scroll_to_active = true;
         self.dirty = true;
         self.gpu_dirty = true;
         self.status = format!(
@@ -8125,6 +8305,9 @@ impl EditorApp {
             return;
         }
         self.sync_animation_frame();
+        let before_doc = self.doc.snapshot();
+        let before_frames = self.animation_frames.clone();
+        let before_index = self.animation_index;
         let src_layer = self.doc.active_layer().clone();
         let layer_name = src_layer.name.clone();
         let mut stamped_count = 0usize;
@@ -8144,6 +8327,12 @@ impl EditorApp {
         }
         self.animation_thumbs.clear();
         self.animation_thumbnails_dirty = true;
+        self.record_timeline_transition(
+            "Timeline: Stamp Layer to All",
+            before_doc,
+            before_frames,
+            before_index,
+        );
         self.dirty = true;
         self.gpu_dirty = true;
         self.status = format!(
@@ -16196,6 +16385,139 @@ mod tests {
         let ghosts_after_stamp = app.active_onion_ghost_surfaces();
         assert!(!ghosts_first[0].0.shares_pixels_with(&ghosts_after_stamp[0].0));
         assert_ne!(app.active_onion_ghosts_revision(), rev_before);
+    }
+
+    #[test]
+    fn onion_wrap_deduplicates_short_loops_and_respects_active_tag_bounds() {
+        let mut app = crate::app::EditorApp::test_new(Document::new(8, 8));
+        app.add_animation_frame(); // 2 frames total (0, 1)
+        app.switch_animation_frame(0);
+        app.onion_skin = true;
+        app.onion_tint = true;
+        app.onion_loop_wrap = true;
+        app.onion_prev_frames = 3;
+        app.onion_next_frames = 3;
+
+        // With 2 frames, frame 1 must appear ONCE (not duplicated as both Prev and Next),
+        // and ties at equal distance favor Prev (warm rose tint).
+        let two_frame = app.active_onion_ghost_descriptors();
+        assert_eq!(two_frame.len(), 1);
+        assert_eq!(two_frame[0].0, 1);
+        assert_eq!(two_frame[0].2, Some(vpaint_core::PREV_ONION_TINT));
+
+        // Expand to 5 frames (0..=4) and add an active tag "walk" on 2..=4.
+        app.switch_animation_frame(1);
+        app.add_animation_frame(); // 2
+        app.add_animation_frame(); // 3
+        app.add_animation_frame(); // 4
+        app.add_animation_tag("walk".to_owned(), 2, 4);
+        app.animation_active_tag = Some(0);
+        app.switch_animation_frame(2);
+        app.onion_prev_frames = 1;
+        app.onion_next_frames = 1;
+
+        // At tag start (frame 2), Prev must wrap to tag end (frame 4), NOT bleed into frame 1!
+        let roles = app.active_onion_ghost_roles();
+        assert_eq!(roles.len(), 2);
+        assert!(roles.contains(&(4, false)), "prev should wrap to tag end 4, got {roles:?}");
+        assert!(roles.contains(&(3, true)), "next should be 3, got {roles:?}");
+        assert!(!roles.iter().any(|(idx, _)| *idx < 2), "must not leak frames outside tag");
+    }
+
+    #[test]
+    fn timeline_step_and_jump_respect_active_tag_and_sync_selection() {
+        let mut app = crate::app::EditorApp::test_new(Document::new(8, 8));
+        for _ in 0..4 {
+            app.add_animation_frame();
+        }
+        // Frames 0..=4, tag on 1..=3.
+        app.add_animation_tag("loop".to_owned(), 1, 3);
+        app.animation_active_tag = Some(0);
+        app.animation_looped = true;
+        app.switch_animation_frame(1);
+
+        app.step_animation_prev();
+        assert_eq!(app.animation_index, 3);
+        assert_eq!(app.animation_selected_frames.len(), 1);
+        assert!(app.animation_selected_frames.contains(&3));
+
+        app.step_animation_next();
+        assert_eq!(app.animation_index, 1);
+        assert!(app.animation_selected_frames.contains(&1));
+
+        app.jump_animation_last();
+        assert_eq!(app.animation_index, 3);
+        app.jump_animation_first();
+        assert_eq!(app.animation_index, 1);
+    }
+
+    #[test]
+    fn timeline_destructive_actions_support_undo_and_redo_with_eased_tween() {
+        let mut app = crate::app::EditorApp::test_new(Document::new(4, 4));
+        app.doc.active_layer_mut().surface.fill(Rgba8::new(0, 0, 0, 0));
+        app.add_animation_frame(); // frame 1
+        app.doc
+            .active_layer_mut()
+            .surface
+            .fill(Rgba8::new(200, 100, 50, 255));
+        app.add_animation_frame(); // frame 2
+        app.doc
+            .active_layer_mut()
+            .surface
+            .fill(Rgba8::new(10, 20, 30, 255));
+
+        // 1. Delete frame 2 -> Undo restores 3 frames -> Redo deletes again.
+        app.delete_animation_frame();
+        assert_eq!(app.animation_frames.len(), 2);
+        app.undo();
+        assert_eq!(app.animation_frames.len(), 3);
+        assert_eq!(app.animation_index, 2);
+        app.redo();
+        assert_eq!(app.animation_frames.len(), 2);
+
+        // 2. Reverse 2 frames -> Undo restores original order.
+        app.switch_animation_frame(0);
+        let f0_before = app.animation_frames[0].composite_cached().get(Point::new(0, 0));
+        app.reverse_animation_frames();
+        assert_ne!(
+            app.animation_frames[0].composite_cached().get(Point::new(0, 0)),
+            f0_before
+        );
+        app.undo();
+        assert_eq!(
+            app.animation_frames[0].composite_cached().get(Point::new(0, 0)),
+            f0_before
+        );
+
+        // 3. Tween with EaseIn between transparent frame 0 and opaque frame 1:
+        // linear midpoint would be ~128 alpha; cubic EaseIn (t^3 at t=0.5 -> 0.125) is ~32 alpha.
+        app.switch_animation_frame(0);
+        app.tween_easing = vpaint_core::EasingCurve::EaseIn;
+        app.tween_animation_frames(1);
+        assert_eq!(app.animation_frames.len(), 3);
+        let mid_px = app.animation_frames[1]
+            .composite_cached()
+            .get(Point::new(0, 0))
+            .unwrap();
+        assert!(
+            (mid_px.a as i32 - 32).abs() <= 4,
+            "cubic EaseIn midpoint alpha should be ~32 (t^3=0.125), got {}",
+            mid_px.a
+        );
+        app.undo();
+        assert_eq!(app.animation_frames.len(), 2);
+        app.redo();
+        assert_eq!(app.animation_frames.len(), 3);
+    }
+
+    #[test]
+    fn timeline_transparent_cel_is_fully_transparent() {
+        let mut app = crate::app::EditorApp::test_new(Document::new(8, 8));
+        app.add_transparent_animation_frame();
+        assert_eq!(app.animation_frames.len(), 2);
+        assert_eq!(app.animation_index, 1);
+        let px = app.doc.composite().get(Point::new(4, 4)).unwrap();
+        assert_eq!(px.a, 0, "transparent cel must start with alpha 0");
     }
 }
 

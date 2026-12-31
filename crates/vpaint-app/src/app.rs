@@ -2957,6 +2957,9 @@ pub(crate) struct EditorApp {
     pub(crate) show_tween_dialog: bool,
     pub(crate) tween_frame_count: usize,
     pub(crate) tween_delay_ms: u32,
+    pub(crate) tween_easing: vpaint_core::EasingCurve,
+    pub(crate) show_animation_export_dialog: bool,
+    pub(crate) timeline_scroll_to_active: bool,
     pub(crate) show_sprite_sheet_dialog: bool,
     pub(crate) sprite_sheet_columns: u32,
     pub(crate) sprite_sheet_rows: u32,
@@ -3750,6 +3753,9 @@ impl EditorApp {
             show_tween_dialog: false,
             tween_frame_count: 3,
             tween_delay_ms: 0,
+            tween_easing: vpaint_core::EasingCurve::Linear,
+            show_animation_export_dialog: false,
+            timeline_scroll_to_active: false,
             show_sprite_sheet_dialog: false,
             sprite_sheet_columns: 4,
             sprite_sheet_rows: 1,
@@ -4535,7 +4541,12 @@ impl EditorApp {
 
     /// Returns `(frame_index, opacity, optional_tint)` in bottom-to-top paint
     /// order for all currently active onion-skin neighbor frames.
-    pub(crate) fn active_onion_ghost_descriptors(&self) -> Vec<(usize, f32, Option<[u8; 3]>)> {
+    ///
+    /// When an active animation tag bounds the current frame, `onion_loop_wrap`
+    /// wraps cleanly inside that tag's `[start..=end]` range. Each neighbor
+    /// frame appears at most once (keeping the shortest distance; ties favor
+    /// previous frames) so 2–4 frame wrapped loops never double-blend red+cyan.
+    fn active_onion_ghost_entries(&self) -> Vec<(usize, usize, bool, f32, Option<[u8; 3]>)> {
         let frame_count = self.animation_frames.len();
         if !self.onion_skin || frame_count <= 1 || !self.onion_opacity.is_finite() {
             return Vec::new();
@@ -4545,48 +4556,88 @@ impl EditorApp {
             return Vec::new();
         }
 
+        let (range_start, range_end) = match self.active_animation_tag_range() {
+            Some((s, e)) if e > s && self.animation_index >= s && self.animation_index <= e => {
+                (s, e)
+            }
+            _ => (0, frame_count - 1),
+        };
+        let range_len = range_end - range_start + 1;
+        if range_len <= 1 {
+            return Vec::new();
+        }
+        let local_idx = self.animation_index.saturating_sub(range_start);
+
         let prev_tint = self.onion_tint.then_some(vpaint_core::PREV_ONION_TINT);
         let next_tint = self.onion_tint.then_some(vpaint_core::NEXT_ONION_TINT);
         let prev_count = self.onion_prev_frames.min(3);
         let next_count = self.onion_next_frames.min(3);
-        let mut out = Vec::with_capacity(prev_count + next_count);
 
-        for dist in (1..=prev_count).rev() {
-            let idx = if self.animation_index >= dist {
-                Some(self.animation_index - dist)
-            } else if self.onion_loop_wrap {
-                let wrapped =
-                    (self.animation_index + frame_count - (dist % frame_count)) % frame_count;
-                (wrapped != self.animation_index).then_some(wrapped)
+        // Track `(frame_idx, dist, is_next, opacity, tint)` and deduplicate by
+        // `frame_idx`, keeping the closest distance (ties prefer previous).
+        let mut best: Vec<(usize, usize, bool, f32, Option<[u8; 3]>)> =
+            Vec::with_capacity(prev_count + next_count);
+        let mut record = |frame_idx: usize, dist: usize, is_next: bool, tint: Option<[u8; 3]>| {
+            let opacity = (base_opacity / dist as f32).clamp(0.0, 1.0);
+            if opacity <= 0.0 {
+                return;
+            }
+            if let Some(existing) = best.iter_mut().find(|e| e.0 == frame_idx) {
+                if dist < existing.1 || (dist == existing.1 && !is_next && existing.2) {
+                    *existing = (frame_idx, dist, is_next, opacity, tint);
+                }
+            } else {
+                best.push((frame_idx, dist, is_next, opacity, tint));
+            }
+        };
+
+        for dist in 1..=prev_count {
+            let idx = if local_idx >= dist {
+                Some(range_start + (local_idx - dist))
+            } else if self.onion_loop_wrap && dist < range_len {
+                let wrapped = (local_idx + range_len - (dist % range_len)) % range_len;
+                (wrapped != local_idx).then_some(range_start + wrapped)
             } else {
                 None
             };
             if let Some(frame_idx) = idx {
-                let opacity = (base_opacity / dist as f32).clamp(0.0, 1.0);
-                if opacity > 0.0 {
-                    out.push((frame_idx, opacity, prev_tint));
-                }
+                record(frame_idx, dist, false, prev_tint);
             }
         }
 
-        for dist in (1..=next_count).rev() {
-            let idx = if self.animation_index + dist < frame_count {
-                Some(self.animation_index + dist)
-            } else if self.onion_loop_wrap {
-                let wrapped = (self.animation_index + dist) % frame_count;
-                (wrapped != self.animation_index).then_some(wrapped)
+        for dist in 1..=next_count {
+            let idx = if local_idx + dist < range_len {
+                Some(range_start + local_idx + dist)
+            } else if self.onion_loop_wrap && dist < range_len {
+                let wrapped = (local_idx + dist) % range_len;
+                (wrapped != local_idx).then_some(range_start + wrapped)
             } else {
                 None
             };
             if let Some(frame_idx) = idx {
-                let opacity = (base_opacity / dist as f32).clamp(0.0, 1.0);
-                if opacity > 0.0 {
-                    out.push((frame_idx, opacity, next_tint));
-                }
+                record(frame_idx, dist, true, next_tint);
             }
         }
 
-        out
+        // Paint farthest ghosts first and closest ghosts on top; prev before next at equal dist.
+        best.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
+        best
+    }
+
+    pub(crate) fn active_onion_ghost_descriptors(&self) -> Vec<(usize, f32, Option<[u8; 3]>)> {
+        self.active_onion_ghost_entries()
+            .into_iter()
+            .map(|(frame_idx, _, _, opacity, tint)| (frame_idx, opacity, tint))
+            .collect()
+    }
+
+    /// Returns `(frame_idx, is_next)` for active onion-skin ghosts so the
+    /// timeline filmstrip can badge previous (rose) and next (cyan) frames.
+    pub(crate) fn active_onion_ghost_roles(&self) -> Vec<(usize, bool)> {
+        self.active_onion_ghost_entries()
+            .into_iter()
+            .map(|(frame_idx, _, is_next, _, _)| (frame_idx, is_next))
+            .collect()
     }
 
     /// Resolves cached composited surfaces for all active onion-skin neighbor frames.
@@ -4670,7 +4721,7 @@ impl EditorApp {
                     None
                 }
             }
-        } else if self.onion_skin {
+        } else if self.onion_skin && !self.animation_playing {
             Some(self.animation_display())
         } else {
             None
@@ -5549,6 +5600,7 @@ impl EditorApp {
             || self.show_mcp_workchains_dialog
             || self.show_sprite_sheet_dialog
             || self.show_tween_dialog
+            || self.show_animation_export_dialog
             || self.color_popup_pos.is_some();
         if any {
             self.krita_suite.transform.open = false;
@@ -5561,6 +5613,7 @@ impl EditorApp {
             self.color_popup_drag_mode = 0;
             self.show_sprite_sheet_dialog = false;
             self.show_tween_dialog = false;
+            self.show_animation_export_dialog = false;
             self.show_brightness_contrast = false;
             self.show_blur_dialog = false;
             self.show_resize_dialog = false;
@@ -5870,6 +5923,7 @@ impl EditorApp {
             || self.show_reference_colorize_dialog
             || self.show_sprite_sheet_dialog
             || self.show_tween_dialog
+            || self.show_animation_export_dialog
             || self.krita_suite.transform.open
             || self.krita_suite.show_layer_styles
             || self.krita_suite.show_color_studio
@@ -6087,6 +6141,7 @@ impl EditorApp {
                 timeline_next_frame: !cmd && !ctrl && !alt && !shift && key(egui::Key::Period),
                 timeline_add_frame: alt && !cmd && !ctrl && !shift && key(egui::Key::N),
                 timeline_duplicate_frame: alt && !cmd && !ctrl && !shift && key(egui::Key::D),
+                timeline_play_toggle: shift && !cmd && !ctrl && !alt && key(egui::Key::Space),
                 tool_key,
                 tool_shift: shift,
             }
@@ -6402,6 +6457,9 @@ impl EditorApp {
             }
             if shortcut.timeline_duplicate_frame {
                 self.duplicate_animation_frame();
+            }
+            if shortcut.timeline_play_toggle {
+                self.toggle_animation_playback();
             }
         }
         if let Some(key) = shortcut.tool_key {
@@ -7099,6 +7157,7 @@ struct Shortcuts {
     timeline_next_frame: bool,
     timeline_add_frame: bool,
     timeline_duplicate_frame: bool,
+    timeline_play_toggle: bool,
     tool_key: Option<char>,
     tool_shift: bool,
 }
@@ -7234,7 +7293,11 @@ impl eframe::App for EditorApp {
         } else {
             None
         };
-        let onion_surfaces = if dirty && !self.softproof && self.onion_skin {
+        let onion_surfaces = if dirty
+            && !self.softproof
+            && self.onion_skin
+            && !self.animation_playing
+        {
             self.active_onion_ghost_surfaces()
         } else {
             Vec::new()
