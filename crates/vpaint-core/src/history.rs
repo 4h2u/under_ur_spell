@@ -185,12 +185,49 @@ impl MemoryAccount {
 /// With a memory limit set, the oldest entries are transparently deflate level-1
 /// compressed first; only if compressing everything cannot satisfy the limit are
 /// the oldest undo entries evicted (the newest entry always survives).
+#[derive(Debug)]
+struct CachedMemoryUsage(std::sync::atomic::AtomicU64);
+
+impl CachedMemoryUsage {
+    const UNCACHED: u64 = u64::MAX;
+
+    fn new() -> Self {
+        Self(std::sync::atomic::AtomicU64::new(Self::UNCACHED))
+    }
+
+    #[inline]
+    fn get(&self) -> Option<u64> {
+        let v = self.0.load(std::sync::atomic::Ordering::Relaxed);
+        (v != Self::UNCACHED).then_some(v)
+    }
+
+    #[inline]
+    fn set(&self, v: u64) {
+        self.0.store(v, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn invalidate(&self) {
+        self.0
+            .store(Self::UNCACHED, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl Clone for CachedMemoryUsage {
+    fn clone(&self) -> Self {
+        Self(std::sync::atomic::AtomicU64::new(
+            self.0.load(std::sync::atomic::Ordering::Relaxed),
+        ))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct History {
     undo: Vec<Entry>,
     redo: Vec<Entry>,
     limit: usize,
     memory_limit: u64,
+    cached_memory: CachedMemoryUsage,
 }
 
 impl Default for History {
@@ -206,6 +243,7 @@ impl History {
             redo: Vec::new(),
             limit: limit.max(1),
             memory_limit: 0,
+            cached_memory: CachedMemoryUsage::new(),
         }
     }
 
@@ -252,6 +290,7 @@ impl History {
             && let EntryData::Pending(before) = &entry.data
         {
             entry.data = EntryData::Delta(DocumentDelta::between(before, &after));
+            self.cached_memory.invalidate();
         }
     }
 
@@ -364,6 +403,7 @@ impl History {
     pub fn clear(&mut self) {
         self.undo.clear();
         self.redo.clear();
+        self.cached_memory.invalidate();
     }
 
     pub fn limit(&self) -> usize {
@@ -379,6 +419,9 @@ impl History {
     /// Current estimated byte usage of both stacks (`0` for an empty history).
     /// Compressed entries count their compressed payload.
     pub fn memory_usage(&self) -> u64 {
+        if let Some(cached) = self.cached_memory.get() {
+            return cached;
+        }
         let mut account = MemoryAccount::default();
         for entry in self.undo.iter().chain(self.redo.iter()) {
             match &entry.data {
@@ -389,7 +432,9 @@ impl History {
                 EntryData::Compressed { data } => account.bytes += data.len() as u64,
             }
         }
-        account.finish()
+        let total = account.finish();
+        self.cached_memory.set(total);
+        total
     }
 
     /// Recompute the byte usage of all stored snapshots (diagnostic only; same
@@ -429,6 +474,7 @@ impl History {
     }
 
     fn trim_undo(&mut self) {
+        self.cached_memory.invalidate();
         // Count limit first (the newest entry is always kept because `limit >= 1`).
         if self.undo.len() > self.limit {
             let excess = self.undo.len() - self.limit;
@@ -450,6 +496,7 @@ impl History {
                 break;
             }
             self.undo[index].compress();
+            self.cached_memory.invalidate();
         }
         // 2) If the limit is still exceeded, compress the redo entries too.
         let positions: Vec<usize> = self
@@ -464,10 +511,12 @@ impl History {
                 break;
             }
             self.redo[index].compress();
+            self.cached_memory.invalidate();
         }
         // 3) Only then evict the oldest undo entries, keeping at least one.
         while self.undo.len() > 1 && self.memory_usage() > self.memory_limit {
             self.undo.remove(0);
+            self.cached_memory.invalidate();
         }
     }
 }
@@ -1327,5 +1376,47 @@ mod tests {
             history.record_transition_labeled(b, doc.snapshot(), "Paint");
         }
         assert!(!history.has_tag(42));
+    }
+
+    #[test]
+    fn cached_memory_usage_invalidates_across_record_undo_redo_trim_and_clear() {
+        let mut doc = Document::new(16, 16);
+        let mut history = History::new(8);
+        assert_eq!(history.memory_usage(), 0);
+
+        // First edit populates cache and grows memory.
+        let b1 = doc.snapshot();
+        doc.active_layer_mut().surface.fill(Rgba8::RED);
+        history.record_transition_labeled(b1, doc.snapshot(), "Edit 1");
+        let m1 = history.memory_usage();
+        assert!(m1 > 0);
+        assert_eq!(history.memory_usage(), m1);
+
+        // Second edit invalidates and grows memory further.
+        let b2 = doc.snapshot();
+        doc.active_layer_mut().surface.fill(Rgba8::GREEN);
+        history.record_transition_labeled(b2, doc.snapshot(), "Edit 2");
+        let m2 = history.memory_usage();
+        assert!(m2 > m1, "second edit should increase memory: {m1} -> {m2}");
+
+        // Undo/redo keep cached accounting coherent.
+        let undone = history.undo(&doc).expect("undo");
+        doc.restore(undone);
+        assert!(history.memory_usage() > 0);
+        let redone = history.redo(&doc).expect("redo");
+        doc.restore(redone);
+        assert!(history.memory_usage() > 0);
+
+        // Shrinking limit evicts oldest entry and lowers cached memory.
+        history.set_limit(1);
+        let m_trimmed = history.memory_usage();
+        assert!(
+            m_trimmed < m2,
+            "trimming limit to 1 should drop memory: {m2} -> {m_trimmed}"
+        );
+
+        // Clear resets cached memory to 0.
+        history.clear();
+        assert_eq!(history.memory_usage(), 0);
     }
 }

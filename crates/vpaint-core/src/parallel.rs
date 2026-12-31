@@ -2,11 +2,229 @@
 //! `std::thread::scope`, plus $O(W \cdot H)$ 2-pass Felzenszwalb–Huttenlocher
 //! Euclidean Distance Transform (EDT) for radius-independent dilation/erosion.
 
+use std::cell::Cell;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread;
 
-/// Minimum total elements before spawning worker threads (avoids thread-spawn
+/// Minimum total elements before dispatching to worker threads (avoids sync
 /// overhead on tiny surfaces, icons, and unit tests).
 const PAR_THRESHOLD: usize = 16_384;
+
+/// Maximum total threads (1 caller + up to 15 background workers).
+const MAX_THREADS: usize = 16;
+
+thread_local! {
+    /// Prevents nested parallel calls from contending on the global pool lock.
+    static IN_POOL_WORKER: Cell<bool> = const { Cell::new(false) };
+}
+
+struct JobSlot {
+    generation: u64,
+    task_count: usize,
+    workers_to_wake: usize,
+    job_fn: unsafe fn(*const (), usize),
+    job_data: *const (),
+    finished_workers: usize,
+    panic_payload: Option<Box<dyn std::any::Any + Send>>,
+}
+
+// Safety: `job_data` only points to `Sync` closure state while `dispatch` holds
+// `dispatch_lock` and blocks until every woken worker finishes the generation.
+unsafe impl Send for JobSlot {}
+
+struct PoolShared {
+    state: Mutex<JobSlot>,
+    wake_workers: Condvar,
+    wake_caller: Condvar,
+    next_task: AtomicUsize,
+}
+
+struct ThreadPool {
+    /// Serializes top-level callers; if another thread already holds it (e.g.
+    /// parallel unit tests), callers fall back cleanly to inline execution.
+    dispatch_lock: Mutex<()>,
+    shared: &'static PoolShared,
+    num_workers: usize,
+}
+
+unsafe fn noop_job(_: *const (), _: usize) {}
+
+impl ThreadPool {
+    fn global() -> &'static Self {
+        static POOL: OnceLock<ThreadPool> = OnceLock::new();
+        POOL.get_or_init(|| {
+            let total_threads = thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .clamp(1, MAX_THREADS);
+            let num_workers = total_threads.saturating_sub(1);
+            let shared: &'static PoolShared = Box::leak(Box::new(PoolShared {
+                state: Mutex::new(JobSlot {
+                    generation: 0,
+                    task_count: 0,
+                    workers_to_wake: 0,
+                    job_fn: noop_job,
+                    job_data: std::ptr::null(),
+                    finished_workers: 0,
+                    panic_payload: None,
+                }),
+                wake_workers: Condvar::new(),
+                wake_caller: Condvar::new(),
+                next_task: AtomicUsize::new(0),
+            }));
+            for worker_idx in 0..num_workers {
+                let _ = thread::Builder::new()
+                    .name(format!("vpaint-worker-{worker_idx}"))
+                    .spawn(move || worker_loop(shared, worker_idx));
+            }
+            ThreadPool {
+                dispatch_lock: Mutex::new(()),
+                shared,
+                num_workers,
+            }
+        })
+    }
+
+    /// Execute `f(0..task_count)` across persistent worker threads + the caller
+    /// using dynamic atomic work-stealing.
+    fn execute<F>(&self, task_count: usize, f: &F)
+    where
+        F: Fn(usize) + Sync,
+    {
+        if task_count <= 1 || self.num_workers == 0 || IN_POOL_WORKER.with(Cell::get) {
+            for idx in 0..task_count {
+                f(idx);
+            }
+            return;
+        }
+        let Ok(_dispatch_guard) = self.dispatch_lock.try_lock() else {
+            for idx in 0..task_count {
+                f(idx);
+            }
+            return;
+        };
+
+        unsafe fn trampoline<F: Fn(usize) + Sync>(data: *const (), idx: usize) {
+            // Safety: caller guarantees `data` points to a live `&F` for the
+            // entire duration until all woken workers increment `finished_workers`.
+            let func = unsafe { &*data.cast::<F>() };
+            func(idx);
+        }
+
+        let workers_to_wake = (task_count - 1).min(self.num_workers);
+        self.shared.next_task.store(0, Ordering::Relaxed);
+        {
+            let mut slot = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            slot.task_count = task_count;
+            slot.workers_to_wake = workers_to_wake;
+            slot.job_fn = trampoline::<F>;
+            slot.job_data = (f as *const F).cast::<()>();
+            slot.finished_workers = 0;
+            slot.panic_payload = None;
+            slot.generation = slot.generation.wrapping_add(1);
+            self.shared.wake_workers.notify_all();
+        }
+
+        // Wait guard guarantees all workers finish reading `f` before `execute`
+        // returns, even if the caller's own work panics.
+        struct WaitGuard<'a> {
+            shared: &'a PoolShared,
+            workers_to_wake: usize,
+        }
+        impl Drop for WaitGuard<'_> {
+            fn drop(&mut self) {
+                let mut slot = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                while slot.finished_workers < self.workers_to_wake {
+                    slot = self
+                        .shared
+                        .wake_caller
+                        .wait(slot)
+                        .unwrap_or_else(|e| e.into_inner());
+                }
+                slot.job_data = std::ptr::null();
+                slot.job_fn = noop_job;
+                slot.task_count = 0;
+                slot.workers_to_wake = 0;
+            }
+        }
+
+        let wait_guard = WaitGuard {
+            shared: self.shared,
+            workers_to_wake,
+        };
+
+        // Calling thread participates directly so we never waste a core.
+        let caller_result = catch_unwind(AssertUnwindSafe(|| {
+            IN_POOL_WORKER.with(|flag| flag.set(true));
+            loop {
+                let idx = self.shared.next_task.fetch_add(1, Ordering::Relaxed);
+                if idx >= task_count {
+                    break;
+                }
+                f(idx);
+            }
+            IN_POOL_WORKER.with(|flag| flag.set(false));
+        }));
+        if caller_result.is_err() {
+            IN_POOL_WORKER.with(|flag| flag.set(false));
+        }
+
+        drop(wait_guard);
+
+        let worker_panic = {
+            let mut slot = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            slot.panic_payload.take()
+        };
+        if let Err(payload) = caller_result {
+            resume_unwind(payload);
+        }
+        if let Some(payload) = worker_panic {
+            resume_unwind(payload);
+        }
+    }
+}
+
+fn worker_loop(shared: &'static PoolShared, worker_idx: usize) {
+    IN_POOL_WORKER.with(|flag| flag.set(true));
+    let mut last_gen = 0u64;
+    loop {
+        let (job_fn, job_data, task_count, generation) = {
+            let mut slot = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            while slot.generation == last_gen || worker_idx >= slot.workers_to_wake {
+                slot = shared
+                    .wake_workers
+                    .wait(slot)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+            (slot.job_fn, slot.job_data, slot.task_count, slot.generation)
+        };
+        last_gen = generation;
+
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            loop {
+                let idx = shared.next_task.fetch_add(1, Ordering::Relaxed);
+                if idx >= task_count {
+                    break;
+                }
+                // Safety: valid until this worker signals `finished_workers`.
+                unsafe { job_fn(job_data, idx) };
+            }
+        }));
+
+        let mut slot = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(payload) = res
+            && slot.panic_payload.is_none()
+        {
+            slot.panic_payload = Some(payload);
+        }
+        slot.finished_workers += 1;
+        if slot.finished_workers >= slot.workers_to_wake {
+            shared.wake_caller.notify_one();
+        }
+    }
+}
 
 /// Return the number of worker threads to use for `total_items`.
 #[inline]
@@ -14,14 +232,27 @@ pub fn worker_count(total_items: usize, row_count: usize) -> usize {
     if total_items < PAR_THRESHOLD || row_count < 4 {
         return 1;
     }
-    thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .min(row_count)
-        .min(16)
+    (ThreadPool::global().num_workers + 1).min(row_count)
 }
 
-/// Process a mutable flat `width × height` buffer in parallel row bands.
+/// Execute `f(idx)` for every `idx in 0..count` across the persistent worker
+/// pool (with dynamic work-stealing across heterogeneous tasks such as 64×64
+/// brush tiles).
+pub fn par_for_index<F>(count: usize, f: F)
+where
+    F: Fn(usize) + Sync,
+{
+    if count <= 1 {
+        if count == 1 {
+            f(0);
+        }
+        return;
+    }
+    ThreadPool::global().execute(count, &f);
+}
+
+/// Process a mutable flat `width × height` buffer in parallel row bands using
+/// the persistent worker pool (zero OS thread-spawn overhead per call).
 /// Calls `f(y, row_slice)` for each row `y in 0..height`.
 pub fn par_rows_mut<T, F>(buf: &mut [T], width: usize, height: usize, f: F)
 where
@@ -39,17 +270,26 @@ where
         }
         return;
     }
-    let rows_per_chunk = height.div_ceil(workers);
-    let elems_per_chunk = rows_per_chunk * width;
+    // Slice into finer bands (up to 4× workers) for smooth load balancing.
+    let band_count = (workers * 4).min(height);
+    let rows_per_band = height.div_ceil(band_count);
+    let actual_bands = height.div_ceil(rows_per_band);
+    let base_ptr = buf.as_mut_ptr() as usize;
     let f_ref = &f;
-    thread::scope(|s| {
-        for (chunk_idx, chunk) in buf.chunks_mut(elems_per_chunk).enumerate() {
-            let y_start = chunk_idx * rows_per_chunk;
-            s.spawn(move || {
-                for (local_y, row) in chunk.chunks_exact_mut(width).enumerate() {
-                    f_ref(y_start + local_y, row);
-                }
-            });
+    par_for_index(actual_bands, |band_idx| {
+        let y_start = band_idx * rows_per_band;
+        let y_end = (y_start + rows_per_band).min(height);
+        let row_count = y_end - y_start;
+        // Safety: each band `[y_start..y_end)` covers a disjoint sub-slice of
+        // `buf`, and `par_for_index` joins all workers before returning.
+        let band = unsafe {
+            std::slice::from_raw_parts_mut(
+                (base_ptr as *mut T).add(y_start * width),
+                row_count * width,
+            )
+        };
+        for (local_y, row) in band.chunks_exact_mut(width).enumerate() {
+            f_ref(y_start + local_y, row);
         }
     });
 }

@@ -38,7 +38,7 @@ mod ai_restore;
 mod ai_upscale;
 
 /// Size of the `LayerParams` uniform struct (8x 32-bit fields = 32 bytes).
-const PARAMS_SIZE: u64 = 32;
+const PARAMS_SIZE: u64 = 48;
 /// Maximum number of VRAM frame/ghost textures retained in `onion_cache`.
 const MAX_ONION_CACHE_TEXTURES: usize = 32;
 /// Maximum total VRAM budget (256 MiB) for cached timeline frame/ghost textures.
@@ -115,6 +115,10 @@ struct LayerParams {
     tint_g: u32,
     tint_b: u32,
     tint_enabled: u32,
+    origin_x: u32,
+    origin_y: u32,
+    region_w: u32,
+    region_h: u32,
 }
 
 impl LayerParams {
@@ -128,7 +132,19 @@ impl LayerParams {
             tint_g: 0,
             tint_b: 0,
             tint_enabled: 0,
+            origin_x: 0,
+            origin_y: 0,
+            region_w: 0,
+            region_h: 0,
         }
+    }
+
+    const fn with_region(mut self, origin_x: u32, origin_y: u32, region_w: u32, region_h: u32) -> Self {
+        self.origin_x = origin_x;
+        self.origin_y = origin_y;
+        self.region_w = region_w;
+        self.region_h = region_h;
+        self
     }
 
     const fn with_tint(
@@ -148,6 +164,10 @@ impl LayerParams {
                 tint_g: g as u32,
                 tint_b: b as u32,
                 tint_enabled: 1,
+                origin_x: 0,
+                origin_y: 0,
+                region_w: 0,
+                region_h: 0,
             },
             None => Self::untinted(mode, first, has_layer, opacity),
         }
@@ -170,6 +190,10 @@ impl LayerParams {
                 tint_g: g as u32,
                 tint_b: b as u32,
                 tint_enabled: 2,
+                origin_x: 0,
+                origin_y: 0,
+                region_w: 0,
+                region_h: 0,
             },
             None => Self::untinted(mode, first, has_layer, opacity),
         }
@@ -853,6 +877,14 @@ pub struct GpuEngine {
     last_layer_uploads: usize,
     /// Number of bytes uploaded during the last `composite` call.
     last_upload_bytes: usize,
+    /// Layout fingerprint of the last full display composite; when matching and
+    /// only one layer changed via a partial rect, GPU compositing scissors to
+    /// that dirty rect instead of dispatching full-canvas workgroups.
+    last_composite_layout: Option<u64>,
+    /// Reusable CPU staging buffer for dynamic uniform blocks (avoids per-frame Vec alloc).
+    uniform_scratch: Vec<u8>,
+    /// Reusable CPU staging buffer for unfeathered masked-layer partial dirty-rect uploads.
+    partial_mask_scratch: Vec<u8>,
     display: GpuTexture,
     size: (u32, u32),
     max_dimension: u32,
@@ -1565,6 +1597,9 @@ impl GpuEngine {
             last_onion_uploads: 0,
             last_layer_uploads: 0,
             last_upload_bytes: 0,
+            last_composite_layout: None,
+            uniform_scratch: Vec::new(),
+            partial_mask_scratch: Vec::new(),
             display,
             size: (1, 1),
             max_dimension,
@@ -1592,6 +1627,7 @@ impl GpuEngine {
         self.layer_cache.clear();
         self.child_layer_cache.clear();
         self.onion_cache.clear();
+        self.last_composite_layout = None;
     }
 
     pub fn composite_with_partial(
@@ -3650,6 +3686,7 @@ impl GpuEngine {
 
         self.last_adjustment_passes = 0;
         if doc.has_adjustments() || doc.has_groups() {
+            self.last_composite_layout = None;
             return self.composite_adjustment_layers(doc, partial);
         }
 
@@ -3669,23 +3706,48 @@ impl GpuEngine {
             })
             .collect();
 
+        // Compute structural layout fingerprint for hardware dirty-rect scissoring.
+        let layout_hash = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            width.hash(&mut h);
+            height.hash(&mut h);
+            visible.len().hash(&mut h);
+            for layer in &visible {
+                layer.id.hash(&mut h);
+                layer.blend_mode.shader_id().hash(&mut h);
+                layer.opacity.clamp(0.0, 1.0).to_bits().hash(&mut h);
+                layer.greyout.hash(&mut h);
+                if layer.greyout {
+                    layer.greyout_color.hash(&mut h);
+                }
+            }
+            h.finish()
+        };
+
         // Cache invalidation: a canvas resize invalidates every cached layer
         // texture (the textures are re-created at the new size below).
         let size_changed = self.size != (width, height) || self.display.size() != (width, height);
         if size_changed {
             self.layer_cache.clear();
             self.child_layer_cache.clear();
+            self.last_composite_layout = None;
         }
         self.ensure_resources(width, height, visible.len());
 
-        // A partial upload is only valid for an existing unmasked top-level
-        // bitmap layer; masked layers need mask re-application so they take
-        // the full upload path.
+        // Partial upload is valid for any top-level bitmap layer that is either
+        // unmasked OR has an unfeathered mask matching canvas dimensions (feathered
+        // masks have nonlocal blur footprints and take the full upload path).
         let partial = partial.filter(|upload| {
             layers.iter().any(|layer| {
                 layer.id == upload.layer_id
                     && !layer.is_group()
-                    && !layer.mask.as_ref().is_some_and(|mask| mask.enabled)
+                    && !layer.mask.as_ref().is_some_and(|mask| {
+                        mask.enabled
+                            && (mask.feather > 0.0
+                                || mask.surface.width() != width
+                                || mask.surface.height() != height)
+                    })
             })
         });
 
@@ -3695,6 +3757,8 @@ impl GpuEngine {
         // Structural revisions skip unchanged layers without reading pixels.
         self.last_layer_uploads = 0;
         self.last_upload_bytes = 0;
+        let mut partial_rect_used: Option<vpaint_core::Rect> = None;
+        let mut full_upload_occurred = false;
         for layer in &visible {
             let revision = layer.render_revision();
             let cached_matches_size = self
@@ -3710,38 +3774,92 @@ impl GpuEngine {
                 // Update only the dirty rect. Even when the signature is
                 // already current, the partial path stays authoritative (the
                 // caller promised the change is inside the rect).
-                let row_bytes = width * 4;
-                let offset = (rect.y as usize * width as usize + rect.x as usize) * 4;
-                let data = &layer.surface.as_bytes()[offset..];
                 let cached = self.layer_cache.get_mut(&layer.id).ok_or_else(|| {
                     GpuError::Resource(format!("Layer-Textur {} fehlt im Cache", layer.id))
                 })?;
-                self.queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &cached.texture.texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d {
-                            x: rect.x as u32,
-                            y: rect.y as u32,
-                            z: 0,
+                if let Some(mask) = layer.mask.as_ref().filter(|m| m.enabled) {
+                    // Apply unfeathered mask ONLY inside the dirty rect into reusable scratch.
+                    let density = if mask.density.is_finite() {
+                        mask.density.clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    let invert = mask.invert;
+                    let rw = rect.width as usize;
+                    let rh = rect.height as usize;
+                    let surf_w = width as usize;
+                    let src_px = layer.surface.pixels();
+                    let mask_px = mask.surface.pixels();
+                    self.partial_mask_scratch.clear();
+                    self.partial_mask_scratch.reserve(rw * rh * 4);
+                    for ly in 0..rh {
+                        let row = (rect.y as usize + ly) * surf_w + rect.x as usize;
+                        for lx in 0..rw {
+                            let mut px = src_px[row + lx];
+                            if px.a != 0 {
+                                let cov = f32::from(mask_px[row + lx].a) * (1.0 / 255.0);
+                                let cov = if invert { 1.0 - cov } else { cov };
+                                px.a = (f32::from(px.a) * cov * density).round() as u8;
+                            }
+                            self.partial_mask_scratch
+                                .extend_from_slice(&[px.r, px.g, px.b, px.a]);
+                        }
+                    }
+                    self.queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &cached.texture.texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d {
+                                x: rect.x as u32,
+                                y: rect.y as u32,
+                                z: 0,
+                            },
+                            aspect: wgpu::TextureAspect::All,
                         },
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    data,
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(row_bytes),
-                        rows_per_image: Some(rect.height),
-                    },
-                    wgpu::Extent3d {
-                        width: rect.width,
-                        height: rect.height,
-                        depth_or_array_layers: 1,
-                    },
-                );
+                        &self.partial_mask_scratch,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(rect.width * 4),
+                            rows_per_image: Some(rect.height),
+                        },
+                        wgpu::Extent3d {
+                            width: rect.width,
+                            height: rect.height,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                } else {
+                    let row_bytes = width * 4;
+                    let offset = (rect.y as usize * width as usize + rect.x as usize) * 4;
+                    let data = &layer.surface.as_bytes()[offset..];
+                    self.queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &cached.texture.texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d {
+                                x: rect.x as u32,
+                                y: rect.y as u32,
+                                z: 0,
+                            },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        data,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(row_bytes),
+                            rows_per_image: Some(rect.height),
+                        },
+                        wgpu::Extent3d {
+                            width: rect.width,
+                            height: rect.height,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                }
                 cached.revision = revision;
                 self.last_layer_uploads += 1;
                 self.last_upload_bytes += (rect.width as usize) * (rect.height as usize) * 4;
+                partial_rect_used = Some(rect);
                 continue;
             }
             // Empty/clipped-away rect falls through to a full upload.
@@ -3755,6 +3873,7 @@ impl GpuEngine {
             if !needs_upload {
                 continue;
             }
+            full_upload_occurred = true;
             let masked_surface = layer
                 .mask
                 .as_ref()
@@ -3832,6 +3951,23 @@ impl GpuEngine {
         }
         self.child_layer_cache.clear();
 
+        // Hardware dirty-rect scissoring: when the display texture already holds
+        // a valid composite of this exact layer layout and ONLY one partial rect
+        // changed, dispatch compute & copy strictly within that dirty rect!
+        let scissor = if !full_upload_occurred
+            && !size_changed
+            && !visible.is_empty()
+            && self.last_composite_layout == Some(layout_hash)
+        {
+            partial_rect_used
+        } else {
+            None
+        };
+        let (disp_x, disp_y, disp_w, disp_h) = match scissor {
+            Some(r) => (r.x as u32, r.y as u32, r.width, r.height),
+            None => (0, 0, width, height),
+        };
+
         let ping = self
             .ping
             .as_ref()
@@ -3840,15 +3976,23 @@ impl GpuEngine {
 
         let pass_count = visible.len().max(1);
         let stride = self.uniform_stride as usize;
-        let mut uniform_bytes = vec![0u8; pass_count * stride];
+        let uniform_len = pass_count * stride;
+        if self.uniform_scratch.len() < uniform_len {
+            self.uniform_scratch.resize(uniform_len, 0);
+        }
+        let uniform_bytes = &mut self.uniform_scratch[..uniform_len];
+        uniform_bytes.fill(0);
         for (slot, layer) in visible.iter().enumerate() {
-            let params = LayerParams::for_layer(
+            let mut params = LayerParams::for_layer(
                 layer.blend_mode.shader_id(),
                 u32::from(slot == 0),
                 1,
                 layer.opacity.clamp(0.0, 1.0),
                 layer.greyout.then_some(layer.greyout_color),
             );
+            if scissor.is_some() {
+                params = params.with_region(disp_x, disp_y, disp_w, disp_h);
+            }
             let start = slot * stride;
             uniform_bytes[start..start + PARAMS_SIZE as usize]
                 .copy_from_slice(bytemuck::bytes_of(&params));
@@ -3857,7 +4001,7 @@ impl GpuEngine {
             let params = LayerParams::untinted(0, 1, 0, 0.0);
             uniform_bytes[..PARAMS_SIZE as usize].copy_from_slice(bytemuck::bytes_of(&params));
         }
-        self.queue.write_buffer(uniform_buffer, 0, &uniform_bytes);
+        self.queue.write_buffer(uniform_buffer, 0, uniform_bytes);
 
         let mut encoder = self
             .device
@@ -3865,6 +4009,8 @@ impl GpuEngine {
                 label: Some("vpaint composite"),
             });
 
+        let wg_x = disp_w.div_ceil(WORKGROUP_SIZE);
+        let wg_y = disp_h.div_ceil(WORKGROUP_SIZE);
         let mut src = 0usize;
         let mut dst = 1usize;
         for slot in 0..pass_count {
@@ -3910,30 +4056,44 @@ impl GpuEngine {
             });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &bind_group, &[uniform_offset]);
-            pass.dispatch_workgroups(
-                width.div_ceil(WORKGROUP_SIZE),
-                height.div_ceil(WORKGROUP_SIZE),
-                1,
-            );
+            pass.dispatch_workgroups(wg_x, wg_y, 1);
             drop(pass);
             std::mem::swap(&mut src, &mut dst);
         }
 
         // The compositor writes `Rgba8Unorm` (storage texture formats cannot be
-        // sRGB); copy the raw bytes into the sRGB display texture. Both formats
-        // are copy-compatible in WebGPU because they only differ in srgb-ness.
+        // sRGB); copy only the scissored dirty rect (or full canvas) into display.
         encoder.copy_texture_to_texture(
-            ping[src].texture.as_image_copy(),
-            self.display.texture.as_image_copy(),
+            wgpu::TexelCopyTextureInfo {
+                texture: &ping[src].texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: disp_x,
+                    y: disp_y,
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.display.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: disp_x,
+                    y: disp_y,
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
             wgpu::Extent3d {
-                width,
-                height,
+                width: disp_w,
+                height: disp_h,
                 depth_or_array_layers: 1,
             },
         );
         self.queue.submit(Some(encoder.finish()));
 
         self.size = (width, height);
+        self.last_composite_layout = Some(layout_hash);
         Ok(())
     }
 
@@ -4051,6 +4211,9 @@ impl GpuEngine {
                     && g.opacity > 0.0
             })
             .collect();
+        if precomposited_active.is_some() || !valid_ghosts.is_empty() {
+            self.last_composite_layout = None;
+        }
 
         // Fast playback/frame-flip path: if the caller supplied a precomposited
         // active frame (e.g. during timeline Play), serve BOTH the active frame

@@ -713,8 +713,12 @@ pub(crate) fn solid_slider_handles(ctx: &egui::Context, theme: Theme, accent: eg
     }
     let rail = track_fill(theme);
     let layers: Vec<egui::LayerId> = ctx.memory(|memory| memory.layer_ids().collect());
+    let canvas_layer_id = egui::Id::new("central_panel");
     ctx.graphics_mut(|graphics| {
         for layer_id in layers {
+            if layer_id.id == canvas_layer_id {
+                continue;
+            }
             let Some(list) = graphics.get_mut(layer_id) else {
                 continue;
             };

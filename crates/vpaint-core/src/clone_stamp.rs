@@ -14,21 +14,11 @@
 //! skipped. Both helpers return the dirty rectangle of actually changed pixels.
 
 use crate::{
-    blend::BlendMode,
     brush::{BrushSettings, DabGeometry, MAX_LINE_STAMPS},
     geom::{Point, Rect},
     selection::Selection,
     surface::Surface,
 };
-
-/// Destination pixel -> source pixel mapping for one stamp pixel.
-fn sample_point(destination: Point, offset: Point) -> Option<Point> {
-    let x = i64::from(destination.x) + i64::from(offset.x);
-    let y = i64::from(destination.y) + i64::from(offset.y);
-    let x = i32::try_from(x).ok()?;
-    let y = i32::try_from(y).ok()?;
-    Some(Point::new(x, y))
-}
 
 fn merge_dirty(dirty: &mut Option<Rect>, dab: Rect) {
     *dirty = Some(match *dirty {
@@ -68,39 +58,82 @@ fn clone_stamp_with_geometry(
         return None;
     }
     let clip = geometry.bounds(center).intersect(surface.bounds())?;
-    let mut dirty: Option<Rect> = None;
+    let dst_w = surface.width() as usize;
+    let src_w = source.width() as i32;
+    let src_h = source.height() as i32;
+    let src_pixels = source.pixels();
+    let sel_mask = selection
+        .and_then(|s| (s.width() == surface.width() && s.height() == surface.height()).then(|| s.mask()));
+    let dst_pixels = surface.pixels_mut();
+    let mut min_x = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut min_y = i32::MAX;
+    let mut max_y = i32::MIN;
     for y in clip.y..clip.bottom() {
-        for x in clip.x..clip.right() {
-            let destination = Point::new(x, y);
-            let Some(brush_coverage) = geometry.coverage(center, destination) else {
+        let Some(sy) = y.checked_add(offset.y) else {
+            continue;
+        };
+        if sy < 0 || sy >= src_h {
+            continue;
+        }
+        let Some((lo, hi)) = geometry.row_x_span(center, y, clip.x, clip.right()) else {
+            continue;
+        };
+        let dst_row = y as usize * dst_w;
+        let src_row = sy as usize * src_w as usize;
+        let sel_row = sel_mask.map(|m| &m[dst_row..]);
+        for x in lo..hi {
+            let Some(sx) = x.checked_add(offset.x) else {
                 continue;
             };
-            let Some(sample) = sample_point(destination, offset) else {
+            if sx < 0 || sx >= src_w {
                 continue;
+            }
+            let xu = x as usize;
+            let sel_u8 = match sel_row {
+                Some(sr) => sr[xu],
+                None => 255,
             };
-            let Some(source_color) = source.get(sample) else {
+            if sel_u8 == 0 {
                 continue;
-            };
-            // A fully transparent source pixel cannot change the destination.
+            }
+            let source_color = src_pixels[src_row + sx as usize];
             if source_color.a == 0 {
                 continue;
             }
-            let selection_coverage =
-                selection.map_or(1.0, |mask| f32::from(mask.coverage(destination)) / 255.0);
-            let coverage = (brush_coverage * selection_coverage).clamp(0.0, 1.0);
+            let Some(brush_coverage) = geometry.coverage(center, Point::new(x, y)) else {
+                continue;
+            };
+            let coverage = if sel_u8 == 255 {
+                brush_coverage
+            } else {
+                brush_coverage * (f32::from(sel_u8) * (1.0 / 255.0))
+            };
             if coverage <= 0.0 {
                 continue;
             }
-            let Some(before) = surface.get(destination) else {
-                continue;
-            };
-            let _ = surface.blend_pixel(destination, source_color, BlendMode::Normal, coverage);
-            if surface.get(destination) != Some(before) {
-                merge_dirty(&mut dirty, Rect::new(x, y, 1, 1));
+            let dst_idx = dst_row + xu;
+            let before = dst_pixels[dst_idx];
+            let after = crate::blend::NormalBlendSrc::new(source_color).blend_over(before, coverage);
+            if after != before {
+                dst_pixels[dst_idx] = after;
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
             }
         }
     }
-    dirty
+    if min_x <= max_x && min_y <= max_y {
+        Some(Rect::new(
+            min_x,
+            min_y,
+            (max_x - min_x + 1) as u32,
+            (max_y - min_y + 1) as u32,
+        ))
+    } else {
+        None
+    }
 }
 
 /// Clone-stamp along a straight line from `from` to `to`.

@@ -7269,3 +7269,72 @@ fn gpu_layer_greyout_matches_cpu_reference_with_zero_reuploads() {
     assert_eq!(engine.last_layer_uploads(), 0);
 }
 
+#[test]
+fn partial_upload_masked_layer_and_dirty_scissor_match_cpu() {
+    let Some(mut engine) = headless_engine() else {
+        return;
+    };
+    let mut doc = Document::new(40, 32);
+    doc.layers_mut()[0].surface = Surface::new(40, 32, Rgba8::opaque(20, 30, 40));
+    let top = doc.add_layer("Masked Ink");
+    doc.layers_mut()[top].surface = Surface::new(40, 32, Rgba8::opaque(220, 60, 40));
+    let left_half = vpaint_core::Selection::rectangle(40, 32, Rect::new(0, 0, 20, 32));
+    doc.layers_mut()[top].mask = Some(vpaint_core::LayerMask::from_selection(&left_half));
+
+    // Initial full composite uploads both layers.
+    engine.composite(&doc);
+    assert_eq!(engine.last_layer_uploads(), 2);
+    assert_gpu_document_matches_cpu(&mut engine, &doc, 1, "masked initial");
+
+    // Partial paint across the mask boundary (x=14..26, y=8..20) must upload ONLY
+    // the dirty rect (12*12*4 = 576 bytes) and match CPU bit-identically via scissor pass.
+    let dirty = Rect::new(14, 8, 12, 12);
+    for y in dirty.y..dirty.bottom() {
+        for x in dirty.x..dirty.right() {
+            doc.layers_mut()[top]
+                .surface
+                .set(Point::new(x, y), Rgba8::opaque(40, 210, 90));
+        }
+    }
+    let layer_id = doc.layers()[top].id;
+    engine.composite_with_partial(
+        &doc,
+        Some(PartialUpload {
+            layer_id,
+            rect: dirty,
+        }),
+    );
+    assert_eq!(engine.last_layer_uploads(), 1);
+    assert_eq!(
+        engine.last_upload_bytes(),
+        dirty.width as usize * dirty.height as usize * 4,
+        "masked top-level partial upload must upload only the dirty rect"
+    );
+    assert_gpu_document_matches_cpu(&mut engine, &doc, 1, "masked partial paint");
+
+    // Partial edit directly to the layer mask also takes the dirty-rect partial upload path.
+    let mask_dirty = Rect::new(22, 10, 8, 8);
+    if let Some(m) = doc.layers_mut()[top].mask.as_mut() {
+        for y in mask_dirty.y..mask_dirty.bottom() {
+            for x in mask_dirty.x..mask_dirty.right() {
+                m.surface.set(Point::new(x, y), Rgba8::WHITE);
+            }
+        }
+    }
+    engine.composite_with_partial(
+        &doc,
+        Some(PartialUpload {
+            layer_id,
+            rect: mask_dirty,
+        }),
+    );
+    assert_eq!(engine.last_layer_uploads(), 1);
+    assert_eq!(
+        engine.last_upload_bytes(),
+        mask_dirty.width as usize * mask_dirty.height as usize * 4,
+        "mask partial edit must upload only the dirty rect"
+    );
+    assert_gpu_document_matches_cpu(&mut engine, &doc, 1, "masked partial mask edit");
+}
+
+

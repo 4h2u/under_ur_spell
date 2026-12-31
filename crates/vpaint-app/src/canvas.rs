@@ -2096,31 +2096,52 @@ impl EditorApp {
                     self.fit_to(rect);
                     self.fit_pending = false;
                 }
-                let canvas_interaction_active = self.stroke.is_some()
-                    || self.drag.is_some()
-                    || self.clone_stroke.is_some()
-                    || self.recolor_stroke.is_some()
-                    || self.pencil_last.is_some()
-                    || self.paste_drag.is_some()
-                    || !self.poly_lasso_points.is_empty()
-                    || !self.freeform_points.is_empty()
-                    || !self.ai_zone_poly_points.is_empty()
-                    || self.spacebar_pan_active(ctx);
-                let ai_zone_close_resp =
-                    self.draw_canvas(ctx, ui, &painter, &response, canvas_interaction_active);
-                if let Some(close_resp) = ai_zone_close_resp {
-                    if close_resp.hovered() {
-                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                if self.ai_zone.is_none() || self.stroke.is_some() {
+                    self.interact_canvas(ctx, &response, rect);
+                    if self.gpu_dirty {
+                        self.sync_canvas_gpu_texture(ctx);
                     }
-                    if close_resp.clicked() {
-                        self.clear_ai_zone();
-                        return;
+                    let canvas_interaction_active = self.stroke.is_some()
+                        || self.drag.is_some()
+                        || self.clone_stroke.is_some()
+                        || self.recolor_stroke.is_some()
+                        || self.pencil_last.is_some()
+                        || self.paste_drag.is_some()
+                        || !self.poly_lasso_points.is_empty()
+                        || !self.freeform_points.is_empty()
+                        || !self.ai_zone_poly_points.is_empty()
+                        || self.spacebar_pan_active(ctx);
+                    let _ = self.draw_canvas(ctx, ui, &painter, &response, canvas_interaction_active);
+                } else {
+                    let canvas_interaction_active = self.stroke.is_some()
+                        || self.drag.is_some()
+                        || self.clone_stroke.is_some()
+                        || self.recolor_stroke.is_some()
+                        || self.pencil_last.is_some()
+                        || self.paste_drag.is_some()
+                        || !self.poly_lasso_points.is_empty()
+                        || !self.freeform_points.is_empty()
+                        || !self.ai_zone_poly_points.is_empty()
+                        || self.spacebar_pan_active(ctx);
+                    let ai_zone_close_resp =
+                        self.draw_canvas(ctx, ui, &painter, &response, canvas_interaction_active);
+                    if let Some(close_resp) = ai_zone_close_resp {
+                        if close_resp.hovered() {
+                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if close_resp.clicked() {
+                            self.clear_ai_zone();
+                            return;
+                        }
+                        if close_resp.hovered() && ctx.input(|i| i.pointer.any_down()) {
+                            return;
+                        }
                     }
-                    if close_resp.hovered() && ctx.input(|i| i.pointer.any_down()) {
-                        return;
+                    self.interact_canvas(ctx, &response, rect);
+                    if self.gpu_dirty {
+                        ctx.request_repaint();
                     }
                 }
-                self.interact_canvas(ctx, &response, rect);
             });
     }
 
@@ -2515,7 +2536,8 @@ impl EditorApp {
         }
 
         // Active selection: first the fill (accent color, weak alpha), then
-        // the outline on top. Both are clipped to the visible image area.
+        // the batched outline mesh on top. Both are view-cached and clipped to
+        // the visible image area.
         if self.doc.selection().is_some() {
             let clip = image_rect.intersect(rect);
             if clip.width() > 0.0 && clip.height() > 0.0 {
@@ -2527,29 +2549,42 @@ impl EditorApp {
                     accent.b(),
                     crate::selection_fill::selection_fill_alpha(self.selection_fill_transparency),
                 );
-                if let Some(mesh) = crate::selection_fill::mesh_for_view(
-                    &self.selection_fill_cache,
+                let clipped_painter = painter.with_clip_rect(clip);
+                if let Some(mesh) = self.selection_fill_cache.mesh_for_view_cached(
                     clip,
                     image_rect.min,
                     self.zoom,
                     tint,
                 ) {
-                    painter.with_clip_rect(clip).add(egui::Shape::mesh(mesh));
+                    clipped_painter.add(egui::Shape::mesh(mesh));
                 }
-                let stroke = egui::Stroke::new(1.5_f32, accent);
-                let outline_painter = painter.with_clip_rect(clip);
-                let pad = 2.0_f32;
-                for &[start, end] in self.selection_fill_cache.outline_segments() {
-                    let p0 = self.doc_to_screen(start);
-                    let p1 = self.doc_to_screen(end);
-                    if p0.x.max(p1.x) < clip.left() - pad
-                        || p0.x.min(p1.x) > clip.right() + pad
-                        || p0.y.max(p1.y) < clip.top() - pad
-                        || p0.y.min(p1.y) > clip.bottom() + pad
+                if !self.has_view_transform() {
+                    if let Some(outline_mesh) =
+                        self.selection_fill_cache.outline_mesh_for_view_cached(
+                            clip,
+                            image_rect.min,
+                            self.zoom,
+                            1.5_f32,
+                            accent,
+                        )
                     {
-                        continue;
+                        clipped_painter.add(egui::Shape::mesh(outline_mesh));
                     }
-                    outline_painter.line_segment([p0, p1], stroke);
+                } else {
+                    let stroke = egui::Stroke::new(1.5_f32, accent);
+                    let pad = 2.0_f32;
+                    for &[start, end] in self.selection_fill_cache.outline_segments() {
+                        let p0 = self.doc_to_screen(start);
+                        let p1 = self.doc_to_screen(end);
+                        if p0.x.max(p1.x) < clip.left() - pad
+                            || p0.x.min(p1.x) > clip.right() + pad
+                            || p0.y.max(p1.y) < clip.top() - pad
+                            || p0.y.min(p1.y) > clip.bottom() + pad
+                        {
+                            continue;
+                        }
+                        clipped_painter.line_segment([p0, p1], stroke);
+                    }
                 }
             }
         } else if self.selection_fill_cache.is_ready() {

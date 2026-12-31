@@ -629,26 +629,117 @@ impl Selection {
     /// [`Self::boundary_segments`] with dramatically fewer segments (e.g. 4
     /// instead of `2*(w+h)` for a rectangle).
     pub fn merged_boundary_segments(&self, threshold: u8) -> Vec<[Point; 2]> {
+        Self::merged_boundary_segments_from_grid(
+            self.mask.as_slice(),
+            self.width as usize,
+            self.height as usize,
+            threshold,
+            1,
+            usize::MAX,
+        )
+        .unwrap_or_default()
+    }
+
+    /// Like [`Self::merged_boundary_segments`], but bounds the segment count to
+    /// `max_segments` by automatically coarsening the boundary grid (2×, 4×, 8×…)
+    /// for heavily speckled/textured masks (such as Charcoal Tooth auto-select)
+    /// so interactive overlay rendering stays 60+ FPS even on 4K/8K canvases.
+    pub fn merged_boundary_segments_capped(
+        &self,
+        threshold: u8,
+        max_segments: usize,
+    ) -> Vec<[Point; 2]> {
         let width = self.width as usize;
         let height = self.height as usize;
-        if width == 0 || height == 0 {
+        if width == 0 || height == 0 || max_segments == 0 {
             return Vec::new();
         }
         let min_cov = threshold.max(1);
         let mask = self.mask.as_slice();
+        if let Some(exact) = Self::merged_boundary_segments_from_grid(
+            mask,
+            width,
+            height,
+            min_cov,
+            1,
+            max_segments,
+        ) {
+            return exact;
+        }
+        let mut block = 2usize;
+        loop {
+            let bw = width.div_ceil(block);
+            let bh = height.div_ceil(block);
+            let mut coarse = vec![0u8; bw * bh];
+            for y in 0..height {
+                let row = &mask[y * width..(y + 1) * width];
+                if !row_any_selected(row, min_cov) {
+                    continue;
+                }
+                let cy_row = (y / block) * bw;
+                for (x, &v) in row.iter().enumerate() {
+                    if v >= min_cov {
+                        coarse[cy_row + (x / block)] = 255;
+                    }
+                }
+            }
+            if let Some(mut segs) = Self::merged_boundary_segments_from_grid(
+                &coarse,
+                bw,
+                bh,
+                1,
+                block as i32,
+                max_segments,
+            ) {
+                let max_x = width as i32;
+                let max_y = height as i32;
+                for [a, b] in &mut segs {
+                    a.x = a.x.min(max_x);
+                    a.y = a.y.min(max_y);
+                    b.x = b.x.min(max_x);
+                    b.y = b.y.min(max_y);
+                }
+                return segs;
+            }
+            if bw <= 1 && bh <= 1 {
+                return Vec::new();
+            }
+            block = block.saturating_mul(2);
+        }
+    }
+
+    fn merged_boundary_segments_from_grid(
+        mask: &[u8],
+        width: usize,
+        height: usize,
+        threshold: u8,
+        scale: i32,
+        max_segments: usize,
+    ) -> Option<Vec<[Point; 2]>> {
+        if width == 0 || height == 0 {
+            return Some(Vec::new());
+        }
+        let min_cov = threshold.max(1);
         let mut segments = Vec::new();
         // Open vertical runs indexed by column x: left edge sits at x, right at x + 1.
         let mut open_left: Vec<Option<i32>> = vec![None; width];
         let mut open_right: Vec<Option<i32>> = vec![None; width];
+        let mut prev_row_any = false;
+        let mut has_open_vertical = false;
 
         for y in 0..height {
             let row = &mask[y * width..(y + 1) * width];
+            let row_any = row_any_selected(row, min_cov);
+            if !row_any && !prev_row_any && !has_open_vertical {
+                continue;
+            }
             let prev_row = (y > 0).then(|| &mask[(y - 1) * width..y * width]);
             let next_row = (y + 1 < height).then(|| &mask[(y + 1) * width..(y + 2) * width]);
             let yi = y as i32;
 
             let mut top_start: Option<i32> = None;
             let mut bottom_start: Option<i32> = None;
+            let mut still_open = false;
 
             for x in 0..width {
                 let selected = row[x] >= min_cov;
@@ -661,52 +752,86 @@ impl Selection {
                 if has_top {
                     top_start.get_or_insert(xi);
                 } else if let Some(x0) = top_start.take() {
-                    segments.push([Point::new(x0, yi), Point::new(xi, yi)]);
+                    segments.push([
+                        Point::new(x0 * scale, yi * scale),
+                        Point::new(xi * scale, yi * scale),
+                    ]);
                 }
 
                 if has_bottom {
                     bottom_start.get_or_insert(xi);
                 } else if let Some(x0) = bottom_start.take() {
-                    segments.push([Point::new(x0, yi + 1), Point::new(xi, yi + 1)]);
+                    segments.push([
+                        Point::new(x0 * scale, (yi + 1) * scale),
+                        Point::new(xi * scale, (yi + 1) * scale),
+                    ]);
                 }
 
                 if has_left {
                     open_left[x].get_or_insert(yi);
+                    still_open = true;
                 } else if let Some(y0) = open_left[x].take() {
-                    segments.push([Point::new(xi, y0), Point::new(xi, yi)]);
+                    segments.push([
+                        Point::new(xi * scale, y0 * scale),
+                        Point::new(xi * scale, yi * scale),
+                    ]);
                 }
 
                 if has_right {
                     open_right[x].get_or_insert(yi);
+                    still_open = true;
                 } else if let Some(y0) = open_right[x].take() {
-                    segments.push([Point::new(xi + 1, y0), Point::new(xi + 1, yi)]);
+                    segments.push([
+                        Point::new((xi + 1) * scale, y0 * scale),
+                        Point::new((xi + 1) * scale, yi * scale),
+                    ]);
                 }
             }
 
             let wi = width as i32;
             if let Some(x0) = top_start {
-                segments.push([Point::new(x0, yi), Point::new(wi, yi)]);
+                segments.push([
+                    Point::new(x0 * scale, yi * scale),
+                    Point::new(wi * scale, yi * scale),
+                ]);
             }
             if let Some(x0) = bottom_start {
-                segments.push([Point::new(x0, yi + 1), Point::new(wi, yi + 1)]);
+                segments.push([
+                    Point::new(x0 * scale, (yi + 1) * scale),
+                    Point::new(wi * scale, (yi + 1) * scale),
+                ]);
             }
+            if segments.len() > max_segments {
+                return None;
+            }
+            prev_row_any = row_any;
+            has_open_vertical = still_open;
         }
 
         let hi = height as i32;
         for (x, start) in open_left.into_iter().enumerate() {
             if let Some(y0) = start {
                 let xi = x as i32;
-                segments.push([Point::new(xi, y0), Point::new(xi, hi)]);
+                segments.push([
+                    Point::new(xi * scale, y0 * scale),
+                    Point::new(xi * scale, hi * scale),
+                ]);
             }
         }
         for (x, start) in open_right.into_iter().enumerate() {
             if let Some(y0) = start {
                 let xi = x as i32 + 1;
-                segments.push([Point::new(xi, y0), Point::new(xi, hi)]);
+                segments.push([
+                    Point::new(xi * scale, y0 * scale),
+                    Point::new(xi * scale, hi * scale),
+                ]);
             }
         }
+        if segments.len() > max_segments {
+            return None;
+        }
 
-        segments
+        Some(segments)
     }
 
     /// Invert the mask (preserves anti-aliased edges).
@@ -998,6 +1123,18 @@ pub fn select_by_color(surface: &Surface, target: Rgba8, tolerance: u8) -> Selec
         })
         .collect();
     Selection::from_mask(surface.width(), surface.height(), mask).expect("dimensions match")
+}
+
+/// Fast 8-byte chunk check whether any byte in `row` is `>= min_cov`.
+#[inline]
+fn row_any_selected(row: &[u8], min_cov: u8) -> bool {
+    let (chunks, rem) = row.as_chunks::<8>();
+    for chunk in chunks {
+        if u64::from_ne_bytes(*chunk) != 0 && chunk.iter().any(|&v| v >= min_cov) {
+            return true;
+        }
+    }
+    rem.iter().any(|&v| v >= min_cov)
 }
 
 /// Clamp an out-of-range sample index to the border (edge-repeat).
@@ -2284,5 +2421,39 @@ mod tests {
         assert_eq!(sel.coverage(Point::new(1, 1)), 0);
         assert_eq!(sel.coverage(Point::new(2, 2)), 255);
         assert_eq!(sel.coverage(Point::new(5, 4)), 180);
+    }
+
+    #[test]
+    fn merged_boundary_segments_capped_is_exact_under_cap_and_coarsens_speckled_masks() {
+        // 1. Simple rectangle matches exact merged_boundary_segments verbatim.
+        let rect = Selection::rectangle(40, 30, Rect::new(5, 4, 12, 9));
+        let exact = rect.merged_boundary_segments(128);
+        let capped = rect.merged_boundary_segments_capped(128, 64);
+        assert_eq!(capped, exact);
+        assert_eq!(capped.len(), 4);
+
+        // 2. Dense 64x64 checkerboard has >8000 exact boundary segments; capping to 256
+        // automatically coarsens into a valid bounded outline covering the mask.
+        let mut mask = vec![0u8; 64 * 64];
+        for y in 0..64 {
+            for x in 0..64 {
+                if (x + y) % 2 == 0 {
+                    mask[y * 64 + x] = 255;
+                }
+            }
+        }
+        let checker = Selection::from_mask(64, 64, mask).expect("checker");
+        assert!(checker.merged_boundary_segments(128).len() > 256);
+        let bounded = checker.merged_boundary_segments_capped(128, 256);
+        assert!(!bounded.is_empty());
+        assert!(
+            bounded.len() <= 256,
+            "capped outline must stay within cap, got {}",
+            bounded.len()
+        );
+        for [a, b] in &bounded {
+            assert!((0..=64).contains(&a.x) && (0..=64).contains(&a.y));
+            assert!((0..=64).contains(&b.x) && (0..=64).contains(&b.y));
+        }
     }
 }

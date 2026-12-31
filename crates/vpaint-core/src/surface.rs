@@ -139,6 +139,35 @@ impl Surface {
     fn pixels_for_mutation(&mut self) -> &mut Vec<Rgba8> {
         if Arc::strong_count(&self.pixels) > 1 {
             self.identity = NEXT_SURFACE_IDENTITY.fetch_add(1, Ordering::Relaxed);
+            let len = self.pixels.len();
+            if len >= 262_144 {
+                let src = self.pixels.as_slice();
+                let mut dst: Vec<Rgba8> = Vec::with_capacity(len);
+                // Parallel chunked copy faults and populates large 4K/8K COW
+                // buffers across all cores instead of stalling stroke start on 1 core.
+                let chunk_elems = 65_536usize;
+                let chunks = len.div_ceil(chunk_elems);
+                let dst_raw = dst.as_mut_ptr() as usize;
+                let src_raw = src.as_ptr() as usize;
+                crate::parallel::par_for_index(chunks, |c| {
+                    let start = c * chunk_elems;
+                    let count = (len - start).min(chunk_elems);
+                    // Safety: `dst` has capacity `len`, chunks are strictly disjoint,
+                    // `src` is immutable for the duration of `par_for_index`, and
+                    // `Rgba8` is `Copy`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            (src_raw as *const Rgba8).add(start),
+                            (dst_raw as *mut Rgba8).add(start),
+                            count,
+                        );
+                    }
+                });
+                // Safety: every element in `0..len` was initialized by the chunks above.
+                unsafe { dst.set_len(len) };
+                self.pixels = Arc::new(dst);
+                return Arc::get_mut(&mut self.pixels).expect("freshly created unique Arc");
+            }
         }
         Arc::make_mut(&mut self.pixels)
     }

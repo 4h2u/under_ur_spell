@@ -27,6 +27,10 @@ struct LayerParams {
     tint_g: u32,
     tint_b: u32,
     tint_enabled: u32,
+    origin_x: u32,
+    origin_y: u32,
+    region_w: u32,
+    region_h: u32,
 };
 
 @group(0) @binding(0) var<uniform> params: LayerParams;
@@ -261,10 +265,17 @@ fn cpu_round(value: f32) -> f32 {
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dims = textureDimensions(dst_tex);
-    if (gid.x >= dims.x || gid.y >= dims.y) {
+    let reg_w = select(dims.x, params.region_w, params.region_w > 0u);
+    let reg_h = select(dims.y, params.region_h, params.region_h > 0u);
+    if (gid.x >= reg_w || gid.y >= reg_h) {
         return;
     }
-    let coord = vec2<i32>(i32(gid.x), i32(gid.y));
+    let px = params.origin_x + gid.x;
+    let py = params.origin_y + gid.y;
+    if (px >= dims.x || py >= dims.y) {
+        return;
+    }
+    let coord = vec2<i32>(i32(px), i32(py));
 
     if (params.has_layer == 0u) {
         // No visible layers: the document is fully transparent.

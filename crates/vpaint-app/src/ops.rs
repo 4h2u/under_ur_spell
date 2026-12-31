@@ -932,9 +932,6 @@ pub(crate) fn dynamic_brush_settings_for_speed(
     normalized_speed: f32,
 ) -> BrushSettings {
     let mut result = settings.sanitized();
-    if result.airbrush {
-        result.spacing = result.spacing.min(0.05);
-    }
     let speed = if normalized_speed.is_finite() {
         normalized_speed.clamp(0.0, 1.0)
     } else {
@@ -1047,7 +1044,8 @@ mod tests {
         brush.dynamics_opacity = true;
         let slow = dynamic_brush_settings(&brush, Point::ZERO, Point::ZERO);
         let fast = dynamic_brush_settings(&brush, Point::ZERO, Point::new(100, 0));
-        assert!(slow.spacing <= 0.05);
+        assert!(slow.airbrush);
+        assert!((slow.spacing - brush.spacing).abs() < 1e-6);
         assert!(fast.radius < slow.radius);
         assert!(fast.opacity < slow.opacity);
         assert_eq!(split_external_command("blur 2"), vec!["blur", "2"]);

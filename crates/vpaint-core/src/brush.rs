@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -81,7 +79,7 @@ pub(crate) struct DabGeometry {
     radius_sq_bound: f32,
     inner: f32,
     inner_sq_bound: f32,
-    edge_span: f32,
+    inv_edge_span: f32,
     opacity: f32,
 }
 
@@ -98,7 +96,7 @@ impl DabGeometry {
             radius_sq_bound: r_hi * r_hi,
             inner,
             inner_sq_bound: inner_lo * inner_lo,
-            edge_span: (radius - inner).max(0.001),
+            inv_edge_span: 1.0 / (radius - inner).max(0.001),
             opacity: settings.opacity * settings.flow,
         }
     }
@@ -113,13 +111,13 @@ impl DabGeometry {
 
     /// Brush coverage (`falloff * opacity`) for one destination pixel, or
     /// `None` when the pixel lies outside the dab.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn coverage(&self, center: Point, point: Point) -> Option<f32> {
         if self.opacity <= 0.0 {
             return None;
         }
-        let dx = point.x as f32 + 0.5 - (center.x as f32 + 0.5);
-        let dy = point.y as f32 + 0.5 - (center.y as f32 + 0.5);
+        let dx = (point.x - center.x) as f32;
+        let dy = (point.y - center.y) as f32;
         let dist_sq = dx * dx + dy * dy;
         if dist_sq > self.radius_sq_bound {
             return None;
@@ -134,7 +132,7 @@ impl DabGeometry {
         let falloff = if distance <= self.inner {
             1.0
         } else {
-            1.0 - ((distance - self.inner) / self.edge_span).clamp(0.0, 1.0)
+            1.0 - ((distance - self.inner) * self.inv_edge_span).clamp(0.0, 1.0)
         };
         Some((falloff * self.opacity).clamp(0.0, 1.0))
     }
@@ -151,6 +149,21 @@ impl DabGeometry {
             size,
             size,
         )
+    }
+
+    /// Tight horizontal `[x_start, x_end)` span inside the circle at row `y`,
+    /// clipped to `[clip_x0, clip_x1)`. Eliminates corner-pixel iteration.
+    #[inline(always)]
+    pub(crate) fn row_x_span(&self, center: Point, y: i32, clip_x0: i32, clip_x1: i32) -> Option<(i32, i32)> {
+        let dy = (y - center.y) as f32;
+        let rem = self.radius_sq_bound - dy * dy;
+        if rem < 0.0 {
+            return None;
+        }
+        let dx_max = rem.sqrt().floor() as i32;
+        let lo = (center.x - dx_max).max(clip_x0);
+        let hi = (center.x + dx_max + 1).min(clip_x1);
+        (lo < hi).then_some((lo, hi))
     }
 }
 
@@ -199,6 +212,15 @@ pub fn stamp_dirty(
     stamp_impl(surface, selection, color, settings, kind, center)
 }
 
+#[inline(always)]
+fn selection_mask_for_surface<'a>(
+    selection: Option<&'a Selection>,
+    width: u32,
+    height: u32,
+) -> Option<&'a [u8]> {
+    selection.and_then(|s| (s.width() == width && s.height() == height).then(|| s.mask()))
+}
+
 fn stamp_impl(
     surface: &mut Surface,
     selection: Option<&Selection>,
@@ -217,6 +239,8 @@ fn stamp_impl(
     let clip = geometry.bounds(center).intersect(surface.bounds())?;
 
     let width = surface.width() as usize;
+    let sel_mask = selection_mask_for_surface(selection, surface.width(), surface.height());
+    let src = crate::blend::NormalBlendSrc::new(color);
     let pixels = surface.pixels_mut();
     let clip_area = (clip.width as usize).saturating_mul(clip.height as usize);
     if clip_area >= 16_384 {
@@ -228,25 +252,36 @@ fn stamp_impl(
         let geom_ref = &geometry;
         crate::parallel::par_rows_mut(band, width, y1 - y0, |local_y, row| {
             let y = clip.y + local_y as i32;
-            for x in x0..x1 {
-                let p = Point::new(x, y);
-                let Some(brush_coverage) = geom_ref.coverage(center, p) else {
+            let Some((lo, hi)) = geom_ref.row_x_span(center, y, x0, x1) else {
+                return;
+            };
+            let sel_row = sel_mask.map(|m| &m[y as usize * width..]);
+            for x in lo..hi {
+                let xu = x as usize;
+                let sel_u8 = match sel_row {
+                    Some(sr) => sr[xu],
+                    None => 255,
+                };
+                if sel_u8 == 0 {
+                    continue;
+                }
+                let Some(brush_coverage) = geom_ref.coverage(center, Point::new(x, y)) else {
                     continue;
                 };
-                let selection_coverage =
-                    selection.map_or(1.0, |s| f32::from(s.coverage(p)) / 255.0);
-                let coverage = (brush_coverage * selection_coverage).clamp(0.0, 1.0);
+                let coverage = if sel_u8 == 255 {
+                    brush_coverage
+                } else {
+                    brush_coverage * (f32::from(sel_u8) * (1.0 / 255.0))
+                };
                 if coverage <= 0.0 {
                     continue;
                 }
-                let px = &mut row[x as usize];
+                let px = &mut row[xu];
                 match kind {
-                    BrushKind::Paint => {
-                        *px = crate::blend::blend_over(*px, color, BlendMode::Normal, coverage);
-                    }
+                    BrushKind::Paint => *px = src.blend_over(*px, coverage),
                     BrushKind::Erase => {
                         if px.a != 0 {
-                            px.a = (f32::from(px.a) * (1.0 - coverage)).round() as u8;
+                            px.a = (f32::from(px.a) * (1.0 - coverage) + 0.5) as u8;
                         }
                     }
                 }
@@ -260,22 +295,35 @@ fn stamp_impl(
     let mut min_y = i32::MAX;
     let mut max_y = i32::MIN;
     for y in clip.y..clip.bottom() {
+        let Some((lo, hi)) = geometry.row_x_span(center, y, clip.x, clip.right()) else {
+            continue;
+        };
         let row_offset = y as usize * width;
-        for x in clip.x..clip.right() {
-            let p = Point::new(x, y);
-            let Some(brush_coverage) = geometry.coverage(center, p) else {
+        let sel_row = sel_mask.map(|m| &m[row_offset..]);
+        for x in lo..hi {
+            let xu = x as usize;
+            let sel_u8 = match sel_row {
+                Some(sr) => sr[xu],
+                None => 255,
+            };
+            if sel_u8 == 0 {
+                continue;
+            }
+            let Some(brush_coverage) = geometry.coverage(center, Point::new(x, y)) else {
                 continue;
             };
-            let selection_coverage = selection.map_or(1.0, |s| f32::from(s.coverage(p)) / 255.0);
-            let coverage = (brush_coverage * selection_coverage).clamp(0.0, 1.0);
+            let coverage = if sel_u8 == 255 {
+                brush_coverage
+            } else {
+                brush_coverage * (f32::from(sel_u8) * (1.0 / 255.0))
+            };
             if coverage <= 0.0 {
                 continue;
             }
-            let index = row_offset + x as usize;
+            let index = row_offset + xu;
             let touched = match kind {
                 BrushKind::Paint => {
-                    pixels[index] =
-                        crate::blend::blend_over(pixels[index], color, BlendMode::Normal, coverage);
+                    pixels[index] = src.blend_over(pixels[index], coverage);
                     true
                 }
                 BrushKind::Erase => {
@@ -283,7 +331,7 @@ fn stamp_impl(
                     if px.a == 0 {
                         false
                     } else {
-                        px.a = (f32::from(px.a) * (1.0 - coverage)).round() as u8;
+                        px.a = (f32::from(px.a) * (1.0 - coverage) + 0.5) as u8;
                         true
                     }
                 }
@@ -1023,54 +1071,82 @@ struct Patch {
     x: i32,
     y: i32,
     width: i32,
+    height: i32,
     pixels: Vec<Rgba8>,
 }
 
 impl Patch {
-    fn capture(surface: &Surface, clip: Rect) -> Self {
-        let width = clip.width as i32;
-        let height = clip.height as i32;
-        let mut pixels = Vec::with_capacity((width.max(0) as usize) * (height.max(0) as usize));
-        for py in 0..height {
-            for px in 0..width {
-                pixels.push(
-                    surface
-                        .get(Point::new(clip.x + px, clip.y + py))
-                        .unwrap_or(Rgba8::TRANSPARENT),
-                );
-            }
-        }
+    fn new() -> Self {
         Self {
-            x: clip.x,
-            y: clip.y,
-            width,
-            pixels,
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+            pixels: Vec::new(),
         }
     }
 
+    fn capture_into(&mut self, surface: &Surface, clip: Rect) {
+        let w = clip.width as usize;
+        let h = clip.height as usize;
+        let surf_w = surface.width() as usize;
+        let src_pixels = surface.pixels();
+        self.x = clip.x;
+        self.y = clip.y;
+        self.width = clip.width as i32;
+        self.height = clip.height as i32;
+        self.pixels.clear();
+        self.pixels.reserve(w * h);
+        for py in 0..h {
+            let row_start = (clip.y as usize + py) * surf_w + clip.x as usize;
+            self.pixels
+                .extend_from_slice(&src_pixels[row_start..row_start + w]);
+        }
+    }
+
+    #[inline(always)]
     fn get(&self, point: Point) -> Option<Rgba8> {
         let lx = point.x - self.x;
         let ly = point.y - self.y;
-        if lx < 0 || ly < 0 || lx >= self.width {
+        if lx < 0 || ly < 0 || lx >= self.width || ly >= self.height {
             return None;
         }
-        let index = i64::from(ly) * i64::from(self.width) + i64::from(lx);
-        usize::try_from(index)
-            .ok()
-            .and_then(|index| self.pixels.get(index).copied())
+        Some(self.pixels[ly as usize * self.width as usize + lx as usize])
     }
 }
 
-fn channel(color: Rgba8, index: usize) -> u8 {
-    match index {
-        0 => color.r,
-        1 => color.g,
-        2 => color.b,
-        _ => color.a,
-    }
-}
-
+#[inline(always)]
 fn blur_at(patch: &Patch, point: Point) -> Option<Rgba8> {
+    let lx = point.x - patch.x;
+    let ly = point.y - patch.y;
+    let w = patch.width as usize;
+    if lx > 0 && ly > 0 && lx + 1 < patch.width && ly + 1 < patch.height {
+        let r0 = (ly as usize - 1) * w + lx as usize;
+        let r1 = ly as usize * w + lx as usize;
+        let r2 = (ly as usize + 1) * w + lx as usize;
+        let p = &patch.pixels;
+        let samples = [
+            p[r0 - 1], p[r0], p[r0 + 1],
+            p[r1 - 1], p[r1], p[r1 + 1],
+            p[r2 - 1], p[r2], p[r2 + 1],
+        ];
+        let mut sr = 0u32;
+        let mut sg = 0u32;
+        let mut sb = 0u32;
+        let mut sa = 0u32;
+        for px in samples {
+            sr += u32::from(px.r);
+            sg += u32::from(px.g);
+            sb += u32::from(px.b);
+            sa += u32::from(px.a);
+        }
+        return Some(Rgba8::new(
+            (sr / 9) as u8,
+            (sg / 9) as u8,
+            (sb / 9) as u8,
+            (sa / 9) as u8,
+        ));
+    }
     let mut sum = [0u32; 4];
     let mut count = 0u32;
     for dy in -1..=1 {
@@ -1078,9 +1154,10 @@ fn blur_at(patch: &Patch, point: Point) -> Option<Rgba8> {
             let Some(pixel) = patch.get(Point::new(point.x + dx, point.y + dy)) else {
                 continue;
             };
-            for index in 0..4 {
-                sum[index] += u32::from(channel(pixel, index));
-            }
+            sum[0] += u32::from(pixel.r);
+            sum[1] += u32::from(pixel.g);
+            sum[2] += u32::from(pixel.b);
+            sum[3] += u32::from(pixel.a);
             count += 1;
         }
     }
@@ -1095,22 +1172,38 @@ fn blur_at(patch: &Patch, point: Point) -> Option<Rgba8> {
     ))
 }
 
+#[inline(always)]
 fn sharpen_at(patch: &Patch, point: Point) -> Option<Rgba8> {
     let center = patch.get(point)?;
-    let neighbor = |dx, dy| {
-        patch
-            .get(Point::new(point.x + dx, point.y + dy))
-            .unwrap_or(center)
-    };
-    let sample = |index: usize| {
-        let value = i32::from(channel(center, index)) * 5
-            - i32::from(channel(neighbor(0, -1), index))
-            - i32::from(channel(neighbor(0, 1), index))
-            - i32::from(channel(neighbor(-1, 0), index))
-            - i32::from(channel(neighbor(1, 0), index));
-        value.clamp(0, 255) as u8
-    };
-    Some(Rgba8::new(sample(0), sample(1), sample(2), sample(3)))
+    let up = patch.get(Point::new(point.x, point.y - 1)).unwrap_or(center);
+    let down = patch.get(Point::new(point.x, point.y + 1)).unwrap_or(center);
+    let left = patch.get(Point::new(point.x - 1, point.y)).unwrap_or(center);
+    let right = patch.get(Point::new(point.x + 1, point.y)).unwrap_or(center);
+    let r = (i32::from(center.r) * 5
+        - i32::from(up.r)
+        - i32::from(down.r)
+        - i32::from(left.r)
+        - i32::from(right.r))
+    .clamp(0, 255) as u8;
+    let g = (i32::from(center.g) * 5
+        - i32::from(up.g)
+        - i32::from(down.g)
+        - i32::from(left.g)
+        - i32::from(right.g))
+    .clamp(0, 255) as u8;
+    let b = (i32::from(center.b) * 5
+        - i32::from(up.b)
+        - i32::from(down.b)
+        - i32::from(left.b)
+        - i32::from(right.b))
+    .clamp(0, 255) as u8;
+    let a = (i32::from(center.a) * 5
+        - i32::from(up.a)
+        - i32::from(down.a)
+        - i32::from(left.a)
+        - i32::from(right.a))
+    .clamp(0, 255) as u8;
+    Some(Rgba8::new(r, g, b, a))
 }
 
 fn pixel_luminance(color: Rgba8) -> f32 {
@@ -1224,12 +1317,12 @@ fn walk_stamps_ex(
     }
 }
 
-fn stamp_patch(
+fn capture_stamp_patch(
+    patch: &mut Patch,
     surface: &Surface,
-    settings: &BrushSettings,
+    geometry: &DabGeometry,
     center: Point,
-) -> Option<(DabGeometry, Rect, Patch)> {
-    let geometry = DabGeometry::new(settings);
+) -> Option<Rect> {
     let bounds = geometry.bounds(center);
     if bounds.is_empty() {
         return None;
@@ -1241,7 +1334,8 @@ fn stamp_patch(
         bounds.height.saturating_add(2),
     );
     let clip = sample.intersect(surface.bounds())?;
-    Some((geometry, bounds, Patch::capture(surface, clip)))
+    patch.capture_into(surface, clip);
+    Some(bounds)
 }
 
 /// Smear `carry` along the segment. The first stamp picks up the centre pixel.
@@ -1291,6 +1385,9 @@ pub fn paint_smudge_line_ex(
         96.0 / 255.0
     };
     let pickup = coverage_byte(strength);
+    let width = surface.width() as usize;
+    let surf_bounds = surface.bounds();
+    let sel_mask = selection_mask_for_surface(selection, surface.width(), surface.height());
     let mut dirty: Option<Rect> = None;
     walk_stamps_ex(from, to, &settings, skip_first, |center| {
         let Some(pixel) = surface.get(center) else {
@@ -1304,27 +1401,37 @@ pub fn paint_smudge_line_ex(
         if bounds.is_empty() {
             return;
         }
-        let Some(clip) = bounds.intersect(surface.bounds()) else {
+        let Some(clip) = bounds.intersect(surf_bounds) else {
             return;
         };
-        let width = surface.width() as usize;
         let pixels = surface.pixels_mut();
         let mut wrote = false;
         for py in clip.y..clip.bottom() {
+            let Some((lo, hi)) = geometry.row_x_span(center, py, clip.x, clip.right()) else {
+                continue;
+            };
             let row_offset = py as usize * width;
-            for px in clip.x..clip.right() {
-                let point = Point::new(px, py);
-                let Some(mut coverage) = geometry.coverage(center, point) else {
+            let sel_row = sel_mask.map(|m| &m[row_offset..]);
+            for px in lo..hi {
+                let xu = px as usize;
+                let sel_u8 = match sel_row {
+                    Some(sr) => sr[xu],
+                    None => 255,
+                };
+                if sel_u8 == 0 {
+                    continue;
+                }
+                let Some(mut coverage) = geometry.coverage(center, Point::new(px, py)) else {
                     continue;
                 };
-                if let Some(mask) = selection {
-                    coverage *= f32::from(mask.coverage(point)) / 255.0;
+                if sel_u8 != 255 {
+                    coverage *= f32::from(sel_u8) * (1.0 / 255.0);
                 }
                 let t = coverage_byte(coverage);
                 if t == 0 {
                     continue;
                 }
-                let idx = row_offset + px as usize;
+                let idx = row_offset + xu;
                 let dst = pixels[idx];
                 pixels[idx] = mix_rgba(dst, carry.color, t);
                 wrote = true;
@@ -1423,6 +1530,10 @@ fn paint_filter_line_impl(
         FilterBrush::Blur | FilterBrush::Sharpen => options.filter_strength,
         _ => 1.0,
     };
+    let width = surface.width() as usize;
+    let surf_bounds = surface.bounds();
+    let sel_mask = selection_mask_for_surface(selection, surface.width(), surface.height());
+    let mut patch = Patch::new();
     let mut dirty: Option<Rect> = None;
     walk_stamps_ex(from, to, &settings, skip_first, |center| {
         if is_pointwise {
@@ -1430,27 +1541,37 @@ fn paint_filter_line_impl(
             if bounds.is_empty() {
                 return;
             }
-            let Some(clip) = bounds.intersect(surface.bounds()) else {
+            let Some(clip) = bounds.intersect(surf_bounds) else {
                 return;
             };
-            let width = surface.width() as usize;
             let pixels = surface.pixels_mut();
             let mut wrote = false;
             for py in clip.y..clip.bottom() {
+                let Some((lo, hi)) = geometry.row_x_span(center, py, clip.x, clip.right()) else {
+                    continue;
+                };
                 let row_offset = py as usize * width;
-                for px in clip.x..clip.right() {
-                    let point = Point::new(px, py);
-                    let Some(mut coverage) = geometry.coverage(center, point) else {
+                let sel_row = sel_mask.map(|m| &m[row_offset..]);
+                for px in lo..hi {
+                    let xu = px as usize;
+                    let sel_u8 = match sel_row {
+                        Some(sr) => sr[xu],
+                        None => 255,
+                    };
+                    if sel_u8 == 0 {
+                        continue;
+                    }
+                    let Some(mut coverage) = geometry.coverage(center, Point::new(px, py)) else {
                         continue;
                     };
-                    if let Some(mask) = selection {
-                        coverage *= f32::from(mask.coverage(point)) / 255.0;
+                    if sel_u8 != 255 {
+                        coverage *= f32::from(sel_u8) * (1.0 / 255.0);
                     }
                     let t = coverage_byte(coverage);
                     if t == 0 {
                         continue;
                     }
-                    let idx = row_offset + px as usize;
+                    let idx = row_offset + xu;
                     let source = pixels[idx];
                     let target = filter_pointwise(filter, options, source);
                     pixels[idx] = mix_rgba(source, target, t);
@@ -1466,24 +1587,35 @@ fn paint_filter_line_impl(
             return;
         }
 
-        let Some((geometry, bounds, patch)) = stamp_patch(surface, &settings, center) else {
+        let Some(bounds) = capture_stamp_patch(&mut patch, surface, &geometry, center) else {
             return;
         };
-        let Some(clip) = bounds.intersect(surface.bounds()) else {
+        let Some(clip) = bounds.intersect(surf_bounds) else {
             return;
         };
-        let width = surface.width() as usize;
         let pixels = surface.pixels_mut();
         let mut wrote = false;
         for py in clip.y..clip.bottom() {
+            let Some((lo, hi)) = geometry.row_x_span(center, py, clip.x, clip.right()) else {
+                continue;
+            };
             let row_offset = py as usize * width;
-            for px in clip.x..clip.right() {
+            let sel_row = sel_mask.map(|m| &m[row_offset..]);
+            for px in lo..hi {
+                let xu = px as usize;
+                let sel_u8 = match sel_row {
+                    Some(sr) => sr[xu],
+                    None => 255,
+                };
+                if sel_u8 == 0 {
+                    continue;
+                }
                 let point = Point::new(px, py);
                 let Some(mut coverage) = geometry.coverage(center, point) else {
                     continue;
                 };
-                if let Some(mask) = selection {
-                    coverage *= f32::from(mask.coverage(point)) / 255.0;
+                if sel_u8 != 255 {
+                    coverage *= f32::from(sel_u8) * (1.0 / 255.0);
                 }
                 coverage *= filter_scale;
                 let t = coverage_byte(coverage);
@@ -1494,7 +1626,7 @@ fn paint_filter_line_impl(
                     continue;
                 };
                 let target = filter_target(filter, options, &patch, point, source);
-                pixels[row_offset + px as usize] = mix_rgba(source, target, t);
+                pixels[row_offset + xu] = mix_rgba(source, target, t);
                 wrote = true;
             }
         }
@@ -1998,50 +2130,13 @@ impl BrushEngineV2Options {
     }
 }
 
-#[inline]
-fn hash_u32(mut x: u32) -> u32 {
-    x ^= x >> 16;
-    x = x.wrapping_mul(0x7feb_352d);
-    x ^= x >> 15;
-    x = x.wrapping_mul(0x846c_a68b);
-    x ^= x >> 16;
-    x
-}
+pub use crate::brush_engine::{
+    BrushRenderCache, BrushTextureCache, StrokeFootprint, StrokeOpacityAccumulator,
+    paint_brush_segments_batched,
+};
 
 #[inline]
-fn hash_unit(x: i32, y: i32, seed: u32) -> f32 {
-    let h = hash_u32(
-        (x as u32).wrapping_mul(374_761_393)
-            ^ (y as u32).wrapping_mul(668_265_263)
-            ^ seed.wrapping_mul(2_246_822_519),
-    );
-    (h as f32) / (u32::MAX as f32)
-}
-
-#[inline]
-fn value_noise_2d(x: f32, y: f32, seed: u32) -> f32 {
-    let ix = x.floor() as i32;
-    let iy = y.floor() as i32;
-    let fx = x - ix as f32;
-    let fy = y - iy as f32;
-    let ux = fx * fx * (3.0 - 2.0 * fx);
-    let uy = fy * fy * (3.0 - 2.0 * fy);
-    let n00 = hash_unit(ix, iy, seed);
-    let n10 = hash_unit(ix + 1, iy, seed);
-    let n01 = hash_unit(ix, iy + 1, seed);
-    let n11 = hash_unit(ix + 1, iy + 1, seed);
-    let a = n00 + (n10 - n00) * ux;
-    let b = n01 + (n11 - n01) * ux;
-    a + (b - a) * uy
-}
-
-#[inline]
-fn apply_texture_contrast(v: f32, contrast: f32, invert: bool) -> f32 {
-    let c = contrast.clamp(0.2, 3.0);
-    let out = ((v - 0.5) * c + 0.5).clamp(0.0, 1.0);
-    if invert { 1.0 - out } else { out }
-}
-
+#[cfg(test)]
 fn sample_brush_texture(
     kind: BrushTextureKind,
     px: i32,
@@ -2049,157 +2144,7 @@ fn sample_brush_texture(
     scale: f32,
     params: &BrushTextureParams,
 ) -> f32 {
-    if kind == BrushTextureKind::None {
-        return 1.0;
-    }
-    let s = scale.clamp(1.0, 64.0);
-    let (sin_a, cos_a) = params.angle_deg.to_radians().sin_cos();
-    let fx = px as f32;
-    let fy = py as f32;
-    let u = (fx * cos_a + fy * sin_a) / s;
-    let v = (-fx * sin_a + fy * cos_a) / s;
-    let seed = params.seed.wrapping_mul(1013).wrapping_add(17);
-    let density = params.density.clamp(0.05, 1.0);
-    let jitter = params.jitter.clamp(0.0, 1.0);
-    let sec = params.secondary_mix.clamp(0.0, 1.0);
-
-    let raw = match kind {
-        BrushTextureKind::None => 1.0,
-        BrushTextureKind::NoiseSpeckle => {
-            let fine = hash_unit(px, py, seed.wrapping_add(97));
-            let coarse = value_noise_2d(u * 2.0, v * 2.0, seed.wrapping_add(131));
-            let mixed = fine * (1.0 - jitter * 0.7) + coarse * (jitter * 0.7);
-            let thresh = 1.0 - density;
-            ((mixed - thresh * 0.75) / (1.0 - thresh * 0.55).max(0.05)).clamp(0.0, 1.0)
-        }
-        BrushTextureKind::CanvasWeave => {
-            let wx = (u * std::f32::consts::TAU).sin().abs().powf(1.5 - density);
-            let wy = (v * std::f32::consts::TAU).sin().abs().powf(1.5 - density);
-            let w_x = wx * (1.0 - sec * 0.5);
-            let w_y = wy * (0.5 + sec * 0.5);
-            (0.2 + 0.8 * w_x.max(w_y)).clamp(0.0, 1.0)
-        }
-        BrushTextureKind::PaperGrain => {
-            let n1 = value_noise_2d(u, v, seed.wrapping_add(11));
-            let n2 = value_noise_2d(u * 3.1, v * 3.1, seed.wrapping_add(37));
-            let micro = hash_unit(px, py, seed.wrapping_add(59));
-            let grain = n1 * (1.0 - sec * 0.55) + n2 * (sec * 0.35) + micro * (sec * 0.20);
-            let lift = (density - 0.5) * 0.6;
-            (grain + lift).clamp(0.0, 1.0)
-        }
-        BrushTextureKind::Hatching => {
-            let d1 = (u * std::f32::consts::PI).sin().abs();
-            let d2 = (v * std::f32::consts::PI).sin().abs();
-            let line1 = if d1 < density { 1.0 - (d1 / density) * 0.4 } else { 0.08 };
-            let line2 = if d2 < density { 1.0 - (d2 / density) * 0.4 } else { 0.08 };
-            (line1.max(line2 * sec)).clamp(0.0, 1.0)
-        }
-        BrushTextureKind::HalftoneDots => {
-            let ix = u.floor() as i32;
-            let iy = v.floor() as i32;
-            let jx = (hash_unit(ix, iy, seed.wrapping_add(23)) - 0.5) * 0.45 * jitter;
-            let jy = (hash_unit(ix, iy, seed.wrapping_add(41)) - 0.5) * 0.45 * jitter;
-            let cx = u.rem_euclid(1.0) - 0.5 - jx;
-            let cy = v.rem_euclid(1.0) - 0.5 - jy;
-            let dist = cx.hypot(cy);
-            let r = 0.12 + density * 0.42;
-            let soft = (0.18 / params.contrast.max(0.2)).clamp(0.02, 0.35);
-            (1.0 - ((dist - (r - soft)) / soft).clamp(0.0, 1.0)).clamp(0.0, 1.0)
-        }
-        BrushTextureKind::Charcoal => {
-            let tooth = value_noise_2d(u * 0.65, v * 2.4, seed.wrapping_add(71));
-            let grit = hash_unit(px, py, seed.wrapping_add(89));
-            let streaks = value_noise_2d(u * 0.25, v * 4.0, seed.wrapping_add(103));
-            let tooth_mix = tooth * (0.65 - jitter * 0.25)
-                + streaks * (0.20 + jitter * 0.20)
-                + grit * (0.15 + jitter * 0.25);
-            let cut = 1.0 - density;
-            ((tooth_mix - cut * 0.65) / (1.0 - cut * 0.45).max(0.05)).clamp(0.0, 1.0)
-        }
-        BrushTextureKind::Stipple => {
-            let ix = u.floor() as i32;
-            let iy = v.floor() as i32;
-            let cx = 0.15 + hash_unit(ix, iy, seed.wrapping_add(151)) * 0.70;
-            let cy = 0.15 + hash_unit(ix, iy, seed.wrapping_add(173)) * 0.70;
-            let dx = u.rem_euclid(1.0) - cx;
-            let dy = v.rem_euclid(1.0) - cy;
-            let size_var = 1.0 - jitter * 0.65 * hash_unit(ix, iy, seed.wrapping_add(197));
-            let r = (0.10 + density * 0.36) * size_var;
-            let dist = dx.hypot(dy);
-            (1.0 - ((dist - r * 0.7) / (r * 0.35).max(0.03)).clamp(0.0, 1.0)).clamp(0.0, 1.0)
-        }
-        BrushTextureKind::WatercolorBloom => {
-            let wx = (value_noise_2d(u * 0.8, v * 0.8, seed.wrapping_add(211)) - 0.5) * 1.8 * jitter;
-            let wy = (value_noise_2d(u * 0.8 + 7.3, v * 0.8 - 3.1, seed.wrapping_add(223)) - 0.5)
-                * 1.8
-                * jitter;
-            let base = value_noise_2d(u + wx, v + wy, seed.wrapping_add(239));
-            let detail = value_noise_2d((u + wx) * 2.5, (v + wy) * 2.5, seed.wrapping_add(251));
-            let combined = base * (1.0 - sec * 0.45) + detail * (sec * 0.45);
-            // Slight granulation ridge around mid-density values
-            let ridge = 1.0 - ((combined - density).abs() * 1.8).clamp(0.0, 0.75);
-            (combined * 0.55 + ridge * 0.45).clamp(0.0, 1.0)
-        }
-        BrushTextureKind::WoodGrain => {
-            let warp = (value_noise_2d(u * 0.35, v * 0.35, seed.wrapping_add(271)) - 0.5)
-                * 3.5
-                * jitter;
-            let rings = ((v * 1.6 + warp) * std::f32::consts::TAU).sin() * 0.5 + 0.5;
-            let fiber = value_noise_2d(u * 0.2, v * 3.0, seed.wrapping_add(283));
-            let val = rings.powf(1.4 - density * 0.9) * 0.8 + fiber * 0.2;
-            val.clamp(0.0, 1.0)
-        }
-        BrushTextureKind::ChalkDry => {
-            let band = value_noise_2d(u * 0.2, v * 3.2, seed.wrapping_add(307));
-            let break_n = value_noise_2d(u * 1.8, v * 1.8, seed.wrapping_add(317));
-            let dust = hash_unit(px, py, seed.wrapping_add(331));
-            let chalk = band * (1.0 - jitter * 0.4) + break_n * (jitter * 0.35) + dust * 0.25;
-            let cut = 1.0 - density;
-            ((chalk - cut * 0.65) / (1.0 - cut * 0.45).max(0.05)).clamp(0.0, 1.0)
-        }
-        BrushTextureKind::Splatter => {
-            let su = u * 0.65;
-            let sv = v * 0.65;
-            let ix = su.floor() as i32;
-            let iy = sv.floor() as i32;
-            let present = hash_unit(ix, iy, seed.wrapping_add(353));
-            let blob = if present <= density {
-                let cx = 0.2 + hash_unit(ix, iy, seed.wrapping_add(367)) * 0.6;
-                let cy = 0.2 + hash_unit(ix, iy, seed.wrapping_add(379)) * 0.6;
-                let dx = su.rem_euclid(1.0) - cx;
-                let dy = sv.rem_euclid(1.0) - cy;
-                let r = (0.12 + 0.32 * density)
-                    * (1.0 - 0.65 * jitter * hash_unit(ix, iy, seed.wrapping_add(389)));
-                let wob = 1.0
-                    + 0.22
-                        * jitter
-                        * (dy.atan2(dx) * 3.0 + present * 6.28).sin();
-                let dist = dx.hypot(dy) / wob.max(0.4);
-                (1.0 - ((dist - r * 0.8) / (r * 0.25).max(0.02)).clamp(0.0, 1.0)).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let mist_h = hash_unit(px, py, seed.wrapping_add(401));
-            let mist = if mist_h > 1.0 - sec * density * 0.35 {
-                0.85
-            } else {
-                0.0
-            };
-            blob.max(mist)
-        }
-        BrushTextureKind::LinenCross => {
-            let w_j = (value_noise_2d(u * 0.5, v * 0.5, seed.wrapping_add(419)) - 0.5) * 0.4 * jitter;
-            let ux = ((u + w_j) * std::f32::consts::TAU).sin() * 0.5 + 0.5;
-            let vy = ((v - w_j) * std::f32::consts::TAU).sin() * 0.5 + 0.5;
-            let checker = (((u.floor() as i32 + v.floor() as i32) & 1) == 0) as u8;
-            let primary = if checker == 0 { ux } else { vy };
-            let secondary = if checker == 0 { vy } else { ux };
-            let weave = primary * (0.55 + (1.0 - sec) * 0.35) + secondary * (sec * 0.45);
-            (weave.powf(1.5 - density)).clamp(0.0, 1.0)
-        }
-    };
-
-    apply_texture_contrast(raw, params.contrast, params.invert)
+    crate::brush_engine::PreparedBrushTexture::new(kind, scale, params, 1.0).sample_value(px, py)
 }
 
 /// Stamp one Brush Engine v2 dab at `(cx, cy)` with tip shape, rotation,
@@ -2216,6 +2161,9 @@ pub fn stamp_v2_dirty(
     stroke_angle_rad: f32,
     dab_seed: u32,
 ) -> Option<Rect> {
+    if surface.is_empty() || (kind == BrushKind::Paint && color.a == 0) {
+        return None;
+    }
     let settings = settings.sanitized();
     let v2 = v2.sanitized();
     let radius = settings.radius.max(MIN_RADIUS);
@@ -2235,6 +2183,12 @@ pub fn stamp_v2_dirty(
             0.0
         };
     let (sin_a, cos_a) = angle.sin_cos();
+    let inv_r = 1.0 / radius;
+    let inv_aspect = 1.0 / aspect;
+    let ax = cos_a * inv_r;
+    let ay = sin_a * inv_r;
+    let bx = -sin_a * inv_r * inv_aspect;
+    let by = cos_a * inv_r * inv_aspect;
 
     let reach = (radius.ceil() as i32).max(1);
     let bounds = Rect::new(
@@ -2245,90 +2199,138 @@ pub fn stamp_v2_dirty(
     );
     let clip = bounds.intersect(Rect::new(0, 0, surface.width(), surface.height()))?;
     let w = surface.width() as usize;
-    let pixels = surface.pixels_mut();
+    let sel_mask = selection_mask_for_surface(selection, surface.width(), surface.height());
+    let src = crate::blend::NormalBlendSrc::new(color);
+    let prepared_tex = (v2.texture != BrushTextureKind::None && v2.texture_strength > 0.0).then(
+        || {
+            crate::brush_engine::PreparedBrushTexture::new(
+                v2.texture,
+                v2.texture_scale,
+                &v2.texture_params,
+                v2.texture_strength,
+            )
+        },
+    );
+    let tex_strength = v2.texture_strength.clamp(0.0, 1.0);
+    let tex_oms = 1.0 - tex_strength;
     let inner = settings.hardness;
+    let inv_edge = 1.0 / (1.0 - inner).max(0.001);
+    let inner_sq = inner * inner;
+    let ly_bristle_scale = radius * 1.4;
+    let pixels = surface.pixels_mut();
     let mut touched = false;
 
     for py in clip.y..clip.bottom() {
         let row = py as usize * w;
+        let sel_row = sel_mask.map(|m| &m[row..]);
+        let dy = (py - center.y) as f32;
+        let dx0 = (clip.x - center.x) as f32;
+        let mut lx = dx0 * ax + dy * ay;
+        let mut ly = dx0 * bx + dy * by;
         for px in clip.x..clip.right() {
-            let sel_cov = selection
-                .map_or(1.0_f32, |s| f32::from(s.coverage(Point::new(px, py))) / 255.0);
-            if sel_cov <= 0.0 {
+            let cur_lx = lx;
+            let cur_ly = ly;
+            lx += ax;
+            ly += bx;
+            let xu = px as usize;
+            let sel_u8 = match sel_row {
+                Some(sr) => sr[xu],
+                None => 255,
+            };
+            if sel_u8 == 0 {
                 continue;
             }
-            let dx = (px - center.x) as f32;
-            let dy = (py - center.y) as f32;
-            // Rotate into tip-local coordinates
-            let lx = dx * cos_a + dy * sin_a;
-            let ly = (-dx * sin_a + dy * cos_a) / aspect;
-
             let norm_dist = match v2.tip_shape {
-                BrushTipShape::Round | BrushTipShape::Calligraphy => lx.hypot(ly) / radius,
-                BrushTipShape::Flat => (lx.abs().max(ly.abs())) / radius,
+                BrushTipShape::Round | BrushTipShape::Calligraphy => {
+                    let d2 = cur_lx * cur_lx + cur_ly * cur_ly;
+                    if d2 > 1.0 {
+                        continue;
+                    }
+                    if d2 <= inner_sq && !v2.wet_edges {
+                        0.0
+                    } else {
+                        d2.sqrt()
+                    }
+                }
+                BrushTipShape::Flat => {
+                    let d = cur_lx.abs().max(cur_ly.abs());
+                    if d > 1.0 {
+                        continue;
+                    }
+                    d
+                }
                 BrushTipShape::Star => {
-                    let r = lx.hypot(ly) / radius;
-                    let theta = ly.atan2(lx);
-                    let star_mod = 0.65 + 0.35 * (5.0 * theta).cos();
-                    r / star_mod
+                    let d2 = cur_lx * cur_lx + cur_ly * cur_ly;
+                    if d2 > 1.0 {
+                        continue;
+                    }
+                    if d2 <= 1e-12 {
+                        0.0
+                    } else {
+                        let r = d2.sqrt();
+                        let c = cur_lx / r;
+                        let c2 = c * c;
+                        let cos5 = c * (16.0 * c2 * c2 - 20.0 * c2 + 5.0);
+                        let nd = r / (0.65 + 0.35 * cos5);
+                        if nd > 1.0 {
+                            continue;
+                        }
+                        nd
+                    }
                 }
                 BrushTipShape::Bristle => {
-                    let r = lx.hypot(ly) / radius;
-                    if r > 1.0 {
-                        2.0
-                    } else {
-                        let bristle = ((ly * 1.4).sin() * 0.5 + 0.5)
-                            * (0.5 + 0.5 * hash_unit(px, py, dab_seed.wrapping_add(7)));
-                        if bristle < 0.35 { 2.0 } else { r }
+                    let d2 = cur_lx * cur_lx + cur_ly * cur_ly;
+                    if d2 > 1.0 {
+                        continue;
                     }
+                    let bristle = ((cur_ly * ly_bristle_scale).sin() * 0.5 + 0.5)
+                        * (0.5
+                            + 0.5
+                                * crate::brush_engine::hash_unit(px, py, dab_seed.wrapping_add(7)));
+                    if bristle < 0.35 {
+                        continue;
+                    }
+                    d2.sqrt()
                 }
                 BrushTipShape::Spray => {
-                    let r = lx.hypot(ly) / radius;
-                    if r > 1.0 {
-                        2.0
-                    } else {
-                        let prob = (1.0 - r) * 0.45;
-                        if hash_unit(px, py, dab_seed.wrapping_add(19)) > prob {
-                            2.0
-                        } else {
-                            r
-                        }
+                    let d2 = cur_lx * cur_lx + cur_ly * cur_ly;
+                    if d2 > 1.0 {
+                        continue;
                     }
+                    let r = d2.sqrt();
+                    let prob = (1.0 - r) * 0.45;
+                    if crate::brush_engine::hash_unit(px, py, dab_seed.wrapping_add(19)) > prob {
+                        continue;
+                    }
+                    r
                 }
             };
-            if norm_dist > 1.0 {
-                continue;
-            }
             let mut falloff = if norm_dist <= inner {
                 1.0
             } else {
-                1.0 - ((norm_dist - inner) / (1.0 - inner).max(0.001)).clamp(0.0, 1.0)
+                1.0 - ((norm_dist - inner) * inv_edge).clamp(0.0, 1.0)
             };
             if v2.wet_edges {
-                let rim = ((norm_dist - 0.65) / 0.35).clamp(0.0, 1.0);
+                let rim = ((norm_dist - 0.65) * (1.0 / 0.35)).clamp(0.0, 1.0);
                 falloff = (falloff * (0.55 + 0.75 * rim)).clamp(0.0, 1.0);
             }
-            if v2.texture != BrushTextureKind::None && v2.texture_strength > 0.0 {
-                let tex = sample_brush_texture(
-                    v2.texture,
-                    px,
-                    py,
-                    v2.texture_scale,
-                    &v2.texture_params,
-                );
-                let strength = v2.texture_strength.clamp(0.0, 1.0);
-                falloff *= (1.0 - strength) + strength * tex;
+            if let Some(ref ptex) = prepared_tex {
+                let tex = ptex.sample_value(px, py);
+                falloff *= tex_oms + tex_strength * tex;
             }
-            let cov = (falloff * opacity * sel_cov).clamp(0.0, 1.0);
+            let mut cov = (falloff * opacity).min(1.0);
+            if sel_u8 != 255 {
+                cov *= f32::from(sel_u8) * (1.0 / 255.0);
+            }
             if cov <= 0.0 {
                 continue;
             }
-            let idx = row + px as usize;
+            let idx = row + xu;
             pixels[idx] = match kind {
-                BrushKind::Paint => crate::blend::blend_over(pixels[idx], color, BlendMode::Normal, cov),
+                BrushKind::Paint => src.blend_over(pixels[idx], cov),
                 BrushKind::Erase => {
                     let mut dst = pixels[idx];
-                    dst.a = ((f32::from(dst.a)) * (1.0 - cov)).round().clamp(0.0, 255.0) as u8;
+                    dst.a = (f32::from(dst.a) * (1.0 - cov) + 0.5).clamp(0.0, 255.0) as u8;
                     if dst.a == 0 { Rgba8::TRANSPARENT } else { dst }
                 }
             };
@@ -2402,432 +2404,23 @@ pub fn paint_line_v2_dirty_tapered(
     skip_first: bool,
     stroke_nonce: u32,
 ) -> Option<Rect> {
-    let settings = settings.sanitized();
-    let v2 = v2.sanitized();
-    let dx = (to.x - from.x) as f32;
-    let dy = (to.y - from.y) as f32;
-    let dist = dx.hypot(dy);
-    if skip_first && dist <= 1e-4 {
-        return None;
-    }
-    let r_to = settings.radius.max(MIN_RADIUS);
-    let r_from = if radius_from.is_finite() {
-        radius_from.clamp(MIN_RADIUS, MAX_BRUSH_RADIUS)
-    } else {
-        r_to
-    };
-    let step_radius = r_from.min(r_to).max(MIN_RADIUS);
-    let step = (step_radius * settings.spacing).max(0.5);
-    let steps = ((dist / step).ceil() as u64).min(MAX_LINE_STAMPS);
-    let stroke_angle = if dist > 1e-3 { dy.atan2(dx) } else { 0.0 };
-    let scatter_factor = v2.scatter.clamp(0.0, 4.0);
-
-    let mut dirty: Option<Rect> = None;
-    let mut dab_settings = settings;
-    let start_i = if skip_first && steps > 0 { 1 } else { 0 };
-    for i in start_i..=steps {
-        let t = if steps == 0 { 1.0 } else { i as f32 / steps as f32 };
-        let dab_radius = (r_from + (r_to - r_from) * t).max(MIN_RADIUS);
-        dab_settings.radius = dab_radius;
-        let scatter_px = scatter_factor * dab_radius;
-        let mut sx = from.x as f32 + dx * t;
-        let mut sy = from.y as f32 + dy * t;
-        let seed = (i as u32)
-            .wrapping_mul(2654435761)
-            ^ (from.x as u32).wrapping_mul(1597334677)
-            ^ (to.y as u32).wrapping_mul(3812015801)
-            ^ stroke_nonce.wrapping_mul(2246822519);
-        if scatter_px > 0.0 {
-            let rx = (hash_unit(sx as i32, sy as i32, seed) * 2.0 - 1.0) * scatter_px;
-            let ry = (hash_unit(sy as i32, sx as i32, seed.wrapping_add(13)) * 2.0 - 1.0) * scatter_px;
-            sx += rx;
-            sy += ry;
-        }
-        let dab = stamp_v2_dirty(
-            surface,
-            selection,
-            color,
-            &dab_settings,
-            &v2,
-            kind,
-            Point::new(sx.round() as i32, sy.round() as i32),
-            stroke_angle,
-            seed,
-        );
-        if let Some(r) = dab {
-            dirty = Some(match dirty {
-                Some(acc) => acc.union(r).unwrap_or(acc),
-                None => r,
-            });
-        }
-    }
-    dirty
-}
-
-const ACCUM_TILE_SHIFT: u32 = 6; // 64x64 tiles
-const ACCUM_TILE_SIZE: usize = 1 << ACCUM_TILE_SHIFT;
-const ACCUM_TILE_MASK: usize = ACCUM_TILE_SIZE - 1;
-const ACCUM_TILE_PIXELS: usize = ACCUM_TILE_SIZE * ACCUM_TILE_SIZE;
-
-#[derive(Clone, Debug)]
-struct StrokeAccumTile {
-    before: Vec<Rgba8>,
-    accum: Vec<f32>,
-    applied_cov: Vec<f32>,
-}
-
-/// Sparse tile-based per-stroke coverage accumulator separating `Flow`
-/// (per-dab buildup) from `Opacity` (maximum stroke alpha ceiling).
-///
-/// - Allocates **0 bytes** on `new(w, h)` and snapshots 64×64 tiles lazily as
-///   the stroke touches them (orders of magnitude less RAM & zero click lag on
-///   4K/8K canvases).
-/// - Tracks monotonic `applied_cov` per pixel so speed-based `dynamics_opacity`
-///   never washes out darker pixels already laid down earlier in the same stroke.
-#[derive(Clone, Debug)]
-pub struct StrokeOpacityAccumulator {
-    width: u32,
-    height: u32,
-    tiles: HashMap<(i32, i32), StrokeAccumTile>,
-}
-
-impl StrokeOpacityAccumulator {
-    pub fn new(width: u32, height: u32) -> Self {
-        Self {
-            width,
-            height,
-            tiles: HashMap::new(),
-        }
-    }
-
-    fn ensure_tile<'a>(
-        tiles: &'a mut HashMap<(i32, i32), StrokeAccumTile>,
-        tx: i32,
-        ty: i32,
-        surface_pixels: &[Rgba8],
-        surf_w: usize,
-        surf_h: usize,
-    ) -> &'a mut StrokeAccumTile {
-        tiles.entry((tx, ty)).or_insert_with(|| {
-            let mut before = vec![Rgba8::TRANSPARENT; ACCUM_TILE_PIXELS];
-            let x0 = (tx as usize) << ACCUM_TILE_SHIFT;
-            let y0 = (ty as usize) << ACCUM_TILE_SHIFT;
-            let copy_w = (surf_w.saturating_sub(x0)).min(ACCUM_TILE_SIZE);
-            let copy_h = (surf_h.saturating_sub(y0)).min(ACCUM_TILE_SIZE);
-            for ly in 0..copy_h {
-                let src_row = (y0 + ly) * surf_w + x0;
-                let dst_row = ly * ACCUM_TILE_SIZE;
-                before[dst_row..dst_row + copy_w]
-                    .copy_from_slice(&surface_pixels[src_row..src_row + copy_w]);
-            }
-            StrokeAccumTile {
-                before,
-                accum: vec![0.0_f32; ACCUM_TILE_PIXELS],
-                applied_cov: vec![0.0_f32; ACCUM_TILE_PIXELS],
-            }
-        })
-    }
-
-    /// Paint a stroke segment (plain round or Brush Engine v2) using `flow`
-    /// per dab and capping the cumulative stroke at `settings.opacity`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn paint_line_dirty(
-        &mut self,
-        surface: &mut Surface,
-        selection: Option<&Selection>,
-        color: Rgba8,
-        settings: &BrushSettings,
-        v2: &BrushEngineV2Options,
-        kind: BrushKind,
-        from: Point,
-        to: Point,
-        skip_first: bool,
-    ) -> Option<Rect> {
-        self.paint_line_dirty_seeded(
-            surface, selection, color, settings, v2, kind, from, to, skip_first, 0,
-        )
-    }
-
-    /// Seeded variant of [`Self::paint_line_dirty`].
-    #[allow(clippy::too_many_arguments)]
-    pub fn paint_line_dirty_seeded(
-        &mut self,
-        surface: &mut Surface,
-        selection: Option<&Selection>,
-        color: Rgba8,
-        settings: &BrushSettings,
-        v2: &BrushEngineV2Options,
-        kind: BrushKind,
-        from: Point,
-        to: Point,
-        skip_first: bool,
-        stroke_nonce: u32,
-    ) -> Option<Rect> {
-        self.paint_line_dirty_tapered(
-            surface,
-            selection,
-            color,
-            settings,
-            v2,
-            kind,
-            from,
-            to,
-            settings.radius,
-            skip_first,
-            stroke_nonce,
-        )
-    }
-
-    /// Seeded and radius-tapered variant of [`Self::paint_line_dirty`],
-    /// interpolating dab radius smoothly from `radius_from` at `from` to
-    /// `settings.radius` at `to`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn paint_line_dirty_tapered(
-        &mut self,
-        surface: &mut Surface,
-        selection: Option<&Selection>,
-        color: Rgba8,
-        settings: &BrushSettings,
-        v2: &BrushEngineV2Options,
-        kind: BrushKind,
-        from: Point,
-        to: Point,
-        radius_from: f32,
-        skip_first: bool,
-        stroke_nonce: u32,
-    ) -> Option<Rect> {
-        let settings = settings.sanitized();
-        let v2 = v2.sanitized();
-        if settings.opacity <= 0.0
-            || surface.width() != self.width
-            || surface.height() != self.height
-        {
-            return None;
-        }
-        let dx = (to.x - from.x) as f32;
-        let dy = (to.y - from.y) as f32;
-        let dist = dx.hypot(dy);
-        if skip_first && dist <= 1e-4 {
-            return None;
-        }
-        let r_to = settings.radius.max(MIN_RADIUS);
-        let r_from = if radius_from.is_finite() {
-            radius_from.clamp(MIN_RADIUS, MAX_BRUSH_RADIUS)
-        } else {
-            r_to
-        };
-        let step_radius = r_from.min(r_to).max(MIN_RADIUS);
-        let step = (step_radius * settings.spacing).max(0.5);
-        let steps = ((dist / step).ceil() as u64).min(MAX_LINE_STAMPS);
-        let stroke_angle = if dist > 1e-3 { dy.atan2(dx) } else { 0.0 };
-        let scatter_factor = v2.scatter.clamp(0.0, 4.0);
-        let plain_round = v2.is_plain_round();
-        let aspect = match v2.tip_shape {
-            BrushTipShape::Calligraphy => v2.aspect_ratio.clamp(0.1, 0.35),
-            BrushTipShape::Flat => v2.aspect_ratio.clamp(0.15, 0.6),
-            _ => v2.aspect_ratio.clamp(0.1, 1.0),
-        };
-        let angle = v2.angle_deg.to_radians()
-            + if v2.follow_stroke_angle {
-                stroke_angle
-            } else {
-                0.0
-            };
-        let (sin_a, cos_a) = angle.sin_cos();
-        let surf_w = surface.width() as usize;
-        let surf_h = surface.height() as usize;
-        let surf_rect = Rect::new(0, 0, surface.width(), surface.height());
-        let inner = settings.hardness;
-        let flow = settings.flow.clamp(0.01, 1.0);
-        let max_opacity = settings.opacity.clamp(0.0, 1.0);
-
-        let dst_pixels = surface.pixels_mut();
-        let mut dirty: Option<Rect> = None;
-        let start_i = if skip_first && steps > 0 { 1 } else { 0 };
-
-        for i in start_i..=steps {
-            let t = if steps == 0 { 1.0 } else { i as f32 / steps as f32 };
-            let radius = (r_from + (r_to - r_from) * t).max(MIN_RADIUS);
-            let reach = (radius.ceil() as i32).max(1);
-            let scatter_px = scatter_factor * radius;
-            let mut sx = from.x as f32 + dx * t;
-            let mut sy = from.y as f32 + dy * t;
-            let seed = (i as u32)
-                .wrapping_mul(2654435761)
-                ^ (from.x as u32).wrapping_mul(1597334677)
-                ^ (to.y as u32).wrapping_mul(3812015801)
-                ^ stroke_nonce.wrapping_mul(2246822519);
-            if scatter_px > 0.0 {
-                let rx = (hash_unit(sx as i32, sy as i32, seed) * 2.0 - 1.0) * scatter_px;
-                let ry = (hash_unit(sy as i32, sx as i32, seed.wrapping_add(13)) * 2.0 - 1.0)
-                    * scatter_px;
-                sx += rx;
-                sy += ry;
-            }
-            let center = Point::new(sx.round() as i32, sy.round() as i32);
-            let bounds = Rect::new(
-                center.x - reach,
-                center.y - reach,
-                (2 * reach + 1) as u32,
-                (2 * reach + 1) as u32,
-            );
-            let Some(clip) = bounds.intersect(surf_rect) else {
-                continue;
-            };
-            let tx0 = clip.x >> ACCUM_TILE_SHIFT;
-            let ty0 = clip.y >> ACCUM_TILE_SHIFT;
-            let tx1 = (clip.right() - 1) >> ACCUM_TILE_SHIFT;
-            let ty1 = (clip.bottom() - 1) >> ACCUM_TILE_SHIFT;
-            let mut touched = false;
-
-            for ty in ty0..=ty1 {
-                let tile_y_min = (ty << ACCUM_TILE_SHIFT).max(clip.y);
-                let tile_y_max = ((ty + 1) << ACCUM_TILE_SHIFT).min(clip.bottom());
-                for tx in tx0..=tx1 {
-                    let tile_x_min = (tx << ACCUM_TILE_SHIFT).max(clip.x);
-                    let tile_x_max = ((tx + 1) << ACCUM_TILE_SHIFT).min(clip.right());
-                    let tile = Self::ensure_tile(
-                        &mut self.tiles,
-                        tx,
-                        ty,
-                        dst_pixels,
-                        surf_w,
-                        surf_h,
-                    );
-                    for py in tile_y_min..tile_y_max {
-                        let row = py as usize * surf_w;
-                        let ly = (py as usize) & ACCUM_TILE_MASK;
-                        let tile_row = ly * ACCUM_TILE_SIZE;
-                        for px in tile_x_min..tile_x_max {
-                            let sel_cov = selection.map_or(1.0_f32, |s| {
-                                f32::from(s.coverage(Point::new(px, py))) / 255.0
-                            });
-                            if sel_cov <= 0.0 {
-                                continue;
-                            }
-                            let ddx = (px - center.x) as f32;
-                            let ddy = (py - center.y) as f32;
-                            let norm_dist = if plain_round {
-                                ddx.hypot(ddy) / radius
-                            } else {
-                                let lx = ddx * cos_a + ddy * sin_a;
-                                let ly_rot = (-ddx * sin_a + ddy * cos_a) / aspect;
-                                match v2.tip_shape {
-                                    BrushTipShape::Round | BrushTipShape::Calligraphy => {
-                                        lx.hypot(ly_rot) / radius
-                                    }
-                                    BrushTipShape::Flat => (lx.abs().max(ly_rot.abs())) / radius,
-                                    BrushTipShape::Star => {
-                                        let r = lx.hypot(ly_rot) / radius;
-                                        let theta = ly_rot.atan2(lx);
-                                        let star_mod = 0.65 + 0.35 * (5.0 * theta).cos();
-                                        r / star_mod
-                                    }
-                                    BrushTipShape::Bristle => {
-                                        let r = lx.hypot(ly_rot) / radius;
-                                        if r > 1.0 {
-                                            2.0
-                                        } else {
-                                            let bristle = ((ly_rot * 1.4).sin() * 0.5 + 0.5)
-                                                * (0.5
-                                                    + 0.5
-                                                        * hash_unit(px, py, seed.wrapping_add(7)));
-                                            if bristle < 0.35 { 2.0 } else { r }
-                                        }
-                                    }
-                                    BrushTipShape::Spray => {
-                                        let r = lx.hypot(ly_rot) / radius;
-                                        if r > 1.0 {
-                                            2.0
-                                        } else {
-                                            let prob = (1.0 - r) * 0.45;
-                                            if hash_unit(px, py, seed.wrapping_add(19)) > prob {
-                                                2.0
-                                            } else {
-                                                r
-                                            }
-                                        }
-                                    }
-                                }
-                            };
-                            if norm_dist > 1.0 {
-                                continue;
-                            }
-                            let mut falloff = if norm_dist <= inner {
-                                1.0
-                            } else {
-                                1.0 - ((norm_dist - inner) / (1.0 - inner).max(0.001))
-                                    .clamp(0.0, 1.0)
-                            };
-                            if !plain_round {
-                                if v2.wet_edges {
-                                    let rim = ((norm_dist - 0.65) / 0.35).clamp(0.0, 1.0);
-                                    falloff = (falloff * (0.55 + 0.75 * rim)).clamp(0.0, 1.0);
-                                }
-                                if v2.texture != BrushTextureKind::None
-                                    && v2.texture_strength > 0.0
-                                {
-                                    let tex = sample_brush_texture(
-                                        v2.texture,
-                                        px,
-                                        py,
-                                        v2.texture_scale,
-                                        &v2.texture_params,
-                                    );
-                                    let strength = v2.texture_strength.clamp(0.0, 1.0);
-                                    falloff *= (1.0 - strength) + strength * tex;
-                                }
-                            }
-                            let dab_cov = (falloff * flow * sel_cov).clamp(0.0, 1.0);
-                            if dab_cov <= 0.0 {
-                                continue;
-                            }
-                            let tidx = tile_row + ((px as usize) & ACCUM_TILE_MASK);
-                            let prev_acc = tile.accum[tidx];
-                            let new_acc =
-                                (1.0 - (1.0 - prev_acc) * (1.0 - dab_cov)).clamp(0.0, 1.0);
-                            tile.accum[tidx] = new_acc;
-                            let prev_applied = tile.applied_cov[tidx];
-                            let candidate_cov = (new_acc * max_opacity).clamp(0.0, 1.0);
-                            if candidate_cov <= prev_applied {
-                                continue;
-                            }
-                            tile.applied_cov[tidx] = candidate_cov;
-                            let idx = row + px as usize;
-                            dst_pixels[idx] = match kind {
-                                BrushKind::Paint => crate::blend::blend_over(
-                                    tile.before[tidx],
-                                    color,
-                                    BlendMode::Normal,
-                                    candidate_cov,
-                                ),
-                                BrushKind::Erase => {
-                                    let mut dst = tile.before[tidx];
-                                    dst.a = (f32::from(dst.a) * (1.0 - candidate_cov))
-                                        .round()
-                                        .clamp(0.0, 255.0)
-                                        as u8;
-                                    if dst.a == 0 {
-                                        Rgba8::TRANSPARENT
-                                    } else {
-                                        dst
-                                    }
-                                }
-                            };
-                            touched = true;
-                        }
-                    }
-                }
-            }
-            if touched {
-                dirty = Some(match dirty {
-                    Some(acc) => acc.union(clip).unwrap_or(acc),
-                    None => clip,
-                });
-            }
-        }
-        dirty
-    }
+    let mut local_cache = BrushRenderCache::new();
+    paint_brush_segments_batched(
+        surface,
+        selection,
+        color,
+        settings,
+        v2,
+        kind,
+        &[(from, to)],
+        radius_from,
+        skip_first,
+        stroke_nonce,
+        None,
+        None,
+        None,
+        &mut local_cache,
+    )
 }
 
 #[cfg(test)]
@@ -4527,5 +4120,349 @@ mod tests {
         assert!(acc_surf.get(Point::new(12, 28)).unwrap().a > 0);
         assert_eq!(acc_surf.get(Point::new(52, 26)).unwrap().a, 0);
         assert!(acc_surf.get(Point::new(52, 21)).unwrap().a > 0);
+    }
+
+    #[test]
+    fn batched_brush_cache_spacing_carry_and_inline_footprint_match_invariants() {
+        let settings = BrushSettings {
+            radius: 20.0,
+            hardness: 0.08,
+            opacity: 0.45,
+            spacing: 2.10,
+            flow: 0.93,
+            airbrush: true,
+            dynamics_size: false,
+            dynamics_opacity: false,
+        };
+        let v2 = BrushEngineV2Options {
+            tip_shape: BrushTipShape::Round,
+            texture: BrushTextureKind::Charcoal,
+            texture_scale: 8.0,
+            texture_strength: 0.6,
+            texture_params: BrushTextureParams::defaults_for(BrushTextureKind::Charcoal),
+            ..BrushEngineV2Options::default()
+        };
+
+        // 1. FPS-independent spacing_carry: ten 10px mouse events with step = 42px
+        // must only stamp where spacing accumulates (NOT every 10px mouse event!).
+        let mut s_chunked = Surface::transparent(200, 100);
+        let mut cache = BrushRenderCache::new();
+        let mut carry = 0.0_f32;
+        let mut fp = StrokeFootprint::new(200, 100);
+        let before = s_chunked.clone();
+        for i in 0..10 {
+            let from = Point::new(30 + i * 10, 50);
+            let to = Point::new(40 + i * 10, 50);
+            paint_brush_segments_batched(
+                &mut s_chunked,
+                None,
+                Rgba8::RED,
+                &settings,
+                &v2,
+                BrushKind::Paint,
+                &[(from, to)],
+                settings.radius,
+                i > 0,
+                1,
+                None,
+                Some(&mut fp),
+                Some(&mut carry),
+                &mut cache,
+            );
+        }
+        // Dab 0 at x=30, Dab 1 at x=72, Dab 2 at x=114 -> midpoint x=51 is outside r=20 from both 30 and 72!
+        assert!(
+            s_chunked.get(Point::new(30, 50)).unwrap().a > 0,
+            "first dab at x=30 should paint"
+        );
+        assert_eq!(
+            s_chunked.get(Point::new(51, 50)).unwrap().a,
+            0,
+            "spacing=2.10 with carry must leave gap at x=51 instead of stamping every 10px hop"
+        );
+        assert!(
+            s_chunked.get(Point::new(72, 50)).unwrap().a > 0,
+            "second spaced dab near x=72 should paint"
+        );
+        assert!(carry > 0.0 && carry < 42.0, "carry should hold remainder: {carry}");
+
+        // 2. Inline footprint builds a matching non-empty selection without re-rasterizing.
+        let sel = fp
+            .build_drawn_selection(&before, &s_chunked, false)
+            .expect("inline footprint selection");
+        assert!(sel.coverage(Point::new(30, 50)) == 255);
+        assert!(sel.coverage(Point::new(72, 50)) == 255);
+        assert_eq!(sel.coverage(Point::new(51, 50)), 0);
+
+        // 3. Same-color overlap is still captured cleanly by inline footprint, and
+        // alpha_lock restricts footprint selection to previously opaque pixels.
+        let mut solid = Surface::new(64, 64, Rgba8::RED);
+        solid.set(Point::new(32, 32), Rgba8::TRANSPARENT);
+        let solid_before = solid.clone();
+        let mut fp_same = StrokeFootprint::new(64, 64);
+        let hard = BrushSettings {
+            radius: 6.0,
+            hardness: 1.0,
+            opacity: 1.0,
+            spacing: 0.25,
+            flow: 1.0,
+            airbrush: true,
+            dynamics_size: false,
+            dynamics_opacity: false,
+        };
+        paint_brush_segments_batched(
+            &mut solid,
+            None,
+            Rgba8::RED,
+            &hard,
+            &BrushEngineV2Options::default(),
+            BrushKind::Paint,
+            &[(Point::new(32, 32), Point::new(32, 32))],
+            hard.radius,
+            false,
+            1,
+            None,
+            Some(&mut fp_same),
+            None,
+            &mut cache,
+        );
+        let sel_normal = fp_same
+            .build_drawn_selection(&solid_before, &solid, false)
+            .expect("same-color overlap footprint");
+        assert_eq!(sel_normal.coverage(Point::new(33, 32)), 255);
+        assert_eq!(sel_normal.coverage(Point::new(32, 32)), 255);
+        let sel_locked = fp_same
+            .build_drawn_selection(&solid_before, &solid, true)
+            .expect("alpha-locked footprint");
+        assert_eq!(sel_locked.coverage(Point::new(33, 32)), 255);
+        assert_eq!(sel_locked.coverage(Point::new(32, 32)), 0);
+    }
+
+    #[test]
+    #[ignore = "Release-mode 4K brush performance benchmark"]
+    fn perf_brush_4k_scenarios() {
+        use std::time::Instant;
+
+        let (w, h) = (3840u32, 2160u32);
+        let mut cache = BrushRenderCache::new();
+        // Warm up the global persistent worker pool once (in the live app this
+        // happens on the very first click).
+        crate::parallel::par_for_index(64, |_| {});
+
+        // Scenario 1: User screenshot settings (4K, r=50, hardness=0.08, op=0.45, flow=0.93,
+        // spacing=2.10, airbrush=on, dynamics_size=on, Charcoal Tooth, Auto-select=on, 1000px drag in 20 frames).
+        for pass in ["cold-cache", "warm-cache"] {
+            let mut surface = Surface::new(w, h, Rgba8::WHITE);
+            let before = surface.clone();
+            let mut fp = StrokeFootprint::new(w, h);
+            let v2 = BrushEngineV2Options {
+                tip_shape: BrushTipShape::Round,
+                texture: BrushTextureKind::Charcoal,
+                texture_scale: 8.0,
+                texture_strength: 0.65,
+                texture_params: BrushTextureParams::defaults_for(BrushTextureKind::Charcoal),
+                ..BrushEngineV2Options::default()
+            };
+            let mut carry = 0.0_f32;
+            let t0 = Instant::now();
+            let mut step0_ms = 0.0_f64;
+            let mut drag_start = t0;
+            for step in 0..20 {
+                let r_prev = 50.0 - (step as f32 * 0.8);
+                let r_now = 50.0 - ((step + 1) as f32 * 0.8);
+                let settings = BrushSettings {
+                    radius: r_now,
+                    hardness: 0.08,
+                    opacity: 0.45,
+                    spacing: 2.10,
+                    flow: 0.93,
+                    airbrush: true,
+                    dynamics_size: true,
+                    dynamics_opacity: false,
+                };
+                let from = Point::new(400 + step * 50, 900 + ((step % 4) * 30));
+                let to = Point::new(400 + (step + 1) * 50, 900 + (((step + 1) % 4) * 30));
+                paint_brush_segments_batched(
+                    &mut surface,
+                    None,
+                    Rgba8::new(30, 40, 210, 255),
+                    &settings,
+                    &v2,
+                    BrushKind::Paint,
+                    &[(from, to)],
+                    r_prev,
+                    step > 0,
+                    step as u32 + 1,
+                    None,
+                    Some(&mut fp),
+                    Some(&mut carry),
+                    &mut cache,
+                );
+                if step == 0 {
+                    step0_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    drag_start = Instant::now();
+                }
+            }
+            let drag_ms = drag_start.elapsed().as_secs_f64() * 1000.0;
+            let t1 = Instant::now();
+            let sel = fp
+                .build_drawn_selection(&before, &surface, false)
+                .expect("auto-select");
+            let sel_ms = t1.elapsed().as_secs_f64() * 1000.0;
+            let t2 = Instant::now();
+            let segs = sel.merged_boundary_segments_capped(128, 16_384);
+            let outline_ms = t2.elapsed().as_secs_f64() * 1000.0;
+            eprintln!(
+                "PERF 4K [1: Screenshot Charcoal r=50 spacing=2.10 airbrush+autoselect {pass}]: mousedown_cow={step0_ms:.2}ms drag_19frames={drag_ms:.2}ms ({:.3}ms/frame) auto_select={sel_ms:.2}ms outline={outline_ms:.2}ms segs={}",
+                drag_ms / 19.0,
+                segs.len()
+            );
+            assert!(segs.len() <= 16_384);
+        }
+
+        // Scenario 2: Dense high-overlap soft textured accumulator stroke (spacing=0.25, 1000px drag, warm texture cache).
+        {
+            let mut surface = Surface::new(w, h, Rgba8::WHITE);
+            let mut acc = StrokeOpacityAccumulator::new(w, h);
+            let settings = BrushSettings {
+                radius: 50.0,
+                hardness: 0.08,
+                opacity: 0.45,
+                spacing: 0.25,
+                flow: 0.93,
+                airbrush: false,
+                dynamics_size: false,
+                dynamics_opacity: false,
+            };
+            let v2 = BrushEngineV2Options {
+                tip_shape: BrushTipShape::Round,
+                texture: BrushTextureKind::Charcoal,
+                texture_scale: 8.0,
+                texture_strength: 0.65,
+                texture_params: BrushTextureParams::defaults_for(BrushTextureKind::Charcoal),
+                ..BrushEngineV2Options::default()
+            };
+            let mut carry = 0.0_f32;
+            let t0 = Instant::now();
+            for step in 0..20 {
+                let from = Point::new(400 + step * 50, 900);
+                let to = Point::new(400 + (step + 1) * 50, 900);
+                paint_brush_segments_batched(
+                    &mut surface,
+                    None,
+                    Rgba8::new(200, 30, 80, 255),
+                    &settings,
+                    &v2,
+                    BrushKind::Paint,
+                    &[(from, to)],
+                    settings.radius,
+                    step > 0,
+                    step as u32 + 1,
+                    Some(&mut acc),
+                    None,
+                    Some(&mut carry),
+                    &mut cache,
+                );
+            }
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            eprintln!(
+                "PERF 4K [2: Dense Accum Charcoal r=50 spacing=0.25 warm-cache]: {ms:.2}ms ({:.3}ms/frame)",
+                ms / 20.0
+            );
+        }
+
+        // Scenario 3: Heavy Star + WatercolorBloom + wet_edges (r=50, spacing=0.25, 1000px drag).
+        {
+            let mut surface = Surface::new(w, h, Rgba8::WHITE);
+            let settings = BrushSettings {
+                radius: 50.0,
+                hardness: 0.2,
+                opacity: 0.8,
+                spacing: 0.25,
+                flow: 0.8,
+                airbrush: true,
+                dynamics_size: false,
+                dynamics_opacity: false,
+            };
+            let v2 = BrushEngineV2Options {
+                tip_shape: BrushTipShape::Star,
+                texture: BrushTextureKind::WatercolorBloom,
+                texture_scale: 12.0,
+                texture_strength: 0.7,
+                texture_params: BrushTextureParams::defaults_for(BrushTextureKind::WatercolorBloom),
+                wet_edges: true,
+                ..BrushEngineV2Options::default()
+            };
+            let mut carry = 0.0_f32;
+            let t0 = Instant::now();
+            for step in 0..20 {
+                let from = Point::new(400 + step * 50, 1200);
+                let to = Point::new(400 + (step + 1) * 50, 1200);
+                paint_brush_segments_batched(
+                    &mut surface,
+                    None,
+                    Rgba8::new(20, 140, 190, 255),
+                    &settings,
+                    &v2,
+                    BrushKind::Paint,
+                    &[(from, to)],
+                    settings.radius,
+                    step > 0,
+                    step as u32 + 1,
+                    None,
+                    None,
+                    Some(&mut carry),
+                    &mut cache,
+                );
+            }
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            eprintln!(
+                "PERF 4K [3: Star + WatercolorBloom + wet_edges r=50 spacing=0.25]: {ms:.2}ms ({:.3}ms/frame)",
+                ms / 20.0
+            );
+        }
+
+        // Scenario 4: Large Plain Round r=100, spacing=0.25, 1000px drag.
+        {
+            let mut surface = Surface::new(w, h, Rgba8::WHITE);
+            let settings = BrushSettings {
+                radius: 100.0,
+                hardness: 0.25,
+                opacity: 0.6,
+                spacing: 0.25,
+                flow: 1.0,
+                airbrush: true,
+                dynamics_size: false,
+                dynamics_opacity: false,
+            };
+            let v2 = BrushEngineV2Options::default();
+            let mut carry = 0.0_f32;
+            let t0 = Instant::now();
+            for step in 0..20 {
+                let from = Point::new(400 + step * 50, 1500);
+                let to = Point::new(400 + (step + 1) * 50, 1500);
+                paint_brush_segments_batched(
+                    &mut surface,
+                    None,
+                    Rgba8::new(10, 10, 10, 255),
+                    &settings,
+                    &v2,
+                    BrushKind::Paint,
+                    &[(from, to)],
+                    settings.radius,
+                    step > 0,
+                    step as u32 + 1,
+                    None,
+                    None,
+                    Some(&mut carry),
+                    &mut cache,
+                );
+            }
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            eprintln!(
+                "PERF 4K [4: Giant Plain Round r=100 spacing=0.25]: {ms:.2}ms ({:.3}ms/frame)",
+                ms / 20.0
+            );
+        }
     }
 }

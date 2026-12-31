@@ -985,7 +985,7 @@ impl EditorApp {
 
     fn finalize_auto_select_drawn(&mut self) {
         let prev_sel = self.draw_select_prev_selection.take();
-        let mut footprint = self.draw_select_footprint.take();
+        let footprint = self.draw_select_footprint.take();
         let Some(before) = self.draw_select_before.take() else {
             if let Some(prev) = prev_sel {
                 self.doc.set_selection(Some(prev));
@@ -1001,28 +1001,10 @@ impl EditorApp {
             return;
         }
         let after = &self.doc.active_layer().surface;
-        let diff_sel = vpaint_core::Selection::from_surface_diff(&before, after);
-        let footprint_sel = footprint.as_mut().and_then(|fp| {
-            if self.doc.active_layer().alpha_lock
-                && fp.width() == before.width()
-                && fp.height() == before.height()
-            {
-                for (fp_px, &bp) in fp.pixels_mut().iter_mut().zip(before.pixels().iter()) {
-                    if bp.a == 0 {
-                        *fp_px = Rgba8::TRANSPARENT;
-                    }
-                }
-            }
-            vpaint_core::Selection::from_surface_alpha(fp)
-        });
-        let drawn = match (diff_sel, footprint_sel) {
-            (Some(mut a), Some(b)) => {
-                a.combine(&b, vpaint_core::SelectionCombineMode::Add);
-                Some(a)
-            }
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
+        let drawn = if let Some(fp) = footprint {
+            fp.build_drawn_selection(&before, after, self.doc.active_layer().alpha_lock)
+        } else {
+            vpaint_core::Selection::from_surface_diff(&before, after)
         };
         self.apply_auto_select_result(prev_sel, drawn);
     }
@@ -1040,6 +1022,7 @@ impl EditorApp {
             self.draw_select_prev_selection = None;
         }
         self.init_stroke_stabilizer(p);
+        self.stroke_spacing_carry = 0.0;
         self.airbrush_last_spray = Instant::now();
         self.stroke_alpha_snapshot =
             if self.doc.active_layer().alpha_lock && !self.edit_layer_mask {
@@ -1122,7 +1105,7 @@ impl EditorApp {
         false
     }
 
-    fn expand_stroke_segments(&self, from: Point, to: Point) -> Vec<(Point, Point)> {
+    fn expand_stroke_segments(&self, from: Point, to: Point, reach: i32) -> Vec<(Point, Point)> {
         let base_pairs = if self.symmetry_mode != vpaint_core::SymmetryMode::Off {
             let axis = self.effective_symmetry_axis();
             vpaint_core::symmetry_segment_pairs(
@@ -1140,7 +1123,8 @@ impl EditorApp {
         }
         let dw = self.doc.width().max(1) as i32;
         let dh = self.doc.height().max(1) as i32;
-        let mut expanded = Vec::with_capacity(base_pairs.len() * 9);
+        let pad = reach.max(1);
+        let mut expanded = Vec::with_capacity(base_pairs.len() * 4);
         for (sf, st) in base_pairs {
             let f0 = Point::new(sf.x.rem_euclid(dw), sf.y.rem_euclid(dh));
             let mut dx = st.x - sf.x;
@@ -1152,11 +1136,25 @@ impl EditorApp {
                 dy = ((dy + dh / 2).rem_euclid(dh)) - dh / 2;
             }
             let t0 = Point::new(f0.x + dx, f0.y + dy);
+            // Frustum-cull offscreen wrapped copies so strokes in the interior
+            // skip 8/9 (89%) of redundant wrap-around work.
             for oy in -1..=1 {
+                let y_off = oy * dh;
+                let min_y = (f0.y + y_off).min(t0.y + y_off);
+                let max_y = (f0.y + y_off).max(t0.y + y_off);
+                if max_y + pad < 0 || min_y - pad >= dh {
+                    continue;
+                }
                 for ox in -1..=1 {
+                    let x_off = ox * dw;
+                    let min_x = (f0.x + x_off).min(t0.x + x_off);
+                    let max_x = (f0.x + x_off).max(t0.x + x_off);
+                    if max_x + pad < 0 || min_x - pad >= dw {
+                        continue;
+                    }
                     expanded.push((
-                        Point::new(f0.x + ox * dw, f0.y + oy * dh),
-                        Point::new(t0.x + ox * dw, t0.y + oy * dh),
+                        Point::new(f0.x + x_off, f0.y + y_off),
+                        Point::new(t0.x + x_off, t0.y + y_off),
                     ));
                 }
             }
@@ -1195,6 +1193,8 @@ impl EditorApp {
             self.stroke_speed.smoothed_speed(),
         );
         self.stroke_speed.last_radius = settings.radius;
+        let seg_reach = ((radius_from.max(settings.radius) * (1.0 + v2.scatter)).ceil() as i32)
+            .max(1);
         let dirty_rect = if liquify {
             let (surface, selection) = self.doc.active_layer_surface_and_selection_mut();
             vpaint_core::liquify_line(
@@ -1217,60 +1217,35 @@ impl EditorApp {
             } else {
                 Rgba8::WHITE
             };
-            let segments = self.expand_stroke_segments(from, to);
-            let use_v2 = !v2.is_plain_round();
+            let segments = self.expand_stroke_segments(from, to, seg_reach);
             let mut acc_opt = self.stroke_opacity_acc.take();
-            let (layer, selection) = self.doc.active_layer_and_selection_mut();
-            let Some(mask) = layer.mask.as_mut() else {
-                self.stroke_opacity_acc = acc_opt;
-                return;
-            };
-            let mut dirty = None;
-            for (f, t) in segments {
-                let seg_skip = is_continuation && f != t;
-                let rect = if let Some(acc) = acc_opt.as_mut() {
-                    acc.paint_line_dirty_tapered(
+            let mut cache = std::mem::take(&mut self.brush_render_cache);
+            let mut carry = self.stroke_spacing_carry;
+            let dirty = {
+                let (layer, selection) = self.doc.active_layer_and_selection_mut();
+                if let Some(mask) = layer.mask.as_mut() {
+                    vpaint_core::paint_brush_segments_batched(
                         &mut mask.surface,
                         selection,
                         mask_color,
                         &settings,
                         &v2,
                         kind,
-                        f,
-                        t,
+                        &segments,
                         radius_from,
-                        seg_skip,
+                        is_continuation,
                         dab_nonce,
-                    )
-                } else if use_v2 {
-                    vpaint_core::paint_line_v2_dirty_tapered(
-                        &mut mask.surface,
-                        selection,
-                        mask_color,
-                        &settings,
-                        &v2,
-                        kind,
-                        f,
-                        t,
-                        radius_from,
-                        seg_skip,
-                        dab_nonce,
+                        acc_opt.as_mut(),
+                        None,
+                        Some(&mut carry),
+                        &mut cache,
                     )
                 } else {
-                    vpaint_core::paint_line_dirty_tapered(
-                        &mut mask.surface,
-                        selection,
-                        mask_color,
-                        &settings,
-                        kind,
-                        f,
-                        t,
-                        radius_from,
-                        seg_skip,
-                    )
-                };
-                dirty = union_dirty_rect(dirty, rect);
-            }
+                    None
+                }
+            };
+            self.stroke_spacing_carry = carry;
+            self.brush_render_cache = cache;
             self.stroke_opacity_acc = acc_opt;
             dirty
         } else if spot_healing {
@@ -1437,12 +1412,14 @@ impl EditorApp {
                 )
             }
         } else {
-            // Unified composable brush pipeline: Symmetry × Wrap-Around × Brush v2 × Opacity Cap.
-            let segments = self.expand_stroke_segments(from, to);
-            let use_v2 = !v2.is_plain_round();
+            // Unified composable brush pipeline: Symmetry × Wrap-Around × Brush v2 × Opacity Cap
+            // × Inline 1-bit StrokeFootprint (zero double-rasterization, zero 33MB footprint alloc).
+            let segments = self.expand_stroke_segments(from, to, seg_reach);
             let track_footprint =
                 self.draw_select_before.is_some() && kind == BrushKind::Paint && color.a > 0;
             let mut acc_opt = self.stroke_opacity_acc.take();
+            let mut cache = std::mem::take(&mut self.brush_render_cache);
+            let mut carry = self.stroke_spacing_carry;
             let mut footprint_opt = if track_footprint {
                 let (w, h) = (
                     self.doc.active_layer().surface.width(),
@@ -1452,87 +1429,32 @@ impl EditorApp {
                     self.draw_select_footprint
                         .take()
                         .filter(|fp| fp.width() == w && fp.height() == h)
-                        .unwrap_or_else(|| Surface::transparent(w, h)),
+                        .unwrap_or_else(|| vpaint_core::StrokeFootprint::new(w, h)),
                 )
             } else {
                 None
             };
-            let (surface, selection) = self.doc.active_layer_surface_and_selection_mut();
-            let mut dirty = None;
-            for (f, t) in segments {
-                let seg_skip = is_continuation && f != t;
-                let rect = if let Some(acc) = acc_opt.as_mut() {
-                    acc.paint_line_dirty_tapered(
-                        surface,
-                        selection,
-                        color,
-                        &settings,
-                        &v2,
-                        kind,
-                        f,
-                        t,
-                        radius_from,
-                        seg_skip,
-                        dab_nonce,
-                    )
-                } else if use_v2 {
-                    vpaint_core::paint_line_v2_dirty_tapered(
-                        surface,
-                        selection,
-                        color,
-                        &settings,
-                        &v2,
-                        kind,
-                        f,
-                        t,
-                        radius_from,
-                        seg_skip,
-                        dab_nonce,
-                    )
-                } else {
-                    vpaint_core::paint_line_dirty_tapered(
-                        surface,
-                        selection,
-                        color,
-                        &settings,
-                        kind,
-                        f,
-                        t,
-                        radius_from,
-                        seg_skip,
-                    )
-                };
-                if let Some(fp) = footprint_opt.as_mut() {
-                    if use_v2 {
-                        let _ = vpaint_core::paint_line_v2_dirty_tapered(
-                            fp,
-                            selection,
-                            Rgba8::WHITE,
-                            &settings,
-                            &v2,
-                            BrushKind::Paint,
-                            f,
-                            t,
-                            radius_from,
-                            seg_skip,
-                            dab_nonce,
-                        );
-                    } else {
-                        let _ = vpaint_core::paint_line_dirty_tapered(
-                            fp,
-                            selection,
-                            Rgba8::WHITE,
-                            &settings,
-                            BrushKind::Paint,
-                            f,
-                            t,
-                            radius_from,
-                            seg_skip,
-                        );
-                    }
-                }
-                dirty = union_dirty_rect(dirty, rect);
-            }
+            let dirty = {
+                let (surface, selection) = self.doc.active_layer_surface_and_selection_mut();
+                vpaint_core::paint_brush_segments_batched(
+                    surface,
+                    selection,
+                    color,
+                    &settings,
+                    &v2,
+                    kind,
+                    &segments,
+                    radius_from,
+                    is_continuation,
+                    dab_nonce,
+                    acc_opt.as_mut(),
+                    footprint_opt.as_mut(),
+                    Some(&mut carry),
+                    &mut cache,
+                )
+            };
+            self.stroke_spacing_carry = carry;
+            self.brush_render_cache = cache;
             self.stroke_opacity_acc = acc_opt;
             if let Some(fp) = footprint_opt {
                 self.draw_select_footprint = Some(fp);
@@ -1545,9 +1467,11 @@ impl EditorApp {
             let surface = &mut self.doc.active_layer_mut().surface;
             vpaint_core::preserve_alpha_from_snapshot(surface, snapshot, dirty_rect);
         }
-        self.dirty = true;
-        self.gpu_dirty = true;
-        self.accumulate_partial_upload(dirty_rect);
+        if dirty_rect.is_some() {
+            self.dirty = true;
+            self.gpu_dirty = true;
+            self.accumulate_partial_upload(dirty_rect);
+        }
     }
 
     pub(crate) fn continue_paint(&mut self, raw_p: Point) {
@@ -1755,6 +1679,7 @@ impl EditorApp {
 
     pub(crate) fn end_stroke(&mut self) {
         self.active_stabilizer.clear();
+        self.stroke_spacing_carry = 0.0;
         self.stroke_alpha_snapshot = None;
         self.stroke_opacity_acc = None;
         self.finalize_auto_select_drawn();
@@ -3250,7 +3175,7 @@ impl EditorApp {
                 self.doc.active_layer().surface.width(),
                 self.doc.active_layer().surface.height(),
             );
-            Some(Surface::transparent(w, h))
+            Some(vpaint_core::StrokeFootprint::new(w, h))
         } else {
             None
         };
@@ -3260,19 +3185,19 @@ impl EditorApp {
             for (pt, _) in pairs {
                 let r = paint_pencil_line_sized(surface, selection, color, pt, pt, size, false);
                 if let Some(fp) = footprint_opt.as_mut() {
-                    let _ = paint_pencil_line_sized(fp, selection, Rgba8::WHITE, pt, pt, size, false);
+                    fp.mark_pencil_line_sized(selection, pt, pt, size, false);
                 }
                 dirty = union_dirty_rect(dirty, r);
             }
             dirty
         } else {
             if let Some(fp) = footprint_opt.as_mut() {
-                let _ =
-                    paint_pencil_line_sized(fp, selection, Rgba8::WHITE, point, point, size, false);
+                fp.mark_pencil_line_sized(selection, point, point, size, false);
             }
             paint_pencil_line_sized(surface, selection, color, point, point, size, false)
         };
-        if let Some(fp) = footprint_opt {
+        if let Some(mut fp) = footprint_opt {
+            fp.note_dirty_rect(rect);
             self.draw_select_footprint = Some(fp);
         }
         self.pencil_last = Some(point);
@@ -3314,7 +3239,7 @@ impl EditorApp {
                 self.draw_select_footprint
                     .take()
                     .filter(|fp| fp.width() == w && fp.height() == h)
-                    .unwrap_or_else(|| Surface::transparent(w, h)),
+                    .unwrap_or_else(|| vpaint_core::StrokeFootprint::new(w, h)),
             )
         } else {
             None
@@ -3325,20 +3250,19 @@ impl EditorApp {
             for (f, t) in pairs {
                 let r = paint_pencil_line_sized(surface, selection, color, f, t, size, f != t);
                 if let Some(fp) = footprint_opt.as_mut() {
-                    let _ =
-                        paint_pencil_line_sized(fp, selection, Rgba8::WHITE, f, t, size, f != t);
+                    fp.mark_pencil_line_sized(selection, f, t, size, f != t);
                 }
                 dirty = union_dirty_rect(dirty, r);
             }
             dirty
         } else {
             if let Some(fp) = footprint_opt.as_mut() {
-                let _ =
-                    paint_pencil_line_sized(fp, selection, Rgba8::WHITE, last, point, size, true);
+                fp.mark_pencil_line_sized(selection, last, point, size, true);
             }
             paint_pencil_line_sized(surface, selection, color, last, point, size, true)
         };
-        if let Some(fp) = footprint_opt {
+        if let Some(mut fp) = footprint_opt {
+            fp.note_dirty_rect(rect);
             self.draw_select_footprint = Some(fp);
         }
         self.pencil_last = Some(point);

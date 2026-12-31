@@ -39,6 +39,33 @@ const MAX_EXACT_RUNS: usize = 400_000;
 /// blockweise zusammengefasst.
 const QUAD_BUDGET: usize = 16_384;
 
+/// Upper bound of cached boundary outline segments so heavily speckled textured
+/// selections (e.g. Charcoal Tooth + Auto-Select) stay 60+ FPS instead of
+/// emitting 100K–500K individual line shapes.
+const MAX_OUTLINE_SEGMENTS: usize = 16_384;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FillViewCacheKey {
+    visible: SelectionFillRect,
+    origin_x_bits: u32,
+    origin_y_bits: u32,
+    zoom_bits: u32,
+    tint: egui::Color32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OutlineViewCacheKey {
+    clip_min_x: u32,
+    clip_min_y: u32,
+    clip_max_x: u32,
+    clip_max_y: u32,
+    origin_x_bits: u32,
+    origin_y_bits: u32,
+    zoom_bits: u32,
+    stroke_w_bits: u32,
+    color: egui::Color32,
+}
+
 /// Horizontal run of selected pixels. `x1` is exclusive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SelectionFillRun {
@@ -89,6 +116,8 @@ pub(crate) struct SelectionFillCache {
     revision: Option<vpaint_core::SelectionRevision>,
     rects: Vec<SelectionFillRect>,
     outline_segments: Vec<[vpaint_core::Point; 2]>,
+    cached_fill_view: Option<(FillViewCacheKey, Option<egui::Mesh>)>,
+    cached_outline_view: Option<(OutlineViewCacheKey, Option<egui::Mesh>)>,
 }
 
 impl SelectionFillCache {
@@ -98,6 +127,7 @@ impl SelectionFillCache {
 
     /// Cached merged boundary segments of the selection in document pixel-corner
     /// coordinates.
+    #[allow(dead_code)]
     pub(crate) fn outline_segments(&self) -> &[[vpaint_core::Point; 2]] {
         &self.outline_segments
     }
@@ -137,8 +167,110 @@ impl SelectionFillCache {
                 selection.height(),
                 FILL_THRESHOLD,
             ),
-            outline_segments: selection.merged_boundary_segments(FILL_THRESHOLD),
+            outline_segments: selection
+                .merged_boundary_segments_capped(FILL_THRESHOLD, MAX_OUTLINE_SEGMENTS),
+            cached_fill_view: None,
+            cached_outline_view: None,
         }
+    }
+
+    /// Cached view fill mesh: avoids re-clipping/re-sorting up to 400K runs on
+    /// every idle/hover/visualizer repaint while viewport and tint are unchanged.
+    pub(crate) fn mesh_for_view_cached(
+        &mut self,
+        clip: egui::Rect,
+        image_origin: egui::Pos2,
+        zoom: f32,
+        tint: egui::Color32,
+    ) -> Option<egui::Mesh> {
+        if !self.ready || self.rects.is_empty() {
+            return None;
+        }
+        let visible =
+            visible_selection_pixels(clip, image_origin, zoom, self.width, self.height)?;
+        let key = FillViewCacheKey {
+            visible,
+            origin_x_bits: image_origin.x.to_bits(),
+            origin_y_bits: image_origin.y.to_bits(),
+            zoom_bits: zoom.to_bits(),
+            tint,
+        };
+        if let Some((cached_key, cached_mesh)) = &self.cached_fill_view
+            && *cached_key == key
+        {
+            return cached_mesh.clone();
+        }
+        let rects = prepare_visible_fill_rects(&self.rects, visible, zoom, QUAD_BUDGET);
+        let mesh = selection_fill_mesh(&rects, image_origin, zoom, tint);
+        let built = (!mesh.vertices.is_empty()).then_some(mesh);
+        self.cached_fill_view = Some((key, built.clone()));
+        built
+    }
+
+    /// Cached single-mesh batched outline for axis-aligned boundary segments.
+    /// Replaces 100K+ individual `Shape::LineSegment` CPU tessellations with
+    /// ONE cached `egui::Mesh` of screen-space quads.
+    pub(crate) fn outline_mesh_for_view_cached(
+        &mut self,
+        clip: egui::Rect,
+        image_origin: egui::Pos2,
+        zoom: f32,
+        stroke_width: f32,
+        color: egui::Color32,
+    ) -> Option<egui::Mesh> {
+        if !self.ready
+            || self.outline_segments.is_empty()
+            || !zoom.is_finite()
+            || zoom <= 0.0
+            || !stroke_width.is_finite()
+            || stroke_width <= 0.0
+        {
+            return None;
+        }
+        let key = OutlineViewCacheKey {
+            clip_min_x: clip.min.x.to_bits(),
+            clip_min_y: clip.min.y.to_bits(),
+            clip_max_x: clip.max.x.to_bits(),
+            clip_max_y: clip.max.y.to_bits(),
+            origin_x_bits: image_origin.x.to_bits(),
+            origin_y_bits: image_origin.y.to_bits(),
+            zoom_bits: zoom.to_bits(),
+            stroke_w_bits: stroke_width.to_bits(),
+            color,
+        };
+        if let Some((cached_key, cached_mesh)) = &self.cached_outline_view
+            && *cached_key == key
+        {
+            return cached_mesh.clone();
+        }
+        let mut mesh = egui::Mesh::default();
+        let half = stroke_width * 0.5;
+        let pad = stroke_width + 2.0;
+        let left = clip.left() - pad;
+        let right = clip.right() + pad;
+        let top = clip.top() - pad;
+        let bottom = clip.bottom() + pad;
+        for &[start, end] in &self.outline_segments {
+            let x0 = image_origin.x + start.x as f32 * zoom;
+            let y0 = image_origin.y + start.y as f32 * zoom;
+            let x1 = image_origin.x + end.x as f32 * zoom;
+            let y1 = image_origin.y + end.y as f32 * zoom;
+            let min_x = x0.min(x1);
+            let max_x = x0.max(x1);
+            let min_y = y0.min(y1);
+            let max_y = y0.max(y1);
+            if max_x < left || min_x > right || max_y < top || min_y > bottom {
+                continue;
+            }
+            let quad = egui::Rect::from_min_max(
+                egui::pos2(min_x - half, min_y - half),
+                egui::pos2(max_x + half, max_y + half),
+            );
+            push_quad(&mut mesh, quad, color);
+        }
+        let built = (!mesh.vertices.is_empty()).then_some(mesh);
+        self.cached_outline_view = Some((key, built.clone()));
+        built
     }
 
     /// Updates the cache and returns the rectangles.
@@ -168,6 +300,8 @@ impl SelectionFillCache {
         self.mask_len = mask.len();
         self.checksum = checksum;
         self.revision = None;
+        self.cached_fill_view = None;
+        self.cached_outline_view = None;
         self.rects = selection_fill_rects(mask, width, height, threshold);
         self.outline_segments.clear();
         &self.rects
@@ -231,6 +365,14 @@ fn selection_fill_runs_capped(
         let row = &mask[y * width_usize..(y + 1) * width_usize];
         let mut x = 0usize;
         while x < width_usize {
+            while x + 8 <= width_usize
+                && u64::from_ne_bytes(row[x..x + 8].try_into().unwrap()) == 0
+            {
+                x += 8;
+            }
+            if x >= width_usize {
+                break;
+            }
             if !selection_pixel_selected(row[x], threshold) {
                 x += 1;
                 continue;
@@ -635,6 +777,7 @@ fn push_quad(mesh: &mut egui::Mesh, rect: egui::Rect, color: egui::Color32) {
 }
 
 /// Mesh of the cached fill, clamped to the visible image/canvas intersection.
+#[cfg(test)]
 pub(crate) fn mesh_for_view(
     cache: &SelectionFillCache,
     clip: egui::Rect,

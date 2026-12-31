@@ -2739,13 +2739,15 @@ pub(crate) struct EditorApp {
     pub(crate) active_stabilizer: vpaint_core::StrokeStabilizer,
     pub(crate) stroke_alpha_snapshot: Option<vpaint_core::Surface>,
     pub(crate) stroke_opacity_acc: Option<vpaint_core::StrokeOpacityAccumulator>,
+    pub(crate) brush_render_cache: vpaint_core::BrushRenderCache,
+    pub(crate) stroke_spacing_carry: f32,
     pub(crate) stroke_dab_nonce: u32,
     pub(crate) stroke_speed: crate::ops::StrokeSpeedTracker,
     pub(crate) airbrush_last_spray: Instant,
     pub(crate) auto_select_drawn: bool,
     pub(crate) auto_select_drawn_mode: crate::settings::AutoSelectDrawnMode,
     pub(crate) draw_select_before: Option<vpaint_core::Surface>,
-    pub(crate) draw_select_footprint: Option<vpaint_core::Surface>,
+    pub(crate) draw_select_footprint: Option<vpaint_core::StrokeFootprint>,
     pub(crate) draw_select_prev_selection: Option<vpaint_core::Selection>,
     pub(crate) saved_selections: Vec<(String, vpaint_core::Selection)>,
     pub(crate) view_rotation_deg: f32,
@@ -3601,6 +3603,8 @@ impl EditorApp {
             ),
             stroke_alpha_snapshot: None,
             stroke_opacity_acc: None,
+            brush_render_cache: vpaint_core::BrushRenderCache::new(),
+            stroke_spacing_carry: 0.0,
             stroke_dab_nonce: 0,
             stroke_speed: crate::ops::StrokeSpeedTracker::default(),
             airbrush_last_spray: Instant::now(),
@@ -5324,6 +5328,65 @@ impl EditorApp {
             return None;
         }
         Some(pending)
+    }
+
+    /// Uploads any pending document/partial-brush mutations to the GPU display
+    /// texture so the current frame can render them with zero frame lag.
+    pub(crate) fn sync_canvas_gpu_texture(&mut self, ctx: &egui::Context) {
+        let dirty = std::mem::take(&mut self.gpu_dirty);
+        let partial = self
+            .take_partial_upload()
+            .map(|(layer_id, rect)| vpaint_gpu::PartialUpload { layer_id, rect });
+        // Only ICC softproof needs a CPU display buffer; onion skinning + tinting
+        // executes natively on Vulkan in VRAM while preserving partial brush uploads!
+        let softproof_display = if dirty && self.softproof {
+            self.enhanced_display_source()
+        } else {
+            None
+        };
+        let onion_surfaces = if dirty
+            && !self.softproof
+            && self.onion_skin
+            && !self.animation_playing
+        {
+            self.active_onion_ghost_surfaces()
+        } else {
+            Vec::new()
+        };
+        let onion_ghosts: Vec<vpaint_gpu::OnionGhost<'_>> = onion_surfaces
+            .iter()
+            .map(|(surface, opacity, tint)| vpaint_gpu::OnionGhost {
+                surface,
+                opacity: *opacity,
+                tint: *tint,
+            })
+            .collect();
+        let playback_active_surface = if dirty
+            && !self.softproof
+            && self.animation_playing
+            && partial.is_none()
+            && let Some(frame) = self.animation_frames.get(self.animation_index)
+        {
+            Some(frame.composite_cached())
+        } else {
+            None
+        };
+        self.texture_id = self.gpu.texture_with_onion(
+            ctx,
+            dirty,
+            &self.doc,
+            partial,
+            softproof_display.as_ref(),
+            playback_active_surface.as_ref(),
+            &onion_ghosts,
+            self.vector_zoom,
+        );
+        if dirty {
+            self.thumbnails_dirty = true;
+            if !self.animation_playing {
+                self.animation_thumbnails_dirty = true;
+            }
+        }
     }
 
     /// Opens the text dialog at a canvas position (click with T).
@@ -7417,62 +7480,8 @@ impl eframe::App for EditorApp {
         self.handle_close_request(ctx);
         self.handle_dropped_files(ctx);
 
-        // Update the GPU texture before drawing; mutations from the
-        // previous frame are now visible.
-        let dirty = std::mem::take(&mut self.gpu_dirty);
-        let partial = self
-            .take_partial_upload()
-            .map(|(layer_id, rect)| vpaint_gpu::PartialUpload { layer_id, rect });
-        // Only ICC softproof needs a CPU display buffer; onion skinning + tinting
-        // executes natively on Vulkan in VRAM while preserving partial brush uploads!
-        let softproof_display = if dirty && self.softproof {
-            self.enhanced_display_source()
-        } else {
-            None
-        };
-        let onion_surfaces = if dirty
-            && !self.softproof
-            && self.onion_skin
-            && !self.animation_playing
-        {
-            self.active_onion_ghost_surfaces()
-        } else {
-            Vec::new()
-        };
-        let onion_ghosts: Vec<vpaint_gpu::OnionGhost<'_>> = onion_surfaces
-            .iter()
-            .map(|(surface, opacity, tint)| vpaint_gpu::OnionGhost {
-                surface,
-                opacity: *opacity,
-                tint: *tint,
-            })
-            .collect();
-        let playback_active_surface = if dirty
-            && !self.softproof
-            && self.animation_playing
-            && partial.is_none()
-            && let Some(frame) = self.animation_frames.get(self.animation_index)
-        {
-            Some(frame.composite_cached())
-        } else {
-            None
-        };
-        self.texture_id = self.gpu.texture_with_onion(
-            ctx,
-            dirty,
-            &self.doc,
-            partial,
-            softproof_display.as_ref(),
-            playback_active_surface.as_ref(),
-            &onion_ghosts,
-            self.vector_zoom,
-        );
-        if dirty {
-            self.thumbnails_dirty = true;
-            if !self.animation_playing {
-                self.animation_thumbnails_dirty = true;
-            }
-        }
+        // Update the GPU texture for any mutations from shortcuts/menus/animation.
+        self.sync_canvas_gpu_texture(ctx);
         if self.thumbnails_dirty && !self.animation_playing {
             let interactive_drag = self.is_interactive_canvas_drag();
             let large_canvas =
