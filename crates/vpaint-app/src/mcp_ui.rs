@@ -533,11 +533,12 @@ fn inspect_step_line(index: usize, raw: &str) -> StepCardInfo {
 
 impl EditorApp {
     /// Computes the initial Workchains dialog size from the current screen.
-    /// Keeps the broad effect picker and Add buttons visible on first open.
+    /// Keeps categories, compact effect rows, step editor, and live preview cleanly visible
+    /// without leaving excessive horizontal empty space.
     fn workchains_dialog_default_size(screen: egui::Rect) -> egui::Vec2 {
         egui::vec2(
-            (screen.width() - 80.0).clamp(1000.0, 1280.0),
-            (screen.height() - 100.0).clamp(620.0, 820.0),
+            (screen.width() - 80.0).clamp(740.0, 900.0),
+            (screen.height() - 100.0).clamp(580.0, 780.0),
         )
     }
 
@@ -803,9 +804,9 @@ impl EditorApp {
             "Workchains",
             &dialog_id,
             Some(default_size),
-            Some(egui::vec2(1000.0, 600.0)),
+            Some(egui::vec2(720.0, 560.0)),
             |ui| {
-                ui.set_min_width(1000.0);
+                ui.set_min_width(700.0);
                 let mut clicked_close = false;
 
                 ui.label(
@@ -1248,20 +1249,15 @@ impl EditorApp {
                                         title, id, spec, ..
                                     } => {
                                         ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 8.0;
                                             ui.label(*title);
                                             ui.label(
                                                 egui::RichText::new(id).monospace().weak().small(),
                                             );
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    if crate::theme::button(ui, "+ Add").clicked() {
-                                                        let initial = initial_workchain_spec(*spec);
-                                                        self.mcp_workchains
-                                                            .add_classical_step(initial);
-                                                    }
-                                                },
-                                            );
+                                            if crate::theme::button(ui, "+ Add").clicked() {
+                                                let initial = initial_workchain_spec(*spec);
+                                                self.mcp_workchains.add_classical_step(initial);
+                                            }
                                         });
                                     }
                                     PickerEntry::Ai { title, id } => {
@@ -1288,35 +1284,34 @@ impl EditorApp {
 
                                         let mut add_clicked = false;
                                         ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 8.0;
                                             ui.label(*title);
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
+                                            egui::ComboBox::from_id_salt((
+                                                "mcp_picker_ai_model",
+                                                *id,
+                                            ))
+                                            .width(210.0)
+                                            .selected_text(selected_label)
+                                            .show_ui(
+                                                ui,
                                                 |ui| {
-                                                    if crate::theme::button(ui, "+ Add").clicked() {
-                                                        add_clicked = true;
-                                                    }
-                                                    egui::ComboBox::from_id_salt((
-                                                        "mcp_picker_ai_model",
-                                                        *id,
-                                                    ))
-                                                    .width(230.0)
-                                                    .selected_text(selected_label)
-                                                    .show_ui(ui, |ui| {
+                                                    ui.selectable_value(
+                                                        selected_model,
+                                                        String::new(),
+                                                        "(auto model)",
+                                                    );
+                                                    for (mid, label) in &models {
                                                         ui.selectable_value(
                                                             selected_model,
-                                                            String::new(),
-                                                            "(auto model)",
+                                                            mid.clone(),
+                                                            label,
                                                         );
-                                                        for (mid, label) in &models {
-                                                            ui.selectable_value(
-                                                                selected_model,
-                                                                mid.clone(),
-                                                                label,
-                                                            );
-                                                        }
-                                                    });
+                                                    }
                                                 },
                                             );
+                                            if crate::theme::button(ui, "+ Add").clicked() {
+                                                add_clicked = true;
+                                            }
                                         });
 
                                         if add_clicked {
@@ -1742,12 +1737,18 @@ mod tests {
             egui::Pos2::ZERO,
             egui::vec2(1920.0, 1200.0),
         ));
-        assert!(full.x >= 1200.0 && full.y >= 800.0, "default size was {full:?}");
+        assert!(
+            (740.0..=900.0).contains(&full.x) && (580.0..=780.0).contains(&full.y),
+            "default size was {full:?}"
+        );
         let small = EditorApp::workchains_dialog_default_size(egui::Rect::from_min_size(
             egui::Pos2::ZERO,
             egui::vec2(1280.0, 800.0),
         ));
-        assert!(small.x >= 1000.0 && small.y >= 620.0, "small-screen size was {small:?}");
+        assert!(
+            small.x >= 740.0 && small.y >= 580.0,
+            "small-screen size was {small:?}"
+        );
     }
 
     #[test]
