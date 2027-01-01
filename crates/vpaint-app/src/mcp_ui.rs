@@ -538,7 +538,7 @@ impl EditorApp {
     fn workchains_dialog_default_size(screen: egui::Rect) -> egui::Vec2 {
         egui::vec2(
             (screen.width() - 80.0).clamp(740.0, 900.0),
-            (screen.height() - 100.0).clamp(580.0, 780.0),
+            (screen.height() - 100.0).clamp(580.0, 720.0),
         )
     }
 
@@ -1738,7 +1738,7 @@ mod tests {
             egui::vec2(1920.0, 1200.0),
         ));
         assert!(
-            (740.0..=900.0).contains(&full.x) && (580.0..=780.0).contains(&full.y),
+            (740.0..=900.0).contains(&full.x) && (580.0..=720.0).contains(&full.y),
             "default size was {full:?}"
         );
         let small = EditorApp::workchains_dialog_default_size(egui::Rect::from_min_size(
