@@ -9226,7 +9226,7 @@ mod tests {
         assert!(app.show_neonfy_dialog && app.any_effect_dialog_open());
         app.close_transient_dialogs();
         assert!(!app.show_neonfy_dialog);
-        assert_eq!(EffectSpec::COUNT, 113);
+        assert_eq!(EffectSpec::COUNT, 130);
     }
 
     #[test]

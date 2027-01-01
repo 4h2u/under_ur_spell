@@ -48,6 +48,14 @@
   </categories>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.8.0" date="2027-01-01">
+      <description>
+        <p>Adds 17 Glitch, Distort and Dither effects, mirrored side audio
+        visualizers, Chroma Bleed controls, and fixes for favorites popouts,
+        effect mini-previews, and glitch/distort/dither/Cyberpsychosis
+        correctness and performance.</p>
+      </description>
+    </release>
     <release version="0.7.0" date="2027-01-01">
       <description>
         <p>Adds the Cyberpsychosis glitch effect with selectable origins and

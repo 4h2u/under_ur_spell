@@ -10138,7 +10138,7 @@ mod tests {
             assert_eq!(spec.mode_id(), index as u32);
             assert_eq!(EffectSpec::from_mode_id(index as u32), Some(spec));
         }
-        assert_eq!(EffectSpec::from_mode_id(113), None);
+        assert_eq!(EffectSpec::from_mode_id(130), None);
         // A BrightnessContrast spec keeps its id regardless of parameters.
         let bc = EffectSpec::BrightnessContrast {
             brightness: 0.4,
@@ -12202,12 +12202,12 @@ mod tests {
         assert_eq!(CURVE_KNOTS, [0, 64, 128, 192, 255]);
         assert_eq!(curves_spec(CURVES_IDENTITY).label(), "Curves");
         assert_eq!(curves_spec(CURVES_IDENTITY).mode_id(), 13);
-        assert_eq!(EffectSpec::COUNT, 113);
+        assert_eq!(EffectSpec::COUNT, 130);
         assert_eq!(
             EffectSpec::from_mode_id(13),
             Some(curves_spec(CURVES_IDENTITY))
         );
-        assert_eq!(EffectSpec::from_mode_id(113), None);
+        assert_eq!(EffectSpec::from_mode_id(130), None);
         assert!(curves_spec(CURVES_IDENTITY).is_identity());
         assert!(!curves_spec([0, 32, 128, 224, 255]).is_identity());
         // `sanitized` is a no-op: five u8 control points are always valid.
@@ -12374,7 +12374,7 @@ mod tests {
 
     #[test]
     fn glow_metadata_sanitizing_and_serde() {
-        assert_eq!(EffectSpec::COUNT, 113);
+        assert_eq!(EffectSpec::COUNT, 130);
         assert_eq!(
             EffectSpec::Glow {
                 radius: 4.0,
@@ -12398,7 +12398,7 @@ mod tests {
                 intensity: GLOW_INTENSITY_DEFAULT
             })
         );
-        assert_eq!(EffectSpec::from_mode_id(113), None);
+        assert_eq!(EffectSpec::from_mode_id(130), None);
 
         // Sanitizing: radius [0,64] NaN->0, intensity [0,4] NaN->1.
         assert_eq!(
@@ -12853,12 +12853,12 @@ mod tests {
         );
         assert_eq!(EffectSpec::ZoomBlur { amount: 0.1 }.label(), "Zoom Blur");
         assert_eq!(EffectSpec::OilPaint { brush_size: 3 }.mode_id(), 15);
-        assert_eq!(EffectSpec::COUNT, 113);
+        assert_eq!(EffectSpec::COUNT, 130);
         assert_eq!(
             EffectSpec::from_mode_id(15),
             Some(EffectSpec::OilPaint { brush_size: 3 })
         );
-        assert_eq!(EffectSpec::from_mode_id(113), None);
+        assert_eq!(EffectSpec::from_mode_id(130), None);
         assert_eq!(OIL_PAINT_MIN_BRUSH_SIZE, 1);
         assert_eq!(OIL_PAINT_MAX_BRUSH_SIZE, 8);
         assert_eq!(OIL_PAINT_DEFAULT_BRUSH_SIZE, 3);
@@ -13108,7 +13108,7 @@ mod tests {
         );
         assert_eq!(EffectSpec::ZoomBlur { amount: 0.1 }.label(), "Zoom Blur");
         assert_eq!(EffectSpec::PencilSketch { strength: 1.0 }.mode_id(), 17);
-        assert_eq!(EffectSpec::COUNT, 113);
+        assert_eq!(EffectSpec::COUNT, 130);
         assert_eq!(
             EffectSpec::from_mode_id(16),
             Some(EffectSpec::MotionBlur {
@@ -13122,7 +13122,7 @@ mod tests {
                 strength: PENCIL_SKETCH_DEFAULT_STRENGTH
             })
         );
-        assert_eq!(EffectSpec::from_mode_id(113), None);
+        assert_eq!(EffectSpec::from_mode_id(130), None);
 
         // Sanitizing: distance [0,64] NaN->0, angle finite as-is NaN/Inf->0,
         // strength [0,4] NaN->1.
@@ -13528,12 +13528,12 @@ mod tests {
     fn hue_saturation_metadata_mode_and_serde() {
         assert_eq!(hue_sat_spec(0.0, 0.0, 0.0).label(), "Hue/Saturation");
         assert_eq!(hue_sat_spec(0.0, 0.0, 0.0).mode_id(), 18);
-        assert_eq!(EffectSpec::COUNT, 113);
+        assert_eq!(EffectSpec::COUNT, 130);
         assert_eq!(
             EffectSpec::from_mode_id(18),
             Some(hue_sat_spec(0.0, 0.0, 0.0))
         );
-        assert_eq!(EffectSpec::from_mode_id(113), None);
+        assert_eq!(EffectSpec::from_mode_id(130), None);
         assert_eq!(HUE_SATURATION_HUE_LIMIT, 180.0);
 
         // Sanitizing: hue [-180,180] NaN->0; saturation/lightness [-1,1] NaN->0.
@@ -13846,7 +13846,7 @@ mod tests {
             "Radial Blur"
         );
         assert_eq!(EffectSpec::ZoomBlur { amount: 0.1 }.label(), "Zoom Blur");
-        assert_eq!(EffectSpec::COUNT, 113);
+        assert_eq!(EffectSpec::COUNT, 130);
         assert_eq!(EXPOSURE_AMOUNT_MAX, 5.0);
         assert_eq!(TEMPERATURE_TINT_MAX, 1.0);
 
@@ -13865,7 +13865,7 @@ mod tests {
             assert_eq!(spec.mode_id(), id);
             assert_eq!(EffectSpec::from_mode_id(id), Some(spec));
         }
-        assert_eq!(EffectSpec::from_mode_id(113), None);
+        assert_eq!(EffectSpec::from_mode_id(130), None);
 
         // Sanitizing / clamping.
         assert_eq!(sanitize_exposure_amount(f32::NAN), 0.0);
@@ -14263,9 +14263,9 @@ mod tests {
         );
         assert_eq!(EffectSpec::ZoomBlur { amount: 0.1 }.label(), "Zoom Blur");
         assert_eq!(EffectSpec::AutoLevel.mode_id(), 23);
-        assert_eq!(EffectSpec::COUNT, 113);
+        assert_eq!(EffectSpec::COUNT, 130);
         assert_eq!(EffectSpec::from_mode_id(23), Some(EffectSpec::AutoLevel));
-        assert_eq!(EffectSpec::from_mode_id(113), None);
+        assert_eq!(EffectSpec::from_mode_id(130), None);
         assert!(!EffectSpec::AutoLevel.is_identity());
         assert_eq!(EffectSpec::AutoLevel.sanitized(), EffectSpec::AutoLevel);
         assert_eq!(AUTO_LEVEL_MIN_SPAN, 1.0 / 255.0);
@@ -14447,7 +14447,7 @@ mod tests {
     fn vignette_metadata_mode_and_serde() {
         assert_eq!(vignette_spec(0.5, 0.5).label(), "Vignette");
         assert_eq!(vignette_spec(0.5, 0.5).mode_id(), 24);
-        assert_eq!(EffectSpec::COUNT, 113);
+        assert_eq!(EffectSpec::COUNT, 130);
         assert_eq!(
             EffectSpec::from_mode_id(24),
             Some(vignette_spec(
@@ -14455,7 +14455,7 @@ mod tests {
                 VIGNETTE_DEFAULT_RADIUS
             ))
         );
-        assert_eq!(EffectSpec::from_mode_id(113), None);
+        assert_eq!(EffectSpec::from_mode_id(130), None);
         assert_eq!(VIGNETTE_DEFAULT_AMOUNT, 0.5);
         assert_eq!(VIGNETTE_DEFAULT_RADIUS, 0.5);
 
@@ -14642,12 +14642,12 @@ mod tests {
     fn ink_sketch_metadata_mode_and_serde() {
         assert_eq!(ink_sketch_spec(1.0).label(), "Ink Sketch");
         assert_eq!(ink_sketch_spec(1.0).mode_id(), 25);
-        assert_eq!(EffectSpec::COUNT, 113);
+        assert_eq!(EffectSpec::COUNT, 130);
         assert_eq!(
             EffectSpec::from_mode_id(25),
             Some(ink_sketch_spec(INK_SKETCH_DEFAULT_STRENGTH))
         );
-        assert_eq!(EffectSpec::from_mode_id(113), None);
+        assert_eq!(EffectSpec::from_mode_id(130), None);
         assert_eq!(INK_SKETCH_DEFAULT_STRENGTH, 1.0);
         // Sanitizing: [0,4], NaN -> 1.
         assert_eq!(sanitize_ink_sketch_strength(f32::NAN), 1.0);
@@ -14739,7 +14739,7 @@ mod tests {
     fn clouds_metadata_scale_clamping_and_serde() {
         assert_eq!(clouds_spec(64.0, 0).label(), "Clouds");
         assert_eq!(clouds_spec(64.0, 0).mode_id(), 26);
-        assert_eq!(EffectSpec::COUNT, 113);
+        assert_eq!(EffectSpec::COUNT, 130);
         assert_eq!(
             EffectSpec::from_mode_id(26),
             Some(clouds_spec(CLOUDS_DEFAULT_SCALE, 0))
@@ -14859,7 +14859,7 @@ mod tests {
             "Drop Shadow"
         );
         assert_eq!(drop_shadow_spec(0, 0, 0.0, 0.0, Rgba8::BLACK).mode_id(), 27);
-        assert_eq!(EffectSpec::COUNT, 113);
+        assert_eq!(EffectSpec::COUNT, 130);
         let defaults = EffectSpec::DropShadow {
             offset_x: DROP_SHADOW_DEFAULT_OFFSET,
             offset_y: DROP_SHADOW_DEFAULT_OFFSET,
@@ -14868,7 +14868,7 @@ mod tests {
             color: Rgba8::BLACK,
         };
         assert_eq!(EffectSpec::from_mode_id(27), Some(defaults));
-        assert_eq!(EffectSpec::from_mode_id(113), None);
+        assert_eq!(EffectSpec::from_mode_id(130), None);
         assert_eq!(DROP_SHADOW_MAX_OFFSET, 4096);
 
         // Sanitizing: offsets [-4096,4096]; radius [0,64] NaN->0;
@@ -15095,12 +15095,12 @@ mod tests {
     fn outline_metadata_mode_and_serde() {
         assert_eq!(outline_spec(3, Rgba8::BLACK).label(), "Outline");
         assert_eq!(outline_spec(3, Rgba8::BLACK).mode_id(), 28);
-        assert_eq!(EffectSpec::COUNT, 113);
+        assert_eq!(EffectSpec::COUNT, 130);
         assert_eq!(
             EffectSpec::from_mode_id(28),
             Some(outline_spec(OUTLINE_DEFAULT_WIDTH, Rgba8::BLACK))
         );
-        assert_eq!(EffectSpec::from_mode_id(113), None);
+        assert_eq!(EffectSpec::from_mode_id(130), None);
         assert_eq!(OUTLINE_MIN_WIDTH, 1);
         assert_eq!(OUTLINE_MAX_WIDTH, 64);
         assert_eq!(OUTLINE_DEFAULT_WIDTH, 3);
@@ -15278,12 +15278,12 @@ mod tests {
     fn laplacian_sharpen_metadata_mode_and_serde() {
         assert_eq!(laplacian_spec(1.0).label(), "Sharpen (Laplacian)");
         assert_eq!(laplacian_spec(1.0).mode_id(), 29);
-        assert_eq!(EffectSpec::COUNT, 113);
+        assert_eq!(EffectSpec::COUNT, 130);
         assert_eq!(
             EffectSpec::from_mode_id(29),
             Some(laplacian_spec(LAPLACIAN_SHARPEN_DEFAULT_AMOUNT))
         );
-        assert_eq!(EffectSpec::from_mode_id(113), None);
+        assert_eq!(EffectSpec::from_mode_id(130), None);
         assert_eq!(LAPLACIAN_SHARPEN_AMOUNT_MAX, 10.0);
         // Sanitizing: [0,10], NaN -> 0.
         assert_eq!(sanitize_laplacian_sharpen_amount(f32::NAN), 0.0);
@@ -15387,7 +15387,7 @@ mod tests {
     fn directional_emboss_metadata_mode_and_serde() {
         assert_eq!(directional_spec(45.0, 1.0).label(), "Emboss (Directional)");
         assert_eq!(directional_spec(45.0, 1.0).mode_id(), 30);
-        assert_eq!(EffectSpec::COUNT, 113);
+        assert_eq!(EffectSpec::COUNT, 130);
         assert_eq!(
             EffectSpec::from_mode_id(30),
             Some(directional_spec(
@@ -15395,7 +15395,7 @@ mod tests {
                 DIRECTIONAL_EMBOSS_DEFAULT_STRENGTH
             ))
         );
-        assert_eq!(EffectSpec::from_mode_id(113), None);
+        assert_eq!(EffectSpec::from_mode_id(130), None);
         assert_eq!(DIRECTIONAL_EMBOSS_ANGLE_MAX, 360.0);
         assert_eq!(DIRECTIONAL_EMBOSS_STRENGTH_MAX, 10.0);
         // Sanitizing: angle [0,360] NaN->45; strength [0,10] NaN->1.
@@ -15579,7 +15579,7 @@ mod tests {
         assert_eq!(radial_spec(15.0).mode_id(), 31);
         assert_eq!(zoom_spec(0.1).label(), "Zoom Blur");
         assert_eq!(zoom_spec(0.1).mode_id(), 32);
-        assert_eq!(EffectSpec::COUNT, 113);
+        assert_eq!(EffectSpec::COUNT, 130);
         assert_eq!(
             EffectSpec::from_mode_id(31),
             Some(radial_spec(RADIAL_BLUR_DEFAULT_ANGLE))
@@ -15588,7 +15588,7 @@ mod tests {
             EffectSpec::from_mode_id(32),
             Some(zoom_spec(ZOOM_BLUR_DEFAULT_AMOUNT))
         );
-        assert_eq!(EffectSpec::from_mode_id(113), None);
+        assert_eq!(EffectSpec::from_mode_id(130), None);
         assert_eq!(BLUR_SAMPLE_COUNT, 16);
         assert_eq!(RADIAL_BLUR_ANGLE_MAX, 360.0);
         assert_eq!(ZOOM_BLUR_AMOUNT_MAX, 1.0);
@@ -15834,7 +15834,7 @@ mod tests {
         assert_eq!(bulge_spec(0.5).mode_id(), 33);
         assert_eq!(twist_spec(30.0).label(), "Twist");
         assert_eq!(twist_spec(30.0).mode_id(), 34);
-        assert_eq!(EffectSpec::COUNT, 113);
+        assert_eq!(EffectSpec::COUNT, 130);
         assert_eq!(
             EffectSpec::from_mode_id(33),
             Some(bulge_spec(BULGE_DEFAULT_AMOUNT))
@@ -15843,7 +15843,7 @@ mod tests {
             EffectSpec::from_mode_id(34),
             Some(twist_spec(TWIST_DEFAULT_ANGLE))
         );
-        assert_eq!(EffectSpec::from_mode_id(113), None);
+        assert_eq!(EffectSpec::from_mode_id(130), None);
         assert_eq!(BULGE_AMOUNT_MAX, 1.0);
         assert_eq!(TWIST_ANGLE_MAX, 360.0);
         // Sanitizing.
@@ -16102,7 +16102,7 @@ mod tests {
         assert_eq!(median_spec(2).label(), "Median Blur");
         assert_eq!(bw_spec(1.0, 1.0, 1.0).mode_id(), 35);
         assert_eq!(median_spec(1).mode_id(), 36);
-        assert_eq!(EffectSpec::COUNT, 113);
+        assert_eq!(EffectSpec::COUNT, 130);
         assert_eq!(
             EffectSpec::from_mode_id(35),
             Some(bw_spec(
@@ -16115,7 +16115,7 @@ mod tests {
             EffectSpec::from_mode_id(36),
             Some(median_spec(MEDIAN_BLUR_DEFAULT_RADIUS))
         );
-        assert_eq!(EffectSpec::from_mode_id(113), None);
+        assert_eq!(EffectSpec::from_mode_id(130), None);
         assert_eq!(BLACK_AND_WHITE_WEIGHT_MAX, 2.0);
         assert_eq!(MEDIAN_BLUR_MIN_RADIUS, 1);
         assert_eq!(MEDIAN_BLUR_MAX_RADIUS, 5);
@@ -16408,7 +16408,7 @@ mod tests {
         assert_eq!(surface_spec(2, 32).mode_id(), 37);
         assert_eq!(red_eye_spec(1.0).label(), "Red Eye Removal");
         assert_eq!(red_eye_spec(1.0).mode_id(), 38);
-        assert_eq!(EffectSpec::COUNT, 113);
+        assert_eq!(EffectSpec::COUNT, 130);
         assert_eq!(
             EffectSpec::from_mode_id(37),
             Some(surface_spec(
@@ -16420,7 +16420,7 @@ mod tests {
             EffectSpec::from_mode_id(38),
             Some(red_eye_spec(RED_EYE_DEFAULT_AMOUNT))
         );
-        assert_eq!(EffectSpec::from_mode_id(113), None);
+        assert_eq!(EffectSpec::from_mode_id(130), None);
         assert_eq!(SURFACE_BLUR_MIN_RADIUS, 1);
         assert_eq!(SURFACE_BLUR_MAX_RADIUS, 5);
         assert_eq!(SURFACE_BLUR_DEFAULT_RADIUS, 2);
@@ -16761,7 +16761,7 @@ mod tests {
         assert_eq!(fragment_spec(8, 8.0, 0.0).mode_id(), 39);
         assert_eq!(tile_spec(40, 8.0, 30.0).label(), "Tile");
         assert_eq!(tile_spec(40, 8.0, 30.0).mode_id(), 40);
-        assert_eq!(EffectSpec::COUNT, 113);
+        assert_eq!(EffectSpec::COUNT, 130);
         assert_eq!(
             EffectSpec::from_mode_id(39),
             Some(fragment_spec(
@@ -16778,7 +16778,7 @@ mod tests {
                 TILE_DEFAULT_ROTATION
             ))
         );
-        assert_eq!(EffectSpec::from_mode_id(113), None);
+        assert_eq!(EffectSpec::from_mode_id(130), None);
         // Sanitizing.
         assert_eq!(sanitize_fragment_blur_count(0), 2);
         assert_eq!(sanitize_fragment_blur_count(1), 2);
@@ -17058,7 +17058,7 @@ mod tests {
         assert_eq!(balance_spec(0.1, 0.2, -0.3).mode_id(), 41);
         assert_eq!(highlights_spec(0.1, -0.2).label(), "Highlights & Shadows");
         assert_eq!(highlights_spec(0.1, -0.2).mode_id(), 42);
-        assert_eq!(EffectSpec::COUNT, 113);
+        assert_eq!(EffectSpec::COUNT, 130);
         assert_eq!(
             EffectSpec::from_mode_id(41),
             Some(balance_spec(0.0, 0.0, 0.0))
@@ -17067,7 +17067,7 @@ mod tests {
             EffectSpec::from_mode_id(42),
             Some(highlights_spec(0.0, 0.0))
         );
-        assert_eq!(EffectSpec::from_mode_id(113), None);
+        assert_eq!(EffectSpec::from_mode_id(130), None);
         // Sanitizing: [-1, 1], NaN -> 0 (both effects).
         assert_eq!(
             balance_spec(f32::NAN, 5.0, -5.0).sanitized(),
@@ -17318,7 +17318,7 @@ mod tests {
         assert_eq!(julia_spec(1.0, 45.0, 64).mode_id(), 43);
         assert_eq!(mandelbrot_spec(1.0, -0.5, 0.0).label(), "Mandelbrot");
         assert_eq!(mandelbrot_spec(1.0, -0.5, 0.0).mode_id(), 44);
-        assert_eq!(EffectSpec::COUNT, 113);
+        assert_eq!(EffectSpec::COUNT, 130);
         assert_eq!(
             EffectSpec::from_mode_id(43),
             Some(julia_spec(
@@ -17335,7 +17335,7 @@ mod tests {
                 MANDELBROT_DEFAULT_CENTER_Y
             ))
         );
-        assert_eq!(EffectSpec::from_mode_id(113), None);
+        assert_eq!(EffectSpec::from_mode_id(130), None);
         // Sanitizing.
         assert_eq!(sanitize_fractal_zoom(f32::NAN), 1.0);
         assert_eq!(sanitize_fractal_zoom(0.0), 0.1);
@@ -17621,7 +17621,7 @@ mod tests {
         assert_eq!(lens_spec(0.5).mode_id(), 45);
         assert_eq!(dents_spec(32.0, 4.0).label(), "Dents");
         assert_eq!(dents_spec(32.0, 4.0).mode_id(), 46);
-        assert_eq!(EffectSpec::COUNT, 113);
+        assert_eq!(EffectSpec::COUNT, 130);
         assert_eq!(
             EffectSpec::from_mode_id(45),
             Some(EffectSpec::Lens { amount: 0.0 })
@@ -17630,7 +17630,7 @@ mod tests {
             EffectSpec::from_mode_id(46),
             Some(dents_spec(DENTS_DEFAULT_SCALE, DENTS_DEFAULT_DEPTH))
         );
-        assert_eq!(EffectSpec::from_mode_id(113), None);
+        assert_eq!(EffectSpec::from_mode_id(130), None);
         // Sanitizing.
         assert_eq!(sanitize_lens_amount(f32::NAN), 0.0);
         assert_eq!(sanitize_lens_amount(-100.0), -1.0);
@@ -17865,12 +17865,12 @@ mod tests {
     fn bevel_metadata_modes_and_serde() {
         assert_eq!(bevel_spec(45.0, 0.5).label(), "Bevel");
         assert_eq!(bevel_spec(45.0, 0.5).mode_id(), 47);
-        assert_eq!(EffectSpec::COUNT, 113);
+        assert_eq!(EffectSpec::COUNT, 130);
         assert_eq!(
             EffectSpec::from_mode_id(47),
             Some(bevel_spec(BEVEL_DEFAULT_ANGLE, BEVEL_DEFAULT_STRENGTH))
         );
-        assert_eq!(EffectSpec::from_mode_id(113), None);
+        assert_eq!(EffectSpec::from_mode_id(130), None);
         // Sanitizing.
         assert_eq!(sanitize_bevel_angle(f32::NAN), 45.0);
         assert_eq!(sanitize_bevel_angle(-10.0), 0.0);
@@ -18181,10 +18181,10 @@ mod tests {
         assert_eq!(polar_spec(1.0).mode_id(), 48);
         assert_eq!(soften_spec(0.5).label(), "Soften");
         assert_eq!(soften_spec(0.5).mode_id(), 49);
-        assert_eq!(EffectSpec::COUNT, 113);
+        assert_eq!(EffectSpec::COUNT, 130);
         assert_eq!(EffectSpec::from_mode_id(48), Some(polar_spec(0.0)));
         assert_eq!(EffectSpec::from_mode_id(49), Some(soften_spec(0.0)));
-        assert_eq!(EffectSpec::from_mode_id(113), None);
+        assert_eq!(EffectSpec::from_mode_id(130), None);
         // Sanitizing.
         assert_eq!(sanitize_polar_inversion_amount(f32::NAN), 0.0);
         assert_eq!(sanitize_polar_inversion_amount(-100.0), -4.0);
@@ -18493,7 +18493,7 @@ mod tests {
     fn reduce_noise_metadata_modes_and_serde() {
         assert_eq!(reduce_spec(2, 0.5).label(), "Reduce Noise");
         assert_eq!(reduce_spec(2, 0.5).mode_id(), 50);
-        assert_eq!(EffectSpec::COUNT, 113);
+        assert_eq!(EffectSpec::COUNT, 130);
         assert_eq!(
             EffectSpec::from_mode_id(50),
             Some(reduce_spec(
@@ -18501,7 +18501,7 @@ mod tests {
                 REDUCE_NOISE_DEFAULT_STRENGTH
             ))
         );
-        assert_eq!(EffectSpec::from_mode_id(113), None);
+        assert_eq!(EffectSpec::from_mode_id(130), None);
         // Sanitizing.
         assert_eq!(sanitize_reduce_noise_radius(0), 1);
         assert_eq!(sanitize_reduce_noise_radius(100), 5);
@@ -18709,7 +18709,7 @@ mod tests {
             .mode_id(),
             57
         );
-        assert_eq!(EffectSpec::from_mode_id(113), None);
+        assert_eq!(EffectSpec::from_mode_id(130), None);
     }
 
     #[test]
@@ -18819,8 +18819,8 @@ mod tests {
             assert!(spec.is_identity(), "{spec:?}");
             assert_eq!(apply_effect(&ramp, spec), ramp);
         }
-        assert_eq!(EffectSpec::COUNT, 113);
-        assert_eq!(EffectSpec::from_mode_id(113), None);
+        assert_eq!(EffectSpec::COUNT, 130);
+        assert_eq!(EffectSpec::from_mode_id(130), None);
         assert_eq!(EffectSpec::from_mode_id(63).unwrap().mode_id(), 63);
 
         let mirrored = mirror(&ramp, 0, 1.0);
@@ -19045,7 +19045,7 @@ mod tests {
                 serde_json::from_str::<EffectSpec>(&serde_json::to_string(&spec).unwrap()).unwrap(),
                 spec
             );
-            assert!(EffectSpec::from_mode_id(113).is_none());
+            assert!(EffectSpec::from_mode_id(130).is_none());
         }
     }
 

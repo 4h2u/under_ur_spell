@@ -741,7 +741,7 @@ fn edit_channel_mixer_row(ui: &mut egui::Ui, label: &str, row: &mut [f32; 3]) ->
 
 /// Renders typed egui parameter controls for every single [`EffectSpec`] variant.
 ///
-/// Exhaustively matches all 113 variants (compiler-checked). Calls
+/// Exhaustively matches all 130 variants (compiler-checked). Calls
 /// `*spec = spec.sanitized()` whenever modified and returns `true`.
 pub(crate) fn edit_effect_spec_ui(ui: &mut egui::Ui, spec: &mut EffectSpec) -> bool {
     let mut changed = false;
