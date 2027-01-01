@@ -140,9 +140,9 @@ pub(crate) fn build_preview(
     }
     let (preview_width, preview_height) = preview_dimensions(base.width(), base.height());
     let small = base.resampled(preview_width, preview_height, ResampleFilter::Bilinear);
-    let effected = apply_effect(&small, spec);
     let scaled_selection =
         selection.and_then(|mask| resample_selection(mask, preview_width, preview_height));
+    let effected = vpaint_core::apply_effect_with_selection(&small, spec, scaled_selection.as_ref());
     Some(apply_masked(&small, &effected, scaled_selection.as_ref()))
 }
 
@@ -215,7 +215,7 @@ impl EffectPreview {
                     .as_ref()
             }
         };
-        let effected = apply_effect(small, spec);
+        let effected = vpaint_core::apply_effect_with_selection(small, spec, scaled_selection);
         let preview = apply_masked(small, &effected, scaled_selection);
         let size = [preview.width() as usize, preview.height() as usize];
         let image = egui::ColorImage::from_rgba_unmultiplied(size, preview.as_bytes());

@@ -1097,6 +1097,42 @@ pub fn cyberpsychosis(
     hue_jitter: f32,
     seed: u32,
 ) -> Surface {
+    cyberpsychosis_in_bounds(
+        surface,
+        None,
+        origin,
+        spread_mode,
+        origin_x,
+        origin_y,
+        radius,
+        spread,
+        block_size,
+        density,
+        hue_shift,
+        hue_jitter,
+        seed,
+    )
+}
+
+/// Same as [`cyberpsychosis`], but anchors `origin`, `origin_x`/`origin_y`,
+/// `radius`, and `spread` to an optional `(x, y, width, height)` region (such
+/// as the active selection's bounding box) instead of the full canvas.
+#[allow(clippy::too_many_arguments)]
+pub fn cyberpsychosis_in_bounds(
+    surface: &Surface,
+    bounds: Option<(u32, u32, u32, u32)>,
+    origin: u32,
+    spread_mode: u32,
+    origin_x: f32,
+    origin_y: f32,
+    radius: f32,
+    spread: f32,
+    block_size: u32,
+    density: f32,
+    hue_shift: f32,
+    hue_jitter: f32,
+    seed: u32,
+) -> Surface {
     let origin = sanitize_cyberpsychosis_origin(origin);
     let spread_mode = sanitize_cyberpsychosis_spread_mode(spread_mode);
     let ox_n = sanitize_cyberpsychosis_unit(origin_x, CYBERPSYCHOSIS_DEFAULT_ORIGIN_X);
@@ -1114,11 +1150,16 @@ pub fn cyberpsychosis(
 
     let w = surface.width() as usize;
     let h = surface.height() as usize;
-    let wf = w as f32;
-    let hf = h as f32;
-    let cx0 = ox_n * wf;
-    let cy0 = oy_n * hf;
-    let half_min = (wf.min(hf) * 0.5).max(1.0);
+    let (rx0, ry0, rw, rh) = bounds
+        .filter(|&(_, _, bw, bh)| bw > 0 && bh > 0)
+        .unwrap_or((0, 0, surface.width(), surface.height()));
+    let rx0f = rx0 as f32;
+    let ry0f = ry0 as f32;
+    let rwf = (rw as f32).max(1.0);
+    let rhf = (rh as f32).max(1.0);
+    let cx0 = rx0f + ox_n * rwf;
+    let cy0 = ry0f + oy_n * rhf;
+    let half_min = (rwf.min(rhf) * 0.5).max(1.0);
     let src = surface.pixels();
     let mut out = src.to_vec();
 
@@ -1141,7 +1182,10 @@ pub fn cyberpsychosis(
     ];
 
     let origin_metric = |px: f32, py: f32| -> (f32, f32, f32) {
-        // Returns (normalized_distance, outward_dir_x, outward_dir_y).
+        // Returns (normalized_distance, outward_dir_x, outward_dir_y) relative to
+        // the active region (selection bounds if present, else full surface).
+        let lx = px - rx0f;
+        let ly = py - ry0f;
         match origin {
             0 => {
                 let dx = px - cx0;
@@ -1150,15 +1194,15 @@ pub fn cyberpsychosis(
                 let inv = if len > 1e-4 { 1.0 / len } else { 0.0 };
                 (len / half_min, dx * inv, dy * inv)
             }
-            1 => (px / wf.max(1.0), 1.0, 0.0),
-            2 => ((wf - 1.0 - px).max(0.0) / wf.max(1.0), -1.0, 0.0),
-            3 => (py / hf.max(1.0), 0.0, 1.0),
-            4 => ((hf - 1.0 - py).max(0.0) / hf.max(1.0), 0.0, -1.0),
+            1 => (lx.max(0.0) / rwf, 1.0, 0.0),
+            2 => ((rwf - 1.0 - lx).max(0.0) / rwf, -1.0, 0.0),
+            3 => (ly.max(0.0) / rhf, 0.0, 1.0),
+            4 => ((rhf - 1.0 - ly).max(0.0) / rhf, 0.0, -1.0),
             5 => {
-                let dl = px / wf.max(1.0);
-                let dr = (wf - 1.0 - px).max(0.0) / wf.max(1.0);
-                let dt = py / hf.max(1.0);
-                let db = (hf - 1.0 - py).max(0.0) / hf.max(1.0);
+                let dl = lx.max(0.0) / rwf;
+                let dr = (rwf - 1.0 - lx).max(0.0) / rwf;
+                let dt = ly.max(0.0) / rhf;
+                let db = (rhf - 1.0 - ly).max(0.0) / rhf;
                 let m = dl.min(dr).min(dt).min(db);
                 let (ux, uy) = if (m - dl).abs() < 1e-6 {
                     (1.0, 0.0)
@@ -1172,8 +1216,8 @@ pub fn cyberpsychosis(
                 (m * 2.0, ux, uy)
             }
             _ => {
-                let u = px / wf.max(1.0);
-                let v = py / hf.max(1.0);
+                let u = lx.clamp(0.0, rwf) / rwf;
+                let v = ly.clamp(0.0, rhf) / rhf;
                 ((u + v) * 0.5, 0.7071, 0.7071)
             }
         }
@@ -1736,6 +1780,57 @@ mod tests {
             unique_colors.len() >= 4,
             "expected textured multi-color cutouts, got only {} unique colors",
             unique_colors.len()
+        );
+    }
+
+    #[test]
+    fn cyberpsychosis_centers_on_active_selection_bounds() {
+        let width = 120u32;
+        let height = 240u32;
+        let mut pixels = Vec::with_capacity((width * height) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                pixels.push(Rgba8::new(
+                    ((x * 5) % 255) as u8,
+                    ((y * 3) % 255) as u8,
+                    180,
+                    255,
+                ));
+            }
+        }
+        let input = Surface::from_pixels(width, height, pixels).expect("size");
+        // Selection covers only the top third (y = 0..80, center at y = 40).
+        let mut sel = crate::Selection::empty(width, height);
+        sel.add_rect(crate::geom::Rect::new(0, 0, width, 80));
+
+        let spec = crate::EffectSpec::Cyberpsychosis {
+            origin: 0,
+            spread_mode: 0,
+            origin_x: 0.5,
+            origin_y: 0.5,
+            radius: 0.35,
+            spread: 0.20,
+            block_size: 10,
+            density: 0.95,
+            hue_shift: 90.0,
+            hue_jitter: 0.2,
+            seed: 1,
+        };
+        let out = crate::apply_effect_with_selection(&input, &spec, Some(&sel));
+
+        // Center of the top selection (around x=60, y=40) must have strong changes.
+        let mut changed_in_top_center = 0usize;
+        for y in 25..55 {
+            for x in 45..75 {
+                let idx = (y * width + x) as usize;
+                if out.pixels()[idx] != input.pixels()[idx] {
+                    changed_in_top_center += 1;
+                }
+            }
+        }
+        assert!(
+            changed_in_top_center > 200,
+            "expected Cyberpsychosis to center on selection (y=40), got only {changed_in_top_center} changed px"
         );
     }
 }

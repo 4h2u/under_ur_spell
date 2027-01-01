@@ -3186,8 +3186,14 @@ impl EditorApp {
         };
         let (effected, gpu_error) = match gpu_result {
             Some(Ok(surface)) => (surface, None),
-            Some(Err(message)) => (cpu_apply_effect(base, spec), Some(message)),
-            None => (cpu_apply_effect(base, spec), None),
+            Some(Err(message)) => (
+                vpaint_core::apply_effect_with_selection(base, spec, selection),
+                Some(message),
+            ),
+            None => (
+                vpaint_core::apply_effect_with_selection(base, spec, selection),
+                None,
+            ),
         };
         compose_masked_effect(base, &effected, selection).map(|result| (result, gpu_error))
     }
@@ -3224,8 +3230,14 @@ impl EditorApp {
         };
         let (effected, gpu_error) = match gpu_result {
             Some(Ok(surface)) => (surface, None),
-            Some(Err(message)) => (cpu_apply_effect(&base, &spec), Some(message)),
-            None => (cpu_apply_effect(&base, &spec), None),
+            Some(Err(message)) => (
+                vpaint_core::apply_effect_with_selection(&base, &spec, selection.as_ref()),
+                Some(message),
+            ),
+            None => (
+                vpaint_core::apply_effect_with_selection(&base, &spec, selection.as_ref()),
+                None,
+            ),
         };
 
         let Some(result) = compose_masked_effect(&base, &effected, selection.as_ref()) else {

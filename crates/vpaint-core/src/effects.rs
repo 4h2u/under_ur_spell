@@ -8766,6 +8766,51 @@ fn apply_lut(input: &Surface, lut: &[u8; 256]) -> Surface {
 ///   (straight-alpha lerp; effects preserve alpha, so no fringes appear).
 /// * The output always has `base`'s dimensions. Pixels present in `base` but
 ///   missing in `effected` stay original.
+/// Applies `spec` to `input`, scoping spatially anchored effects (such as
+/// [`EffectSpec::Cyberpsychosis`]) to the active selection's bounding box when
+/// a selection is present.
+pub fn apply_effect_with_selection(
+    input: &Surface,
+    spec: &EffectSpec,
+    selection: Option<&Selection>,
+) -> Surface {
+    if let EffectSpec::Cyberpsychosis {
+        origin,
+        spread_mode,
+        origin_x,
+        origin_y,
+        radius,
+        spread,
+        block_size,
+        density,
+        hue_shift,
+        hue_jitter,
+        seed,
+    } = *spec
+    {
+        let bounds = selection.and_then(|sel| {
+            sel.bounds()
+                .map(|r| (r.x.max(0) as u32, r.y.max(0) as u32, r.width, r.height))
+        });
+        return crate::glitch_effects::cyberpsychosis_in_bounds(
+            input,
+            bounds,
+            origin,
+            spread_mode,
+            origin_x,
+            origin_y,
+            radius,
+            spread,
+            block_size,
+            density,
+            hue_shift,
+            hue_jitter,
+            seed,
+        );
+    }
+    apply_effect(input, spec)
+}
+
 pub fn apply_masked(base: &Surface, effected: &Surface, selection: Option<&Selection>) -> Surface {
     let mut out = base.clone();
     let width = base.width() as usize;
