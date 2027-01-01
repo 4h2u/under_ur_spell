@@ -886,6 +886,7 @@ impl EditorApp {
             self.effect_layer_caption(ui);
             self.effect_preview_section(ui, self.glitch_art_dialogs.databend.into_spec());
             ui.separator();
+            crate::theme::note_slider(ui.ctx());
             combo_row(
                 ui,
                 "Mode",
@@ -964,6 +965,7 @@ impl EditorApp {
                 self.effect_layer_caption(ui);
                 self.effect_preview_section(ui, self.glitch_art_dialogs.jpeg_crush.into_spec());
                 ui.separator();
+            crate::theme::note_slider(ui.ctx());
                 ui.add(
                     egui::Slider::new(
                         &mut self.glitch_art_dialogs.jpeg_crush.quality,
@@ -1034,6 +1036,7 @@ impl EditorApp {
             self.effect_layer_caption(ui);
             self.effect_preview_section(ui, self.glitch_art_dialogs.datamosh.into_spec());
             ui.separator();
+            crate::theme::note_slider(ui.ctx());
             combo_row(
                 ui,
                 "Mode",
@@ -1104,6 +1107,7 @@ impl EditorApp {
                 self.effect_layer_caption(ui);
                 self.effect_preview_section(ui, self.glitch_art_dialogs.slit_scan.into_spec());
                 ui.separator();
+            crate::theme::note_slider(ui.ctx());
                 combo_row(
                     ui,
                     "Axis",
@@ -1156,6 +1160,7 @@ impl EditorApp {
                 self.effect_layer_caption(ui);
                 self.effect_preview_section(ui, self.glitch_art_dialogs.crt_phosphor.into_spec());
                 ui.separator();
+            crate::theme::note_slider(ui.ctx());
                 combo_row(
                     ui,
                     "Mask",
@@ -1230,6 +1235,7 @@ impl EditorApp {
                 self.effect_layer_caption(ui);
                 self.effect_preview_section(ui, self.glitch_art_dialogs.interlace_tear.into_spec());
                 ui.separator();
+            crate::theme::note_slider(ui.ctx());
                 ui.add(
                     egui::Slider::new(
                         &mut self.glitch_art_dialogs.interlace_tear.shift,
@@ -1279,6 +1285,7 @@ impl EditorApp {
                 self.effect_layer_caption(ui);
                 self.effect_preview_section(ui, self.glitch_art_dialogs.ntsc_phase.into_spec());
                 ui.separator();
+            crate::theme::note_slider(ui.ctx());
                 ui.add(egui::Slider::new(&mut self.glitch_art_dialogs.ntsc_phase.phase_shift, -180.0..=180.0).text("Phase shift").suffix("°"));
                 ui.add(egui::Slider::new(&mut self.glitch_art_dialogs.ntsc_phase.crosstalk, 0.0..=1.0).text("Rainbow crosstalk"));
                 ui.add(
@@ -1345,6 +1352,7 @@ impl EditorApp {
                 self.effect_layer_caption(ui);
                 self.effect_preview_section(ui, self.glitch_art_dialogs.domain_warp.into_spec());
                 ui.separator();
+            crate::theme::note_slider(ui.ctx());
                 ui.add(
                     egui::Slider::new(
                         &mut self.glitch_art_dialogs.domain_warp.strength,
@@ -1427,6 +1435,7 @@ impl EditorApp {
                 self.effect_layer_caption(ui);
                 self.effect_preview_section(ui, self.glitch_art_dialogs.shatter_glass.into_spec());
                 ui.separator();
+            crate::theme::note_slider(ui.ctx());
                 ui.add(
                     egui::Slider::new(
                         &mut self.glitch_art_dialogs.shatter_glass.cell_size,
@@ -1490,6 +1499,7 @@ impl EditorApp {
                 self.effect_layer_caption(ui);
                 self.effect_preview_section(ui, self.glitch_art_dialogs.pixel_melt.into_spec());
                 ui.separator();
+            crate::theme::note_slider(ui.ctx());
                 ui.add(egui::Slider::new(&mut self.glitch_art_dialogs.pixel_melt.amount, 0.0..=1.0).text("Melt length"));
                 ui.add(egui::Slider::new(&mut self.glitch_art_dialogs.pixel_melt.threshold, 0.0..=1.0).text("Threshold"));
                 ui.add(
@@ -1553,20 +1563,39 @@ impl EditorApp {
                 self.effect_layer_caption(ui);
                 self.effect_preview_section(ui, self.glitch_art_dialogs.droste.into_spec());
                 ui.separator();
-                ui.add(
-                    egui::Slider::new(
-                        &mut self.glitch_art_dialogs.droste.inner_radius,
-                        DROSTE_MIN_INNER..=DROSTE_MAX_INNER,
+            crate::theme::note_slider(ui.ctx());
+                if ui
+                    .add(
+                        egui::Slider::new(
+                            &mut self.glitch_art_dialogs.droste.inner_radius,
+                            DROSTE_MIN_INNER..=DROSTE_MAX_INNER,
+                        )
+                        .text("Inner radius"),
                     )
-                    .text("Inner radius"),
-                );
-                ui.add(
-                    egui::Slider::new(
-                        &mut self.glitch_art_dialogs.droste.outer_radius,
-                        DROSTE_MIN_OUTER..=DROSTE_MAX_OUTER,
+                    .changed()
+                {
+                    let min_outer =
+                        (self.glitch_art_dialogs.droste.inner_radius + 0.05).min(DROSTE_MAX_OUTER);
+                    if self.glitch_art_dialogs.droste.outer_radius < min_outer {
+                        self.glitch_art_dialogs.droste.outer_radius = min_outer;
+                    }
+                }
+                if ui
+                    .add(
+                        egui::Slider::new(
+                            &mut self.glitch_art_dialogs.droste.outer_radius,
+                            DROSTE_MIN_OUTER..=DROSTE_MAX_OUTER,
+                        )
+                        .text("Outer radius"),
                     )
-                    .text("Outer radius"),
-                );
+                    .changed()
+                {
+                    let max_inner =
+                        (self.glitch_art_dialogs.droste.outer_radius - 0.05).max(DROSTE_MIN_INNER);
+                    if self.glitch_art_dialogs.droste.inner_radius > max_inner {
+                        self.glitch_art_dialogs.droste.inner_radius = max_inner;
+                    }
+                }
                 ui.add(
                     egui::Slider::new(
                         &mut self.glitch_art_dialogs.droste.strands,
@@ -1620,6 +1649,7 @@ impl EditorApp {
                 self.effect_layer_caption(ui);
                 self.effect_preview_section(ui, self.glitch_art_dialogs.rolling_shutter.into_spec());
                 ui.separator();
+            crate::theme::note_slider(ui.ctx());
                 ui.add(egui::Slider::new(&mut self.glitch_art_dialogs.rolling_shutter.skew, -1.0..=1.0).text("Skew"));
                 ui.add(egui::Slider::new(&mut self.glitch_art_dialogs.rolling_shutter.wobble, 0.0..=1.0).text("Wobble"));
                 ui.add(
@@ -1664,6 +1694,7 @@ impl EditorApp {
                 self.effect_layer_caption(ui);
                 self.effect_preview_section(ui, self.glitch_art_dialogs.riemersma_dither.into_spec());
                 ui.separator();
+            crate::theme::note_slider(ui.ctx());
                 ui.add(
                     egui::Slider::new(
                         &mut self.glitch_art_dialogs.riemersma_dither.levels,
@@ -1719,6 +1750,7 @@ impl EditorApp {
                 self.effect_layer_caption(ui);
                 self.effect_preview_section(ui, self.glitch_art_dialogs.clustered_dot.into_spec());
                 ui.separator();
+            crate::theme::note_slider(ui.ctx());
                 combo_row(
                     ui,
                     "Mode",
@@ -1773,6 +1805,7 @@ impl EditorApp {
                 self.effect_layer_caption(ui);
                 self.effect_preview_section(ui, self.glitch_art_dialogs.line_mod_dither.into_spec());
                 ui.separator();
+            crate::theme::note_slider(ui.ctx());
                 combo_row(
                     ui,
                     "Style",
@@ -1832,6 +1865,7 @@ impl EditorApp {
                 self.effect_layer_caption(ui);
                 self.effect_preview_section(ui, self.glitch_art_dialogs.glitch_dither.into_spec());
                 ui.separator();
+            crate::theme::note_slider(ui.ctx());
                 ui.add(
                     egui::Slider::new(
                         &mut self.glitch_art_dialogs.glitch_dither.levels,
@@ -1913,6 +1947,7 @@ impl EditorApp {
                     self.glitch_art_dialogs.error_diffuse_dither.into_spec(),
                 );
                 ui.separator();
+            crate::theme::note_slider(ui.ctx());
                 combo_row(
                     ui,
                     "Kernel",

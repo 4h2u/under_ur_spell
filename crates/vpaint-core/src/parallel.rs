@@ -294,6 +294,37 @@ where
     });
 }
 
+/// Process a mutable slice in disjoint chunks of `chunk_len` elements (final
+/// chunk may be shorter) across the persistent worker pool.
+pub fn par_chunks_mut<T, F>(buf: &mut [T], chunk_len: usize, f: F)
+where
+    T: Send,
+    F: Fn(usize, &mut [T]) + Sync,
+{
+    if buf.is_empty() || chunk_len == 0 {
+        return;
+    }
+    let chunk_count = buf.len().div_ceil(chunk_len);
+    let workers = worker_count(buf.len(), chunk_count);
+    if workers <= 1 {
+        for (idx, chunk) in buf.chunks_mut(chunk_len).enumerate() {
+            f(idx, chunk);
+        }
+        return;
+    }
+    let total_len = buf.len();
+    let base_ptr = buf.as_mut_ptr() as usize;
+    let f_ref = &f;
+    par_for_index(chunk_count, |chunk_idx| {
+        let start = chunk_idx * chunk_len;
+        let len = (total_len - start).min(chunk_len);
+        // Safety: each chunk `[start..start + len)` is strictly disjoint, and
+        // `par_for_index` joins all workers before returning.
+        let slice = unsafe { std::slice::from_raw_parts_mut((base_ptr as *mut T).add(start), len) };
+        f_ref(chunk_idx, slice);
+    });
+}
+
 /// Exact 1D squared Euclidean distance transform (Felzenszwalb & Huttenlocher 2012)
 /// in $O(n)$ time. `f` contains initial squared distances (`0.0` for feature pixels,
 /// `INF` for background). Writes squared distances into `out`.

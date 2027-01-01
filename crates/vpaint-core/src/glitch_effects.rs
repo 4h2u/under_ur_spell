@@ -1019,62 +1019,6 @@ fn cyber_hash_f32(x: u32, y: u32, seed: u32) -> f32 {
     ((cyber_hash_u32(x, y, seed) >> 8) as f32) * (1.0 / 16_777_216.0)
 }
 
-#[inline]
-fn cyber_rotate_hue_rgb(r: u8, g: u8, b: u8, hue_deg: f32, tone_gain: f32) -> (u8, u8, u8) {
-    let mut rf = (f32::from(r) * (1.0 / 255.0) * tone_gain).clamp(0.0, 1.0);
-    let mut gf = (f32::from(g) * (1.0 / 255.0) * tone_gain).clamp(0.0, 1.0);
-    let mut bf = (f32::from(b) * (1.0 / 255.0) * tone_gain).clamp(0.0, 1.0);
-
-    if hue_deg.abs() > 0.25 {
-        let max_c = rf.max(gf).max(bf);
-        let min_c = rf.min(gf).min(bf);
-        let delta = max_c - min_c;
-        let v = max_c;
-        let mut s = if max_c > 1e-5 { delta / max_c } else { 0.0 };
-        let mut h = if delta <= 1e-5 {
-            0.0
-        } else if (max_c - rf).abs() <= 1e-6 {
-            60.0 * (((gf - bf) / delta).rem_euclid(6.0))
-        } else if (max_c - gf).abs() <= 1e-6 {
-            60.0 * (((bf - rf) / delta) + 2.0)
-        } else {
-            60.0 * (((rf - gf) / delta) + 4.0)
-        };
-        // Give near-neutral pixels a subtle cybernetic tint when hue shift is non-zero
-        // so dark/monochrome areas visibly respond to the hue slider.
-        let shift_mag = (hue_deg.abs() / 180.0).min(1.0);
-        if s < 0.28 * shift_mag && v > 0.04 {
-            s = (s + 0.24 * shift_mag).min(0.85);
-        }
-        h = (h + hue_deg).rem_euclid(360.0);
-        let c = v * s;
-        let x = c * (1.0 - ((h / 60.0).rem_euclid(2.0) - 1.0).abs());
-        let m = v - c;
-        let (r1, g1, b1) = if h < 60.0 {
-            (c, x, 0.0)
-        } else if h < 120.0 {
-            (x, c, 0.0)
-        } else if h < 180.0 {
-            (0.0, c, x)
-        } else if h < 240.0 {
-            (0.0, x, c)
-        } else if h < 300.0 {
-            (x, 0.0, c)
-        } else {
-            (c, 0.0, x)
-        };
-        rf = (r1 + m).clamp(0.0, 1.0);
-        gf = (g1 + m).clamp(0.0, 1.0);
-        bf = (b1 + m).clamp(0.0, 1.0);
-    }
-
-    (
-        (rf * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
-        (gf * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
-        (bf * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
-    )
-}
-
 /// Cyberpsychosis multi-scale block corruption and outward shard dispersal.
 ///
 /// Breaks the image into 3 overlapping block scales inside a configurable origin
@@ -1223,192 +1167,282 @@ pub fn cyberpsychosis_in_bounds(
         }
     };
 
-    let row_chunk = 16usize;
-    let num_chunks = h.div_ceil(row_chunk);
-    let out_ptr = out.as_mut_ptr() as usize;
+    #[derive(Clone, Copy)]
+    struct BlockDesc {
+        active: bool,
+        src_x0: i32,
+        src_y0: i32,
+        flip_x: bool,
+        m: [f32; 9],
+        bias: [f32; 3],
+    }
 
-    crate::parallel::par_for_index(num_chunks, |chunk_idx| {
-        let y0 = chunk_idx * row_chunk;
-        let y1 = (y0 + row_chunk).min(h);
-        let base_ptr = out_ptr as *mut Rgba8;
+    impl BlockDesc {
+        const INACTIVE: Self = Self {
+            active: false,
+            src_x0: 0,
+            src_y0: 0,
+            flip_x: false,
+            m: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            bias: [0.0; 3],
+        };
+    }
 
-        for y in y0..y1 {
-            let row_off = y * w;
-            let yi = y as i32;
-            for x in 0..w {
-                let xi = x as i32;
-                let dst_idx = row_off + x;
+    struct LayerGrid {
+        cw: i32,
+        ch: i32,
+        ox: i32,
+        oy: i32,
+        bx_min: i32,
+        by_min: i32,
+        cols: usize,
+        blocks: Vec<BlockDesc>,
+    }
 
-                // Evaluate multi-scale block layers; finer layers paint over coarser ones
-                // so small crisp shards pop over larger corrupted macroblocks.
-                let mut picked: Option<Rgba8> = None;
-                for &(cw, ch, ox, oy, layer_weight, salt) in &layers {
-                    let bx = (xi + ox).div_euclid(cw);
-                    let by = (yi + oy).div_euclid(ch);
-                    let b_cx = (bx * cw - ox + cw / 2) as f32;
-                    let b_cy = (by * ch - oy + ch / 2) as f32;
+    let max_reach = radius + spread * 1.45;
+    let seed_f = seed as f32;
+    let wi = w as i32;
+    let hi = h as i32;
+    let grids: [LayerGrid; 3] = layers.map(|(cw, ch, ox, oy, layer_weight, salt)| {
+        let bx_min = ox.div_euclid(cw);
+        let bx_max = (wi - 1 + ox).div_euclid(cw);
+        let by_min = oy.div_euclid(ch);
+        let by_max = (hi - 1 + oy).div_euclid(ch);
+        let cols = (bx_max - bx_min + 1).max(0) as usize;
+        let rows = (by_max - by_min + 1).max(0) as usize;
+        let mut blocks = vec![BlockDesc::INACTIVE; cols * rows];
+        let lseed = seed.wrapping_add(salt);
+        let max_x0 = (wi - cw).max(0);
+        let max_y0 = (hi - ch).max(0);
+        let jitter_amp = (cw.max(ch) as f32) * 1.45;
+        let min_shift = (cw.min(ch) as f32 * 0.38).max(2.0);
+        let inv_255 = 1.0 / 255.0;
 
-                    let (dist, mut dir_x, mut dir_y) = origin_metric(b_cx, b_cy);
-                    let max_reach = radius + spread * 1.45;
-                    if dist > max_reach + 0.05 {
-                        continue;
-                    }
+        for ry in 0..rows {
+            let by = by_min + ry as i32;
+            let b_y0 = by * ch - oy;
+            let b_cy = (b_y0 + ch / 2) as f32;
+            for rx in 0..cols {
+                let bx = bx_min + rx as i32;
+                let b_x0 = bx * cw - ox;
+                let b_cx = (b_x0 + cw / 2) as f32;
 
-                    let lseed = seed.wrapping_add(salt);
-                    let h0 = cyber_hash_f32(bx as u32, by as u32, lseed);
-                    let h1 = cyber_hash_f32(bx as u32, by as u32, lseed.wrapping_add(17));
-                    let h2 = cyber_hash_f32(bx as u32, by as u32, lseed.wrapping_add(53));
-                    let h3 = cyber_hash_f32(bx as u32, by as u32, lseed.wrapping_add(97));
+                let (dist, mut dir_x, mut dir_y) = origin_metric(b_cx, b_cy);
+                if dist > max_reach + 0.05 {
+                    continue;
+                }
 
-                    // Organic angular perturbation breaks up perfect circle/line edges.
-                    let angle = (b_cy - cy0).atan2(b_cx - cx0);
-                    let edge_wobble = (angle * 5.0 + (seed as f32) * 0.7).sin() * 0.045
-                        + (angle * 11.0 - (seed as f32) * 1.3).cos() * 0.025
-                        + (h1 - 0.5) * 0.06;
-                    let eff_radius = (radius + edge_wobble).max(0.0);
+                let h0 = cyber_hash_f32(bx as u32, by as u32, lseed);
+                let h1 = cyber_hash_f32(bx as u32, by as u32, lseed.wrapping_add(17));
+                let h2 = cyber_hash_f32(bx as u32, by as u32, lseed.wrapping_add(53));
+                let h3 = cyber_hash_f32(bx as u32, by as u32, lseed.wrapping_add(97));
 
-                    let prob = if dist <= eff_radius {
-                        let core_t = if eff_radius > 1e-4 {
-                            (dist / eff_radius).clamp(0.0, 1.0)
-                        } else {
-                            0.0
-                        };
-                        density * layer_weight * (0.96 - 0.14 * core_t)
-                    } else if spread > 0.001 {
-                        let t = ((dist - eff_radius) / spread).max(0.0);
-                        match spread_mode {
-                            // 0: Radial Burst — organic clustered outward decay (matches eye ref).
-                            0 => {
-                                if t > 1.35 {
-                                    0.0
-                                } else {
-                                    let fall = (-t.powf(1.55) * 2.75).exp();
-                                    density * layer_weight * fall * 0.92
-                                }
-                            }
-                            // 1: Random Scatter — chaotic wide spray with stray outer shards.
-                            1 => {
-                                if t > 1.45 {
-                                    0.0
-                                } else {
-                                    let base = (1.0 - t / 1.45).max(0.0).powf(1.4);
-                                    let cluster = if h2 > 0.62 { 1.35 } else { 0.45 };
-                                    (density * layer_weight * base * cluster).min(0.95)
-                                }
-                            }
-                            // 2: Directional Stream — strong drift along diagonal/wind vector.
-                            2 => {
-                                let stream_dot = dir_x * 0.82 + dir_y * 0.57;
-                                let bias = (0.35 + 0.65 * (stream_dot * 0.5 + 0.5)).clamp(0.15, 1.0);
-                                let fall = (-t.powf(1.35) * (2.6 - 1.35 * bias)).exp();
-                                dir_x = 0.82;
-                                dir_y = 0.57;
-                                density * layer_weight * fall * bias
-                            }
-                            // 3: Spiral Vortex — cybernetic swirling arms around origin.
-                            3 => {
-                                let spiral = (angle * 3.0 + dist * 9.5 + (seed as f32) * 0.4).sin()
-                                    * 0.5
-                                    + 0.5;
-                                let fall = (-t.powf(1.4) * 2.4).exp();
-                                let tx = -dir_y;
-                                let ty = dir_x;
-                                dir_x = dir_x * 0.65 + tx * 0.75;
-                                dir_y = dir_y * 0.65 + ty * 0.75;
-                                density * layer_weight * fall * (0.30 + 0.95 * spiral)
-                            }
-                            // 4: Horizontal Tear — scanline-biased horizontal glitch bars.
-                            _ => {
-                                let band_h = cyber_hash_f32(0, by as u32, lseed.wrapping_add(211));
-                                let fall = (-t.powf(1.3) * 2.5).exp();
-                                dir_x = if band_h > 0.5 { 1.0 } else { -1.0 };
-                                dir_y = 0.0;
-                                density * layer_weight * fall * (0.35 + 0.90 * band_h)
-                            }
-                        }
+                let angle = (b_cy - cy0).atan2(b_cx - cx0);
+                let edge_wobble = (angle * 5.0 + seed_f * 0.7).sin() * 0.045
+                    + (angle * 11.0 - seed_f * 1.3).cos() * 0.025
+                    + (h1 - 0.5) * 0.06;
+                let eff_radius = (radius + edge_wobble).max(0.0);
+
+                let prob = if dist <= eff_radius {
+                    let core_t = if eff_radius > 1e-4 {
+                        (dist / eff_radius).clamp(0.0, 1.0)
                     } else {
                         0.0
                     };
-
-                    if h0 >= prob {
-                        continue;
+                    density * layer_weight * (0.96 - 0.14 * core_t)
+                } else if spread > 0.001 {
+                    let t = ((dist - eff_radius) / spread).max(0.0);
+                    match spread_mode {
+                        0 => {
+                            if t > 1.35 {
+                                0.0
+                            } else {
+                                let fall = (-t.powf(1.55) * 2.75).exp();
+                                density * layer_weight * fall * 0.92
+                            }
+                        }
+                        1 => {
+                            if t > 1.45 {
+                                0.0
+                            } else {
+                                let base = (1.0 - t / 1.45).max(0.0).powf(1.4);
+                                let cluster = if h2 > 0.62 { 1.35 } else { 0.45 };
+                                (density * layer_weight * base * cluster).min(0.95)
+                            }
+                        }
+                        2 => {
+                            let stream_dot = dir_x * 0.82 + dir_y * 0.57;
+                            let bias = (0.35 + 0.65 * (stream_dot * 0.5 + 0.5)).clamp(0.15, 1.0);
+                            let fall = (-t.powf(1.35) * (2.6 - 1.35 * bias)).exp();
+                            dir_x = 0.82;
+                            dir_y = 0.57;
+                            density * layer_weight * fall * bias
+                        }
+                        3 => {
+                            let spiral = (angle * 3.0 + dist * 9.5 + seed_f * 0.4).sin() * 0.5 + 0.5;
+                            let fall = (-t.powf(1.4) * 2.4).exp();
+                            let tx = -dir_y;
+                            let ty = dir_x;
+                            dir_x = dir_x * 0.65 + tx * 0.75;
+                            dir_y = dir_y * 0.65 + ty * 0.75;
+                            density * layer_weight * fall * (0.30 + 0.95 * spiral)
+                        }
+                        _ => {
+                            let band_h = cyber_hash_f32(0, by as u32, lseed.wrapping_add(211));
+                            let fall = (-t.powf(1.3) * 2.5).exp();
+                            dir_x = if band_h > 0.5 { 1.0 } else { -1.0 };
+                            dir_y = 0.0;
+                            density * layer_weight * fall * (0.35 + 0.90 * band_h)
+                        }
                     }
+                } else {
+                    0.0
+                };
 
-                    // Cut out a real textured patch from the source image rather than a flat color.
-                    // Outer shards pull back toward the origin so fragments from the focal subject
-                    // scatter visibly across surrounding areas (including transparent regions).
-                    let b_x0 = bx * cw - ox;
-                    let b_y0 = by * ch - oy;
-                    let mut lx = xi - b_x0;
-                    let ly = yi - b_y0;
-                    // Occasional horizontal flip on some shards for crisp glitch-cutout variety.
-                    if h3 > 0.84 {
-                        lx = cw - 1 - lx;
-                    }
-
-                    let excess_dist = (dist - eff_radius * 0.35).max(0.0);
-                    let radial_pull = excess_dist * half_min * (0.72 + 0.48 * h2);
-                    let jitter_amp = (cw.max(ch) as f32) * 1.45;
-                    let mut shift_x = -dir_x * radial_pull + (h1 - 0.5) * 2.0 * jitter_amp;
-                    let mut shift_y = -dir_y * radial_pull + (h2 - 0.5) * 2.0 * jitter_amp;
-                    // Ensure even core blocks visibly detach from their original position.
-                    let min_shift = (cw.min(ch) as f32 * 0.38).max(2.0);
-                    if shift_x.hypot(shift_y) < min_shift {
-                        let a = h0 * std::f32::consts::TAU;
-                        shift_x = a.cos() * min_shift;
-                        shift_y = a.sin() * min_shift;
-                    }
-
-                    let max_x0 = (w as i32 - cw).max(0);
-                    let max_y0 = (h as i32 - ch).max(0);
-                    let src_x0 = (b_x0 as f32 + shift_x).round() as i32;
-                    let src_y0 = (b_y0 as f32 + shift_y).round() as i32;
-                    let sx = (src_x0.clamp(0, max_x0) + lx).clamp(0, w as i32 - 1) as usize;
-                    let sy = (src_y0.clamp(0, max_y0) + ly).clamp(0, h as i32 - 1) as usize;
-                    let sample = src[sy * w + sx];
-
-                    // Skip completely transparent source pixels so empty space does not erase
-                    // visible artwork or hide coarser visible shards beneath.
-                    if sample.a == 0 {
-                        continue;
-                    }
-
-                    // Subtle per-block tonal pop + configurable hue shift/jitter while preserving
-                    // the cutout's full internal image detail.
-                    let tone_gain = 0.93 + h3 * 0.14;
-                    let block_hue = hue_shift + (h1 - 0.5) * 360.0 * hue_jitter;
-                    let (r, g, b) = cyber_rotate_hue_rgb(
-                        sample.r, sample.g, sample.b, block_hue, tone_gain,
-                    );
-                    picked = Some(Rgba8::new(r, g, b, sample.a));
+                if h0 >= prob {
+                    continue;
                 }
 
-                if let Some(shard) = picked {
-                    let dst = src[dst_idx];
-                    let final_px = if dst.a == 0 || shard.a >= dst.a {
-                        shard
-                    } else {
-                        // Soft source-over blend when a semi-transparent shard edge lands on
-                        // a more opaque destination pixel.
-                        let sa = shard.a as f32 / 255.0;
-                        let da = dst.a as f32 / 255.0;
-                        let out_a = sa + da * (1.0 - sa);
-                        let inv = if out_a > 1e-5 { 1.0 / out_a } else { 0.0 };
-                        let blend = |sc: u8, dc: u8| -> u8 {
-                            (((sc as f32 * sa + dc as f32 * da * (1.0 - sa)) * inv) + 0.5)
-                                .clamp(0.0, 255.0) as u8
-                        };
-                        Rgba8::new(
-                            blend(shard.r, dst.r),
-                            blend(shard.g, dst.g),
-                            blend(shard.b, dst.b),
-                            (out_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
-                        )
+                let excess_dist = (dist - eff_radius * 0.35).max(0.0);
+                let radial_pull = excess_dist * half_min * (0.72 + 0.48 * h2);
+                let mut shift_x = -dir_x * radial_pull + (h1 - 0.5) * 2.0 * jitter_amp;
+                let mut shift_y = -dir_y * radial_pull + (h2 - 0.5) * 2.0 * jitter_amp;
+                if shift_x * shift_x + shift_y * shift_y < min_shift * min_shift {
+                    let a = h0 * std::f32::consts::TAU;
+                    shift_x = a.cos() * min_shift;
+                    shift_y = a.sin() * min_shift;
+                }
+
+                let src_x0 = ((b_x0 as f32 + shift_x).round() as i32).clamp(0, max_x0);
+                let src_y0 = ((b_y0 as f32 + shift_y).round() as i32).clamp(0, max_y0);
+
+                // Precompute 3×3 Rodrigues hue-rotation matrix folded with tone_gain * (1/255).
+                let tone_gain = 0.93 + h3 * 0.14;
+                let block_hue = hue_shift + (h1 - 0.5) * 360.0 * hue_jitter;
+                let rad = block_hue.to_radians();
+                let (s, c) = rad.sin_cos();
+                let g = tone_gain * inv_255;
+                let k = (1.0 - c) * (1.0 / 3.0);
+                let sr = s * 0.577_350_26;
+                let m = [
+                    (c + k) * g,
+                    (k - sr) * g,
+                    (k + sr) * g,
+                    (k + sr) * g,
+                    (c + k) * g,
+                    (k - sr) * g,
+                    (k - sr) * g,
+                    (k + sr) * g,
+                    (c + k) * g,
+                ];
+                let shift_mag = (block_hue.abs() / 180.0).min(1.0);
+                let bias = if shift_mag > 0.01 {
+                    let t_rad = rad;
+                    let amp = 0.06 * shift_mag;
+                    [
+                        t_rad.cos() * amp,
+                        (t_rad - 2.094_395_2).cos() * amp,
+                        (t_rad + 2.094_395_2).cos() * amp,
+                    ]
+                } else {
+                    [0.0; 3]
+                };
+
+                blocks[ry * cols + rx] = BlockDesc {
+                    active: true,
+                    src_x0,
+                    src_y0,
+                    flip_x: h3 > 0.84,
+                    m,
+                    bias,
+                };
+            }
+        }
+
+        LayerGrid {
+            cw,
+            ch,
+            ox,
+            oy,
+            bx_min,
+            by_min,
+            cols,
+            blocks,
+        }
+    });
+
+    crate::parallel::par_rows_mut(&mut out, w, h, |y, row_out| {
+        let yi = y as i32;
+        let row_off = y * w;
+        // Pre-resolve row metadata for each layer once per scanline.
+        let row_info = [0, 1, 2].map(|li| {
+            let lg = &grids[li];
+            let by = (yi + lg.oy).div_euclid(lg.ch);
+            let ry = (by - lg.by_min) as usize;
+            let ly = yi - (by * lg.ch - lg.oy);
+            (lg, ry * lg.cols, ly)
+        });
+
+        for (x, slot) in row_out.iter_mut().enumerate() {
+            let xi = x as i32;
+            let mut picked: Option<Rgba8> = None;
+
+            // Walk finest -> coarsest so the first opaque active shard wins immediately.
+            for &li in &[2usize, 1, 0] {
+                let (lg, r_base, ly) = row_info[li];
+                let bx = (xi + lg.ox).div_euclid(lg.cw);
+                let rx = (bx - lg.bx_min) as usize;
+                let desc = &lg.blocks[r_base + rx];
+                if !desc.active {
+                    continue;
+                }
+                let mut lx = xi - (bx * lg.cw - lg.ox);
+                if desc.flip_x {
+                    lx = lg.cw - 1 - lx;
+                }
+                let sx = (desc.src_x0 + lx).clamp(0, wi - 1) as usize;
+                let sy = (desc.src_y0 + ly).clamp(0, hi - 1) as usize;
+                let sample = src[sy * w + sx];
+                if sample.a == 0 {
+                    continue;
+                }
+                let rf = sample.r as f32;
+                let gf = sample.g as f32;
+                let bf = sample.b as f32;
+                let m = &desc.m;
+                let b = &desc.bias;
+                let nr = (m[0] * rf + m[1] * gf + m[2] * bf + b[0]).clamp(0.0, 1.0);
+                let ng = (m[3] * rf + m[4] * gf + m[5] * bf + b[1]).clamp(0.0, 1.0);
+                let nb = (m[6] * rf + m[7] * gf + m[8] * bf + b[2]).clamp(0.0, 1.0);
+                picked = Some(Rgba8::new(
+                    (nr * 255.0 + 0.5) as u8,
+                    (ng * 255.0 + 0.5) as u8,
+                    (nb * 255.0 + 0.5) as u8,
+                    sample.a,
+                ));
+                break;
+            }
+
+            if let Some(shard) = picked {
+                let dst = src[row_off + x];
+                *slot = if dst.a == 0 || shard.a >= dst.a {
+                    shard
+                } else {
+                    let sa = shard.a as f32 * (1.0 / 255.0);
+                    let da = dst.a as f32 * (1.0 / 255.0);
+                    let out_a = sa + da * (1.0 - sa);
+                    let inv = if out_a > 1e-5 { 1.0 / out_a } else { 0.0 };
+                    let blend = |sc: u8, dc: u8| -> u8 {
+                        (((sc as f32 * sa + dc as f32 * da * (1.0 - sa)) * inv) + 0.5)
+                            .clamp(0.0, 255.0) as u8
                     };
-                    unsafe {
-                        *base_ptr.add(dst_idx) = final_px;
-                    }
-                }
+                    Rgba8::new(
+                        blend(shard.r, dst.r),
+                        blend(shard.g, dst.g),
+                        blend(shard.b, dst.b),
+                        (out_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+                    )
+                };
             }
         }
     });
