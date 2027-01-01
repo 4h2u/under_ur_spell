@@ -474,6 +474,39 @@ pub(crate) fn effect_spec_summary(spec: &EffectSpec) -> String {
             frequency,
             ..
         } => format!("({scale_x:+.1}, {scale_y:+.1}), f {frequency:.1}"),
+        EffectSpec::Cyberpsychosis {
+            origin,
+            spread_mode,
+            radius,
+            spread,
+            block_size,
+            hue_shift,
+            ..
+        } => {
+            let orig = match origin {
+                0 => "Center",
+                1 => "Left",
+                2 => "Right",
+                3 => "Top",
+                4 => "Bottom",
+                5 => "Edges",
+                _ => "Diagonal",
+            };
+            let sm = match spread_mode {
+                0 => "Radial",
+                1 => "Scatter",
+                2 => "Stream",
+                3 => "Spiral",
+                _ => "Tear",
+            };
+            format!(
+                "{orig}/{sm}, r {:.0}%, sp {:.0}%, {}px, hue {:+.0}°",
+                radius * 100.0,
+                spread * 100.0,
+                block_size,
+                hue_shift
+            )
+        }
     }
 }
 
@@ -2040,6 +2073,94 @@ pub(crate) fn edit_effect_spec_ui(ui: &mut egui::Ui, spec: &mut EffectSpec) -> b
                     egui::Slider::new(frequency, DISPLACE_MIN_FREQ..=DISPLACE_MAX_FREQ)
                         .text("Frequency"),
                 )
+                .changed();
+            ui.horizontal(|ui| {
+                ui.label("Seed:");
+                changed |= ui.add(egui::DragValue::new(seed)).changed();
+            });
+        }
+        EffectSpec::Cyberpsychosis {
+            origin,
+            spread_mode,
+            origin_x,
+            origin_y,
+            radius,
+            spread,
+            block_size,
+            density,
+            hue_shift,
+            hue_jitter,
+            seed,
+        } => {
+            let origin_labels = [
+                "Center (Radius)",
+                "Left Side",
+                "Right Side",
+                "Top Side",
+                "Bottom Side",
+                "Edges (Border)",
+                "Diagonal",
+            ];
+            let spread_labels = [
+                "Radial Burst",
+                "Random Scatter",
+                "Directional Stream",
+                "Spiral Vortex",
+                "Horizontal Tear",
+            ];
+            egui::ComboBox::from_id_salt("mcp_cyberpsychosis_origin")
+                .selected_text(origin_labels[(*origin as usize).min(origin_labels.len() - 1)])
+                .show_ui(ui, |ui| {
+                    for (idx, lbl) in origin_labels.iter().enumerate() {
+                        changed |= ui.selectable_value(origin, idx as u32, *lbl).changed();
+                    }
+                });
+            egui::ComboBox::from_id_salt("mcp_cyberpsychosis_spread_mode")
+                .selected_text(
+                    spread_labels[(*spread_mode as usize).min(spread_labels.len() - 1)],
+                )
+                .show_ui(ui, |ui| {
+                    for (idx, lbl) in spread_labels.iter().enumerate() {
+                        changed |= ui.selectable_value(spread_mode, idx as u32, *lbl).changed();
+                    }
+                });
+            if *origin == 0 || *spread_mode == 3 {
+                changed |= ui
+                    .add(egui::Slider::new(origin_x, 0.0_f32..=1.0_f32).text("Origin X"))
+                    .changed();
+                changed |= ui
+                    .add(egui::Slider::new(origin_y, 0.0_f32..=1.0_f32).text("Origin Y"))
+                    .changed();
+            }
+            changed |= ui
+                .add(egui::Slider::new(radius, 0.0_f32..=1.0_f32).text("Radius"))
+                .changed();
+            changed |= ui
+                .add(egui::Slider::new(spread, 0.0_f32..=1.0_f32).text("Spread"))
+                .changed();
+            changed |= ui
+                .add(
+                    egui::Slider::new(
+                        block_size,
+                        vpaint_core::glitch_effects::CYBERPSYCHOSIS_MIN_BLOCK
+                            ..=vpaint_core::glitch_effects::CYBERPSYCHOSIS_MAX_BLOCK,
+                    )
+                    .text("Block size")
+                    .suffix(" px"),
+                )
+                .changed();
+            changed |= ui
+                .add(egui::Slider::new(density, 0.0_f32..=1.0_f32).text("Density"))
+                .changed();
+            changed |= ui
+                .add(
+                    egui::Slider::new(hue_shift, -180.0_f32..=180.0_f32)
+                        .text("Hue shift")
+                        .suffix("°"),
+                )
+                .changed();
+            changed |= ui
+                .add(egui::Slider::new(hue_jitter, 0.0_f32..=1.0_f32).text("Hue jitter"))
                 .changed();
             ui.horizontal(|ui| {
                 ui.label("Seed:");

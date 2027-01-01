@@ -171,6 +171,7 @@ pub(crate) enum EffectMenuId {
     Halation,
     PolarCoordinates,
     DisplacementMap,
+    Cyberpsychosis,
     AiUpscale,
     AiDenoise,
     AiSharpen,
@@ -188,7 +189,7 @@ pub(crate) enum EffectMenuId {
 }
 
 impl EffectMenuId {
-    pub(crate) const ALL: [Self; 124] = [
+    pub(crate) const ALL: [Self; 125] = [
         Self::Invert,
         Self::Grayscale,
         Self::BrightnessContrast,
@@ -282,6 +283,7 @@ impl EffectMenuId {
         Self::MacroblockCopy,
         Self::BitCrush,
         Self::SignalDropout,
+        Self::Cyberpsychosis,
         Self::Atkinson,
         Self::FloydSteinberg,
         Self::PaletteDither,
@@ -398,7 +400,8 @@ impl EffectMenuId {
             | Self::EdgeDisplace
             | Self::MacroblockCopy
             | Self::BitCrush
-            | Self::SignalDropout => EffectCategory::Glitch,
+            | Self::SignalDropout
+            | Self::Cyberpsychosis => EffectCategory::Glitch,
             Self::Bayer
             | Self::Atkinson
             | Self::FloydSteinberg
@@ -532,6 +535,7 @@ impl EffectMenuId {
             Self::MacroblockCopy => "Macroblock Copy…",
             Self::BitCrush => "Bit Crush…",
             Self::SignalDropout => "Signal Dropout…",
+            Self::Cyberpsychosis => "Cyberpsychosis…",
             Self::Atkinson => "Atkinson Dither…",
             Self::FloydSteinberg => "Floyd–Steinberg Dither…",
             Self::PaletteDither => "Palette Dither…",
@@ -666,6 +670,7 @@ impl EffectMenuId {
             Self::MacroblockCopy => "macroblock_copy",
             Self::BitCrush => "bit_crush",
             Self::SignalDropout => "signal_dropout",
+            Self::Cyberpsychosis => "cyberpsychosis",
             Self::Atkinson => "atkinson",
             Self::FloydSteinberg => "floyd_steinberg",
             Self::PaletteDither => "palette_dither",
@@ -804,6 +809,7 @@ impl EffectMenuId {
             EffectSpec::MacroblockCopy { .. } => Self::MacroblockCopy,
             EffectSpec::BitCrush { .. } => Self::BitCrush,
             EffectSpec::SignalDropout { .. } => Self::SignalDropout,
+            EffectSpec::Cyberpsychosis { .. } => Self::Cyberpsychosis,
             EffectSpec::Atkinson { .. } => Self::Atkinson,
             EffectSpec::FloydSteinberg { .. } => Self::FloydSteinberg,
             EffectSpec::PaletteDither { .. } => Self::PaletteDither,
@@ -1049,6 +1055,7 @@ impl EditorApp {
             EffectMenuId::MacroblockCopy => self.open_macroblock_dialog(),
             EffectMenuId::BitCrush => self.open_bit_crush_dialog(),
             EffectMenuId::SignalDropout => self.open_signal_dropout_dialog(),
+            EffectMenuId::Cyberpsychosis => self.open_cyberpsychosis_dialog(),
             EffectMenuId::Atkinson => self.open_atkinson_dialog(),
             EffectMenuId::FloydSteinberg => self.open_floyd_steinberg_dialog(),
             EffectMenuId::PaletteDither => self.open_palette_dither_dialog(),

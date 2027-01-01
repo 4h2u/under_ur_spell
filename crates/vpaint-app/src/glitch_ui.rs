@@ -9,7 +9,13 @@ use vpaint_core::glitch_effects::{
     BITCRUSH_DEFAULT_AMOUNT, BITCRUSH_DEFAULT_MASK, BITCRUSH_DEFAULT_SHIFT_B,
     BITCRUSH_DEFAULT_SHIFT_G, BITCRUSH_DEFAULT_SHIFT_R, BITCRUSH_DEFAULT_XOR_X,
     BITCRUSH_DEFAULT_XOR_Y, BITCRUSH_MAX_SHIFT, CHROMA_BLEED_DEFAULT_RADIUS,
-    CHROMA_BLEED_DEFAULT_SUBSAMPLE, CHROMA_BLEED_MAX_RADIUS, DROPOUT_DEFAULT_BARS,
+    CHROMA_BLEED_DEFAULT_SUBSAMPLE, CHROMA_BLEED_MAX_RADIUS, CYBERPSYCHOSIS_DEFAULT_BLOCK,
+    CYBERPSYCHOSIS_DEFAULT_DENSITY, CYBERPSYCHOSIS_DEFAULT_HUE_JITTER,
+    CYBERPSYCHOSIS_DEFAULT_HUE_SHIFT, CYBERPSYCHOSIS_DEFAULT_ORIGIN,
+    CYBERPSYCHOSIS_DEFAULT_ORIGIN_X, CYBERPSYCHOSIS_DEFAULT_ORIGIN_Y,
+    CYBERPSYCHOSIS_DEFAULT_RADIUS, CYBERPSYCHOSIS_DEFAULT_SEED, CYBERPSYCHOSIS_DEFAULT_SPREAD,
+    CYBERPSYCHOSIS_DEFAULT_SPREAD_MODE, CYBERPSYCHOSIS_MAX_BLOCK, CYBERPSYCHOSIS_MIN_BLOCK,
+    DROPOUT_DEFAULT_BARS,
     DROPOUT_DEFAULT_CHANCE, DROPOUT_DEFAULT_MODE, DROPOUT_DEFAULT_SEED, DROPOUT_DEFAULT_WIDTH,
     DROPOUT_MAX_BARS, DROPOUT_MAX_WIDTH, ECHO_DEFAULT_COUNT, ECHO_DEFAULT_DECAY, ECHO_DEFAULT_DX,
     ECHO_DEFAULT_DY, ECHO_MAX_COUNT, ECHO_MAX_OFFSET, EDGE_DISPLACE_DEFAULT_AMOUNT,
@@ -497,6 +503,97 @@ impl SignalDropoutParams {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CyberpsychosisParams {
+    pub(crate) origin: u32,
+    pub(crate) spread_mode: u32,
+    pub(crate) origin_x: f32,
+    pub(crate) origin_y: f32,
+    pub(crate) radius: f32,
+    pub(crate) spread: f32,
+    pub(crate) block_size: u32,
+    pub(crate) density: f32,
+    pub(crate) hue_shift: f32,
+    pub(crate) hue_jitter: f32,
+    pub(crate) seed: u32,
+}
+
+impl Default for CyberpsychosisParams {
+    fn default() -> Self {
+        Self {
+            origin: CYBERPSYCHOSIS_DEFAULT_ORIGIN,
+            spread_mode: CYBERPSYCHOSIS_DEFAULT_SPREAD_MODE,
+            origin_x: CYBERPSYCHOSIS_DEFAULT_ORIGIN_X,
+            origin_y: CYBERPSYCHOSIS_DEFAULT_ORIGIN_Y,
+            radius: CYBERPSYCHOSIS_DEFAULT_RADIUS,
+            spread: CYBERPSYCHOSIS_DEFAULT_SPREAD,
+            block_size: CYBERPSYCHOSIS_DEFAULT_BLOCK,
+            density: CYBERPSYCHOSIS_DEFAULT_DENSITY,
+            hue_shift: CYBERPSYCHOSIS_DEFAULT_HUE_SHIFT,
+            hue_jitter: CYBERPSYCHOSIS_DEFAULT_HUE_JITTER,
+            seed: CYBERPSYCHOSIS_DEFAULT_SEED,
+        }
+    }
+}
+
+impl CyberpsychosisParams {
+    pub(crate) fn subtle() -> Self {
+        Self {
+            radius: 0.22,
+            spread: 0.22,
+            block_size: 10,
+            density: 0.65,
+            hue_shift: 0.0,
+            hue_jitter: 0.0,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn overdrive() -> Self {
+        Self {
+            radius: 0.36,
+            spread: 0.48,
+            block_size: 18,
+            density: 0.96,
+            hue_shift: 0.0,
+            hue_jitter: 0.18,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn neon_hue() -> Self {
+        Self {
+            radius: 0.32,
+            spread: 0.40,
+            block_size: 14,
+            density: 0.90,
+            hue_shift: 135.0,
+            hue_jitter: 0.35,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn is_noop(&self) -> bool {
+        self.density <= 0.001 || (self.radius <= 0.001 && self.spread <= 0.001)
+    }
+
+    pub(crate) fn into_spec(self) -> EffectSpec {
+        EffectSpec::Cyberpsychosis {
+            origin: self.origin,
+            spread_mode: self.spread_mode,
+            origin_x: self.origin_x,
+            origin_y: self.origin_y,
+            radius: self.radius,
+            spread: self.spread,
+            block_size: self.block_size,
+            density: self.density,
+            hue_shift: self.hue_shift,
+            hue_jitter: self.hue_jitter,
+            seed: self.seed,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct GlitchDialogs {
     pub(crate) show_highlight: bool,
@@ -519,6 +616,8 @@ pub(crate) struct GlitchDialogs {
     pub(crate) crush: BitCrushParams,
     pub(crate) show_dropout: bool,
     pub(crate) dropout: SignalDropoutParams,
+    pub(crate) show_cyberpsychosis: bool,
+    pub(crate) cyberpsychosis: CyberpsychosisParams,
 }
 
 impl Default for GlitchDialogs {
@@ -544,6 +643,8 @@ impl Default for GlitchDialogs {
             crush: BitCrushParams::default(),
             show_dropout: false,
             dropout: SignalDropoutParams::default(),
+            show_cyberpsychosis: false,
+            cyberpsychosis: CyberpsychosisParams::default(),
         }
     }
 }
@@ -560,6 +661,7 @@ impl GlitchDialogs {
             || self.show_macro
             || self.show_crush
             || self.show_dropout
+            || self.show_cyberpsychosis
     }
 
     pub(crate) fn close_all(&mut self) {
@@ -573,6 +675,7 @@ impl GlitchDialogs {
         self.show_macro = false;
         self.show_crush = false;
         self.show_dropout = false;
+        self.show_cyberpsychosis = false;
     }
 }
 
@@ -627,6 +730,11 @@ impl EditorApp {
         self.glitch_dialogs.show_dropout = true;
     }
 
+    pub(crate) fn open_cyberpsychosis_dialog(&mut self) {
+        self.glitch_dialogs.cyberpsychosis = CyberpsychosisParams::default();
+        self.glitch_dialogs.show_cyberpsychosis = true;
+    }
+
     pub(crate) fn show_glitch_dialogs(&mut self, ctx: &egui::Context) {
         self.show_highlight_window(ctx);
         self.show_pixel_sort_window(ctx);
@@ -638,6 +746,7 @@ impl EditorApp {
         self.show_macro_window(ctx);
         self.show_crush_window(ctx);
         self.show_dropout_window(ctx);
+        self.show_cyberpsychosis_window(ctx);
     }
 
     fn show_highlight_window(&mut self, ctx: &egui::Context) {
@@ -1203,6 +1312,198 @@ impl EditorApp {
             self.apply_effect_to_active_layer(spec);
         } else if apply || close {
             self.glitch_dialogs.show_dropout = false;
+        }
+    }
+
+    fn show_cyberpsychosis_window(&mut self, ctx: &egui::Context) {
+        if !self.glitch_dialogs.show_cyberpsychosis {
+            return;
+        }
+        let origin_labels = [
+            "Center (Radius)",
+            "Left Side",
+            "Right Side",
+            "Top Side",
+            "Bottom Side",
+            "Edges (Border)",
+            "Diagonal",
+        ];
+        let spread_labels = [
+            "Radial Burst",
+            "Random Scatter",
+            "Directional Stream",
+            "Spiral Vortex",
+            "Horizontal Tear",
+        ];
+        let (apply, close) = effect_dialog_frame(
+            ctx,
+            "Cyberpsychosis",
+            "vpaint_effect_cyberpsychosis",
+            |ui| {
+                self.effect_layer_caption(ui);
+                self.effect_preview_section(ui, self.glitch_dialogs.cyberpsychosis.into_spec());
+                ui.separator();
+
+                ui.horizontal(|ui| {
+                    ui.label("Origin");
+                    let cur = (self.glitch_dialogs.cyberpsychosis.origin as usize)
+                        .min(origin_labels.len() - 1);
+                    egui::ComboBox::from_id_salt("cyberpsychosis_origin")
+                        .selected_text(origin_labels[cur])
+                        .show_ui(ui, |ui| {
+                            for (idx, lbl) in origin_labels.iter().enumerate() {
+                                ui.selectable_value(
+                                    &mut self.glitch_dialogs.cyberpsychosis.origin,
+                                    idx as u32,
+                                    *lbl,
+                                );
+                            }
+                        });
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label("Spread mode");
+                    let cur = (self.glitch_dialogs.cyberpsychosis.spread_mode as usize)
+                        .min(spread_labels.len() - 1);
+                    egui::ComboBox::from_id_salt("cyberpsychosis_spread_mode")
+                        .selected_text(spread_labels[cur])
+                        .show_ui(ui, |ui| {
+                            for (idx, lbl) in spread_labels.iter().enumerate() {
+                                ui.selectable_value(
+                                    &mut self.glitch_dialogs.cyberpsychosis.spread_mode,
+                                    idx as u32,
+                                    *lbl,
+                                );
+                            }
+                        });
+                });
+
+                if self.glitch_dialogs.cyberpsychosis.origin == 0
+                    || self.glitch_dialogs.cyberpsychosis.spread_mode == 3
+                {
+                    ui.add(
+                        egui::Slider::new(
+                            &mut self.glitch_dialogs.cyberpsychosis.origin_x,
+                            0.0..=1.0,
+                        )
+                        .text("Origin X"),
+                    );
+                    ui.add(
+                        egui::Slider::new(
+                            &mut self.glitch_dialogs.cyberpsychosis.origin_y,
+                            0.0..=1.0,
+                        )
+                        .text("Origin Y"),
+                    );
+                }
+
+                ui.add(
+                    egui::Slider::new(&mut self.glitch_dialogs.cyberpsychosis.radius, 0.0..=1.0)
+                        .text("Radius"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut self.glitch_dialogs.cyberpsychosis.spread, 0.0..=1.0)
+                        .text("Spread"),
+                );
+                ui.add(
+                    egui::Slider::new(
+                        &mut self.glitch_dialogs.cyberpsychosis.block_size,
+                        CYBERPSYCHOSIS_MIN_BLOCK..=CYBERPSYCHOSIS_MAX_BLOCK,
+                    )
+                    .text("Block size")
+                    .suffix(" px"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut self.glitch_dialogs.cyberpsychosis.density, 0.0..=1.0)
+                        .text("Density"),
+                );
+                ui.separator();
+                ui.add(
+                    egui::Slider::new(
+                        &mut self.glitch_dialogs.cyberpsychosis.hue_shift,
+                        -180.0..=180.0,
+                    )
+                    .text("Hue shift")
+                    .suffix("°"),
+                );
+                ui.add(
+                    egui::Slider::new(
+                        &mut self.glitch_dialogs.cyberpsychosis.hue_jitter,
+                        0.0..=1.0,
+                    )
+                    .text("Hue jitter"),
+                );
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut self.glitch_dialogs.cyberpsychosis.seed)
+                            .prefix("Seed "),
+                    );
+                    if crate::theme::button(ui, "Randomize").clicked() {
+                        let s = self.glitch_dialogs.cyberpsychosis.seed;
+                        self.glitch_dialogs.cyberpsychosis.seed = s
+                            .wrapping_mul(1_664_525)
+                            .wrapping_add(1_013_904_223)
+                            .max(1);
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if crate::theme::button(ui, "Subtle").clicked() {
+                        let origin = self.glitch_dialogs.cyberpsychosis.origin;
+                        let spread_mode = self.glitch_dialogs.cyberpsychosis.spread_mode;
+                        let ox = self.glitch_dialogs.cyberpsychosis.origin_x;
+                        let oy = self.glitch_dialogs.cyberpsychosis.origin_y;
+                        self.glitch_dialogs.cyberpsychosis = CyberpsychosisParams {
+                            origin,
+                            spread_mode,
+                            origin_x: ox,
+                            origin_y: oy,
+                            ..CyberpsychosisParams::subtle()
+                        };
+                    }
+                    if crate::theme::button(ui, "Overdrive").clicked() {
+                        let origin = self.glitch_dialogs.cyberpsychosis.origin;
+                        let spread_mode = self.glitch_dialogs.cyberpsychosis.spread_mode;
+                        let ox = self.glitch_dialogs.cyberpsychosis.origin_x;
+                        let oy = self.glitch_dialogs.cyberpsychosis.origin_y;
+                        self.glitch_dialogs.cyberpsychosis = CyberpsychosisParams {
+                            origin,
+                            spread_mode,
+                            origin_x: ox,
+                            origin_y: oy,
+                            ..CyberpsychosisParams::overdrive()
+                        };
+                    }
+                    if crate::theme::button(ui, "Neon Hue").clicked() {
+                        let origin = self.glitch_dialogs.cyberpsychosis.origin;
+                        let spread_mode = self.glitch_dialogs.cyberpsychosis.spread_mode;
+                        let ox = self.glitch_dialogs.cyberpsychosis.origin_x;
+                        let oy = self.glitch_dialogs.cyberpsychosis.origin_y;
+                        self.glitch_dialogs.cyberpsychosis = CyberpsychosisParams {
+                            origin,
+                            spread_mode,
+                            origin_x: ox,
+                            origin_y: oy,
+                            ..CyberpsychosisParams::neon_hue()
+                        };
+                    }
+                });
+                match effect_dialog_buttons(ui) {
+                    EffectDialogClick::Reset => {
+                        self.glitch_dialogs.cyberpsychosis = CyberpsychosisParams::default();
+                        (false, false)
+                    }
+                    EffectDialogClick::Apply => (true, false),
+                    EffectDialogClick::Cancel => (false, true),
+                    EffectDialogClick::None => (false, false),
+                }
+            },
+        );
+        if apply && !self.glitch_dialogs.cyberpsychosis.is_noop() {
+            let spec = self.glitch_dialogs.cyberpsychosis.into_spec();
+            self.glitch_dialogs.show_cyberpsychosis = false;
+            self.apply_effect_to_active_layer(spec);
+        } else if apply || close {
+            self.glitch_dialogs.show_cyberpsychosis = false;
         }
     }
 }

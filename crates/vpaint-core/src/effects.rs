@@ -3990,6 +3990,20 @@ pub enum EffectSpec {
         frequency: f32,
         seed: u32,
     },
+    /// Cyberpsychosis multi-scale block corruption spreading outward from an origin.
+    Cyberpsychosis {
+        origin: u32,
+        spread_mode: u32,
+        origin_x: f32,
+        origin_y: f32,
+        radius: f32,
+        spread: f32,
+        block_size: u32,
+        density: f32,
+        hue_shift: f32,
+        hue_jitter: f32,
+        seed: u32,
+    },
 }
 
 impl Default for EffectSpec {
@@ -4006,7 +4020,7 @@ impl Default for EffectSpec {
 impl EffectSpec {
     /// All variants with neutral parameters. Handy for GPU/CPU parity tests and
     /// UI menus that iterate the available effects.
-    pub const ALL: [Self; 112] = [
+    pub const ALL: [Self; 113] = [
         Self::Invert,
         Self::Grayscale,
         Self::BrightnessContrast {
@@ -4494,6 +4508,19 @@ impl EffectSpec {
             frequency: crate::photo_effects::DISPLACE_DEFAULT_FREQ,
             seed: crate::photo_effects::DISPLACE_DEFAULT_SEED,
         },
+        Self::Cyberpsychosis {
+            origin: crate::glitch_effects::CYBERPSYCHOSIS_DEFAULT_ORIGIN,
+            spread_mode: crate::glitch_effects::CYBERPSYCHOSIS_DEFAULT_SPREAD_MODE,
+            origin_x: crate::glitch_effects::CYBERPSYCHOSIS_DEFAULT_ORIGIN_X,
+            origin_y: crate::glitch_effects::CYBERPSYCHOSIS_DEFAULT_ORIGIN_Y,
+            radius: crate::glitch_effects::CYBERPSYCHOSIS_DEFAULT_RADIUS,
+            spread: crate::glitch_effects::CYBERPSYCHOSIS_DEFAULT_SPREAD,
+            block_size: crate::glitch_effects::CYBERPSYCHOSIS_DEFAULT_BLOCK,
+            density: crate::glitch_effects::CYBERPSYCHOSIS_DEFAULT_DENSITY,
+            hue_shift: crate::glitch_effects::CYBERPSYCHOSIS_DEFAULT_HUE_SHIFT,
+            hue_jitter: crate::glitch_effects::CYBERPSYCHOSIS_DEFAULT_HUE_JITTER,
+            seed: crate::glitch_effects::CYBERPSYCHOSIS_DEFAULT_SEED,
+        },
     ];
 
     pub const COUNT: usize = Self::ALL.len();
@@ -4639,6 +4666,7 @@ impl EffectSpec {
             Self::Halation { .. } => 109,
             Self::PolarCoordinates { .. } => 110,
             Self::DisplacementMap { .. } => 111,
+            Self::Cyberpsychosis { .. } => 112,
         }
     }
 
@@ -4666,6 +4694,7 @@ impl EffectSpec {
                 | Self::FilmGrain { .. }
                 | Self::PolarCoordinates { .. }
                 | Self::DisplacementMap { .. }
+                | Self::Cyberpsychosis { .. }
         )
     }
 
@@ -5159,6 +5188,19 @@ impl EffectSpec {
                 frequency: crate::photo_effects::DISPLACE_DEFAULT_FREQ,
                 seed: crate::photo_effects::DISPLACE_DEFAULT_SEED,
             }),
+            112 => Some(Self::Cyberpsychosis {
+                origin: crate::glitch_effects::CYBERPSYCHOSIS_DEFAULT_ORIGIN,
+                spread_mode: crate::glitch_effects::CYBERPSYCHOSIS_DEFAULT_SPREAD_MODE,
+                origin_x: crate::glitch_effects::CYBERPSYCHOSIS_DEFAULT_ORIGIN_X,
+                origin_y: crate::glitch_effects::CYBERPSYCHOSIS_DEFAULT_ORIGIN_Y,
+                radius: crate::glitch_effects::CYBERPSYCHOSIS_DEFAULT_RADIUS,
+                spread: crate::glitch_effects::CYBERPSYCHOSIS_DEFAULT_SPREAD,
+                block_size: crate::glitch_effects::CYBERPSYCHOSIS_DEFAULT_BLOCK,
+                density: crate::glitch_effects::CYBERPSYCHOSIS_DEFAULT_DENSITY,
+                hue_shift: crate::glitch_effects::CYBERPSYCHOSIS_DEFAULT_HUE_SHIFT,
+                hue_jitter: crate::glitch_effects::CYBERPSYCHOSIS_DEFAULT_HUE_JITTER,
+                seed: crate::glitch_effects::CYBERPSYCHOSIS_DEFAULT_SEED,
+            }),
             _ => None,
         }
     }
@@ -5183,6 +5225,7 @@ impl EffectSpec {
             Self::Halation { .. } => "Halation",
             Self::PolarCoordinates { .. } => "Polar Coordinates",
             Self::DisplacementMap { .. } => "Displacement Map",
+            Self::Cyberpsychosis { .. } => "Cyberpsychosis",
             Self::Grayscale => "Grayscale",
             Self::BrightnessContrast { .. } => "Brightness/Contrast",
             Self::Sepia => "Sepia",
@@ -6076,6 +6119,51 @@ impl EffectSpec {
                     seed,
                 }
             }
+            Self::Cyberpsychosis {
+                origin,
+                spread_mode,
+                origin_x,
+                origin_y,
+                radius,
+                spread,
+                block_size,
+                density,
+                hue_shift,
+                hue_jitter,
+                seed,
+            } => Self::Cyberpsychosis {
+                origin: crate::glitch_effects::sanitize_cyberpsychosis_origin(origin),
+                spread_mode: crate::glitch_effects::sanitize_cyberpsychosis_spread_mode(
+                    spread_mode,
+                ),
+                origin_x: crate::glitch_effects::sanitize_cyberpsychosis_unit(
+                    origin_x,
+                    crate::glitch_effects::CYBERPSYCHOSIS_DEFAULT_ORIGIN_X,
+                ),
+                origin_y: crate::glitch_effects::sanitize_cyberpsychosis_unit(
+                    origin_y,
+                    crate::glitch_effects::CYBERPSYCHOSIS_DEFAULT_ORIGIN_Y,
+                ),
+                radius: crate::glitch_effects::sanitize_cyberpsychosis_unit(
+                    radius,
+                    crate::glitch_effects::CYBERPSYCHOSIS_DEFAULT_RADIUS,
+                ),
+                spread: crate::glitch_effects::sanitize_cyberpsychosis_unit(
+                    spread,
+                    crate::glitch_effects::CYBERPSYCHOSIS_DEFAULT_SPREAD,
+                ),
+                block_size: crate::glitch_effects::sanitize_cyberpsychosis_block(block_size),
+                density: crate::glitch_effects::sanitize_cyberpsychosis_unit(
+                    density,
+                    crate::glitch_effects::CYBERPSYCHOSIS_DEFAULT_DENSITY,
+                ),
+                hue_shift: crate::glitch_effects::sanitize_cyberpsychosis_hue(hue_shift),
+                hue_jitter: crate::glitch_effects::sanitize_cyberpsychosis_unit(
+                    hue_jitter,
+                    crate::glitch_effects::CYBERPSYCHOSIS_DEFAULT_HUE_JITTER,
+                ),
+                seed,
+            },
             Self::Levels {
                 black,
                 white,
@@ -6269,6 +6357,12 @@ impl EffectSpec {
             Self::DisplacementMap {
                 scale_x, scale_y, ..
             } => scale_x == 0.0 && scale_y == 0.0,
+            Self::Cyberpsychosis {
+                radius,
+                spread,
+                density,
+                ..
+            } => density <= 0.001 || (radius <= 0.001 && spread <= 0.001),
             _ => false,
         }
     }
@@ -6619,7 +6713,8 @@ fn apply_effect_pixel_sanitized(pixel: Rgba8, spec: &EffectSpec) -> Rgba8 {
         | EffectSpec::EdgeDisplace { .. }
         | EffectSpec::MacroblockCopy { .. }
         | EffectSpec::BitCrush { .. }
-        | EffectSpec::SignalDropout { .. } => (r, g, b),
+        | EffectSpec::SignalDropout { .. }
+        | EffectSpec::Cyberpsychosis { .. } => (r, g, b),
         EffectSpec::ColorBalance {
             cyan_red,
             magenta_green,
@@ -8367,6 +8462,34 @@ pub fn apply_effect(input: &Surface, spec: &EffectSpec) -> Surface {
         } => {
             return crate::photo_effects::displacement_map(
                 input, scale_x, scale_y, frequency, seed,
+            );
+        }
+        EffectSpec::Cyberpsychosis {
+            origin,
+            spread_mode,
+            origin_x,
+            origin_y,
+            radius,
+            spread,
+            block_size,
+            density,
+            hue_shift,
+            hue_jitter,
+            seed,
+        } => {
+            return crate::glitch_effects::cyberpsychosis(
+                input,
+                origin,
+                spread_mode,
+                origin_x,
+                origin_y,
+                radius,
+                spread,
+                block_size,
+                density,
+                hue_shift,
+                hue_jitter,
+                seed,
             );
         }
         EffectSpec::Bayer { levels, amount } => return bayer(input, levels, amount),

@@ -459,3 +459,4 @@ CPU reference, also with `--device gpu`.
 | Halation | `{"halation":{"threshold":0.78,"radius":14.0,"intensity":0.85}}` | yes |
 | Polar Coordinates | `{"polar_coordinates":{"mode":0,"amount":1.0}}` | yes |
 | Displacement Map | `{"displacement_map":{"scale_x":18.0,"scale_y":18.0,"frequency":6.0,"seed":1}}` | yes |
+| Cyberpsychosis | `{"cyberpsychosis":{"origin":0,"spread_mode":0,"origin_x":0.5,"origin_y":0.5,"radius":0.30,"spread":0.34,"block_size":14,"density":0.88,"hue_shift":0.0,"hue_jitter":0.0,"seed":1}}` | yes |

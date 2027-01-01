@@ -89,6 +89,54 @@ pub const DROPOUT_DEFAULT_WIDTH: u32 = 48;
 pub const DROPOUT_DEFAULT_MODE: u32 = 3;
 pub const DROPOUT_DEFAULT_SEED: u32 = 1;
 
+pub const CYBERPSYCHOSIS_MIN_BLOCK: u32 = 2;
+pub const CYBERPSYCHOSIS_MAX_BLOCK: u32 = 64;
+pub const CYBERPSYCHOSIS_DEFAULT_BLOCK: u32 = 14;
+/// `0`: Center (Radius), `1`: Left, `2`: Right, `3`: Top, `4`: Bottom,
+/// `5`: Edges (Border), `6`: Diagonal.
+pub const CYBERPSYCHOSIS_DEFAULT_ORIGIN: u32 = 0;
+pub const CYBERPSYCHOSIS_MAX_ORIGIN: u32 = 6;
+/// `0`: Radial Burst, `1`: Random Scatter, `2`: Directional Stream,
+/// `3`: Spiral Vortex, `4`: Horizontal Tear.
+pub const CYBERPSYCHOSIS_DEFAULT_SPREAD_MODE: u32 = 0;
+pub const CYBERPSYCHOSIS_MAX_SPREAD_MODE: u32 = 4;
+pub const CYBERPSYCHOSIS_DEFAULT_ORIGIN_X: f32 = 0.5;
+pub const CYBERPSYCHOSIS_DEFAULT_ORIGIN_Y: f32 = 0.5;
+pub const CYBERPSYCHOSIS_DEFAULT_RADIUS: f32 = 0.30;
+pub const CYBERPSYCHOSIS_DEFAULT_SPREAD: f32 = 0.34;
+pub const CYBERPSYCHOSIS_DEFAULT_DENSITY: f32 = 0.88;
+pub const CYBERPSYCHOSIS_DEFAULT_HUE_SHIFT: f32 = 0.0;
+pub const CYBERPSYCHOSIS_DEFAULT_HUE_JITTER: f32 = 0.0;
+pub const CYBERPSYCHOSIS_DEFAULT_SEED: u32 = 1;
+
+pub fn sanitize_cyberpsychosis_origin(value: u32) -> u32 {
+    value.min(CYBERPSYCHOSIS_MAX_ORIGIN)
+}
+
+pub fn sanitize_cyberpsychosis_spread_mode(value: u32) -> u32 {
+    value.min(CYBERPSYCHOSIS_MAX_SPREAD_MODE)
+}
+
+pub fn sanitize_cyberpsychosis_block(value: u32) -> u32 {
+    value.clamp(CYBERPSYCHOSIS_MIN_BLOCK, CYBERPSYCHOSIS_MAX_BLOCK)
+}
+
+pub fn sanitize_cyberpsychosis_unit(value: f32, default: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        default
+    }
+}
+
+pub fn sanitize_cyberpsychosis_hue(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(-180.0, 180.0)
+    } else {
+        0.0
+    }
+}
+
 pub fn sanitize_highlight_length(value: u32) -> u32 {
     value.min(HIGHLIGHT_STREAK_MAX_LENGTH)
 }
@@ -953,6 +1001,336 @@ pub fn signal_dropout_axis(
     out
 }
 
+#[inline]
+fn cyber_hash_u32(x: u32, y: u32, seed: u32) -> u32 {
+    let mut h = x
+        .wrapping_mul(0x27d4_eb2d)
+        ^ y.wrapping_mul(0x1656_67b1)
+        ^ seed.wrapping_mul(0x9e37_79b9);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x85eb_ca6b);
+    h ^= h >> 13;
+    h = h.wrapping_mul(0xc2b2_ae35);
+    h ^ (h >> 16)
+}
+
+#[inline]
+fn cyber_hash_f32(x: u32, y: u32, seed: u32) -> f32 {
+    ((cyber_hash_u32(x, y, seed) >> 8) as f32) * (1.0 / 16_777_216.0)
+}
+
+#[inline]
+fn cyber_rotate_hue_rgb(r: u8, g: u8, b: u8, hue_deg: f32, tone_gain: f32) -> (u8, u8, u8) {
+    let mut rf = (f32::from(r) * (1.0 / 255.0) * tone_gain).clamp(0.0, 1.0);
+    let mut gf = (f32::from(g) * (1.0 / 255.0) * tone_gain).clamp(0.0, 1.0);
+    let mut bf = (f32::from(b) * (1.0 / 255.0) * tone_gain).clamp(0.0, 1.0);
+
+    if hue_deg.abs() > 0.25 {
+        let max_c = rf.max(gf).max(bf);
+        let min_c = rf.min(gf).min(bf);
+        let delta = max_c - min_c;
+        let v = max_c;
+        let mut s = if max_c > 1e-5 { delta / max_c } else { 0.0 };
+        let mut h = if delta <= 1e-5 {
+            0.0
+        } else if (max_c - rf).abs() <= 1e-6 {
+            60.0 * (((gf - bf) / delta).rem_euclid(6.0))
+        } else if (max_c - gf).abs() <= 1e-6 {
+            60.0 * (((bf - rf) / delta) + 2.0)
+        } else {
+            60.0 * (((rf - gf) / delta) + 4.0)
+        };
+        // Give near-neutral pixels a subtle cybernetic tint when hue shift is non-zero
+        // so dark/monochrome areas visibly respond to the hue slider.
+        let shift_mag = (hue_deg.abs() / 180.0).min(1.0);
+        if s < 0.28 * shift_mag && v > 0.04 {
+            s = (s + 0.24 * shift_mag).min(0.85);
+        }
+        h = (h + hue_deg).rem_euclid(360.0);
+        let c = v * s;
+        let x = c * (1.0 - ((h / 60.0).rem_euclid(2.0) - 1.0).abs());
+        let m = v - c;
+        let (r1, g1, b1) = if h < 60.0 {
+            (c, x, 0.0)
+        } else if h < 120.0 {
+            (x, c, 0.0)
+        } else if h < 180.0 {
+            (0.0, c, x)
+        } else if h < 240.0 {
+            (0.0, x, c)
+        } else if h < 300.0 {
+            (x, 0.0, c)
+        } else {
+            (c, 0.0, x)
+        };
+        rf = (r1 + m).clamp(0.0, 1.0);
+        gf = (g1 + m).clamp(0.0, 1.0);
+        bf = (b1 + m).clamp(0.0, 1.0);
+    }
+
+    (
+        (rf * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+        (gf * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+        (bf * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+    )
+}
+
+/// Cyberpsychosis multi-scale block corruption and outward shard dispersal.
+///
+/// Breaks the image into 3 overlapping block scales inside a configurable origin
+/// zone (`Center`, `Left`, `Right`, `Top`, `Bottom`, `Edges`, `Diagonal`) and
+/// scatters displaced pixel shards outward along the chosen `spread_mode`
+/// (`Radial Burst`, `Random Scatter`, `Directional Stream`, `Spiral Vortex`,
+/// `Horizontal Tear`), with optional `hue_shift` and per-block `hue_jitter`.
+#[allow(clippy::too_many_arguments)]
+pub fn cyberpsychosis(
+    surface: &Surface,
+    origin: u32,
+    spread_mode: u32,
+    origin_x: f32,
+    origin_y: f32,
+    radius: f32,
+    spread: f32,
+    block_size: u32,
+    density: f32,
+    hue_shift: f32,
+    hue_jitter: f32,
+    seed: u32,
+) -> Surface {
+    let origin = sanitize_cyberpsychosis_origin(origin);
+    let spread_mode = sanitize_cyberpsychosis_spread_mode(spread_mode);
+    let ox_n = sanitize_cyberpsychosis_unit(origin_x, CYBERPSYCHOSIS_DEFAULT_ORIGIN_X);
+    let oy_n = sanitize_cyberpsychosis_unit(origin_y, CYBERPSYCHOSIS_DEFAULT_ORIGIN_Y);
+    let radius = sanitize_cyberpsychosis_unit(radius, CYBERPSYCHOSIS_DEFAULT_RADIUS);
+    let spread = sanitize_cyberpsychosis_unit(spread, CYBERPSYCHOSIS_DEFAULT_SPREAD);
+    let block_size = sanitize_cyberpsychosis_block(block_size);
+    let density = sanitize_cyberpsychosis_unit(density, CYBERPSYCHOSIS_DEFAULT_DENSITY);
+    let hue_shift = sanitize_cyberpsychosis_hue(hue_shift);
+    let hue_jitter = sanitize_cyberpsychosis_unit(hue_jitter, CYBERPSYCHOSIS_DEFAULT_HUE_JITTER);
+
+    if surface.is_empty() || density <= 0.001 || (radius <= 0.001 && spread <= 0.001) {
+        return surface.clone();
+    }
+
+    let w = surface.width() as usize;
+    let h = surface.height() as usize;
+    let wf = w as f32;
+    let hf = h as f32;
+    let cx0 = ox_n * wf;
+    let cy0 = oy_n * hf;
+    let half_min = (wf.min(hf) * 0.5).max(1.0);
+    let src = surface.pixels();
+    let mut out = src.to_vec();
+
+    // 3 overlapping multi-scale block grids: coarse, medium (offset), fine.
+    let c0 = block_size.max(2) as i32;
+    let c1 = ((block_size as f32 * 0.56).round() as i32).max(2);
+    let c2 = ((block_size as f32 * 0.30).round() as i32).max(2);
+    let is_tear = spread_mode == 4;
+    let layers: [(i32, i32, i32, i32, f32, u32); 3] = [
+        (if is_tear { (c0 * 5) / 2 } else { c0 }, c0, 0, 0, 1.00, 0x11a3),
+        (
+            if is_tear { (c1 * 2).max(3) } else { c1 },
+            c1,
+            c1 / 2,
+            c1 / 2,
+            0.78,
+            0x5c29,
+        ),
+        (c2, c2, c2 / 3, (c2 * 2) / 3, 0.58, 0x9f71),
+    ];
+
+    let origin_metric = |px: f32, py: f32| -> (f32, f32, f32) {
+        // Returns (normalized_distance, outward_dir_x, outward_dir_y).
+        match origin {
+            0 => {
+                let dx = px - cx0;
+                let dy = py - cy0;
+                let len = dx.hypot(dy);
+                let inv = if len > 1e-4 { 1.0 / len } else { 0.0 };
+                (len / half_min, dx * inv, dy * inv)
+            }
+            1 => (px / wf.max(1.0), 1.0, 0.0),
+            2 => ((wf - 1.0 - px).max(0.0) / wf.max(1.0), -1.0, 0.0),
+            3 => (py / hf.max(1.0), 0.0, 1.0),
+            4 => ((hf - 1.0 - py).max(0.0) / hf.max(1.0), 0.0, -1.0),
+            5 => {
+                let dl = px / wf.max(1.0);
+                let dr = (wf - 1.0 - px).max(0.0) / wf.max(1.0);
+                let dt = py / hf.max(1.0);
+                let db = (hf - 1.0 - py).max(0.0) / hf.max(1.0);
+                let m = dl.min(dr).min(dt).min(db);
+                let (ux, uy) = if (m - dl).abs() < 1e-6 {
+                    (1.0, 0.0)
+                } else if (m - dr).abs() < 1e-6 {
+                    (-1.0, 0.0)
+                } else if (m - dt).abs() < 1e-6 {
+                    (0.0, 1.0)
+                } else {
+                    (0.0, -1.0)
+                };
+                (m * 2.0, ux, uy)
+            }
+            _ => {
+                let u = px / wf.max(1.0);
+                let v = py / hf.max(1.0);
+                ((u + v) * 0.5, 0.7071, 0.7071)
+            }
+        }
+    };
+
+    let row_chunk = 16usize;
+    let num_chunks = h.div_ceil(row_chunk);
+    let out_ptr = out.as_mut_ptr() as usize;
+
+    crate::parallel::par_for_index(num_chunks, |chunk_idx| {
+        let y0 = chunk_idx * row_chunk;
+        let y1 = (y0 + row_chunk).min(h);
+        let base_ptr = out_ptr as *mut Rgba8;
+
+        for y in y0..y1 {
+            let row_off = y * w;
+            let yi = y as i32;
+            for x in 0..w {
+                let xi = x as i32;
+                let dst_idx = row_off + x;
+                let orig_a = src[dst_idx].a;
+
+                // Evaluate multi-scale block layers; finer layers paint over coarser ones
+                // so small crisp shards pop over larger corrupted macroblocks.
+                let mut picked: Option<(u8, u8, u8)> = None;
+                for &(cw, ch, ox, oy, layer_weight, salt) in &layers {
+                    let bx = (xi + ox).div_euclid(cw);
+                    let by = (yi + oy).div_euclid(ch);
+                    let b_cx = (bx * cw - ox + cw / 2) as f32;
+                    let b_cy = (by * ch - oy + ch / 2) as f32;
+
+                    let (dist, mut dir_x, mut dir_y) = origin_metric(b_cx, b_cy);
+                    let max_reach = radius + spread * 1.45;
+                    if dist > max_reach + 0.05 {
+                        continue;
+                    }
+
+                    let lseed = seed.wrapping_add(salt);
+                    let h0 = cyber_hash_f32(bx as u32, by as u32, lseed);
+                    let h1 = cyber_hash_f32(bx as u32, by as u32, lseed.wrapping_add(17));
+                    let h2 = cyber_hash_f32(bx as u32, by as u32, lseed.wrapping_add(53));
+                    let h3 = cyber_hash_f32(bx as u32, by as u32, lseed.wrapping_add(97));
+
+                    // Organic angular perturbation breaks up perfect circle/line edges.
+                    let angle = (b_cy - cy0).atan2(b_cx - cx0);
+                    let edge_wobble = (angle * 5.0 + (seed as f32) * 0.7).sin() * 0.045
+                        + (angle * 11.0 - (seed as f32) * 1.3).cos() * 0.025
+                        + (h1 - 0.5) * 0.06;
+                    let eff_radius = (radius + edge_wobble).max(0.0);
+
+                    let prob = if dist <= eff_radius {
+                        let core_t = if eff_radius > 1e-4 {
+                            (dist / eff_radius).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        density * layer_weight * (0.96 - 0.14 * core_t)
+                    } else if spread > 0.001 {
+                        let t = ((dist - eff_radius) / spread).max(0.0);
+                        match spread_mode {
+                            // 0: Radial Burst — organic clustered outward decay (matches eye ref).
+                            0 => {
+                                if t > 1.35 {
+                                    0.0
+                                } else {
+                                    let fall = (-t.powf(1.55) * 2.75).exp();
+                                    density * layer_weight * fall * 0.92
+                                }
+                            }
+                            // 1: Random Scatter — chaotic wide spray with stray outer shards.
+                            1 => {
+                                if t > 1.45 {
+                                    0.0
+                                } else {
+                                    let base = (1.0 - t / 1.45).max(0.0).powf(1.4);
+                                    let cluster = if h2 > 0.62 { 1.35 } else { 0.45 };
+                                    (density * layer_weight * base * cluster).min(0.95)
+                                }
+                            }
+                            // 2: Directional Stream — strong drift along diagonal/wind vector.
+                            2 => {
+                                let stream_dot = dir_x * 0.82 + dir_y * 0.57;
+                                let bias = (0.35 + 0.65 * (stream_dot * 0.5 + 0.5)).clamp(0.15, 1.0);
+                                let fall = (-t.powf(1.35) * (2.6 - 1.35 * bias)).exp();
+                                dir_x = 0.82;
+                                dir_y = 0.57;
+                                density * layer_weight * fall * bias
+                            }
+                            // 3: Spiral Vortex — cybernetic swirling arms around origin.
+                            3 => {
+                                let spiral = (angle * 3.0 + dist * 9.5 + (seed as f32) * 0.4).sin()
+                                    * 0.5
+                                    + 0.5;
+                                let fall = (-t.powf(1.4) * 2.4).exp();
+                                let tx = -dir_y;
+                                let ty = dir_x;
+                                dir_x = dir_x * 0.65 + tx * 0.75;
+                                dir_y = dir_y * 0.65 + ty * 0.75;
+                                density * layer_weight * fall * (0.30 + 0.95 * spiral)
+                            }
+                            // 4: Horizontal Tear — scanline-biased horizontal glitch bars.
+                            _ => {
+                                let band_h = cyber_hash_f32(0, by as u32, lseed.wrapping_add(211));
+                                let fall = (-t.powf(1.3) * 2.5).exp();
+                                dir_x = if band_h > 0.5 { 1.0 } else { -1.0 };
+                                dir_y = 0.0;
+                                density * layer_weight * fall * (0.35 + 0.90 * band_h)
+                            }
+                        }
+                    } else {
+                        0.0
+                    };
+
+                    if h0 >= prob {
+                        continue;
+                    }
+
+                    // Pull scattered outer fragments slightly back toward the origin so they
+                    // carry dark/corrupted shards outward onto the surrounding area!
+                    let outer_t = if spread > 0.001 {
+                        ((dist - eff_radius * 0.55) / spread).clamp(0.0, 1.2)
+                    } else {
+                        0.0
+                    };
+                    let pull_px = outer_t * (spread * half_min * 0.48) * (0.45 + 0.55 * h2);
+                    let jitter_amp = (cw.max(ch) as f32) * 1.15;
+                    let jx = (h1 - 0.5) * 2.0 * jitter_amp;
+                    let jy = (h2 - 0.5) * 2.0 * jitter_amp;
+
+                    let sx = (b_cx - dir_x * pull_px + jx)
+                        .round()
+                        .clamp(0.0, (w - 1) as f32) as usize;
+                    let sy = (b_cy - dir_y * pull_px + jy)
+                        .round()
+                        .clamp(0.0, (h - 1) as f32) as usize;
+                    let sample = src[sy * w + sx];
+
+                    // Subtle per-block digital tonal pop + configurable hue shift/jitter.
+                    let tone_gain = 0.84 + h3 * 0.34;
+                    let block_hue = hue_shift + (h1 - 0.5) * 360.0 * hue_jitter;
+                    picked = Some(cyber_rotate_hue_rgb(
+                        sample.r, sample.g, sample.b, block_hue, tone_gain,
+                    ));
+                }
+
+                if let Some((r, g, b)) = picked {
+                    unsafe {
+                        *base_ptr.add(dst_idx) = Rgba8::new(r, g, b, orig_a);
+                    }
+                }
+            }
+        }
+    });
+
+    Surface::from_pixels(surface.width(), surface.height(), out).expect("cyberpsychosis size")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1172,11 +1550,105 @@ mod tests {
             macroblock_copy(&input, 8, 40, 2, 9),
             bit_crush(&input, 2, 1, 0, 15, 1, 0, 0.5),
             signal_dropout(&input, 30, 2, 24, 3, 5),
+            cyberpsychosis(
+                &input,
+                CYBERPSYCHOSIS_DEFAULT_ORIGIN,
+                CYBERPSYCHOSIS_DEFAULT_SPREAD_MODE,
+                CYBERPSYCHOSIS_DEFAULT_ORIGIN_X,
+                CYBERPSYCHOSIS_DEFAULT_ORIGIN_Y,
+                CYBERPSYCHOSIS_DEFAULT_RADIUS,
+                CYBERPSYCHOSIS_DEFAULT_SPREAD,
+                CYBERPSYCHOSIS_DEFAULT_BLOCK,
+                CYBERPSYCHOSIS_DEFAULT_DENSITY,
+                CYBERPSYCHOSIS_DEFAULT_HUE_SHIFT,
+                CYBERPSYCHOSIS_DEFAULT_HUE_JITTER,
+                CYBERPSYCHOSIS_DEFAULT_SEED,
+            ),
         ];
         for output in &effects {
             assert_eq!(output.width(), width);
             assert_eq!(output.height(), height);
             assert!(output.pixels().iter().all(|pixel| pixel.a == 200));
         }
+    }
+
+    #[test]
+    fn cyberpsychosis_identity_and_small_surfaces() {
+        let empty = Surface::new(0, 0, Rgba8::BLACK);
+        assert!(cyberpsychosis(&empty, 0, 0, 0.5, 0.5, 0.3, 0.3, 12, 0.8, 0.0, 0.0, 1).is_empty());
+
+        let one = solid(1, 1, Rgba8::new(12, 34, 56, 78));
+        let out_one = cyberpsychosis(&one, 0, 0, 0.5, 0.5, 0.3, 0.3, 12, 0.8, 0.0, 0.0, 1);
+        assert_eq!(out_one.pixels()[0].a, 78);
+
+        let img = solid(32, 32, Rgba8::new(100, 150, 200, 180));
+        assert_clone(
+            &img,
+            &cyberpsychosis(&img, 0, 0, 0.5, 0.5, 0.3, 0.3, 12, 0.0, 45.0, 0.5, 1),
+        );
+        assert_clone(
+            &img,
+            &cyberpsychosis(&img, 0, 0, 0.5, 0.5, 0.0, 0.0, 12, 0.9, 45.0, 0.5, 1),
+        );
+    }
+
+    #[test]
+    fn cyberpsychosis_all_origins_and_spread_modes_preserve_alpha_and_modify_image() {
+        let width = 96u32;
+        let height = 96u32;
+        let mut pixels = Vec::with_capacity((width * height) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                let dx = x as f32 - 48.0;
+                let dy = y as f32 - 48.0;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let rgb = if dist < 18.0 {
+                    (20, 24, 32)
+                } else {
+                    (((x * 2) % 255) as u8, ((y * 2) % 255) as u8, 210)
+                };
+                pixels.push(Rgba8::new(rgb.0, rgb.1, rgb.2, 222));
+            }
+        }
+        let input = Surface::from_pixels(width, height, pixels).expect("size");
+
+        for origin in 0..=CYBERPSYCHOSIS_MAX_ORIGIN {
+            for spread_mode in 0..=CYBERPSYCHOSIS_MAX_SPREAD_MODE {
+                let out = cyberpsychosis(
+                    &input,
+                    origin,
+                    spread_mode,
+                    0.5,
+                    0.5,
+                    0.30,
+                    0.35,
+                    10,
+                    0.90,
+                    0.0,
+                    0.0,
+                    7,
+                );
+                assert_eq!(out.width(), width);
+                assert_eq!(out.height(), height);
+                assert!(
+                    out.pixels().iter().all(|p| p.a == 222),
+                    "alpha changed for origin={origin} spread_mode={spread_mode}"
+                );
+                assert_ne!(
+                    out.pixels(),
+                    input.pixels(),
+                    "no visible effect for origin={origin} spread_mode={spread_mode}"
+                );
+            }
+        }
+
+        let neutral = cyberpsychosis(&input, 0, 0, 0.5, 0.5, 0.30, 0.35, 10, 0.90, 0.0, 0.0, 7);
+        let shifted =
+            cyberpsychosis(&input, 0, 0, 0.5, 0.5, 0.30, 0.35, 10, 0.90, 120.0, 0.3, 7);
+        assert_ne!(
+            neutral.pixels(),
+            shifted.pixels(),
+            "hue shift/jitter should visibly recolor corrupted blocks"
+        );
     }
 }
