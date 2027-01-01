@@ -7498,21 +7498,13 @@ impl eframe::App for EditorApp {
 
         // Update the GPU texture for any mutations from shortcuts/menus/animation.
         self.sync_canvas_gpu_texture(ctx);
-        if self.thumbnails_dirty && !self.animation_playing {
-            let interactive_drag = self.is_interactive_canvas_drag();
-            let large_canvas =
-                u64::from(self.doc.width()) * u64::from(self.doc.height()) >= 2_000_000;
-            let now = Instant::now();
-            let due = !interactive_drag
-                || (!large_canvas
-                    && self.last_thumbnail_refresh.is_none_or(|last| {
-                        now.duration_since(last) >= Duration::from_millis(250)
-                    }));
-            if due {
-                self.refresh_layer_thumbnails(ctx);
-                self.thumbnails_dirty = false;
-                self.last_thumbnail_refresh = Some(now);
-            }
+        if self.thumbnails_dirty
+            && !self.animation_playing
+            && !self.is_interactive_canvas_drag()
+        {
+            self.refresh_layer_thumbnails(ctx);
+            self.thumbnails_dirty = false;
+            self.last_thumbnail_refresh = Some(Instant::now());
         }
 
         self.tab_bar(ctx);

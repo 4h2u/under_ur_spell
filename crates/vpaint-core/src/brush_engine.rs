@@ -903,6 +903,7 @@ impl PreparedTipMask {
 struct BrushTipCache {
     masks: Vec<PreparedTipMask>,
     total_bytes: usize,
+    last_hit: usize,
 }
 
 impl BrushTipCache {
@@ -914,6 +915,7 @@ impl BrushTipCache {
             self.total_bytes = self
                 .total_bytes
                 .saturating_sub(removed.data.len() + removed.row_spans.len() * 4);
+            self.last_hit = self.last_hit.saturating_sub(1);
         }
     }
 
@@ -961,15 +963,23 @@ impl BrushTipCache {
             angle_q,
             hardness_q: (inner * 255.0).round() as u16,
         };
+        if let Some(m) = self.masks.get(self.last_hit)
+            && m.key == key
+        {
+            return Some(self.last_hit);
+        }
         if let Some(idx) = self.masks.iter().position(|m| m.key == key) {
+            self.last_hit = idx;
             return Some(idx);
         }
         let (sin_a, cos_a) = q_angle.sin_cos();
         let mask = PreparedTipMask::build(key, q_radius, aspect, sin_a, cos_a, inner);
         let bytes = mask.data.len() + mask.row_spans.len() * 4;
         self.total_bytes += bytes;
+        let idx = self.masks.len();
         self.masks.push(mask);
-        Some(self.masks.len() - 1)
+        self.last_hit = idx;
+        Some(idx)
     }
 }
 
@@ -1827,13 +1837,26 @@ pub fn paint_brush_segments_batched(
         .map(|(a, b)| ((b.x - a.x) as f32).hypot((b.y - a.y) as f32))
         .fold(0.0_f32, f32::max);
     let r_avg_est = ((r_from + r_to) * 0.5).max(MIN_RADIUS);
-    let min_step = if max_seg_dist > 500.0 && r_avg_est >= 6.0 {
-        2.0
-    } else if max_seg_dist > 200.0 || (plain_round && accumulator.is_none()) {
-        1.0
+    // For large brushes with tiny spacing (e.g. R=50, spacing=0.01), stepping at
+    // 0.5 px creates 100× overlap and millions of redundant pixel writes per frame,
+    // triggering a frame-time death spiral on long continuous strokes.
+    // A 4% radius floor keeps >=25× overlap (visually indistinguishable because
+    // `n_eff` compensates flow), and a per-batch pixel budget caps worst-case
+    // frame work while staying <= 0.22 * R so lines never bead.
+    let radius_floor_step = if r_avg_est >= 8.0 {
+        (r_avg_est * 0.04).max(0.5)
     } else {
         0.5
     };
+    let dab_area = (2.0 * r_avg_est + 1.0).powi(2);
+    let max_dabs_for_budget = (900_000.0 / dab_area).clamp(16.0, 256.0);
+    let budget_step = (max_seg_dist / max_dabs_for_budget).min(r_avg_est * 0.22);
+    let base_min_step = if plain_round && accumulator.is_none() {
+        1.0_f32
+    } else {
+        0.5_f32
+    };
+    let min_step = base_min_step.max(radius_floor_step).max(budget_step);
 
     // 1. Emit all clipped dabs across every segment (primary + symmetry + wrap-around).
     // Trim tip cache BEFORE emission so indices stored in `cache.dabs` never shift.
