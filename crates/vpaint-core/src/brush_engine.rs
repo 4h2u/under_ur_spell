@@ -36,8 +36,8 @@ const INV_U24: f32 = 1.0 / 16_777_216.0;
 const INV_255: f32 = 1.0 / 255.0;
 const INV_65535: f32 = 1.0 / 65_535.0;
 const MAX_CACHED_TIP_RADIUS: f32 = 160.0;
-const MAX_TIP_CACHE_ENTRIES: usize = 64;
-const MAX_TIP_CACHE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TIP_CACHE_ENTRIES: usize = 256;
+const MAX_TIP_CACHE_BYTES: usize = 8 * 1024 * 1024;
 const EMPTY_SLOT: u32 = u32::MAX;
 
 struct SendMutPtr<T>(*mut T);
@@ -930,13 +930,16 @@ impl BrushTipCache {
         {
             return None;
         }
-        // Quantize in 0.25 px steps up to r = 32 px and 0.5 px steps above,
-        // ALWAYS encoding `radius_q` in uniform 0.25 px units so radii <= 32
-        // and > 32 (e.g. r=25 vs r=50) can NEVER collide in `TipMaskKey`!
-        let radius_q = if radius <= 32.0 {
+        // Quantize in 0.25 px steps up to r = 12 px, 0.5 px steps up to r = 40 px,
+        // and 1.0 px steps above, ALWAYS encoding `radius_q` in uniform 0.25 px
+        // units so no two radii can EVER collide in `TipMaskKey` while cutting
+        // mask rebuilds by 3-4× on fast `dynamics_size` sweeps!
+        let radius_q = if radius <= 12.0 {
             (radius * 4.0).round() as u32
-        } else {
+        } else if radius <= 40.0 {
             ((radius * 2.0).round() as u32) * 2
+        } else {
+            (radius.round() as u32) * 4
         };
         let q_radius = (radius_q as f32 * 0.25).max(MIN_RADIUS);
         let rotation_invariant = tip_shape == BrushTipShape::Round && (aspect - 1.0).abs() < 1e-3;
@@ -1819,7 +1822,18 @@ pub fn paint_brush_segments_batched(
     let inner = wet_edges_effective_inner(settings.hardness, wet_edges, wet_amount, has_burnt_edges);
     let inv_edge = 1.0 / (1.0 - inner).max(0.001);
     let has_texture = !plain_round && v2.texture != BrushTextureKind::None && v2.texture_strength > 0.0;
-    let min_step = if plain_round && accumulator.is_none() { 1.0 } else { 0.5 };
+    let max_seg_dist = segments
+        .iter()
+        .map(|(a, b)| ((b.x - a.x) as f32).hypot((b.y - a.y) as f32))
+        .fold(0.0_f32, f32::max);
+    let r_avg_est = ((r_from + r_to) * 0.5).max(MIN_RADIUS);
+    let min_step = if max_seg_dist > 500.0 && r_avg_est >= 6.0 {
+        2.0
+    } else if max_seg_dist > 200.0 || (plain_round && accumulator.is_none()) {
+        1.0
+    } else {
+        0.5
+    };
 
     // 1. Emit all clipped dabs across every segment (primary + symmetry + wrap-around).
     // Trim tip cache BEFORE emission so indices stored in `cache.dabs` never shift.

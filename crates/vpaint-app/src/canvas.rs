@@ -4737,9 +4737,56 @@ impl EditorApp {
             _ => None,
         };
         if let Some(kind) = brush_kind {
+            let press_start: Option<(Point, bool)> = if response.drag_started_by(primary)
+                || (kind == BrushKind::Paint && response.drag_started_by(secondary))
+            {
+                ctx.input(|i| i.pointer.press_origin()).map(|origin| {
+                    let origin_doc = self.screen_to_doc(origin);
+                    let origin_inside = if wrap_mirrors_active {
+                        origin_doc.x >= -doc_w_i
+                            && origin_doc.x < doc_w_i * 2
+                            && origin_doc.y >= -doc_h_i
+                            && origin_doc.y < doc_h_i * 2
+                    } else {
+                        crate::ops::document_contains_point(
+                            origin_doc,
+                            self.doc.width(),
+                            self.doc.height(),
+                        )
+                    };
+                    let origin_raw = if self.snap_to_guides {
+                        crate::ops::snap_point_to_guides(origin_doc, &self.guides, self.zoom)
+                    } else {
+                        origin_doc
+                    };
+                    let origin_pt = if wrap_mirrors_active && origin_inside {
+                        Point::new(
+                            origin_raw.x.rem_euclid(doc_w_i),
+                            origin_raw.y.rem_euclid(doc_h_i),
+                        )
+                    } else {
+                        crate::ops::clamp_point_to_document(
+                            origin_raw,
+                            self.doc.width(),
+                            self.doc.height(),
+                        )
+                    };
+                    (origin_pt, origin_inside)
+                })
+            } else {
+                None
+            };
+
             let color = self.color;
-            if point_inside && response.drag_started_by(primary) {
-                self.begin_paint(doc_point, kind, color);
+            if response.drag_started_by(primary) {
+                let (start_pt, start_inside) = press_start.unwrap_or((doc_point, point_inside));
+                if start_inside || point_inside {
+                    let begin_pt = if start_inside { start_pt } else { doc_point };
+                    self.begin_paint(begin_pt, kind, color);
+                    if doc_point != begin_pt {
+                        self.continue_paint(doc_point);
+                    }
+                }
             } else if response.dragged_by(primary) {
                 if self.stroke.is_none() && point_inside {
                     self.begin_paint(doc_point, kind, color);
@@ -4751,6 +4798,11 @@ impl EditorApp {
                         ctx.request_repaint_after(std::time::Duration::from_millis(45));
                     }
                 }
+            } else if response.drag_stopped_by(primary) {
+                if self.stroke.is_some() {
+                    self.continue_paint(doc_point);
+                    self.end_stroke();
+                }
             } else if point_inside && response.clicked_by(primary) {
                 self.begin_paint(doc_point, kind, color);
                 self.end_stroke();
@@ -4758,8 +4810,16 @@ impl EditorApp {
 
             if kind == BrushKind::Paint {
                 let secondary_color = self.color2;
-                if point_inside && response.drag_started_by(secondary) {
-                    self.begin_paint(doc_point, BrushKind::Paint, secondary_color);
+                if response.drag_started_by(secondary) {
+                    let (start_pt, start_inside) =
+                        press_start.unwrap_or((doc_point, point_inside));
+                    if start_inside || point_inside {
+                        let begin_pt = if start_inside { start_pt } else { doc_point };
+                        self.begin_paint(begin_pt, BrushKind::Paint, secondary_color);
+                        if doc_point != begin_pt {
+                            self.continue_paint(doc_point);
+                        }
+                    }
                 } else if response.dragged_by(secondary) {
                     if self.stroke.is_none() && point_inside {
                         self.begin_paint(doc_point, BrushKind::Paint, secondary_color);
@@ -4770,6 +4830,11 @@ impl EditorApp {
                             self.tick_airbrush_spray();
                             ctx.request_repaint_after(std::time::Duration::from_millis(45));
                         }
+                    }
+                } else if response.drag_stopped_by(secondary) {
+                    if self.stroke.is_some() {
+                        self.continue_paint(doc_point);
+                        self.end_stroke();
                     }
                 } else if point_inside && response.clicked_by(secondary) && self.stroke.is_none() {
                     self.begin_paint(doc_point, BrushKind::Paint, secondary_color);
