@@ -550,7 +550,7 @@ mod api_contract {
                 strength: 0.5
             })
         );
-        assert_eq!(EffectSpec::from_mode_id(112), None);
+        assert_eq!(EffectSpec::from_mode_id(113), None);
         let _: fn(&Surface, f32, f32) -> Surface = crate::vignette;
         let _: fn(u32, u32, u32, u32, f32, f32) -> f32 = crate::vignette_factor;
         let _: fn(f32) -> f32 = crate::sanitize_vignette_amount;
@@ -867,7 +867,7 @@ mod api_contract {
                 strength: 0.5
             })
         );
-        assert_eq!(EffectSpec::from_mode_id(112), None);
+        assert_eq!(EffectSpec::from_mode_id(113), None);
     }
 
     /// Compile-time check that every signature promised by
@@ -1188,7 +1188,7 @@ mod api_contract {
         // Enum contract
         assert_eq!(BlendMode::ALL.len(), 32);
         assert_eq!(EffectSpec::ALL.len(), EffectSpec::COUNT);
-        assert_eq!(EffectSpec::COUNT, 112);
+        assert_eq!(EffectSpec::COUNT, 113);
         assert_eq!(EffectSpec::GaussianBlur { radius: 0.0 }.mode_id(), 4);
         assert_eq!(
             EffectSpec::Levels {

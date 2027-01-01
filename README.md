@@ -19,14 +19,14 @@
 
 ![4nd3r_4r_sp3ll editor](assets/vpaint-screenshot.jpg)
 
-> **Latest release:** [v0.6.1](https://github.com/4h2u/under_ur_spell/releases/tag/v0.6.1) — prebuilt Linux tarballs and Windows portable zips (when available) live on [GitHub Releases](https://github.com/4h2u/under_ur_spell/releases); AI models and runtimes are centralized in the [`models` release](https://github.com/4h2u/under_ur_spell/releases/tag/models).
+> **Latest release:** [v0.7.0](https://github.com/4h2u/under_ur_spell/releases/tag/v0.7.0) — prebuilt Linux tarballs and Windows portable zips (when available) live on [GitHub Releases](https://github.com/4h2u/under_ur_spell/releases); AI models and runtimes are centralized in the [`models` release](https://github.com/4h2u/under_ur_spell/releases/tag/models).
 
 ---
 
 ## What's inside
 
 - **36 Paint, Select, Shape & Retouch tools** — Brush Engine v2 (tip shapes, textures, scatter, wet edges, dynamics), stroke stabilizer, Symmetry, drawing assistants, Magic Eraser, Spot Healing, Liquify, Sponge, Polygonal Lasso, interactive Crop, Path / Text on path, shapes with arrowheads, and **AI Work Zone**. → [`docs/TOOLS.md`](docs/TOOLS.md)
-- **112 Classical Effects + Favorites** — Color, Tone, Blur, Photo, Stylize, Glitch, Dither, Line Art, Distort & Render with live previews, selection masking, GPU-accelerated photo effects, and a persistent **Favorites** category. → [`docs/EFFECTS.md`](docs/EFFECTS.md)
+- **113 Classical Effects + Favorites** — Color, Tone, Blur, Photo, Stylize, Glitch, Dither, Line Art, Distort & Render with live previews, selection masking, GPU-accelerated photo effects, and a persistent **Favorites** category. → [`docs/EFFECTS.md`](docs/EFFECTS.md)
 - **Local AI Effects (on demand)** — GPU shader tools (AI Upscale, Denoise, Sharpen) plus one-click sidecars for Object Eraser, Background Removal, Colorize, Real-ESRGAN, MobileSAM, Depth/Bokeh, Deblur, Face Restore & RIFE frame interpolation via **Effects → AI Effects → Model Installer…**. → [`docs/SCRIBBLE-AND-AI-COLORIZE.md`](docs/SCRIBBLE-AND-AI-COLORIZE.md)
 - **Layers, Vector & Transform** — Layer groups, **32 blend modes**, layer styles (stroke, shadow, glow, overlay), alpha-lock, editable vector layers with SVG export, adjustment layers, perspective/warp/cage transforms, live transform preview, masks, and reference-image dockers. → [`docs/BLEND-MODES.md`](docs/BLEND-MODES.md) · [`docs/LAYER-GROUPS.md`](docs/LAYER-GROUPS.md)
 - **Animation Timeline** — Multi-frame timeline with tinted GPU onion skin (wrap), frame tweening, multi-select batch edits, tags, easing, cel support, per-frame undo/redo, sprite-sheet import/export, APNG, GIF and PNG-sequence export. → [`docs/TABS.md`](docs/TABS.md)

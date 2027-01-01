@@ -48,6 +48,14 @@
   </categories>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.7.0" date="2027-01-01">
+      <description>
+        <p>Adds the Cyberpsychosis glitch effect with selectable origins and
+        spread modes, additional diagonal symmetry modes, live-preview causal
+        fixes for effects/layers/timeline, and brush-engine performance and
+        stroke-quality fixes.</p>
+      </description>
+    </release>
     <release version="0.6.1" date="2026-12-31">
       <description>
         <p>New heart application icon for Linux and Windows, plus brush-engine

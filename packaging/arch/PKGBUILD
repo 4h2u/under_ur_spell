@@ -1,6 +1,6 @@
 # Maintainer: 4nd3r_4r_sp3ll contributors
 pkgname=vpaint
-pkgver=0.6.1
+pkgver=0.7.0
 pkgrel=1
 pkgdesc="Linux-native image editor with Vulkan GPU compositing (Paint.NET alternative)"
 arch=('x86_64')
