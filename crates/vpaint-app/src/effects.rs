@@ -7364,15 +7364,32 @@ pub(crate) fn effect_dialog_frame(
     id: &'static str,
     mut draw: impl FnMut(&mut egui::Ui) -> (bool, bool),
 ) -> (bool, bool) {
+    effect_dialog_frame_sized(ctx, title, id, None, None, draw)
+}
+
+/// Like [`effect_dialog_frame`], with optional initial/minimum window sizes.
+/// Used by larger dialogs such as the Workchains builder.
+pub(crate) fn effect_dialog_frame_sized(
+    ctx: &egui::Context,
+    title: &str,
+    id: &str,
+    default_size: Option<egui::Vec2>,
+    min_size: Option<egui::Vec2>,
+    mut draw: impl FnMut(&mut egui::Ui) -> (bool, bool),
+) -> (bool, bool) {
     let mut window_open = true;
     let mut apply = false;
     let mut cancel = false;
-    egui::Window::new(title)
+    let mut window = egui::Window::new(title)
         .id(egui::Id::new(id))
         .collapsible(false)
         .resizable(true)
-        .min_size(egui::vec2(360.0, 180.0))
-        .scroll(true)
+        .min_size(min_size.unwrap_or(egui::vec2(360.0, 180.0)))
+        .scroll(true);
+    if let Some(size) = default_size {
+        window = window.default_size(size);
+    }
+    window
         .open(&mut window_open)
         .pivot(egui::Align2::CENTER_CENTER)
         .default_pos(ctx.screen_rect().center())

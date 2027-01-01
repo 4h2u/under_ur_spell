@@ -2903,6 +2903,7 @@ pub(crate) struct EditorApp {
     pub(crate) layer_properties: LayerPropertiesState,
     pub(crate) show_image_info_dialog: bool,
     pub(crate) show_mcp_workchains_dialog: bool,
+    pub(crate) workchain_dialog_generation: u64,
     pub(crate) mcp_workchains: crate::mcp_ui::McpWorkchainState,
     pub(crate) mcp_live: Option<crate::mcp_live::McpLiveBridge>,
     /// User-defined AI Work Zone mask (independent of `doc.selection()`).
@@ -3734,6 +3735,7 @@ impl EditorApp {
             layer_properties: LayerPropertiesState::default(),
             show_image_info_dialog: false,
             show_mcp_workchains_dialog: false,
+            workchain_dialog_generation: 0,
             mcp_workchains: crate::mcp_ui::McpWorkchainState::default(),
             mcp_live: None,
             ai_zone: None,

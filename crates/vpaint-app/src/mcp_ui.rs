@@ -532,6 +532,15 @@ fn inspect_step_line(index: usize, raw: &str) -> StepCardInfo {
 }
 
 impl EditorApp {
+    /// Computes the initial Workchains dialog size from the current screen.
+    /// Keeps the broad effect picker and Add buttons visible on first open.
+    fn workchains_dialog_default_size(screen: egui::Rect) -> egui::Vec2 {
+        egui::vec2(
+            (screen.width() - 80.0).clamp(1000.0, 1280.0),
+            (screen.height() - 100.0).clamp(620.0, 820.0),
+        )
+    }
+
     /// Opens the MCP Workchains editor dialog and refreshes saved Workchains from disk.
     pub(crate) fn open_mcp_workchains_dialog(&mut self) {
         if let Some(dir) = default_workflows_dir() {
@@ -545,6 +554,7 @@ impl EditorApp {
         }
         self.mcp_workchains.notice = None;
         self.show_mcp_workchains_dialog = true;
+        self.workchain_dialog_generation = self.workchain_dialog_generation.wrapping_add(1);
     }
 
     /// Opens the Workchain builder with a fresh unsaved Workchain ("Make new Workchain…").
@@ -555,6 +565,7 @@ impl EditorApp {
         }
         self.mcp_workchains.new_workchain();
         self.show_mcp_workchains_dialog = true;
+        self.workchain_dialog_generation = self.workchain_dialog_generation.wrapping_add(1);
     }
 
     /// Opens an existing saved Workchain in the builder (with live preview).
@@ -565,6 +576,7 @@ impl EditorApp {
         }
         self.mcp_workchains.load_into_editor(wf);
         self.show_mcp_workchains_dialog = true;
+        self.workchain_dialog_generation = self.workchain_dialog_generation.wrapping_add(1);
     }
 
     /// Drops the active Workchain live preview and restores the base document.
@@ -781,12 +793,19 @@ impl EditorApp {
     pub(crate) fn show_mcp_workchains_dialog(&mut self, ctx: &egui::Context) {
         let mut run_requested: Option<(String, Vec<ChainStep>)> = None;
 
-        let (_apply, close) = crate::effects::effect_dialog_frame(
+        let default_size = Self::workchains_dialog_default_size(ctx.screen_rect());
+        let dialog_id = format!(
+            "vpaint_mcp_workchains_dialog_{}",
+            self.workchain_dialog_generation
+        );
+        let (_apply, close) = crate::effects::effect_dialog_frame_sized(
             ctx,
             "Workchains",
-            "vpaint_mcp_workchains_dialog",
+            &dialog_id,
+            Some(default_size),
+            Some(egui::vec2(1000.0, 600.0)),
             |ui| {
-                ui.set_min_width(660.0);
+                ui.set_min_width(1000.0);
                 let mut clicked_close = false;
 
                 ui.label(
@@ -1715,6 +1734,20 @@ mod tests {
         assert!(state.parse_steps_for_run().is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workchains_dialog_default_size_is_large_enough() {
+        let full = EditorApp::workchains_dialog_default_size(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1920.0, 1200.0),
+        ));
+        assert!(full.x >= 1200.0 && full.y >= 800.0, "default size was {full:?}");
+        let small = EditorApp::workchains_dialog_default_size(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 800.0),
+        ));
+        assert!(small.x >= 1000.0 && small.y >= 620.0, "small-screen size was {small:?}");
     }
 
     #[test]
