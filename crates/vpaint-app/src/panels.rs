@@ -11468,18 +11468,38 @@ fn paint_visualizer(
         let inward_right = orientation == VisualizerOrientation::LeftEdge;
         let slot = (rect.height() / count as f32).max(1.0);
         let max_amp = (rect.width() - 6.0).max(1.0);
+        let level_at = |position: f32| -> f32 {
+            let scaled = position.clamp(0.0, 1.0) * (count.saturating_sub(1)) as f32;
+            let low = scaled.floor() as usize;
+            let high = (low + 1).min(count.saturating_sub(1));
+            let blend = scaled - low as f32;
+            let a = crate::visualizer::scaled_level(
+                bands.get(low).copied().unwrap_or(0.0),
+                settings.sensitivity,
+            );
+            let b = crate::visualizer::scaled_level(
+                bands.get(high).copied().unwrap_or(0.0),
+                settings.sensitivity,
+            );
+            a + (b - a) * blend
+        };
+        // Mirror side visualizers symmetrically across the horizontal center line:
+        // bass sits at the vertical center and radiates evenly toward both top and bottom.
+        let center_slot = count.saturating_sub(1) / 2;
+        let half_span = center_slot.max(1) as f32;
+        let mirrored_level = |index: usize| -> f32 {
+            let mirror_idx = index.min(count.saturating_sub(1).saturating_sub(index));
+            let from_center = center_slot.saturating_sub(mirror_idx) as f32;
+            level_at(from_center / half_span)
+        };
 
         match settings.style {
             crate::visualizer::VisualizerStyle::Wave => {
                 let mut primary = Vec::with_capacity(count);
                 let mut mirrored = Vec::with_capacity(count);
                 for index in 0..count {
-                    let level = crate::visualizer::scaled_level(
-                        bands.get(index).copied().unwrap_or(0.0),
-                        settings.sensitivity,
-                    );
-                    // Bass at bottom, treble at top.
-                    let y = rect.bottom() - slot * (index as f32 + 0.5);
+                    let level = mirrored_level(index);
+                    let y = rect.top() + slot * (index as f32 + 0.5);
                     if settings.mirror {
                         let dx = level * (rect.width() * 0.45);
                         primary.push(egui::pos2(rect.center().x + dx, y));
@@ -11513,27 +11533,23 @@ fn paint_visualizer(
             }
             crate::visualizer::VisualizerStyle::Bars => {
                 for index in 0..count {
-                    let level = crate::visualizer::scaled_level(
-                        bands.get(index).copied().unwrap_or(0.0),
-                        settings.sensitivity,
-                    );
-                    // Bass at bottom, treble at top.
-                    let y_bottom = rect.bottom() - slot * index as f32 - gap * 0.5;
+                    let level = mirrored_level(index);
+                    let y_top = rect.top() + slot * index as f32 + gap * 0.5;
                     let bar_h = (slot - gap).max(1.0);
                     let bar_w = (level * max_amp).max(1.0);
                     let bar = if settings.mirror {
                         egui::Rect::from_center_size(
-                            egui::pos2(rect.center().x, y_bottom - bar_h * 0.5),
+                            egui::pos2(rect.center().x, y_top + bar_h * 0.5),
                             egui::vec2(bar_w, bar_h),
                         )
                     } else if inward_right {
                         egui::Rect::from_min_size(
-                            egui::pos2(rect.left() + 3.0, y_bottom - bar_h),
+                            egui::pos2(rect.left() + 3.0, y_top),
                             egui::vec2(bar_w, bar_h),
                         )
                     } else {
                         egui::Rect::from_min_size(
-                            egui::pos2(rect.right() - 3.0 - bar_w, y_bottom - bar_h),
+                            egui::pos2(rect.right() - 3.0 - bar_w, y_top),
                             egui::vec2(bar_w, bar_h),
                         )
                     };
@@ -11562,21 +11578,6 @@ fn paint_visualizer(
             }
             crate::visualizer::VisualizerStyle::Filled => {
                 let samples = count.saturating_mul(4).max(2);
-                let level_at = |position: f32| -> f32 {
-                    let scaled = position.clamp(0.0, 1.0) * (count.saturating_sub(1)) as f32;
-                    let low = scaled.floor() as usize;
-                    let high = (low + 1).min(count.saturating_sub(1));
-                    let blend = scaled - low as f32;
-                    let a = crate::visualizer::scaled_level(
-                        bands.get(low).copied().unwrap_or(0.0),
-                        settings.sensitivity,
-                    );
-                    let b = crate::visualizer::scaled_level(
-                        bands.get(high).copied().unwrap_or(0.0),
-                        settings.sensitivity,
-                    );
-                    a + (b - a) * blend
-                };
                 let fill_half = |grow_right: bool| {
                     let mut mesh = egui::Mesh::default();
                     let baseline_x = if settings.mirror {
@@ -11589,9 +11590,9 @@ fn paint_visualizer(
                     let amplitude = max_amp * if settings.mirror { 0.45 } else { 1.0 };
                     for step in 0..=samples {
                         let position = step as f32 / samples as f32;
-                        let level = level_at(position);
-                        // Bass at bottom (position 0), treble at top (position 1).
-                        let y = rect.bottom() - rect.height() * position;
+                        let mirrored_pos = ((position - 0.5).abs() * 2.0).clamp(0.0, 1.0);
+                        let level = level_at(mirrored_pos);
+                        let y = rect.top() + rect.height() * position;
                         let offset = level * amplitude;
                         let edge_x = if grow_right {
                             baseline_x + offset
