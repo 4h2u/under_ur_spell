@@ -621,8 +621,10 @@ fn restore_luma(src: Rgba8, blurred: [u8; 3]) -> [u8; 3] {
 }
 
 /// Horizontal chroma smear with luma restored. `radius == 0` and `subsample == 0`
-/// clones, with no colour roundtrip. When `subsample != 0`, chroma is snapped to
-/// 2-pixel horizontal pairs and combined with `radius` (identical to the GPU shader).
+/// clones, with no colour roundtrip. When `subsample != 0`, chroma is quantized
+/// into discrete horizontal blocks of width `max(radius, 2)` (2-pixel 4:2:2 pairs
+/// at radius 0..=2, scaling up to chunky chroma macroblocks at larger radii) while
+/// keeping luma pixel-sharp (identical to the GPU shader).
 /// A uniform image stays byte-identical.
 pub fn chroma_bleed(input: &Surface, radius: u32, subsample: u8) -> Surface {
     let radius = sanitize_chroma_radius(radius);
@@ -636,7 +638,7 @@ pub fn chroma_bleed(input: &Surface, radius: u32, subsample: u8) -> Surface {
     let src = input.pixels();
     let max_x = (w - 1) as i32;
     let span = radius as i32;
-    let pair = subsample != 0;
+    let blocky = subsample != 0;
 
     crate::parallel::par_rows_mut(out.pixels_mut(), w, h, |y, row_out| {
         let src_row = &src[y * w..(y + 1) * w];
@@ -655,10 +657,11 @@ pub fn chroma_bleed(input: &Surface, radius: u32, subsample: u8) -> Surface {
 
         for (x, dst) in row_out.iter_mut().enumerate() {
             let xi = x as i32;
-            let (lo, hi) = if pair {
-                let x0 = xi & !1;
-                let x1 = (x0 + 1).min(max_x);
-                (x0 - span, x1 + span)
+            let (lo, hi) = if blocky {
+                let block = span.max(2);
+                let x0 = (xi / block) * block;
+                let x1 = (x0 + block - 1).min(max_x);
+                (x0, x1)
             } else {
                 (xi - span, xi + span)
             };
@@ -1627,28 +1630,38 @@ mod tests {
         assert_eq!(
             pair_only.pixels()[40],
             Rgba8::new(128, 128, 128, 255),
-            "radius 0 with pair subsample only averages within the 2-pixel pair"
+            "radius 0 with subsample only averages within 2-pixel pairs"
         );
 
-        let pair_r32 = chroma_bleed(&input, 32, 1);
+        let smooth_r32 = chroma_bleed(&input, 32, 0);
+        let blocky_r32 = chroma_bleed(&input, 32, 1);
         assert_ne!(
-            pair_r32.pixels()[40],
+            blocky_r32.pixels()[40],
             Rgba8::new(128, 128, 128, 255),
-            "radius 32 must still bleed chroma when pair subsample is enabled"
+            "radius 32 blocky subsample must bleed chroma across the 32-pixel block"
         );
         assert_eq!(
-            pair_r32.pixels()[40], pair_r32.pixels()[41],
-            "even/odd pixels in a 4:2:2 pair with equal luma must share identical bled chroma"
+            blocky_r32.pixels()[32], blocky_r32.pixels()[61],
+            "all equal-luma pixels in the same 32-pixel chroma block must share identical chroma"
+        );
+        assert_ne!(
+            blocky_r32.pixels(),
+            smooth_r32.pixels(),
+            "blocky chroma subsample must visibly differ from smooth chroma bleed"
         );
 
-        let pair_max = chroma_bleed(&input, CHROMA_BLEED_MAX_RADIUS, 1);
+        let blocky_max = chroma_bleed(&input, CHROMA_BLEED_MAX_RADIUS, 1);
         assert_ne!(
-            pair_max.pixels()[0],
+            blocky_max.pixels()[0],
             Rgba8::new(128, 128, 128, 255),
-            "max radius (64) must reach across 64 pixels from the colored edge"
+            "max radius (64) block [0..64] must receive bleed from pixels 62..64"
         );
-        assert_ne!(pair_max.pixels()[128], Rgba8::new(128, 128, 128, 255));
-        assert_eq!(pair_max.pixels()[128].a, 255);
+        assert_ne!(
+            blocky_max.pixels()[127],
+            Rgba8::new(128, 128, 128, 255),
+            "max radius (64) block [64..128] must receive bleed from pixels 64..66"
+        );
+        assert_eq!(blocky_max.pixels()[128].a, 255);
 
         let one = solid(1, 1, Rgba8::new(10, 200, 50, 123));
         assert_clone(&one, &chroma_bleed(&one, CHROMA_BLEED_MAX_RADIUS, 1));

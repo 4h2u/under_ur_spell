@@ -1003,9 +1003,9 @@ impl EditorApp {
                 );
                 let mut sub_bool = self.glitch_dialogs.chroma.subsample != 0;
                 if ui
-                    .checkbox(&mut sub_bool, "4:2:2 Chroma Subsample (Pair)")
+                    .checkbox(&mut sub_bool, "Blocky Chroma Subsample")
                     .on_hover_text(
-                        "Snap chroma to 2-pixel horizontal pairs and combine with Radius for authentic VHS/broadcast bleed.",
+                        "Quantize chroma into discrete horizontal blocks (width = Radius, min 2 px) instead of a smooth smear, while keeping luma pixel-sharp.",
                     )
                     .changed()
                 {

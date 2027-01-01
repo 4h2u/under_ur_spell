@@ -513,10 +513,9 @@ fn chroma_bleed_rgb(x: i32, y: i32) -> vec3<f32> {
     var lo = x - span;
     var hi = x + span;
     if (subsample != 0u) {
-        let x0 = x & ~1;
-        let x1 = min(x0 + 1, max_x);
-        lo = x0 - span;
-        hi = x1 + span;
+        let block = max(span, 2);
+        lo = (x / block) * block;
+        hi = min(lo + block - 1, max_x);
     }
     var sum = vec3<u32>(0u, 0u, 0u);
     let count = u32(hi - lo + 1);
