@@ -1124,7 +1124,7 @@ mod tests {
         let sj = tool_json(&synth);
         assert_eq!(sj["source"], "synthetic_reference");
         assert_eq!(sj["category"], "dither");
-        assert_eq!(sj["variants"].as_array().unwrap().len(), 7);
+        assert_eq!(sj["variants"].as_array().unwrap().len(), 12);
 
         // 2. Unknown category returns isError listing valid categories.
         let bad = call_tool(

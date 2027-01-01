@@ -25,6 +25,7 @@ pub mod cube_lut;
 pub mod document;
 pub mod effects;
 pub mod geom;
+pub mod glitch_art_effects;
 pub mod glitch_effects;
 pub mod gradient;
 pub mod healing;

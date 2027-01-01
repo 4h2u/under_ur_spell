@@ -3234,6 +3234,7 @@ pub(crate) struct EditorApp {
     pub(crate) show_slice_dialog: bool,
     pub(crate) slice_params: SliceParams,
     pub(crate) glitch_dialogs: GlitchDialogs,
+    pub(crate) glitch_art_dialogs: crate::glitch_art_ui::GlitchArtDialogs,
     pub(crate) show_thermal_dialog: bool,
     pub(crate) thermal_params: ThermalParams,
     pub(crate) show_mirror_dialog: bool,
@@ -4003,6 +4004,7 @@ impl EditorApp {
             show_slice_dialog: false,
             slice_params: SliceParams::default(),
             glitch_dialogs: GlitchDialogs::default(),
+            glitch_art_dialogs: crate::glitch_art_ui::GlitchArtDialogs::default(),
             show_thermal_dialog: false,
             thermal_params: ThermalParams::default(),
             show_mirror_dialog: false,
@@ -5471,6 +5473,7 @@ impl EditorApp {
             || self.show_duotone_dialog
             || self.show_slice_dialog
             || self.glitch_dialogs.any_open()
+            || self.glitch_art_dialogs.any_open()
             || self.show_thermal_dialog
             || self.show_mirror_dialog
             || self.show_offset_dialog
@@ -5825,6 +5828,7 @@ impl EditorApp {
             self.show_duotone_dialog = false;
             self.show_slice_dialog = false;
             self.glitch_dialogs.close_all();
+            self.glitch_art_dialogs.close_all();
             self.show_thermal_dialog = false;
             self.show_mirror_dialog = false;
             self.show_offset_dialog = false;

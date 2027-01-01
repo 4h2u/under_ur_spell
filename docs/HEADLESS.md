@@ -460,3 +460,20 @@ CPU reference, also with `--device gpu`.
 | Polar Coordinates | `{"polar_coordinates":{"mode":0,"amount":1.0}}` | yes |
 | Displacement Map | `{"displacement_map":{"scale_x":18.0,"scale_y":18.0,"frequency":6.0,"seed":1}}` | yes |
 | Cyberpsychosis | `{"cyberpsychosis":{"origin":0,"spread_mode":0,"origin_x":0.5,"origin_y":0.5,"radius":0.30,"spread":0.34,"block_size":14,"density":0.88,"hue_shift":0.0,"hue_jitter":0.0,"seed":1}}` | yes |
+| Databend | `{"databend":{"mode":0,"amount":0.45,"chunk_size":32,"corrupt_rate":0.35,"seed":1}}` | yes |
+| JPEG Crush | `{"jpeg_crush":{"quality":12,"chroma_sub":2,"table_corrupt":0.30,"passes":2,"seed":1}}` | yes |
+| Datamosh | `{"datamosh":{"block_size":16,"strength":0.65,"mode":0,"angle_deg":25.0,"iterations":5,"seed":1}}` | yes |
+| Slit-Scan Stretch | `{"slit_scan":{"axis":0,"position":0.50,"stretch_side":0,"wobble":0.15,"frequency":4.0,"amount":1.0}}` | yes |
+| CRT Phosphor | `{"crt_phosphor":{"mask_type":0,"curvature":0.28,"scanline":0.45,"phosphor_scale":2,"bloom":0.35,"v_hold":0.0,"amount":1.0}}` | yes |
+| Interlace Tear | `{"interlace_tear":{"shift":10,"field_height":1,"chroma_offset":0.35,"jitter":0.25,"vertical":false,"seed":1}}` | yes |
+| NTSC Phase Glitch | `{"ntsc_phase":{"phase_shift":48.0,"crosstalk":0.55,"chroma_blur":4,"line_jitter":0.35,"amount":0.85,"seed":1}}` | yes |
+| Liquid Domain Warp | `{"domain_warp":{"strength":32.0,"scale":4.0,"octaves":3,"warp_depth":2,"curl":true,"seed":1}}` | yes |
+| Shatter Glass | `{"shatter_glass":{"cell_size":42,"scatter":0.45,"rotation":0.25,"refraction":0.40,"edge_highlight":0.35,"seed":1}}` | yes |
+| Pixel Melt | `{"pixel_melt":{"amount":0.55,"threshold":0.35,"column_width":3,"angle_deg":90.0,"melt_dark":false,"seed":1}}` | yes |
+| Droste Spiral | `{"droste":{"inner_radius":0.25,"outer_radius":0.90,"strands":1,"zoom":0.0,"twist":1.0,"amount":1.0}}` | yes |
+| Rolling Shutter | `{"rolling_shutter":{"skew":0.25,"wobble":0.35,"frequency":3.5,"phase":0.0,"vertical":false,"wrap":false}}` | yes |
+| Riemersma Dither | `{"riemersma_dither":{"levels":2,"queue_size":16,"decay":0.125,"color":false,"amount":1.0}}` | yes |
+| Clustered-Dot Screen | `{"clustered_dot":{"mode":2,"scale":2,"angle_deg":15.0,"misregister":0.20,"amount":1.0}}` | yes |
+| Line Modulation Dither | `{"line_mod_dither":{"style":1,"spacing":6,"angle_deg":0.0,"contrast":1.25,"color":false,"amount":1.0}}` | yes |
+| Glitch Dither | `{"glitch_dither":{"levels":3,"block_jitter":0.55,"channel_offset":4,"bitplane_drop":1,"amount":1.0,"seed":1}}` | yes |
+| Error Diffusion (JJN/Stucki) | `{"error_diffuse_dither":{"kernel":0,"levels":2,"serpentine":true,"color":false,"amount":1.0}}` | yes |

@@ -45,6 +45,7 @@ mod crash;
 mod edit_lock;
 mod effect_menu;
 mod effects;
+mod glitch_art_ui;
 mod glitch_ui;
 mod gpu;
 mod image_zoom;

@@ -507,6 +507,143 @@ pub(crate) fn effect_spec_summary(spec: &EffectSpec) -> String {
                 hue_shift
             )
         }
+        EffectSpec::Databend {
+            mode,
+            amount,
+            corrupt_rate,
+            ..
+        } => {
+            let m = ["Shift", "BitFlip", "Echo", "Phaser", "SyncTear"][(mode as usize).min(4)];
+            format!("{m}, {:.0}%, rate {:.0}%", amount * 100.0, corrupt_rate * 100.0)
+        }
+        EffectSpec::JpegCrush {
+            quality,
+            passes,
+            table_corrupt,
+            ..
+        } => format!("q {quality}, {passes}x, corrupt {:.0}%", table_corrupt * 100.0),
+        EffectSpec::Datamosh {
+            block_size,
+            strength,
+            iterations,
+            ..
+        } => format!("{block_size}px, {:.0}%, {iterations}x", strength * 100.0),
+        EffectSpec::SlitScan {
+            axis,
+            position,
+            amount,
+            ..
+        } => {
+            let ax = ["Horiz", "Vert", "Radial"][(axis as usize).min(2)];
+            format!("{ax} @ {:.0}%, {:.0}%", position * 100.0, amount * 100.0)
+        }
+        EffectSpec::CrtPhosphor {
+            mask_type,
+            curvature,
+            scanline,
+            ..
+        } => {
+            let m = ["Grille", "Shadow", "Slot"][(mask_type as usize).min(2)];
+            format!("{m}, curve {:.0}%, scan {:.0}%", curvature * 100.0, scanline * 100.0)
+        }
+        EffectSpec::InterlaceTear {
+            shift,
+            field_height,
+            vertical,
+            ..
+        } => format!(
+            "{} {shift:+}px, h {field_height}",
+            if vertical { "V" } else { "H" }
+        ),
+        EffectSpec::NtscPhase {
+            phase_shift,
+            crosstalk,
+            ..
+        } => format!("phase {phase_shift:+.0}°, xt {:.0}%", crosstalk * 100.0),
+        EffectSpec::DomainWarp {
+            strength,
+            scale,
+            curl,
+            ..
+        } => format!(
+            "{}{strength:.0}px, sc {scale:.1}",
+            if curl { "curl " } else { "" }
+        ),
+        EffectSpec::ShatterGlass {
+            cell_size,
+            scatter,
+            refraction,
+            ..
+        } => format!("{cell_size}px, sc {:.0}%, refr {:.0}%", scatter * 100.0, refraction * 100.0),
+        EffectSpec::PixelMelt {
+            amount,
+            threshold,
+            melt_dark,
+            ..
+        } => format!(
+            "{} {:.0}%, thr {:.0}%",
+            if melt_dark { "dark" } else { "bright" },
+            amount * 100.0,
+            threshold * 100.0
+        ),
+        EffectSpec::Droste {
+            strands,
+            twist,
+            amount,
+            ..
+        } => format!("{strands}s, twist {twist:.1}, {:.0}%", amount * 100.0),
+        EffectSpec::RollingShutter {
+            skew,
+            wobble,
+            vertical,
+            ..
+        } => format!(
+            "{} skew {skew:+.2}, wob {:.0}%",
+            if vertical { "V" } else { "H" },
+            wobble * 100.0
+        ),
+        EffectSpec::RiemersmaDither {
+            levels,
+            queue_size,
+            color,
+            ..
+        } => format!(
+            "{} {levels}lv, q {queue_size}",
+            if color { "RGB" } else { "Mono" }
+        ),
+        EffectSpec::ClusteredDot {
+            mode,
+            scale,
+            misregister,
+            ..
+        } => {
+            let m = ["4x4", "8x8", "CMYK", "RGB"][(mode as usize).min(3)];
+            format!("{m}, sc {scale}, mis {:.0}%", misregister * 100.0)
+        }
+        EffectSpec::LineModDither {
+            style,
+            spacing,
+            color,
+            ..
+        } => {
+            let st = ["Width", "Wave", "Cross", "Rings"][(style as usize).min(3)];
+            format!("{st}, {spacing}px{}", if color { " RGB" } else { "" })
+        }
+        EffectSpec::GlitchDither {
+            levels,
+            block_jitter,
+            channel_offset,
+            ..
+        } => format!("{levels}lv, jit {:.0}%, ch {channel_offset}px", block_jitter * 100.0),
+        EffectSpec::ErrorDiffuseDither {
+            kernel,
+            levels,
+            color,
+            ..
+        } => {
+            let k = ["JJN", "Stucki", "SierraLite", "Burkes"][(kernel as usize).min(3)];
+            format!("{k}, {levels}lv{}", if color { " RGB" } else { "" })
+        }
     }
 }
 
@@ -2167,6 +2304,316 @@ pub(crate) fn edit_effect_spec_ui(ui: &mut egui::Ui, spec: &mut EffectSpec) -> b
                 changed |= ui.add(egui::DragValue::new(seed)).changed();
             });
         }
+        EffectSpec::Databend {
+            mode,
+            amount,
+            chunk_size,
+            corrupt_rate,
+            seed,
+        } => {
+            let modes = ["Byte Shift", "Bit Flip", "Echo Reverb", "Phaser Crush", "Row Sync Tear"];
+            egui::ComboBox::from_id_salt("mcp_databend_mode")
+                .selected_text(modes[(*mode as usize).min(modes.len() - 1)])
+                .show_ui(ui, |ui| {
+                    for (i, l) in modes.iter().enumerate() {
+                        changed |= ui.selectable_value(mode, i as u32, *l).changed();
+                    }
+                });
+            changed |= ui.add(egui::Slider::new(amount, 0.0_f32..=1.0_f32).text("Amount")).changed();
+            changed |= ui.add(egui::Slider::new(chunk_size, vpaint_core::glitch_art_effects::DATABEND_MIN_CHUNK..=vpaint_core::glitch_art_effects::DATABEND_MAX_CHUNK).text("Chunk size")).changed();
+            changed |= ui.add(egui::Slider::new(corrupt_rate, 0.0_f32..=1.0_f32).text("Corrupt rate")).changed();
+            changed |= ui.add(egui::DragValue::new(seed).prefix("Seed ")).changed();
+        }
+        EffectSpec::JpegCrush {
+            quality,
+            chroma_sub,
+            table_corrupt,
+            passes,
+            seed,
+        } => {
+            let subs = ["4:4:4", "4:2:2", "4:2:0", "4:1:0 Extreme"];
+            changed |= ui.add(egui::Slider::new(quality, vpaint_core::glitch_art_effects::JPEG_CRUSH_MIN_QUALITY..=vpaint_core::glitch_art_effects::JPEG_CRUSH_MAX_QUALITY).text("Quality")).changed();
+            egui::ComboBox::from_id_salt("mcp_jpeg_chroma")
+                .selected_text(subs[(*chroma_sub as usize).min(subs.len() - 1)])
+                .show_ui(ui, |ui| {
+                    for (i, l) in subs.iter().enumerate() {
+                        changed |= ui.selectable_value(chroma_sub, i as u32, *l).changed();
+                    }
+                });
+            changed |= ui.add(egui::Slider::new(table_corrupt, 0.0_f32..=1.0_f32).text("Table corrupt")).changed();
+            changed |= ui.add(egui::Slider::new(passes, vpaint_core::glitch_art_effects::JPEG_CRUSH_MIN_PASSES..=vpaint_core::glitch_art_effects::JPEG_CRUSH_MAX_PASSES).text("Passes")).changed();
+            changed |= ui.add(egui::DragValue::new(seed).prefix("Seed ")).changed();
+        }
+        EffectSpec::Datamosh {
+            block_size,
+            strength,
+            mode,
+            angle_deg,
+            iterations,
+            seed,
+        } => {
+            let modes = ["Edge Flow", "Directional Drift", "Radial Melt", "Chaos Vectors"];
+            egui::ComboBox::from_id_salt("mcp_datamosh_mode")
+                .selected_text(modes[(*mode as usize).min(modes.len() - 1)])
+                .show_ui(ui, |ui| {
+                    for (i, l) in modes.iter().enumerate() {
+                        changed |= ui.selectable_value(mode, i as u32, *l).changed();
+                    }
+                });
+            changed |= ui.add(egui::Slider::new(block_size, vpaint_core::glitch_art_effects::DATAMOSH_MIN_BLOCK..=vpaint_core::glitch_art_effects::DATAMOSH_MAX_BLOCK).text("Block size")).changed();
+            changed |= ui.add(egui::Slider::new(strength, 0.0_f32..=1.0_f32).text("Strength")).changed();
+            changed |= ui.add(egui::Slider::new(angle_deg, -180.0_f32..=180.0_f32).text("Angle").suffix("°")).changed();
+            changed |= ui.add(egui::Slider::new(iterations, vpaint_core::glitch_art_effects::DATAMOSH_MIN_ITERATIONS..=vpaint_core::glitch_art_effects::DATAMOSH_MAX_ITERATIONS).text("Iterations")).changed();
+            changed |= ui.add(egui::DragValue::new(seed).prefix("Seed ")).changed();
+        }
+        EffectSpec::SlitScan {
+            axis,
+            position,
+            stretch_side,
+            wobble,
+            frequency,
+            amount,
+        } => {
+            let axes = ["Horizontal", "Vertical", "Radial"];
+            let sides = ["After", "Before", "Mirror Both"];
+            egui::ComboBox::from_id_salt("mcp_slit_axis")
+                .selected_text(axes[(*axis as usize).min(axes.len() - 1)])
+                .show_ui(ui, |ui| {
+                    for (i, l) in axes.iter().enumerate() {
+                        changed |= ui.selectable_value(axis, i as u32, *l).changed();
+                    }
+                });
+            egui::ComboBox::from_id_salt("mcp_slit_side")
+                .selected_text(sides[(*stretch_side as usize).min(sides.len() - 1)])
+                .show_ui(ui, |ui| {
+                    for (i, l) in sides.iter().enumerate() {
+                        changed |= ui.selectable_value(stretch_side, i as u32, *l).changed();
+                    }
+                });
+            changed |= ui.add(egui::Slider::new(position, 0.0_f32..=1.0_f32).text("Position")).changed();
+            changed |= ui.add(egui::Slider::new(wobble, 0.0_f32..=1.0_f32).text("Wobble")).changed();
+            changed |= ui.add(egui::Slider::new(frequency, vpaint_core::glitch_art_effects::SLIT_SCAN_MIN_FREQ..=vpaint_core::glitch_art_effects::SLIT_SCAN_MAX_FREQ).text("Frequency")).changed();
+            changed |= ui.add(egui::Slider::new(amount, 0.0_f32..=1.0_f32).text("Amount")).changed();
+        }
+        EffectSpec::CrtPhosphor {
+            mask_type,
+            curvature,
+            scanline,
+            phosphor_scale,
+            bloom,
+            v_hold,
+            amount,
+        } => {
+            let masks = ["Aperture Grille", "Shadow Mask", "Slot Mask"];
+            egui::ComboBox::from_id_salt("mcp_crt_mask")
+                .selected_text(masks[(*mask_type as usize).min(masks.len() - 1)])
+                .show_ui(ui, |ui| {
+                    for (i, l) in masks.iter().enumerate() {
+                        changed |= ui.selectable_value(mask_type, i as u32, *l).changed();
+                    }
+                });
+            changed |= ui.add(egui::Slider::new(curvature, 0.0_f32..=1.0_f32).text("Curvature")).changed();
+            changed |= ui.add(egui::Slider::new(scanline, 0.0_f32..=1.0_f32).text("Scanline")).changed();
+            changed |= ui.add(egui::Slider::new(phosphor_scale, vpaint_core::glitch_art_effects::CRT_MIN_PHOSPHOR_SCALE..=vpaint_core::glitch_art_effects::CRT_MAX_PHOSPHOR_SCALE).text("Phosphor scale")).changed();
+            changed |= ui.add(egui::Slider::new(bloom, 0.0_f32..=1.0_f32).text("Bloom")).changed();
+            changed |= ui.add(egui::Slider::new(v_hold, -1.0_f32..=1.0_f32).text("V-Hold drift")).changed();
+            changed |= ui.add(egui::Slider::new(amount, 0.0_f32..=1.0_f32).text("Amount")).changed();
+        }
+        EffectSpec::InterlaceTear {
+            shift,
+            field_height,
+            chroma_offset,
+            jitter,
+            vertical,
+            seed,
+        } => {
+            changed |= ui.add(egui::Slider::new(shift, -vpaint_core::glitch_art_effects::INTERLACE_MAX_SHIFT..=vpaint_core::glitch_art_effects::INTERLACE_MAX_SHIFT).text("Field shift")).changed();
+            changed |= ui.add(egui::Slider::new(field_height, vpaint_core::glitch_art_effects::INTERLACE_MIN_FIELD_H..=vpaint_core::glitch_art_effects::INTERLACE_MAX_FIELD_H).text("Field height")).changed();
+            changed |= ui.add(egui::Slider::new(chroma_offset, 0.0_f32..=1.0_f32).text("Chroma phase")).changed();
+            changed |= ui.add(egui::Slider::new(jitter, 0.0_f32..=1.0_f32).text("Jitter")).changed();
+            changed |= ui.checkbox(vertical, "Vertical fields").changed();
+            changed |= ui.add(egui::DragValue::new(seed).prefix("Seed ")).changed();
+        }
+        EffectSpec::NtscPhase {
+            phase_shift,
+            crosstalk,
+            chroma_blur,
+            line_jitter,
+            amount,
+            seed,
+        } => {
+            changed |= ui.add(egui::Slider::new(phase_shift, -180.0_f32..=180.0_f32).text("Phase shift").suffix("°")).changed();
+            changed |= ui.add(egui::Slider::new(crosstalk, 0.0_f32..=1.0_f32).text("Crosstalk")).changed();
+            changed |= ui.add(egui::Slider::new(chroma_blur, 0..=vpaint_core::glitch_art_effects::NTSC_MAX_CHROMA_BLUR).text("Chroma blur")).changed();
+            changed |= ui.add(egui::Slider::new(line_jitter, 0.0_f32..=1.0_f32).text("Line jitter")).changed();
+            changed |= ui.add(egui::Slider::new(amount, 0.0_f32..=1.0_f32).text("Amount")).changed();
+            changed |= ui.add(egui::DragValue::new(seed).prefix("Seed ")).changed();
+        }
+        EffectSpec::DomainWarp {
+            strength,
+            scale,
+            octaves,
+            warp_depth,
+            curl,
+            seed,
+        } => {
+            changed |= ui.add(egui::Slider::new(strength, 0.0_f32..=vpaint_core::glitch_art_effects::DOMAIN_WARP_MAX_STRENGTH).text("Strength")).changed();
+            changed |= ui.add(egui::Slider::new(scale, vpaint_core::glitch_art_effects::DOMAIN_WARP_MIN_SCALE..=vpaint_core::glitch_art_effects::DOMAIN_WARP_MAX_SCALE).text("Scale")).changed();
+            changed |= ui.add(egui::Slider::new(octaves, vpaint_core::glitch_art_effects::DOMAIN_WARP_MIN_OCTAVES..=vpaint_core::glitch_art_effects::DOMAIN_WARP_MAX_OCTAVES).text("Octaves")).changed();
+            changed |= ui.add(egui::Slider::new(warp_depth, vpaint_core::glitch_art_effects::DOMAIN_WARP_MIN_DEPTH..=vpaint_core::glitch_art_effects::DOMAIN_WARP_MAX_DEPTH).text("Warp depth")).changed();
+            changed |= ui.checkbox(curl, "Curl swirl").changed();
+            changed |= ui.add(egui::DragValue::new(seed).prefix("Seed ")).changed();
+        }
+        EffectSpec::ShatterGlass {
+            cell_size,
+            scatter,
+            rotation,
+            refraction,
+            edge_highlight,
+            seed,
+        } => {
+            changed |= ui.add(egui::Slider::new(cell_size, vpaint_core::glitch_art_effects::SHATTER_MIN_CELL..=vpaint_core::glitch_art_effects::SHATTER_MAX_CELL).text("Shard size")).changed();
+            changed |= ui.add(egui::Slider::new(scatter, 0.0_f32..=1.0_f32).text("Scatter")).changed();
+            changed |= ui.add(egui::Slider::new(rotation, 0.0_f32..=1.0_f32).text("Rotation")).changed();
+            changed |= ui.add(egui::Slider::new(refraction, 0.0_f32..=1.0_f32).text("Refraction")).changed();
+            changed |= ui.add(egui::Slider::new(edge_highlight, 0.0_f32..=1.0_f32).text("Edge highlight")).changed();
+            changed |= ui.add(egui::DragValue::new(seed).prefix("Seed ")).changed();
+        }
+        EffectSpec::PixelMelt {
+            amount,
+            threshold,
+            column_width,
+            angle_deg,
+            melt_dark,
+            seed,
+        } => {
+            changed |= ui.add(egui::Slider::new(amount, 0.0_f32..=1.0_f32).text("Melt length")).changed();
+            changed |= ui.add(egui::Slider::new(threshold, 0.0_f32..=1.0_f32).text("Threshold")).changed();
+            changed |= ui.add(egui::Slider::new(column_width, vpaint_core::glitch_art_effects::PIXEL_MELT_MIN_COL_WIDTH..=vpaint_core::glitch_art_effects::PIXEL_MELT_MAX_COL_WIDTH).text("Drip width")).changed();
+            changed |= ui.add(egui::Slider::new(angle_deg, -180.0_f32..=180.0_f32).text("Angle").suffix("°")).changed();
+            changed |= ui.checkbox(melt_dark, "Melt dark").changed();
+            changed |= ui.add(egui::DragValue::new(seed).prefix("Seed ")).changed();
+        }
+        EffectSpec::Droste {
+            inner_radius,
+            outer_radius,
+            strands,
+            zoom,
+            twist,
+            amount,
+        } => {
+            changed |= ui.add(egui::Slider::new(inner_radius, vpaint_core::glitch_art_effects::DROSTE_MIN_INNER..=vpaint_core::glitch_art_effects::DROSTE_MAX_INNER).text("Inner radius")).changed();
+            changed |= ui.add(egui::Slider::new(outer_radius, vpaint_core::glitch_art_effects::DROSTE_MIN_OUTER..=vpaint_core::glitch_art_effects::DROSTE_MAX_OUTER).text("Outer radius")).changed();
+            changed |= ui.add(egui::Slider::new(strands, vpaint_core::glitch_art_effects::DROSTE_MIN_STRANDS..=vpaint_core::glitch_art_effects::DROSTE_MAX_STRANDS).text("Strands")).changed();
+            changed |= ui.add(egui::Slider::new(zoom, vpaint_core::glitch_art_effects::DROSTE_MIN_ZOOM..=vpaint_core::glitch_art_effects::DROSTE_MAX_ZOOM).text("Zoom")).changed();
+            changed |= ui.add(egui::Slider::new(twist, vpaint_core::glitch_art_effects::DROSTE_MIN_TWIST..=vpaint_core::glitch_art_effects::DROSTE_MAX_TWIST).text("Twist")).changed();
+            changed |= ui.add(egui::Slider::new(amount, 0.0_f32..=1.0_f32).text("Amount")).changed();
+        }
+        EffectSpec::RollingShutter {
+            skew,
+            wobble,
+            frequency,
+            phase,
+            vertical,
+            wrap,
+        } => {
+            changed |= ui.add(egui::Slider::new(skew, -1.0_f32..=1.0_f32).text("Skew")).changed();
+            changed |= ui.add(egui::Slider::new(wobble, 0.0_f32..=1.0_f32).text("Wobble")).changed();
+            changed |= ui.add(egui::Slider::new(frequency, vpaint_core::glitch_art_effects::ROLLING_SHUTTER_MIN_FREQ..=vpaint_core::glitch_art_effects::ROLLING_SHUTTER_MAX_FREQ).text("Frequency")).changed();
+            changed |= ui.add(egui::Slider::new(phase, 0.0_f32..=std::f32::consts::TAU).text("Phase")).changed();
+            changed |= ui.checkbox(vertical, "Vertical readout").changed();
+            changed |= ui.checkbox(wrap, "Wrap edges").changed();
+        }
+        EffectSpec::RiemersmaDither {
+            levels,
+            queue_size,
+            decay,
+            color,
+            amount,
+        } => {
+            changed |= ui.add(egui::Slider::new(levels, vpaint_core::glitch_art_effects::RIEMERSMA_MIN_LEVELS..=vpaint_core::glitch_art_effects::RIEMERSMA_MAX_LEVELS).text("Levels")).changed();
+            changed |= ui.add(egui::Slider::new(queue_size, vpaint_core::glitch_art_effects::RIEMERSMA_MIN_QUEUE..=vpaint_core::glitch_art_effects::RIEMERSMA_MAX_QUEUE).text("Queue size")).changed();
+            changed |= ui.add(egui::Slider::new(decay, vpaint_core::glitch_art_effects::RIEMERSMA_MIN_DECAY..=vpaint_core::glitch_art_effects::RIEMERSMA_MAX_DECAY).text("Decay")).changed();
+            changed |= ui.checkbox(color, "Color (RGB)").changed();
+            changed |= ui.add(egui::Slider::new(amount, 0.0_f32..=1.0_f32).text("Amount")).changed();
+        }
+        EffectSpec::ClusteredDot {
+            mode,
+            scale,
+            angle_deg,
+            misregister,
+            amount,
+        } => {
+            let modes = ["Mono 4x4", "Mono 8x8", "CMYK Screen", "RGB Glitch"];
+            egui::ComboBox::from_id_salt("mcp_clustered_mode")
+                .selected_text(modes[(*mode as usize).min(modes.len() - 1)])
+                .show_ui(ui, |ui| {
+                    for (i, l) in modes.iter().enumerate() {
+                        changed |= ui.selectable_value(mode, i as u32, *l).changed();
+                    }
+                });
+            changed |= ui.add(egui::Slider::new(scale, vpaint_core::glitch_art_effects::CLUSTERED_MIN_SCALE..=vpaint_core::glitch_art_effects::CLUSTERED_MAX_SCALE).text("Dot scale")).changed();
+            changed |= ui.add(egui::Slider::new(angle_deg, -90.0_f32..=90.0_f32).text("Angle").suffix("°")).changed();
+            changed |= ui.add(egui::Slider::new(misregister, 0.0_f32..=1.0_f32).text("Misregistration")).changed();
+            changed |= ui.add(egui::Slider::new(amount, 0.0_f32..=1.0_f32).text("Amount")).changed();
+        }
+        EffectSpec::LineModDither {
+            style,
+            spacing,
+            angle_deg,
+            contrast,
+            color,
+            amount,
+        } => {
+            let styles = ["Width Lines", "Wave Frequency", "Crosshatch", "Concentric Rings"];
+            egui::ComboBox::from_id_salt("mcp_line_mod_style")
+                .selected_text(styles[(*style as usize).min(styles.len() - 1)])
+                .show_ui(ui, |ui| {
+                    for (i, l) in styles.iter().enumerate() {
+                        changed |= ui.selectable_value(style, i as u32, *l).changed();
+                    }
+                });
+            changed |= ui.add(egui::Slider::new(spacing, vpaint_core::glitch_art_effects::LINE_MOD_MIN_SPACING..=vpaint_core::glitch_art_effects::LINE_MOD_MAX_SPACING).text("Spacing")).changed();
+            changed |= ui.add(egui::Slider::new(angle_deg, -90.0_f32..=90.0_f32).text("Angle").suffix("°")).changed();
+            changed |= ui.add(egui::Slider::new(contrast, vpaint_core::glitch_art_effects::LINE_MOD_MIN_CONTRAST..=vpaint_core::glitch_art_effects::LINE_MOD_MAX_CONTRAST).text("Contrast")).changed();
+            changed |= ui.checkbox(color, "Color (RGB)").changed();
+            changed |= ui.add(egui::Slider::new(amount, 0.0_f32..=1.0_f32).text("Amount")).changed();
+        }
+        EffectSpec::GlitchDither {
+            levels,
+            block_jitter,
+            channel_offset,
+            bitplane_drop,
+            amount,
+            seed,
+        } => {
+            changed |= ui.add(egui::Slider::new(levels, vpaint_core::glitch_art_effects::GLITCH_DITHER_MIN_LEVELS..=vpaint_core::glitch_art_effects::GLITCH_DITHER_MAX_LEVELS).text("Levels")).changed();
+            changed |= ui.add(egui::Slider::new(block_jitter, 0.0_f32..=1.0_f32).text("Block jitter")).changed();
+            changed |= ui.add(egui::Slider::new(channel_offset, 0..=vpaint_core::glitch_art_effects::GLITCH_DITHER_MAX_CHANNEL_OFFSET).text("Channel offset")).changed();
+            changed |= ui.add(egui::Slider::new(bitplane_drop, 0..=vpaint_core::glitch_art_effects::GLITCH_DITHER_MAX_BITPLANE_DROP).text("Bitplane drop")).changed();
+            changed |= ui.add(egui::Slider::new(amount, 0.0_f32..=1.0_f32).text("Amount")).changed();
+            changed |= ui.add(egui::DragValue::new(seed).prefix("Seed ")).changed();
+        }
+        EffectSpec::ErrorDiffuseDither {
+            kernel,
+            levels,
+            serpentine,
+            color,
+            amount,
+        } => {
+            let kernels = ["Jarvis-Judice-Ninke", "Stucki", "Sierra Lite", "Burkes"];
+            egui::ComboBox::from_id_salt("mcp_error_diffuse_kernel")
+                .selected_text(kernels[(*kernel as usize).min(kernels.len() - 1)])
+                .show_ui(ui, |ui| {
+                    for (i, l) in kernels.iter().enumerate() {
+                        changed |= ui.selectable_value(kernel, i as u32, *l).changed();
+                    }
+                });
+            changed |= ui.add(egui::Slider::new(levels, vpaint_core::glitch_art_effects::ERROR_DIFFUSE_MIN_LEVELS..=vpaint_core::glitch_art_effects::ERROR_DIFFUSE_MAX_LEVELS).text("Levels")).changed();
+            changed |= ui.checkbox(serpentine, "Serpentine").changed();
+            changed |= ui.checkbox(color, "Color (RGB)").changed();
+            changed |= ui.add(egui::Slider::new(amount, 0.0_f32..=1.0_f32).text("Amount")).changed();
+        }
     }
 
     if changed {
@@ -2605,7 +3052,7 @@ mod tests {
 
     #[test]
     fn mcp_all_effect_specs_have_category_and_display_name() {
-        assert_eq!(EffectSpec::ALL.len(), 113);
+        assert_eq!(EffectSpec::ALL.len(), 130);
         for spec in EffectSpec::ALL {
             let cat = effect_category(&spec);
             assert_ne!(

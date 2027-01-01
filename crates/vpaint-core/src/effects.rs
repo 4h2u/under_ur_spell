@@ -4004,6 +4004,155 @@ pub enum EffectSpec {
         hue_jitter: f32,
         seed: u32,
     },
+    /// Audacity-style raw RGB byte-stream corruption.
+    Databend {
+        mode: u32,
+        amount: f32,
+        chunk_size: u32,
+        corrupt_rate: f32,
+        seed: u32,
+    },
+    /// Authentic 8x8 DCT JPEG compression and quantization-table corruption.
+    JpegCrush {
+        quality: u32,
+        chroma_sub: u32,
+        table_corrupt: f32,
+        passes: u32,
+        seed: u32,
+    },
+    /// Broken MPEG P-frame macroblock motion-vector melt.
+    Datamosh {
+        block_size: u32,
+        strength: f32,
+        mode: u32,
+        angle_deg: f32,
+        iterations: u32,
+        seed: u32,
+    },
+    /// Slit-scan pixel stretch along a horizontal, vertical, or radial slit.
+    SlitScan {
+        axis: u32,
+        position: f32,
+        stretch_side: u32,
+        wobble: f32,
+        frequency: f32,
+        amount: f32,
+    },
+    /// CRT phosphor mask, barrel curvature, scanlines, bloom, and V-hold drift.
+    CrtPhosphor {
+        mask_type: u32,
+        curvature: f32,
+        scanline: f32,
+        phosphor_scale: u32,
+        bloom: f32,
+        v_hold: f32,
+        amount: f32,
+    },
+    /// Even/odd interlaced field tearing with chroma phase offset.
+    InterlaceTear {
+        shift: i32,
+        field_height: u32,
+        chroma_offset: f32,
+        jitter: f32,
+        vertical: bool,
+        seed: u32,
+    },
+    /// NTSC/YIQ subcarrier crosstalk rainbowing and phase glitch.
+    NtscPhase {
+        phase_shift: f32,
+        crosstalk: f32,
+        chroma_blur: u32,
+        line_jitter: f32,
+        amount: f32,
+        seed: u32,
+    },
+    /// Multi-octave curl/fBM liquid domain warping.
+    DomainWarp {
+        strength: f32,
+        scale: f32,
+        octaves: u32,
+        warp_depth: u32,
+        curl: bool,
+        seed: u32,
+    },
+    /// Shattered Voronoi glass facets with refraction and edge highlights.
+    ShatterGlass {
+        cell_size: u32,
+        scatter: f32,
+        rotation: f32,
+        refraction: f32,
+        edge_highlight: f32,
+        seed: u32,
+    },
+    /// Gravity-driven pixel melting/dripping.
+    PixelMelt {
+        amount: f32,
+        threshold: f32,
+        column_width: u32,
+        angle_deg: f32,
+        melt_dark: bool,
+        seed: u32,
+    },
+    /// Conformal log-polar Droste spiral recursion.
+    Droste {
+        inner_radius: f32,
+        outer_radius: f32,
+        strands: i32,
+        zoom: f32,
+        twist: f32,
+        amount: f32,
+    },
+    /// Rolling-shutter scanline skew and wobble.
+    RollingShutter {
+        skew: f32,
+        wobble: f32,
+        frequency: f32,
+        phase: f32,
+        vertical: bool,
+        wrap: bool,
+    },
+    /// Riemersma error diffusion along a Hilbert space-filling curve.
+    RiemersmaDither {
+        levels: u32,
+        queue_size: u32,
+        decay: f32,
+        color: bool,
+        amount: f32,
+    },
+    /// Clustered-dot halftone and angled CMYK/RGB screen dithering.
+    ClusteredDot {
+        mode: u32,
+        scale: u32,
+        angle_deg: f32,
+        misregister: f32,
+        amount: f32,
+    },
+    /// Line and wave modulation dithering.
+    LineModDither {
+        style: u32,
+        spacing: u32,
+        angle_deg: f32,
+        contrast: f32,
+        color: bool,
+        amount: f32,
+    },
+    /// Jittered Bayer ordered dithering with channel offset and bitplane drop.
+    GlitchDither {
+        levels: u32,
+        block_jitter: f32,
+        channel_offset: i32,
+        bitplane_drop: u32,
+        amount: f32,
+        seed: u32,
+    },
+    /// Error diffusion dithering with JJN, Stucki, Sierra Lite, and Burkes kernels.
+    ErrorDiffuseDither {
+        kernel: u32,
+        levels: u32,
+        serpentine: bool,
+        color: bool,
+        amount: f32,
+    },
 }
 
 impl Default for EffectSpec {
@@ -4020,7 +4169,7 @@ impl Default for EffectSpec {
 impl EffectSpec {
     /// All variants with neutral parameters. Handy for GPU/CPU parity tests and
     /// UI menus that iterate the available effects.
-    pub const ALL: [Self; 113] = [
+    pub const ALL: [Self; 130] = [
         Self::Invert,
         Self::Grayscale,
         Self::BrightnessContrast {
@@ -4521,6 +4670,138 @@ impl EffectSpec {
             hue_jitter: crate::glitch_effects::CYBERPSYCHOSIS_DEFAULT_HUE_JITTER,
             seed: crate::glitch_effects::CYBERPSYCHOSIS_DEFAULT_SEED,
         },
+        Self::Databend {
+            mode: crate::glitch_art_effects::DATABEND_DEFAULT_MODE,
+            amount: crate::glitch_art_effects::DATABEND_DEFAULT_AMOUNT,
+            chunk_size: crate::glitch_art_effects::DATABEND_DEFAULT_CHUNK,
+            corrupt_rate: crate::glitch_art_effects::DATABEND_DEFAULT_CORRUPT_RATE,
+            seed: crate::glitch_art_effects::DATABEND_DEFAULT_SEED,
+        },
+        Self::JpegCrush {
+            quality: crate::glitch_art_effects::JPEG_CRUSH_DEFAULT_QUALITY,
+            chroma_sub: crate::glitch_art_effects::JPEG_CRUSH_DEFAULT_CHROMA_SUB,
+            table_corrupt: crate::glitch_art_effects::JPEG_CRUSH_DEFAULT_TABLE_CORRUPT,
+            passes: crate::glitch_art_effects::JPEG_CRUSH_DEFAULT_PASSES,
+            seed: crate::glitch_art_effects::JPEG_CRUSH_DEFAULT_SEED,
+        },
+        Self::Datamosh {
+            block_size: crate::glitch_art_effects::DATAMOSH_DEFAULT_BLOCK,
+            strength: crate::glitch_art_effects::DATAMOSH_DEFAULT_STRENGTH,
+            mode: crate::glitch_art_effects::DATAMOSH_DEFAULT_MODE,
+            angle_deg: crate::glitch_art_effects::DATAMOSH_DEFAULT_ANGLE,
+            iterations: crate::glitch_art_effects::DATAMOSH_DEFAULT_ITERATIONS,
+            seed: crate::glitch_art_effects::DATAMOSH_DEFAULT_SEED,
+        },
+        Self::SlitScan {
+            axis: crate::glitch_art_effects::SLIT_SCAN_DEFAULT_AXIS,
+            position: crate::glitch_art_effects::SLIT_SCAN_DEFAULT_POSITION,
+            stretch_side: crate::glitch_art_effects::SLIT_SCAN_DEFAULT_SIDE,
+            wobble: crate::glitch_art_effects::SLIT_SCAN_DEFAULT_WOBBLE,
+            frequency: crate::glitch_art_effects::SLIT_SCAN_DEFAULT_FREQ,
+            amount: crate::glitch_art_effects::SLIT_SCAN_DEFAULT_AMOUNT,
+        },
+        Self::CrtPhosphor {
+            mask_type: crate::glitch_art_effects::CRT_DEFAULT_MASK_TYPE,
+            curvature: crate::glitch_art_effects::CRT_DEFAULT_CURVATURE,
+            scanline: crate::glitch_art_effects::CRT_DEFAULT_SCANLINE,
+            phosphor_scale: crate::glitch_art_effects::CRT_DEFAULT_PHOSPHOR_SCALE,
+            bloom: crate::glitch_art_effects::CRT_DEFAULT_BLOOM,
+            v_hold: crate::glitch_art_effects::CRT_DEFAULT_V_HOLD,
+            amount: crate::glitch_art_effects::CRT_DEFAULT_AMOUNT,
+        },
+        Self::InterlaceTear {
+            shift: crate::glitch_art_effects::INTERLACE_DEFAULT_SHIFT,
+            field_height: crate::glitch_art_effects::INTERLACE_DEFAULT_FIELD_H,
+            chroma_offset: crate::glitch_art_effects::INTERLACE_DEFAULT_CHROMA_OFFSET,
+            jitter: crate::glitch_art_effects::INTERLACE_DEFAULT_JITTER,
+            vertical: crate::glitch_art_effects::INTERLACE_DEFAULT_VERTICAL,
+            seed: crate::glitch_art_effects::INTERLACE_DEFAULT_SEED,
+        },
+        Self::NtscPhase {
+            phase_shift: crate::glitch_art_effects::NTSC_DEFAULT_PHASE_SHIFT,
+            crosstalk: crate::glitch_art_effects::NTSC_DEFAULT_CROSSTALK,
+            chroma_blur: crate::glitch_art_effects::NTSC_DEFAULT_CHROMA_BLUR,
+            line_jitter: crate::glitch_art_effects::NTSC_DEFAULT_LINE_JITTER,
+            amount: crate::glitch_art_effects::NTSC_DEFAULT_AMOUNT,
+            seed: crate::glitch_art_effects::NTSC_DEFAULT_SEED,
+        },
+        Self::DomainWarp {
+            strength: crate::glitch_art_effects::DOMAIN_WARP_DEFAULT_STRENGTH,
+            scale: crate::glitch_art_effects::DOMAIN_WARP_DEFAULT_SCALE,
+            octaves: crate::glitch_art_effects::DOMAIN_WARP_DEFAULT_OCTAVES,
+            warp_depth: crate::glitch_art_effects::DOMAIN_WARP_DEFAULT_DEPTH,
+            curl: crate::glitch_art_effects::DOMAIN_WARP_DEFAULT_CURL,
+            seed: crate::glitch_art_effects::DOMAIN_WARP_DEFAULT_SEED,
+        },
+        Self::ShatterGlass {
+            cell_size: crate::glitch_art_effects::SHATTER_DEFAULT_CELL,
+            scatter: crate::glitch_art_effects::SHATTER_DEFAULT_SCATTER,
+            rotation: crate::glitch_art_effects::SHATTER_DEFAULT_ROTATION,
+            refraction: crate::glitch_art_effects::SHATTER_DEFAULT_REFRACTION,
+            edge_highlight: crate::glitch_art_effects::SHATTER_DEFAULT_EDGE_HIGHLIGHT,
+            seed: crate::glitch_art_effects::SHATTER_DEFAULT_SEED,
+        },
+        Self::PixelMelt {
+            amount: crate::glitch_art_effects::PIXEL_MELT_DEFAULT_AMOUNT,
+            threshold: crate::glitch_art_effects::PIXEL_MELT_DEFAULT_THRESHOLD,
+            column_width: crate::glitch_art_effects::PIXEL_MELT_DEFAULT_COL_WIDTH,
+            angle_deg: crate::glitch_art_effects::PIXEL_MELT_DEFAULT_ANGLE,
+            melt_dark: crate::glitch_art_effects::PIXEL_MELT_DEFAULT_MELT_DARK,
+            seed: crate::glitch_art_effects::PIXEL_MELT_DEFAULT_SEED,
+        },
+        Self::Droste {
+            inner_radius: crate::glitch_art_effects::DROSTE_DEFAULT_INNER,
+            outer_radius: crate::glitch_art_effects::DROSTE_DEFAULT_OUTER,
+            strands: crate::glitch_art_effects::DROSTE_DEFAULT_STRANDS,
+            zoom: crate::glitch_art_effects::DROSTE_DEFAULT_ZOOM,
+            twist: crate::glitch_art_effects::DROSTE_DEFAULT_TWIST,
+            amount: crate::glitch_art_effects::DROSTE_DEFAULT_AMOUNT,
+        },
+        Self::RollingShutter {
+            skew: crate::glitch_art_effects::ROLLING_SHUTTER_DEFAULT_SKEW,
+            wobble: crate::glitch_art_effects::ROLLING_SHUTTER_DEFAULT_WOBBLE,
+            frequency: crate::glitch_art_effects::ROLLING_SHUTTER_DEFAULT_FREQ,
+            phase: crate::glitch_art_effects::ROLLING_SHUTTER_DEFAULT_PHASE,
+            vertical: crate::glitch_art_effects::ROLLING_SHUTTER_DEFAULT_VERTICAL,
+            wrap: crate::glitch_art_effects::ROLLING_SHUTTER_DEFAULT_WRAP,
+        },
+        Self::RiemersmaDither {
+            levels: crate::glitch_art_effects::RIEMERSMA_DEFAULT_LEVELS,
+            queue_size: crate::glitch_art_effects::RIEMERSMA_DEFAULT_QUEUE,
+            decay: crate::glitch_art_effects::RIEMERSMA_DEFAULT_DECAY,
+            color: crate::glitch_art_effects::RIEMERSMA_DEFAULT_COLOR,
+            amount: crate::glitch_art_effects::RIEMERSMA_DEFAULT_AMOUNT,
+        },
+        Self::ClusteredDot {
+            mode: crate::glitch_art_effects::CLUSTERED_DEFAULT_MODE,
+            scale: crate::glitch_art_effects::CLUSTERED_DEFAULT_SCALE,
+            angle_deg: crate::glitch_art_effects::CLUSTERED_DEFAULT_ANGLE,
+            misregister: crate::glitch_art_effects::CLUSTERED_DEFAULT_MISREGISTER,
+            amount: crate::glitch_art_effects::CLUSTERED_DEFAULT_AMOUNT,
+        },
+        Self::LineModDither {
+            style: crate::glitch_art_effects::LINE_MOD_DEFAULT_STYLE,
+            spacing: crate::glitch_art_effects::LINE_MOD_DEFAULT_SPACING,
+            angle_deg: crate::glitch_art_effects::LINE_MOD_DEFAULT_ANGLE,
+            contrast: crate::glitch_art_effects::LINE_MOD_DEFAULT_CONTRAST,
+            color: crate::glitch_art_effects::LINE_MOD_DEFAULT_COLOR,
+            amount: crate::glitch_art_effects::LINE_MOD_DEFAULT_AMOUNT,
+        },
+        Self::GlitchDither {
+            levels: crate::glitch_art_effects::GLITCH_DITHER_DEFAULT_LEVELS,
+            block_jitter: crate::glitch_art_effects::GLITCH_DITHER_DEFAULT_BLOCK_JITTER,
+            channel_offset: crate::glitch_art_effects::GLITCH_DITHER_DEFAULT_CHANNEL_OFFSET,
+            bitplane_drop: crate::glitch_art_effects::GLITCH_DITHER_DEFAULT_BITPLANE_DROP,
+            amount: crate::glitch_art_effects::GLITCH_DITHER_DEFAULT_AMOUNT,
+            seed: crate::glitch_art_effects::GLITCH_DITHER_DEFAULT_SEED,
+        },
+        Self::ErrorDiffuseDither {
+            kernel: crate::glitch_art_effects::ERROR_DIFFUSE_DEFAULT_KERNEL,
+            levels: crate::glitch_art_effects::ERROR_DIFFUSE_DEFAULT_LEVELS,
+            serpentine: crate::glitch_art_effects::ERROR_DIFFUSE_DEFAULT_SERPENTINE,
+            color: crate::glitch_art_effects::ERROR_DIFFUSE_DEFAULT_COLOR,
+            amount: crate::glitch_art_effects::ERROR_DIFFUSE_DEFAULT_AMOUNT,
+        },
     ];
 
     pub const COUNT: usize = Self::ALL.len();
@@ -4551,7 +4832,12 @@ impl EffectSpec {
     /// 97 PaletteDither, 98 BlueNoise, 99 UnsharpMask, 100 HighPass,
     /// 101 Clarity, 102 Dehaze, 103 InnerShadow, 104 InnerGlow, 105 TiltShift,
     /// 106 LensBlur, 107 ChannelMixer, 108 FilmGrain, 109 Halation,
-    /// 110 PolarCoordinates, 111 DisplacementMap.
+    /// 110 PolarCoordinates, 111 DisplacementMap, 112 Cyberpsychosis,
+    /// 113 Databend, 114 JpegCrush, 115 Datamosh, 116 SlitScan,
+    /// 117 CrtPhosphor, 118 InterlaceTear, 119 NtscPhase, 120 DomainWarp,
+    /// 121 ShatterGlass, 122 PixelMelt, 123 Droste, 124 RollingShutter,
+    /// 125 RiemersmaDither, 126 ClusteredDot, 127 LineModDither,
+    /// 128 GlitchDither, 129 ErrorDiffuseDither.
     pub const fn mode_id(&self) -> u32 {
         match self {
             Self::Invert => 0,
@@ -4667,6 +4953,23 @@ impl EffectSpec {
             Self::PolarCoordinates { .. } => 110,
             Self::DisplacementMap { .. } => 111,
             Self::Cyberpsychosis { .. } => 112,
+            Self::Databend { .. } => 113,
+            Self::JpegCrush { .. } => 114,
+            Self::Datamosh { .. } => 115,
+            Self::SlitScan { .. } => 116,
+            Self::CrtPhosphor { .. } => 117,
+            Self::InterlaceTear { .. } => 118,
+            Self::NtscPhase { .. } => 119,
+            Self::DomainWarp { .. } => 120,
+            Self::ShatterGlass { .. } => 121,
+            Self::PixelMelt { .. } => 122,
+            Self::Droste { .. } => 123,
+            Self::RollingShutter { .. } => 124,
+            Self::RiemersmaDither { .. } => 125,
+            Self::ClusteredDot { .. } => 126,
+            Self::LineModDither { .. } => 127,
+            Self::GlitchDither { .. } => 128,
+            Self::ErrorDiffuseDither { .. } => 129,
         }
     }
 
@@ -4695,6 +4998,23 @@ impl EffectSpec {
                 | Self::PolarCoordinates { .. }
                 | Self::DisplacementMap { .. }
                 | Self::Cyberpsychosis { .. }
+                | Self::Databend { .. }
+                | Self::JpegCrush { .. }
+                | Self::Datamosh { .. }
+                | Self::SlitScan { .. }
+                | Self::CrtPhosphor { .. }
+                | Self::InterlaceTear { .. }
+                | Self::NtscPhase { .. }
+                | Self::DomainWarp { .. }
+                | Self::ShatterGlass { .. }
+                | Self::PixelMelt { .. }
+                | Self::Droste { .. }
+                | Self::RollingShutter { .. }
+                | Self::RiemersmaDither { .. }
+                | Self::ClusteredDot { .. }
+                | Self::LineModDither { .. }
+                | Self::GlitchDither { .. }
+                | Self::ErrorDiffuseDither { .. }
         )
     }
 
@@ -5201,6 +5521,138 @@ impl EffectSpec {
                 hue_jitter: crate::glitch_effects::CYBERPSYCHOSIS_DEFAULT_HUE_JITTER,
                 seed: crate::glitch_effects::CYBERPSYCHOSIS_DEFAULT_SEED,
             }),
+            113 => Some(Self::Databend {
+                mode: crate::glitch_art_effects::DATABEND_DEFAULT_MODE,
+                amount: crate::glitch_art_effects::DATABEND_DEFAULT_AMOUNT,
+                chunk_size: crate::glitch_art_effects::DATABEND_DEFAULT_CHUNK,
+                corrupt_rate: crate::glitch_art_effects::DATABEND_DEFAULT_CORRUPT_RATE,
+                seed: crate::glitch_art_effects::DATABEND_DEFAULT_SEED,
+            }),
+            114 => Some(Self::JpegCrush {
+                quality: crate::glitch_art_effects::JPEG_CRUSH_DEFAULT_QUALITY,
+                chroma_sub: crate::glitch_art_effects::JPEG_CRUSH_DEFAULT_CHROMA_SUB,
+                table_corrupt: crate::glitch_art_effects::JPEG_CRUSH_DEFAULT_TABLE_CORRUPT,
+                passes: crate::glitch_art_effects::JPEG_CRUSH_DEFAULT_PASSES,
+                seed: crate::glitch_art_effects::JPEG_CRUSH_DEFAULT_SEED,
+            }),
+            115 => Some(Self::Datamosh {
+                block_size: crate::glitch_art_effects::DATAMOSH_DEFAULT_BLOCK,
+                strength: crate::glitch_art_effects::DATAMOSH_DEFAULT_STRENGTH,
+                mode: crate::glitch_art_effects::DATAMOSH_DEFAULT_MODE,
+                angle_deg: crate::glitch_art_effects::DATAMOSH_DEFAULT_ANGLE,
+                iterations: crate::glitch_art_effects::DATAMOSH_DEFAULT_ITERATIONS,
+                seed: crate::glitch_art_effects::DATAMOSH_DEFAULT_SEED,
+            }),
+            116 => Some(Self::SlitScan {
+                axis: crate::glitch_art_effects::SLIT_SCAN_DEFAULT_AXIS,
+                position: crate::glitch_art_effects::SLIT_SCAN_DEFAULT_POSITION,
+                stretch_side: crate::glitch_art_effects::SLIT_SCAN_DEFAULT_SIDE,
+                wobble: crate::glitch_art_effects::SLIT_SCAN_DEFAULT_WOBBLE,
+                frequency: crate::glitch_art_effects::SLIT_SCAN_DEFAULT_FREQ,
+                amount: crate::glitch_art_effects::SLIT_SCAN_DEFAULT_AMOUNT,
+            }),
+            117 => Some(Self::CrtPhosphor {
+                mask_type: crate::glitch_art_effects::CRT_DEFAULT_MASK_TYPE,
+                curvature: crate::glitch_art_effects::CRT_DEFAULT_CURVATURE,
+                scanline: crate::glitch_art_effects::CRT_DEFAULT_SCANLINE,
+                phosphor_scale: crate::glitch_art_effects::CRT_DEFAULT_PHOSPHOR_SCALE,
+                bloom: crate::glitch_art_effects::CRT_DEFAULT_BLOOM,
+                v_hold: crate::glitch_art_effects::CRT_DEFAULT_V_HOLD,
+                amount: crate::glitch_art_effects::CRT_DEFAULT_AMOUNT,
+            }),
+            118 => Some(Self::InterlaceTear {
+                shift: crate::glitch_art_effects::INTERLACE_DEFAULT_SHIFT,
+                field_height: crate::glitch_art_effects::INTERLACE_DEFAULT_FIELD_H,
+                chroma_offset: crate::glitch_art_effects::INTERLACE_DEFAULT_CHROMA_OFFSET,
+                jitter: crate::glitch_art_effects::INTERLACE_DEFAULT_JITTER,
+                vertical: crate::glitch_art_effects::INTERLACE_DEFAULT_VERTICAL,
+                seed: crate::glitch_art_effects::INTERLACE_DEFAULT_SEED,
+            }),
+            119 => Some(Self::NtscPhase {
+                phase_shift: crate::glitch_art_effects::NTSC_DEFAULT_PHASE_SHIFT,
+                crosstalk: crate::glitch_art_effects::NTSC_DEFAULT_CROSSTALK,
+                chroma_blur: crate::glitch_art_effects::NTSC_DEFAULT_CHROMA_BLUR,
+                line_jitter: crate::glitch_art_effects::NTSC_DEFAULT_LINE_JITTER,
+                amount: crate::glitch_art_effects::NTSC_DEFAULT_AMOUNT,
+                seed: crate::glitch_art_effects::NTSC_DEFAULT_SEED,
+            }),
+            120 => Some(Self::DomainWarp {
+                strength: crate::glitch_art_effects::DOMAIN_WARP_DEFAULT_STRENGTH,
+                scale: crate::glitch_art_effects::DOMAIN_WARP_DEFAULT_SCALE,
+                octaves: crate::glitch_art_effects::DOMAIN_WARP_DEFAULT_OCTAVES,
+                warp_depth: crate::glitch_art_effects::DOMAIN_WARP_DEFAULT_DEPTH,
+                curl: crate::glitch_art_effects::DOMAIN_WARP_DEFAULT_CURL,
+                seed: crate::glitch_art_effects::DOMAIN_WARP_DEFAULT_SEED,
+            }),
+            121 => Some(Self::ShatterGlass {
+                cell_size: crate::glitch_art_effects::SHATTER_DEFAULT_CELL,
+                scatter: crate::glitch_art_effects::SHATTER_DEFAULT_SCATTER,
+                rotation: crate::glitch_art_effects::SHATTER_DEFAULT_ROTATION,
+                refraction: crate::glitch_art_effects::SHATTER_DEFAULT_REFRACTION,
+                edge_highlight: crate::glitch_art_effects::SHATTER_DEFAULT_EDGE_HIGHLIGHT,
+                seed: crate::glitch_art_effects::SHATTER_DEFAULT_SEED,
+            }),
+            122 => Some(Self::PixelMelt {
+                amount: crate::glitch_art_effects::PIXEL_MELT_DEFAULT_AMOUNT,
+                threshold: crate::glitch_art_effects::PIXEL_MELT_DEFAULT_THRESHOLD,
+                column_width: crate::glitch_art_effects::PIXEL_MELT_DEFAULT_COL_WIDTH,
+                angle_deg: crate::glitch_art_effects::PIXEL_MELT_DEFAULT_ANGLE,
+                melt_dark: crate::glitch_art_effects::PIXEL_MELT_DEFAULT_MELT_DARK,
+                seed: crate::glitch_art_effects::PIXEL_MELT_DEFAULT_SEED,
+            }),
+            123 => Some(Self::Droste {
+                inner_radius: crate::glitch_art_effects::DROSTE_DEFAULT_INNER,
+                outer_radius: crate::glitch_art_effects::DROSTE_DEFAULT_OUTER,
+                strands: crate::glitch_art_effects::DROSTE_DEFAULT_STRANDS,
+                zoom: crate::glitch_art_effects::DROSTE_DEFAULT_ZOOM,
+                twist: crate::glitch_art_effects::DROSTE_DEFAULT_TWIST,
+                amount: crate::glitch_art_effects::DROSTE_DEFAULT_AMOUNT,
+            }),
+            124 => Some(Self::RollingShutter {
+                skew: crate::glitch_art_effects::ROLLING_SHUTTER_DEFAULT_SKEW,
+                wobble: crate::glitch_art_effects::ROLLING_SHUTTER_DEFAULT_WOBBLE,
+                frequency: crate::glitch_art_effects::ROLLING_SHUTTER_DEFAULT_FREQ,
+                phase: crate::glitch_art_effects::ROLLING_SHUTTER_DEFAULT_PHASE,
+                vertical: crate::glitch_art_effects::ROLLING_SHUTTER_DEFAULT_VERTICAL,
+                wrap: crate::glitch_art_effects::ROLLING_SHUTTER_DEFAULT_WRAP,
+            }),
+            125 => Some(Self::RiemersmaDither {
+                levels: crate::glitch_art_effects::RIEMERSMA_DEFAULT_LEVELS,
+                queue_size: crate::glitch_art_effects::RIEMERSMA_DEFAULT_QUEUE,
+                decay: crate::glitch_art_effects::RIEMERSMA_DEFAULT_DECAY,
+                color: crate::glitch_art_effects::RIEMERSMA_DEFAULT_COLOR,
+                amount: crate::glitch_art_effects::RIEMERSMA_DEFAULT_AMOUNT,
+            }),
+            126 => Some(Self::ClusteredDot {
+                mode: crate::glitch_art_effects::CLUSTERED_DEFAULT_MODE,
+                scale: crate::glitch_art_effects::CLUSTERED_DEFAULT_SCALE,
+                angle_deg: crate::glitch_art_effects::CLUSTERED_DEFAULT_ANGLE,
+                misregister: crate::glitch_art_effects::CLUSTERED_DEFAULT_MISREGISTER,
+                amount: crate::glitch_art_effects::CLUSTERED_DEFAULT_AMOUNT,
+            }),
+            127 => Some(Self::LineModDither {
+                style: crate::glitch_art_effects::LINE_MOD_DEFAULT_STYLE,
+                spacing: crate::glitch_art_effects::LINE_MOD_DEFAULT_SPACING,
+                angle_deg: crate::glitch_art_effects::LINE_MOD_DEFAULT_ANGLE,
+                contrast: crate::glitch_art_effects::LINE_MOD_DEFAULT_CONTRAST,
+                color: crate::glitch_art_effects::LINE_MOD_DEFAULT_COLOR,
+                amount: crate::glitch_art_effects::LINE_MOD_DEFAULT_AMOUNT,
+            }),
+            128 => Some(Self::GlitchDither {
+                levels: crate::glitch_art_effects::GLITCH_DITHER_DEFAULT_LEVELS,
+                block_jitter: crate::glitch_art_effects::GLITCH_DITHER_DEFAULT_BLOCK_JITTER,
+                channel_offset: crate::glitch_art_effects::GLITCH_DITHER_DEFAULT_CHANNEL_OFFSET,
+                bitplane_drop: crate::glitch_art_effects::GLITCH_DITHER_DEFAULT_BITPLANE_DROP,
+                amount: crate::glitch_art_effects::GLITCH_DITHER_DEFAULT_AMOUNT,
+                seed: crate::glitch_art_effects::GLITCH_DITHER_DEFAULT_SEED,
+            }),
+            129 => Some(Self::ErrorDiffuseDither {
+                kernel: crate::glitch_art_effects::ERROR_DIFFUSE_DEFAULT_KERNEL,
+                levels: crate::glitch_art_effects::ERROR_DIFFUSE_DEFAULT_LEVELS,
+                serpentine: crate::glitch_art_effects::ERROR_DIFFUSE_DEFAULT_SERPENTINE,
+                color: crate::glitch_art_effects::ERROR_DIFFUSE_DEFAULT_COLOR,
+                amount: crate::glitch_art_effects::ERROR_DIFFUSE_DEFAULT_AMOUNT,
+            }),
             _ => None,
         }
     }
@@ -5226,6 +5678,23 @@ impl EffectSpec {
             Self::PolarCoordinates { .. } => "Polar Coordinates",
             Self::DisplacementMap { .. } => "Displacement Map",
             Self::Cyberpsychosis { .. } => "Cyberpsychosis",
+            Self::Databend { .. } => "Databend",
+            Self::JpegCrush { .. } => "JPEG Crush",
+            Self::Datamosh { .. } => "Datamosh",
+            Self::SlitScan { .. } => "Slit-Scan Stretch",
+            Self::CrtPhosphor { .. } => "CRT Phosphor",
+            Self::InterlaceTear { .. } => "Interlace Tear",
+            Self::NtscPhase { .. } => "NTSC Phase Glitch",
+            Self::DomainWarp { .. } => "Liquid Domain Warp",
+            Self::ShatterGlass { .. } => "Shatter Glass",
+            Self::PixelMelt { .. } => "Pixel Melt",
+            Self::Droste { .. } => "Droste Spiral",
+            Self::RollingShutter { .. } => "Rolling Shutter",
+            Self::RiemersmaDither { .. } => "Riemersma Dither",
+            Self::ClusteredDot { .. } => "Clustered-Dot Screen",
+            Self::LineModDither { .. } => "Line Modulation Dither",
+            Self::GlitchDither { .. } => "Glitch Dither",
+            Self::ErrorDiffuseDither { .. } => "Error Diffusion (JJN/Stucki)",
             Self::Grayscale => "Grayscale",
             Self::BrightnessContrast { .. } => "Brightness/Contrast",
             Self::Sepia => "Sepia",
@@ -6164,6 +6633,414 @@ impl EffectSpec {
                 ),
                 seed,
             },
+            Self::Databend {
+                mode,
+                amount,
+                chunk_size,
+                corrupt_rate,
+                seed,
+            } => {
+                let (mode, amount, chunk_size, corrupt_rate) =
+                    crate::glitch_art_effects::sanitize_databend(
+                        mode,
+                        amount,
+                        chunk_size,
+                        corrupt_rate,
+                    );
+                Self::Databend {
+                    mode,
+                    amount,
+                    chunk_size,
+                    corrupt_rate,
+                    seed,
+                }
+            }
+            Self::JpegCrush {
+                quality,
+                chroma_sub,
+                table_corrupt,
+                passes,
+                seed,
+            } => {
+                let (quality, chroma_sub, table_corrupt, passes) =
+                    crate::glitch_art_effects::sanitize_jpeg_crush(
+                        quality,
+                        chroma_sub,
+                        table_corrupt,
+                        passes,
+                    );
+                Self::JpegCrush {
+                    quality,
+                    chroma_sub,
+                    table_corrupt,
+                    passes,
+                    seed,
+                }
+            }
+            Self::Datamosh {
+                block_size,
+                strength,
+                mode,
+                angle_deg,
+                iterations,
+                seed,
+            } => {
+                let (block_size, strength, mode, angle_deg, iterations) =
+                    crate::glitch_art_effects::sanitize_datamosh(
+                        block_size,
+                        strength,
+                        mode,
+                        angle_deg,
+                        iterations,
+                    );
+                Self::Datamosh {
+                    block_size,
+                    strength,
+                    mode,
+                    angle_deg,
+                    iterations,
+                    seed,
+                }
+            }
+            Self::SlitScan {
+                axis,
+                position,
+                stretch_side,
+                wobble,
+                frequency,
+                amount,
+            } => {
+                let (axis, position, stretch_side, wobble, frequency, amount) =
+                    crate::glitch_art_effects::sanitize_slit_scan(
+                        axis,
+                        position,
+                        stretch_side,
+                        wobble,
+                        frequency,
+                        amount,
+                    );
+                Self::SlitScan {
+                    axis,
+                    position,
+                    stretch_side,
+                    wobble,
+                    frequency,
+                    amount,
+                }
+            }
+            Self::CrtPhosphor {
+                mask_type,
+                curvature,
+                scanline,
+                phosphor_scale,
+                bloom,
+                v_hold,
+                amount,
+            } => {
+                let (mask_type, curvature, scanline, phosphor_scale, bloom, v_hold, amount) =
+                    crate::glitch_art_effects::sanitize_crt_phosphor(
+                        mask_type,
+                        curvature,
+                        scanline,
+                        phosphor_scale,
+                        bloom,
+                        v_hold,
+                        amount,
+                    );
+                Self::CrtPhosphor {
+                    mask_type,
+                    curvature,
+                    scanline,
+                    phosphor_scale,
+                    bloom,
+                    v_hold,
+                    amount,
+                }
+            }
+            Self::InterlaceTear {
+                shift,
+                field_height,
+                chroma_offset,
+                jitter,
+                vertical,
+                seed,
+            } => {
+                let (shift, field_height, chroma_offset, jitter) =
+                    crate::glitch_art_effects::sanitize_interlace_tear(
+                        shift,
+                        field_height,
+                        chroma_offset,
+                        jitter,
+                    );
+                Self::InterlaceTear {
+                    shift,
+                    field_height,
+                    chroma_offset,
+                    jitter,
+                    vertical,
+                    seed,
+                }
+            }
+            Self::NtscPhase {
+                phase_shift,
+                crosstalk,
+                chroma_blur,
+                line_jitter,
+                amount,
+                seed,
+            } => {
+                let (phase_shift, crosstalk, chroma_blur, line_jitter, amount) =
+                    crate::glitch_art_effects::sanitize_ntsc_phase(
+                        phase_shift,
+                        crosstalk,
+                        chroma_blur,
+                        line_jitter,
+                        amount,
+                    );
+                Self::NtscPhase {
+                    phase_shift,
+                    crosstalk,
+                    chroma_blur,
+                    line_jitter,
+                    amount,
+                    seed,
+                }
+            }
+            Self::DomainWarp {
+                strength,
+                scale,
+                octaves,
+                warp_depth,
+                curl,
+                seed,
+            } => {
+                let (strength, scale, octaves, warp_depth) =
+                    crate::glitch_art_effects::sanitize_domain_warp(
+                        strength,
+                        scale,
+                        octaves,
+                        warp_depth,
+                    );
+                Self::DomainWarp {
+                    strength,
+                    scale,
+                    octaves,
+                    warp_depth,
+                    curl,
+                    seed,
+                }
+            }
+            Self::ShatterGlass {
+                cell_size,
+                scatter,
+                rotation,
+                refraction,
+                edge_highlight,
+                seed,
+            } => {
+                let (cell_size, scatter, rotation, refraction, edge_highlight) =
+                    crate::glitch_art_effects::sanitize_shatter_glass(
+                        cell_size,
+                        scatter,
+                        rotation,
+                        refraction,
+                        edge_highlight,
+                    );
+                Self::ShatterGlass {
+                    cell_size,
+                    scatter,
+                    rotation,
+                    refraction,
+                    edge_highlight,
+                    seed,
+                }
+            }
+            Self::PixelMelt {
+                amount,
+                threshold,
+                column_width,
+                angle_deg,
+                melt_dark,
+                seed,
+            } => {
+                let (amount, threshold, column_width, angle_deg) =
+                    crate::glitch_art_effects::sanitize_pixel_melt(
+                        amount,
+                        threshold,
+                        column_width,
+                        angle_deg,
+                    );
+                Self::PixelMelt {
+                    amount,
+                    threshold,
+                    column_width,
+                    angle_deg,
+                    melt_dark,
+                    seed,
+                }
+            }
+            Self::Droste {
+                inner_radius,
+                outer_radius,
+                strands,
+                zoom,
+                twist,
+                amount,
+            } => {
+                let (inner_radius, outer_radius, strands, zoom, twist, amount) =
+                    crate::glitch_art_effects::sanitize_droste(
+                        inner_radius,
+                        outer_radius,
+                        strands,
+                        zoom,
+                        twist,
+                        amount,
+                    );
+                Self::Droste {
+                    inner_radius,
+                    outer_radius,
+                    strands,
+                    zoom,
+                    twist,
+                    amount,
+                }
+            }
+            Self::RollingShutter {
+                skew,
+                wobble,
+                frequency,
+                phase,
+                vertical,
+                wrap,
+            } => {
+                let (skew, wobble, frequency, phase) =
+                    crate::glitch_art_effects::sanitize_rolling_shutter(
+                        skew,
+                        wobble,
+                        frequency,
+                        phase,
+                    );
+                Self::RollingShutter {
+                    skew,
+                    wobble,
+                    frequency,
+                    phase,
+                    vertical,
+                    wrap,
+                }
+            }
+            Self::RiemersmaDither {
+                levels,
+                queue_size,
+                decay,
+                color,
+                amount,
+            } => {
+                let (levels, queue_size, decay, amount) =
+                    crate::glitch_art_effects::sanitize_riemersma(
+                        levels,
+                        queue_size,
+                        decay,
+                        amount,
+                    );
+                Self::RiemersmaDither {
+                    levels,
+                    queue_size,
+                    decay,
+                    color,
+                    amount,
+                }
+            }
+            Self::ClusteredDot {
+                mode,
+                scale,
+                angle_deg,
+                misregister,
+                amount,
+            } => {
+                let (mode, scale, angle_deg, misregister, amount) =
+                    crate::glitch_art_effects::sanitize_clustered_dot(
+                        mode,
+                        scale,
+                        angle_deg,
+                        misregister,
+                        amount,
+                    );
+                Self::ClusteredDot {
+                    mode,
+                    scale,
+                    angle_deg,
+                    misregister,
+                    amount,
+                }
+            }
+            Self::LineModDither {
+                style,
+                spacing,
+                angle_deg,
+                contrast,
+                color,
+                amount,
+            } => {
+                let (style, spacing, angle_deg, contrast, amount) =
+                    crate::glitch_art_effects::sanitize_line_mod(
+                        style,
+                        spacing,
+                        angle_deg,
+                        contrast,
+                        amount,
+                    );
+                Self::LineModDither {
+                    style,
+                    spacing,
+                    angle_deg,
+                    contrast,
+                    color,
+                    amount,
+                }
+            }
+            Self::GlitchDither {
+                levels,
+                block_jitter,
+                channel_offset,
+                bitplane_drop,
+                amount,
+                seed,
+            } => {
+                let (levels, block_jitter, channel_offset, bitplane_drop, amount) =
+                    crate::glitch_art_effects::sanitize_glitch_dither(
+                        levels,
+                        block_jitter,
+                        channel_offset,
+                        bitplane_drop,
+                        amount,
+                    );
+                Self::GlitchDither {
+                    levels,
+                    block_jitter,
+                    channel_offset,
+                    bitplane_drop,
+                    amount,
+                    seed,
+                }
+            }
+            Self::ErrorDiffuseDither {
+                kernel,
+                levels,
+                serpentine,
+                color,
+                amount,
+            } => {
+                let (kernel, levels, amount) =
+                    crate::glitch_art_effects::sanitize_error_diffuse(kernel, levels, amount);
+                Self::ErrorDiffuseDither {
+                    kernel,
+                    levels,
+                    serpentine,
+                    color,
+                    amount,
+                }
+            },
             Self::Levels {
                 black,
                 white,
@@ -6363,6 +7240,43 @@ impl EffectSpec {
                 density,
                 ..
             } => density <= 0.001 || (radius <= 0.001 && spread <= 0.001),
+            Self::Databend {
+                amount,
+                corrupt_rate,
+                ..
+            } => amount <= 0.001 || corrupt_rate <= 0.001,
+            Self::JpegCrush {
+                quality,
+                chroma_sub,
+                table_corrupt,
+                ..
+            } => quality >= 100 && chroma_sub == 0 && table_corrupt <= 0.001,
+            Self::Datamosh { strength, .. } => strength <= 0.001,
+            Self::SlitScan { amount, .. } => amount <= 0.001,
+            Self::CrtPhosphor { amount, .. } => amount <= 0.001,
+            Self::InterlaceTear { shift, jitter, .. } => shift == 0 && jitter <= 0.001,
+            Self::NtscPhase { amount, .. } => amount <= 0.001,
+            Self::DomainWarp { strength, .. } => strength <= 0.001,
+            Self::ShatterGlass {
+                scatter,
+                rotation,
+                refraction,
+                edge_highlight,
+                ..
+            } => {
+                scatter <= 0.001
+                    && rotation <= 0.001
+                    && refraction <= 0.001
+                    && edge_highlight <= 0.001
+            }
+            Self::PixelMelt { amount, .. } => amount <= 0.001,
+            Self::Droste { amount, .. } => amount <= 0.001,
+            Self::RollingShutter { skew, wobble, .. } => skew.abs() <= 0.001 && wobble <= 0.001,
+            Self::RiemersmaDither { amount, .. } => amount <= 0.001,
+            Self::ClusteredDot { amount, .. } => amount <= 0.001,
+            Self::LineModDither { amount, .. } => amount <= 0.001,
+            Self::GlitchDither { amount, .. } => amount <= 0.001,
+            Self::ErrorDiffuseDither { amount, .. } => amount <= 0.001,
             _ => false,
         }
     }
@@ -6714,7 +7628,24 @@ fn apply_effect_pixel_sanitized(pixel: Rgba8, spec: &EffectSpec) -> Rgba8 {
         | EffectSpec::MacroblockCopy { .. }
         | EffectSpec::BitCrush { .. }
         | EffectSpec::SignalDropout { .. }
-        | EffectSpec::Cyberpsychosis { .. } => (r, g, b),
+        | EffectSpec::Cyberpsychosis { .. }
+        | EffectSpec::Databend { .. }
+        | EffectSpec::JpegCrush { .. }
+        | EffectSpec::Datamosh { .. }
+        | EffectSpec::SlitScan { .. }
+        | EffectSpec::CrtPhosphor { .. }
+        | EffectSpec::InterlaceTear { .. }
+        | EffectSpec::NtscPhase { .. }
+        | EffectSpec::DomainWarp { .. }
+        | EffectSpec::ShatterGlass { .. }
+        | EffectSpec::PixelMelt { .. }
+        | EffectSpec::Droste { .. }
+        | EffectSpec::RollingShutter { .. }
+        | EffectSpec::RiemersmaDither { .. }
+        | EffectSpec::ClusteredDot { .. }
+        | EffectSpec::LineModDither { .. }
+        | EffectSpec::GlitchDither { .. }
+        | EffectSpec::ErrorDiffuseDither { .. } => (r, g, b),
         EffectSpec::ColorBalance {
             cyan_red,
             magenta_green,
@@ -8490,6 +9421,304 @@ pub fn apply_effect(input: &Surface, spec: &EffectSpec) -> Surface {
                 hue_shift,
                 hue_jitter,
                 seed,
+            );
+        }
+        EffectSpec::Databend {
+            mode,
+            amount,
+            chunk_size,
+            corrupt_rate,
+            seed,
+        } => {
+            return crate::glitch_art_effects::databend(
+                input,
+                mode,
+                amount,
+                chunk_size,
+                corrupt_rate,
+                seed,
+            );
+        }
+        EffectSpec::JpegCrush {
+            quality,
+            chroma_sub,
+            table_corrupt,
+            passes,
+            seed,
+        } => {
+            return crate::glitch_art_effects::jpeg_crush(
+                input,
+                quality,
+                chroma_sub,
+                table_corrupt,
+                passes,
+                seed,
+            );
+        }
+        EffectSpec::Datamosh {
+            block_size,
+            strength,
+            mode,
+            angle_deg,
+            iterations,
+            seed,
+        } => {
+            return crate::glitch_art_effects::datamosh(
+                input,
+                block_size,
+                strength,
+                mode,
+                angle_deg,
+                iterations,
+                seed,
+            );
+        }
+        EffectSpec::SlitScan {
+            axis,
+            position,
+            stretch_side,
+            wobble,
+            frequency,
+            amount,
+        } => {
+            return crate::glitch_art_effects::slit_scan(
+                input,
+                axis,
+                position,
+                stretch_side,
+                wobble,
+                frequency,
+                amount,
+            );
+        }
+        EffectSpec::CrtPhosphor {
+            mask_type,
+            curvature,
+            scanline,
+            phosphor_scale,
+            bloom,
+            v_hold,
+            amount,
+        } => {
+            return crate::glitch_art_effects::crt_phosphor(
+                input,
+                mask_type,
+                curvature,
+                scanline,
+                phosphor_scale,
+                bloom,
+                v_hold,
+                amount,
+            );
+        }
+        EffectSpec::InterlaceTear {
+            shift,
+            field_height,
+            chroma_offset,
+            jitter,
+            vertical,
+            seed,
+        } => {
+            return crate::glitch_art_effects::interlace_tear(
+                input,
+                shift,
+                field_height,
+                chroma_offset,
+                jitter,
+                vertical,
+                seed,
+            );
+        }
+        EffectSpec::NtscPhase {
+            phase_shift,
+            crosstalk,
+            chroma_blur,
+            line_jitter,
+            amount,
+            seed,
+        } => {
+            return crate::glitch_art_effects::ntsc_phase(
+                input,
+                phase_shift,
+                crosstalk,
+                chroma_blur,
+                line_jitter,
+                amount,
+                seed,
+            );
+        }
+        EffectSpec::DomainWarp {
+            strength,
+            scale,
+            octaves,
+            warp_depth,
+            curl,
+            seed,
+        } => {
+            return crate::glitch_art_effects::domain_warp(
+                input,
+                strength,
+                scale,
+                octaves,
+                warp_depth,
+                curl,
+                seed,
+            );
+        }
+        EffectSpec::ShatterGlass {
+            cell_size,
+            scatter,
+            rotation,
+            refraction,
+            edge_highlight,
+            seed,
+        } => {
+            return crate::glitch_art_effects::shatter_glass(
+                input,
+                cell_size,
+                scatter,
+                rotation,
+                refraction,
+                edge_highlight,
+                seed,
+            );
+        }
+        EffectSpec::PixelMelt {
+            amount,
+            threshold,
+            column_width,
+            angle_deg,
+            melt_dark,
+            seed,
+        } => {
+            return crate::glitch_art_effects::pixel_melt(
+                input,
+                amount,
+                threshold,
+                column_width,
+                angle_deg,
+                melt_dark,
+                seed,
+            );
+        }
+        EffectSpec::Droste {
+            inner_radius,
+            outer_radius,
+            strands,
+            zoom,
+            twist,
+            amount,
+        } => {
+            return crate::glitch_art_effects::droste(
+                input,
+                inner_radius,
+                outer_radius,
+                strands,
+                zoom,
+                twist,
+                amount,
+            );
+        }
+        EffectSpec::RollingShutter {
+            skew,
+            wobble,
+            frequency,
+            phase,
+            vertical,
+            wrap,
+        } => {
+            return crate::glitch_art_effects::rolling_shutter(
+                input,
+                skew,
+                wobble,
+                frequency,
+                phase,
+                vertical,
+                wrap,
+            );
+        }
+        EffectSpec::RiemersmaDither {
+            levels,
+            queue_size,
+            decay,
+            color,
+            amount,
+        } => {
+            return crate::glitch_art_effects::riemersma_dither(
+                input,
+                levels,
+                queue_size,
+                decay,
+                color,
+                amount,
+            );
+        }
+        EffectSpec::ClusteredDot {
+            mode,
+            scale,
+            angle_deg,
+            misregister,
+            amount,
+        } => {
+            return crate::glitch_art_effects::clustered_dot(
+                input,
+                mode,
+                scale,
+                angle_deg,
+                misregister,
+                amount,
+            );
+        }
+        EffectSpec::LineModDither {
+            style,
+            spacing,
+            angle_deg,
+            contrast,
+            color,
+            amount,
+        } => {
+            return crate::glitch_art_effects::line_mod_dither(
+                input,
+                style,
+                spacing,
+                angle_deg,
+                contrast,
+                color,
+                amount,
+            );
+        }
+        EffectSpec::GlitchDither {
+            levels,
+            block_jitter,
+            channel_offset,
+            bitplane_drop,
+            amount,
+            seed,
+        } => {
+            return crate::glitch_art_effects::glitch_dither(
+                input,
+                levels,
+                block_jitter,
+                channel_offset,
+                bitplane_drop,
+                amount,
+                seed,
+            );
+        }
+        EffectSpec::ErrorDiffuseDither {
+            kernel,
+            levels,
+            serpentine,
+            color,
+            amount,
+        } => {
+            return crate::glitch_art_effects::error_diffuse_dither(
+                input,
+                kernel,
+                levels,
+                serpentine,
+                color,
+                amount,
             );
         }
         EffectSpec::Bayer { levels, amount } => return bayer(input, levels, amount),

@@ -172,6 +172,23 @@ pub(crate) enum EffectMenuId {
     PolarCoordinates,
     DisplacementMap,
     Cyberpsychosis,
+    Databend,
+    JpegCrush,
+    Datamosh,
+    SlitScan,
+    CrtPhosphor,
+    InterlaceTear,
+    NtscPhase,
+    DomainWarp,
+    ShatterGlass,
+    PixelMelt,
+    Droste,
+    RollingShutter,
+    RiemersmaDither,
+    ClusteredDot,
+    LineModDither,
+    GlitchDither,
+    ErrorDiffuseDither,
     AiUpscale,
     AiDenoise,
     AiSharpen,
@@ -189,7 +206,7 @@ pub(crate) enum EffectMenuId {
 }
 
 impl EffectMenuId {
-    pub(crate) const ALL: [Self; 125] = [
+    pub(crate) const ALL: [Self; 142] = [
         Self::Invert,
         Self::Grayscale,
         Self::BrightnessContrast,
@@ -284,6 +301,23 @@ impl EffectMenuId {
         Self::BitCrush,
         Self::SignalDropout,
         Self::Cyberpsychosis,
+        Self::Databend,
+        Self::JpegCrush,
+        Self::Datamosh,
+        Self::SlitScan,
+        Self::CrtPhosphor,
+        Self::InterlaceTear,
+        Self::NtscPhase,
+        Self::DomainWarp,
+        Self::ShatterGlass,
+        Self::PixelMelt,
+        Self::Droste,
+        Self::RollingShutter,
+        Self::RiemersmaDither,
+        Self::ClusteredDot,
+        Self::LineModDither,
+        Self::GlitchDither,
+        Self::ErrorDiffuseDither,
         Self::Atkinson,
         Self::FloydSteinberg,
         Self::PaletteDither,
@@ -401,12 +435,24 @@ impl EffectMenuId {
             | Self::MacroblockCopy
             | Self::BitCrush
             | Self::SignalDropout
-            | Self::Cyberpsychosis => EffectCategory::Glitch,
+            | Self::Cyberpsychosis
+            | Self::Databend
+            | Self::JpegCrush
+            | Self::Datamosh
+            | Self::SlitScan
+            | Self::CrtPhosphor
+            | Self::InterlaceTear
+            | Self::NtscPhase => EffectCategory::Glitch,
             Self::Bayer
             | Self::Atkinson
             | Self::FloydSteinberg
             | Self::PaletteDither
-            | Self::BlueNoise => EffectCategory::Dither,
+            | Self::BlueNoise
+            | Self::RiemersmaDither
+            | Self::ClusteredDot
+            | Self::LineModDither
+            | Self::GlitchDither
+            | Self::ErrorDiffuseDither => EffectCategory::Dither,
             Self::PencilSketch
             | Self::InkSketch
             | Self::XdogInk
@@ -426,7 +472,12 @@ impl EffectMenuId {
             | Self::Shear
             | Self::Ripple
             | Self::PolarCoordinates
-            | Self::DisplacementMap => EffectCategory::Distort,
+            | Self::DisplacementMap
+            | Self::DomainWarp
+            | Self::ShatterGlass
+            | Self::PixelMelt
+            | Self::Droste
+            | Self::RollingShutter => EffectCategory::Distort,
             Self::Clouds | Self::Julia | Self::Mandelbrot => EffectCategory::Render,
             Self::AiUpscale
             | Self::AiDenoise
@@ -536,6 +587,23 @@ impl EffectMenuId {
             Self::BitCrush => "Bit Crush…",
             Self::SignalDropout => "Signal Dropout…",
             Self::Cyberpsychosis => "Cyberpsychosis…",
+            Self::Databend => "Databend…",
+            Self::JpegCrush => "JPEG Crush…",
+            Self::Datamosh => "Datamosh…",
+            Self::SlitScan => "Slit-Scan Stretch…",
+            Self::CrtPhosphor => "CRT Phosphor…",
+            Self::InterlaceTear => "Interlace Tear…",
+            Self::NtscPhase => "NTSC Phase Glitch…",
+            Self::DomainWarp => "Liquid Domain Warp…",
+            Self::ShatterGlass => "Shatter Glass…",
+            Self::PixelMelt => "Pixel Melt…",
+            Self::Droste => "Droste Spiral…",
+            Self::RollingShutter => "Rolling Shutter…",
+            Self::RiemersmaDither => "Riemersma Dither…",
+            Self::ClusteredDot => "Clustered-Dot Screen…",
+            Self::LineModDither => "Line Modulation Dither…",
+            Self::GlitchDither => "Glitch Dither…",
+            Self::ErrorDiffuseDither => "Error Diffusion (JJN/Stucki)…",
             Self::Atkinson => "Atkinson Dither…",
             Self::FloydSteinberg => "Floyd–Steinberg Dither…",
             Self::PaletteDither => "Palette Dither…",
@@ -671,6 +739,23 @@ impl EffectMenuId {
             Self::BitCrush => "bit_crush",
             Self::SignalDropout => "signal_dropout",
             Self::Cyberpsychosis => "cyberpsychosis",
+            Self::Databend => "databend",
+            Self::JpegCrush => "jpeg_crush",
+            Self::Datamosh => "datamosh",
+            Self::SlitScan => "slit_scan",
+            Self::CrtPhosphor => "crt_phosphor",
+            Self::InterlaceTear => "interlace_tear",
+            Self::NtscPhase => "ntsc_phase",
+            Self::DomainWarp => "domain_warp",
+            Self::ShatterGlass => "shatter_glass",
+            Self::PixelMelt => "pixel_melt",
+            Self::Droste => "droste",
+            Self::RollingShutter => "rolling_shutter",
+            Self::RiemersmaDither => "riemersma_dither",
+            Self::ClusteredDot => "clustered_dot",
+            Self::LineModDither => "line_mod_dither",
+            Self::GlitchDither => "glitch_dither",
+            Self::ErrorDiffuseDither => "error_diffuse_dither",
             Self::Atkinson => "atkinson",
             Self::FloydSteinberg => "floyd_steinberg",
             Self::PaletteDither => "palette_dither",
@@ -810,6 +895,23 @@ impl EffectMenuId {
             EffectSpec::BitCrush { .. } => Self::BitCrush,
             EffectSpec::SignalDropout { .. } => Self::SignalDropout,
             EffectSpec::Cyberpsychosis { .. } => Self::Cyberpsychosis,
+            EffectSpec::Databend { .. } => Self::Databend,
+            EffectSpec::JpegCrush { .. } => Self::JpegCrush,
+            EffectSpec::Datamosh { .. } => Self::Datamosh,
+            EffectSpec::SlitScan { .. } => Self::SlitScan,
+            EffectSpec::CrtPhosphor { .. } => Self::CrtPhosphor,
+            EffectSpec::InterlaceTear { .. } => Self::InterlaceTear,
+            EffectSpec::NtscPhase { .. } => Self::NtscPhase,
+            EffectSpec::DomainWarp { .. } => Self::DomainWarp,
+            EffectSpec::ShatterGlass { .. } => Self::ShatterGlass,
+            EffectSpec::PixelMelt { .. } => Self::PixelMelt,
+            EffectSpec::Droste { .. } => Self::Droste,
+            EffectSpec::RollingShutter { .. } => Self::RollingShutter,
+            EffectSpec::RiemersmaDither { .. } => Self::RiemersmaDither,
+            EffectSpec::ClusteredDot { .. } => Self::ClusteredDot,
+            EffectSpec::LineModDither { .. } => Self::LineModDither,
+            EffectSpec::GlitchDither { .. } => Self::GlitchDither,
+            EffectSpec::ErrorDiffuseDither { .. } => Self::ErrorDiffuseDither,
             EffectSpec::Atkinson { .. } => Self::Atkinson,
             EffectSpec::FloydSteinberg { .. } => Self::FloydSteinberg,
             EffectSpec::PaletteDither { .. } => Self::PaletteDither,
@@ -1056,6 +1158,23 @@ impl EditorApp {
             EffectMenuId::BitCrush => self.open_bit_crush_dialog(),
             EffectMenuId::SignalDropout => self.open_signal_dropout_dialog(),
             EffectMenuId::Cyberpsychosis => self.open_cyberpsychosis_dialog(),
+            EffectMenuId::Databend => self.open_databend_dialog(),
+            EffectMenuId::JpegCrush => self.open_jpeg_crush_dialog(),
+            EffectMenuId::Datamosh => self.open_datamosh_dialog(),
+            EffectMenuId::SlitScan => self.open_slit_scan_dialog(),
+            EffectMenuId::CrtPhosphor => self.open_crt_phosphor_dialog(),
+            EffectMenuId::InterlaceTear => self.open_interlace_tear_dialog(),
+            EffectMenuId::NtscPhase => self.open_ntsc_phase_dialog(),
+            EffectMenuId::DomainWarp => self.open_domain_warp_dialog(),
+            EffectMenuId::ShatterGlass => self.open_shatter_glass_dialog(),
+            EffectMenuId::PixelMelt => self.open_pixel_melt_dialog(),
+            EffectMenuId::Droste => self.open_droste_dialog(),
+            EffectMenuId::RollingShutter => self.open_rolling_shutter_dialog(),
+            EffectMenuId::RiemersmaDither => self.open_riemersma_dither_dialog(),
+            EffectMenuId::ClusteredDot => self.open_clustered_dot_dialog(),
+            EffectMenuId::LineModDither => self.open_line_mod_dither_dialog(),
+            EffectMenuId::GlitchDither => self.open_glitch_dither_dialog(),
+            EffectMenuId::ErrorDiffuseDither => self.open_error_diffuse_dither_dialog(),
             EffectMenuId::Atkinson => self.open_atkinson_dialog(),
             EffectMenuId::FloydSteinberg => self.open_floyd_steinberg_dialog(),
             EffectMenuId::PaletteDither => self.open_palette_dither_dialog(),
@@ -2078,8 +2197,34 @@ mod tests {
             EffectMenuId::FloydSteinberg,
             EffectMenuId::PaletteDither,
             EffectMenuId::BlueNoise,
+            EffectMenuId::RiemersmaDither,
+            EffectMenuId::ClusteredDot,
+            EffectMenuId::LineModDither,
+            EffectMenuId::GlitchDither,
+            EffectMenuId::ErrorDiffuseDither,
         ] {
             assert_eq!(id.category(), EffectCategory::Dither);
+        }
+        for id in [
+            EffectMenuId::Cyberpsychosis,
+            EffectMenuId::Databend,
+            EffectMenuId::JpegCrush,
+            EffectMenuId::Datamosh,
+            EffectMenuId::SlitScan,
+            EffectMenuId::CrtPhosphor,
+            EffectMenuId::InterlaceTear,
+            EffectMenuId::NtscPhase,
+        ] {
+            assert_eq!(id.category(), EffectCategory::Glitch);
+        }
+        for id in [
+            EffectMenuId::DomainWarp,
+            EffectMenuId::ShatterGlass,
+            EffectMenuId::PixelMelt,
+            EffectMenuId::Droste,
+            EffectMenuId::RollingShutter,
+        ] {
+            assert_eq!(id.category(), EffectCategory::Distort);
         }
         assert_eq!(EffectMenuId::Halftone.category(), EffectCategory::Stylize);
         assert_eq!(EffectCategory::Ai.label(), "AI Effects");

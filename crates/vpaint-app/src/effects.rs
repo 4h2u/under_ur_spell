@@ -3954,6 +3954,7 @@ impl EditorApp {
             self.show_neonfy_window(ctx);
         }
         self.show_glitch_dialogs(ctx);
+        self.show_glitch_art_dialogs(ctx);
         self.show_lineart_dialogs(ctx);
         self.show_photo_effect_windows(ctx);
         if self.pending_direct_effect.is_some() {
