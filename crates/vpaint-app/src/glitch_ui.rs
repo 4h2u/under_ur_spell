@@ -992,23 +992,39 @@ impl EditorApp {
                 self.effect_layer_caption(ui);
                 self.effect_preview_section(ui, self.glitch_dialogs.chroma.into_spec());
                 ui.separator();
+                crate::theme::note_slider(ui.ctx());
                 ui.add(
                     egui::Slider::new(
                         &mut self.glitch_dialogs.chroma.radius,
                         0..=CHROMA_BLEED_MAX_RADIUS,
                     )
-                    .text("Radius"),
+                    .text("Radius")
+                    .suffix(" px"),
                 );
-                ui.add(
-                    egui::Slider::new(&mut self.glitch_dialogs.chroma.subsample, 0..=1)
-                        .text("Pair"),
-                );
-                ui.label(
-                    "Luma stays put. Radius 0 and pair 0 is unchanged, with no colour roundtrip.",
-                );
-                if crate::theme::button(ui, "Subtle").clicked() {
-                    self.glitch_dialogs.chroma = ChromaBleedParams::subtle();
+                let mut sub_bool = self.glitch_dialogs.chroma.subsample != 0;
+                if ui
+                    .checkbox(&mut sub_bool, "4:2:2 Chroma Subsample (Pair)")
+                    .on_hover_text(
+                        "Snap chroma to 2-pixel horizontal pairs and combine with Radius for authentic VHS/broadcast bleed.",
+                    )
+                    .changed()
+                {
+                    self.glitch_dialogs.chroma.subsample = u8::from(sub_bool);
                 }
+                ui.label(
+                    "Luma stays sharp while chroma smears horizontally. Radius 0 without subsample leaves the layer unchanged.",
+                );
+                ui.horizontal_wrapped(|ui| {
+                    if crate::theme::button(ui, "Subtle").clicked() {
+                        self.glitch_dialogs.chroma = ChromaBleedParams::subtle();
+                    }
+                    if crate::theme::button(ui, "Heavy VHS").clicked() {
+                        self.glitch_dialogs.chroma = ChromaBleedParams {
+                            radius: 36,
+                            subsample: 1,
+                        };
+                    }
+                });
                 match effect_dialog_buttons(ui) {
                     EffectDialogClick::Reset => {
                         self.glitch_dialogs.chroma = ChromaBleedParams::default();

@@ -44,7 +44,7 @@ pub const RGB_SPLIT_DEFAULT_GY: i32 = 0;
 pub const RGB_SPLIT_DEFAULT_BX: i32 = 4;
 pub const RGB_SPLIT_DEFAULT_BY: i32 = -2;
 
-pub const CHROMA_BLEED_MAX_RADIUS: u32 = 24;
+pub const CHROMA_BLEED_MAX_RADIUS: u32 = 64;
 pub const CHROMA_BLEED_DEFAULT_RADIUS: u32 = 8;
 pub const CHROMA_BLEED_DEFAULT_SUBSAMPLE: u8 = 0;
 
@@ -620,41 +620,10 @@ fn restore_luma(src: Rgba8, blurred: [u8; 3]) -> [u8; 3] {
     ]
 }
 
-fn box_rgb(src: &[Rgba8], width: u32, height: u32, x: i32, y: i32, radius: i32) -> [u8; 3] {
-    let mut sum = [0u32; 3];
-    let mut count = 0u32;
-    for dx in -radius..=radius {
-        let sample = sample(src, width, height, x + dx, y);
-        sum[0] += u32::from(sample.r);
-        sum[1] += u32::from(sample.g);
-        sum[2] += u32::from(sample.b);
-        count += 1;
-    }
-    [
-        (sum[0] / count) as u8,
-        (sum[1] / count) as u8,
-        (sum[2] / count) as u8,
-    ]
-}
-
-fn pair_rgb(src: &[Rgba8], width: u32, y: u32, x: u32) -> [u8; 3] {
-    let x0 = x & !1;
-    let x1 = if x0 + 1 < width { x0 + 1 } else { x0 };
-    let row = y as usize * width as usize;
-    let left = src[row + x0 as usize];
-    if x0 == x1 {
-        return [left.r, left.g, left.b];
-    }
-    let right = src[row + x1 as usize];
-    [
-        ((u32::from(left.r) + u32::from(right.r)) / 2) as u8,
-        ((u32::from(left.g) + u32::from(right.g)) / 2) as u8,
-        ((u32::from(left.b) + u32::from(right.b)) / 2) as u8,
-    ]
-}
-
 /// Horizontal chroma smear with luma restored. `radius == 0` and `subsample == 0`
-/// clones, with no colour roundtrip. A uniform image stays byte-identical.
+/// clones, with no colour roundtrip. When `subsample != 0`, chroma is snapped to
+/// 2-pixel horizontal pairs and combined with `radius` (identical to the GPU shader).
+/// A uniform image stays byte-identical.
 pub fn chroma_bleed(input: &Surface, radius: u32, subsample: u8) -> Surface {
     let radius = sanitize_chroma_radius(radius);
     let subsample = sanitize_chroma_subsample(subsample);
@@ -662,21 +631,49 @@ pub fn chroma_bleed(input: &Surface, radius: u32, subsample: u8) -> Surface {
     if input.is_empty() || (radius == 0 && subsample == 0) {
         return out;
     }
-    let width = input.width();
-    let height = input.height();
+    let w = input.width() as usize;
+    let h = input.height() as usize;
     let src = input.pixels();
-    for y in 0..height {
-        for x in 0..width {
-            let index = y as usize * width as usize + x as usize;
-            let pixel = src[index];
-            let blurred = if subsample != 0 {
-                pair_rgb(src, width, y, x)
-            } else {
-                box_rgb(src, width, height, x as i32, y as i32, radius as i32)
-            };
-            put_rgb(&mut out.pixels_mut()[index], restore_luma(pixel, blurred));
+    let max_x = (w - 1) as i32;
+    let span = radius as i32;
+    let pair = subsample != 0;
+
+    crate::parallel::par_rows_mut(out.pixels_mut(), w, h, |y, row_out| {
+        let src_row = &src[y * w..(y + 1) * w];
+        let mut pref_r = vec![0u32; w + 1];
+        let mut pref_g = vec![0u32; w + 1];
+        let mut pref_b = vec![0u32; w + 1];
+        for (x, p) in src_row.iter().enumerate() {
+            pref_r[x + 1] = pref_r[x] + u32::from(p.r);
+            pref_g[x + 1] = pref_g[x] + u32::from(p.g);
+            pref_b[x + 1] = pref_b[x] + u32::from(p.b);
         }
-    }
+        let first = src_row[0];
+        let last = src_row[w - 1];
+        let (r0, g0, b0) = (u32::from(first.r), u32::from(first.g), u32::from(first.b));
+        let (r1, g1, b1) = (u32::from(last.r), u32::from(last.g), u32::from(last.b));
+
+        for (x, dst) in row_out.iter_mut().enumerate() {
+            let xi = x as i32;
+            let (lo, hi) = if pair {
+                let x0 = xi & !1;
+                let x1 = (x0 + 1).min(max_x);
+                (x0 - span, x1 + span)
+            } else {
+                (xi - span, xi + span)
+            };
+            let pad_l = (-lo).max(0) as u32;
+            let pad_r = (hi - max_x).max(0) as u32;
+            let clo = lo.clamp(0, max_x) as usize;
+            let chi = hi.clamp(0, max_x) as usize;
+            let count = (hi - lo + 1) as u32;
+            let sr = (pref_r[chi + 1] - pref_r[clo]) + pad_l * r0 + pad_r * r1;
+            let sg = (pref_g[chi + 1] - pref_g[clo]) + pad_l * g0 + pad_r * g1;
+            let sb = (pref_b[chi + 1] - pref_b[clo]) + pad_l * b0 + pad_r * b1;
+            let blurred = [(sr / count) as u8, (sg / count) as u8, (sb / count) as u8];
+            put_rgb(dst, restore_luma(src_row[x], blurred));
+        }
+    });
     out
 }
 
@@ -1617,6 +1614,44 @@ mod tests {
         assert_ne!(out.pixels()[0], input.pixels()[0]);
         let high_radius = chroma_bleed(&input, CHROMA_BLEED_MAX_RADIUS, 0);
         assert_ne!(high_radius.pixels(), input.pixels());
+    }
+
+    #[test]
+    fn chroma_bleed_combines_pair_subsample_with_radius_up_to_max() {
+        let mut input = solid(129, 1, Rgba8::new(128, 128, 128, 255));
+        for x in 62..=66 {
+            input.pixels_mut()[x] = Rgba8::new(255, 0, 255, 255);
+        }
+
+        let pair_only = chroma_bleed(&input, 0, 1);
+        assert_eq!(
+            pair_only.pixels()[40],
+            Rgba8::new(128, 128, 128, 255),
+            "radius 0 with pair subsample only averages within the 2-pixel pair"
+        );
+
+        let pair_r32 = chroma_bleed(&input, 32, 1);
+        assert_ne!(
+            pair_r32.pixels()[40],
+            Rgba8::new(128, 128, 128, 255),
+            "radius 32 must still bleed chroma when pair subsample is enabled"
+        );
+        assert_eq!(
+            pair_r32.pixels()[40], pair_r32.pixels()[41],
+            "even/odd pixels in a 4:2:2 pair with equal luma must share identical bled chroma"
+        );
+
+        let pair_max = chroma_bleed(&input, CHROMA_BLEED_MAX_RADIUS, 1);
+        assert_ne!(
+            pair_max.pixels()[0],
+            Rgba8::new(128, 128, 128, 255),
+            "max radius (64) must reach across 64 pixels from the colored edge"
+        );
+        assert_ne!(pair_max.pixels()[128], Rgba8::new(128, 128, 128, 255));
+        assert_eq!(pair_max.pixels()[128].a, 255);
+
+        let one = solid(1, 1, Rgba8::new(10, 200, 50, 123));
+        assert_clone(&one, &chroma_bleed(&one, CHROMA_BLEED_MAX_RADIUS, 1));
     }
 
     #[test]

@@ -501,39 +501,29 @@ fn tracking_tear_rgb(x: i32, y: i32) -> vec3<f32> {
 }
 
 fn chroma_bleed_rgb(x: i32, y: i32) -> vec3<f32> {
-    let radius = min(u32(params.p0), 8u);
+    let radius = min(u32(params.p0), 64u);
     let subsample = u32(params.p1);
     let src_rgb = sample_rgb_bytes(x, y);
     if (radius == 0u && subsample == 0u) {
         return bytes_out(src_rgb);
     }
-    var blurred = src_rgb;
+    let dims = textureDimensions(src_tex);
+    let max_x = i32(dims.x) - 1;
+    let span = i32(radius);
+    var lo = x - span;
+    var hi = x + span;
     if (subsample != 0u) {
-        let dims = textureDimensions(src_tex);
-        let x0 = u32(x) & ~1u;
-        var x1 = x0;
-        if (x0 + 1u < dims.x) {
-            x1 = x0 + 1u;
-        }
-        let left = sample_rgb_bytes(i32(x0), y);
-        if (x0 == x1) {
-            blurred = left;
-        } else {
-            let right = sample_rgb_bytes(i32(x1), y);
-            blurred = vec3<u32>((left.x + right.x) / 2u, (left.y + right.y) / 2u, (left.z + right.z) / 2u);
-        }
-    } else {
-        var sum = vec3<u32>(0u, 0u, 0u);
-        let span = i32(radius);
-        for (var dx = -24; dx <= 24; dx++) {
-            if (dx < -span || dx > span) {
-                continue;
-            }
-            sum += sample_rgb_bytes(x + dx, y);
-        }
-        let count = radius * 2u + 1u;
-        blurred = sum / count;
+        let x0 = x & ~1;
+        let x1 = min(x0 + 1, max_x);
+        lo = x0 - span;
+        hi = x1 + span;
     }
+    var sum = vec3<u32>(0u, 0u, 0u);
+    let count = u32(hi - lo + 1);
+    for (var sx = lo; sx <= hi; sx++) {
+        sum += sample_rgb_bytes(sx, y);
+    }
+    let blurred = sum / count;
     return bytes_out(restore_luma(src_rgb, blurred));
 }
 
