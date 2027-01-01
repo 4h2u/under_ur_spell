@@ -5572,47 +5572,63 @@ impl EditorApp {
         }
     }
 
-    /// Applies `spec` as a live preview on a copy of the base document.
-    pub(crate) fn update_live_effect_preview(&mut self, spec: EffectSpec) {
+    /// Applies `spec` as a live preview on the active layer of the base document.
+    ///
+    /// Returns `Some(wait)` when throttled so the caller can schedule an egui
+    /// repaint and guarantee the final slider value is never dropped on release.
+    pub(crate) fn update_live_effect_preview(
+        &mut self,
+        spec: EffectSpec,
+    ) -> Option<std::time::Duration> {
         if !self.show_effect_preview || self.doc.active_layer().is_group() {
             self.discard_live_effect_preview();
-            return;
+            return None;
         }
         let spec = spec.sanitized();
         let now = std::time::Instant::now();
-        let base_doc = match &mut self.live_effect_preview {
+        let (base_surface, base_selection) = match &mut self.live_effect_preview {
             Some(preview) => {
                 if preview.last_spec == spec {
-                    return;
+                    return None;
                 }
                 if !live_effect_preview_due(preview.last_update, now) {
-                    return;
+                    let elapsed = now.duration_since(preview.last_update);
+                    let remaining = LIVE_EFFECT_PREVIEW_INTERVAL.saturating_sub(elapsed);
+                    return Some(remaining.max(std::time::Duration::from_millis(1)));
                 }
                 preview.last_spec = spec;
                 preview.last_update = now;
-                preview.base.clone()
+                (
+                    preview.base.active_layer().surface.clone(),
+                    preview.base.selection().cloned(),
+                )
             }
             None => {
                 let base = self.doc.clone();
+                let surface = base.active_layer().surface.clone();
+                let selection = base.selection().cloned();
                 self.live_effect_preview = Some(LiveEffectPreview {
-                    base: base.clone(),
+                    base,
                     last_spec: spec,
                     last_update: now,
                 });
-                base
+                (surface, selection)
             }
         };
-        let Some((result, _gpu_error)) = self.compute_effect_surface_for(
-            &base_doc.active_layer().surface,
-            &spec,
-            base_doc.selection(),
-        ) else {
-            return;
+        let result = if spec.is_identity() {
+            base_surface
+        } else {
+            let Some((computed, _gpu_error)) =
+                self.compute_effect_surface_for(&base_surface, &spec, base_selection.as_ref())
+            else {
+                return None;
+            };
+            computed
         };
-        let mut doc = base_doc;
-        doc.active_layer_mut().surface = result;
-        self.doc = doc;
+        self.doc.active_layer_mut().surface = result;
         self.gpu_dirty = true;
+        self.clear_partial_upload();
+        None
     }
 
     pub(crate) fn close_transient_dialogs(&mut self) -> bool {
@@ -9284,6 +9300,88 @@ mod tests {
         app.update_live_effect_preview(spec1);
         assert!(app.live_effect_preview.is_none());
         assert_eq!(app.doc.active_layer().surface, base);
+    }
+
+    #[test]
+    fn live_effect_preview_causal_chains_throttle_undo_layer_and_save() {
+        let mut doc = Document::new(8, 8);
+        doc.active_layer_mut()
+            .surface
+            .fill(Rgba8::new(100, 120, 140, 255));
+        let mut app = EditorApp::test_new(doc);
+        let original = app.doc.active_layer().surface.clone();
+
+        // 1) Throttled slider release returns Some(wait) so UI schedules a repaint.
+        let spec_a = EffectSpec::BrightnessContrast {
+            brightness: 0.4,
+            contrast: 0.0,
+        };
+        let spec_b = EffectSpec::BrightnessContrast {
+            brightness: -0.4,
+            contrast: 0.0,
+        };
+        assert!(app.update_live_effect_preview(spec_a).is_none());
+        let wait = app.update_live_effect_preview(spec_b);
+        assert!(
+            wait.is_some(),
+            "throttled preview update must return a repaint wait duration"
+        );
+
+        // 2) Undo during active live preview must discard preview first so redo
+        // does not capture uncommitted preview pixels.
+        app.discard_live_effect_preview();
+        app.record_before_labeled("Edit 1");
+        app.doc
+            .active_layer_mut()
+            .surface
+            .fill(Rgba8::new(200, 50, 50, 255));
+        let after_edit1 = app.doc.active_layer().surface.clone();
+
+        app.update_live_effect_preview(spec_a);
+        assert_ne!(app.doc.active_layer().surface, after_edit1);
+        app.undo();
+        assert!(app.live_effect_preview.is_none());
+        assert_eq!(app.doc.active_layer().surface, original);
+        app.redo();
+        assert_eq!(
+            app.doc.active_layer().surface,
+            after_edit1,
+            "redo must restore Edit 1, not the discarded live preview"
+        );
+
+        // 3) Switching layer or changing layer opacity during live preview must
+        // keep the new layer state instead of rolling back to stale preview.base.
+        app.add_layer();
+        assert_eq!(app.doc.active_index(), 1);
+        app.update_live_effect_preview(spec_a);
+        app.set_active_path(&[0]);
+        assert!(app.live_effect_preview.is_none());
+        assert_eq!(app.doc.active_index(), 0);
+        app.update_live_effect_preview(spec_a);
+        app.set_active_layer_opacity(0.5);
+        assert!(app.live_effect_preview.is_none());
+        assert!((app.doc.active_layer().opacity - 0.5).abs() < 1e-5);
+
+        // 4) Saving during an active live preview must save the real base document,
+        // never uncommitted preview pixels.
+        app.set_active_layer_opacity(1.0);
+        let real_before_save = app.doc.active_layer().surface.clone();
+        app.update_live_effect_preview(EffectSpec::Invert);
+        assert_ne!(app.doc.active_layer().surface, real_before_save);
+        let tmp_path = std::env::temp_dir().join(format!(
+            "vpaint_live_preview_save_guard_{}.png",
+            std::process::id()
+        ));
+        app.save_to(&tmp_path);
+        assert!(app.live_effect_preview.is_none());
+        assert_eq!(app.doc.active_layer().surface, real_before_save);
+        let loaded = vpaint_io::load_image(&tmp_path).expect("load saved png");
+        let _ = std::fs::remove_file(&tmp_path);
+        assert_eq!(
+            loaded.active_layer().surface.pixels()[0],
+            real_before_save.pixels()[0],
+            "saved file must contain real layer pixels, not uncommitted live preview"
+        );
     }
     #[test]
     fn paint_dotnet_shortcut_table_is_corrected_and_conflict_free() {

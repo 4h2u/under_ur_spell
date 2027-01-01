@@ -3970,11 +3970,15 @@ impl EditorApp {
             return;
         }
         if self.doc.active_layer().is_group() {
+            self.discard_live_effect_preview();
+            self.effect_preview.clear();
             ui.label("Group selected: no preview (bitmap layers only).");
             return;
         }
         let spec = spec.sanitized();
-        self.update_live_effect_preview(spec);
+        if let Some(wait) = self.update_live_effect_preview(spec) {
+            ui.ctx().request_repaint_after(wait);
+        }
         ui.label(
             "Live preview active: the canvas shows the current effect — no history entry until \"Apply\" is pressed.",
         );

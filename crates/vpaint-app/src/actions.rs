@@ -568,6 +568,7 @@ impl EditorApp {
 
     /// Record a snapshot before a mutation and set the dirty flags.
     pub(crate) fn record_before_labeled(&mut self, label: impl Into<String>) {
+        self.discard_live_effect_preview();
         self.recolor_live = None;
         self.fill_live = None;
         self.selection_preview = None;
@@ -725,6 +726,7 @@ impl EditorApp {
                 format!("AI job running ({lock_label}) — cancel in the top bar before Undo.");
             return;
         }
+        self.discard_live_effect_preview();
         self.cancel_selection_preview();
         self.recolor_live = None;
         self.fill_live = None;
@@ -775,6 +777,7 @@ impl EditorApp {
                 format!("AI job running ({lock_label}) — cancel in the top bar before Redo.");
             return;
         }
+        self.discard_live_effect_preview();
         self.cancel_selection_preview();
         self.recolor_live = None;
         self.fill_live = None;
@@ -4731,6 +4734,7 @@ impl EditorApp {
     }
 
     pub(crate) fn set_active_path(&mut self, path: &[usize]) {
+        self.discard_live_effect_preview();
         self.recolor_live = None;
         self.fill_live = None;
         self.magic_wand_live = None;
@@ -5081,6 +5085,7 @@ impl EditorApp {
 
     /// Set the visibility of any tree node (the caller records history).
     pub(crate) fn set_layer_visible_at(&mut self, path: &[usize], visible: bool) {
+        self.discard_live_effect_preview();
         if let Some(layer) = crate::app::layer_at_path_mut(&mut self.doc, path) {
             layer.visible = visible;
             self.dirty = true;
@@ -5090,6 +5095,7 @@ impl EditorApp {
 
     /// Set the opacity of any tree node (the caller records history).
     pub(crate) fn set_layer_opacity_at(&mut self, path: &[usize], opacity: f32) {
+        self.discard_live_effect_preview();
         if let Some(layer) = crate::app::layer_at_path_mut(&mut self.doc, path) {
             layer.set_opacity(opacity);
             self.dirty = true;
@@ -5124,6 +5130,7 @@ impl EditorApp {
 
     /// Set the greyout tint color on any tree node (the caller records history).
     pub(crate) fn set_layer_greyout_color_at(&mut self, path: &[usize], color: [u8; 3]) {
+        self.discard_live_effect_preview();
         if let Some(layer) = crate::app::layer_at_path_mut(&mut self.doc, path) {
             layer.set_greyout_color(color);
             self.dirty = true;
@@ -5133,6 +5140,7 @@ impl EditorApp {
 
     /// Set the opacity of the active node (group or bitmap).
     pub(crate) fn set_active_layer_opacity(&mut self, opacity: f32) {
+        self.discard_live_effect_preview();
         let path = self.active_path();
         if let Some(layer) = crate::app::layer_at_path_mut(&mut self.doc, &path) {
             layer.set_opacity(opacity);
@@ -5143,6 +5151,7 @@ impl EditorApp {
 
     /// Set the blend mode of the active node.
     pub(crate) fn set_active_layer_blend(&mut self, mode: BlendMode) {
+        self.discard_live_effect_preview();
         let path = self.active_path();
         if let Some(layer) = crate::app::layer_at_path_mut(&mut self.doc, &path) {
             layer.set_blend_mode(mode);
@@ -6275,6 +6284,7 @@ impl EditorApp {
     }
 
     pub(crate) fn save_to(&mut self, path: &Path) {
+        self.discard_live_effect_preview();
         let mut saved_gif_bytes = None;
         let result = if is_project_path(path) && self.animation_frames.len() >= 2 {
             self.sync_animation_frame();
@@ -6387,6 +6397,7 @@ impl EditorApp {
 
     /// Saves the document as a Paint.NET container (no history change).
     pub(crate) fn save_pdn_to(&mut self, path: &Path) {
+        self.discard_live_effect_preview();
         match vpaint_io::save_pdn(&self.doc, path) {
             Ok(()) => {
                 self.error = None;
@@ -7933,6 +7944,7 @@ impl EditorApp {
     }
 
     fn sync_animation_frame(&mut self) {
+        self.discard_live_effect_preview();
         if let Some(frame) = self.animation_frames.get_mut(self.animation_index) {
             frame.document = self.doc.clone();
         }
