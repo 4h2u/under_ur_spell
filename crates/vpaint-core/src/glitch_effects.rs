@@ -1194,11 +1194,10 @@ pub fn cyberpsychosis(
             for x in 0..w {
                 let xi = x as i32;
                 let dst_idx = row_off + x;
-                let orig_a = src[dst_idx].a;
 
                 // Evaluate multi-scale block layers; finer layers paint over coarser ones
                 // so small crisp shards pop over larger corrupted macroblocks.
-                let mut picked: Option<(u8, u8, u8)> = None;
+                let mut picked: Option<Rgba8> = None;
                 for &(cw, ch, ox, oy, layer_weight, salt) in &layers {
                     let bx = (xi + ox).div_euclid(cw);
                     let by = (yi + oy).div_euclid(ch);
@@ -1291,37 +1290,79 @@ pub fn cyberpsychosis(
                         continue;
                     }
 
-                    // Pull scattered outer fragments slightly back toward the origin so they
-                    // carry dark/corrupted shards outward onto the surrounding area!
-                    let outer_t = if spread > 0.001 {
-                        ((dist - eff_radius * 0.55) / spread).clamp(0.0, 1.2)
-                    } else {
-                        0.0
-                    };
-                    let pull_px = outer_t * (spread * half_min * 0.48) * (0.45 + 0.55 * h2);
-                    let jitter_amp = (cw.max(ch) as f32) * 1.15;
-                    let jx = (h1 - 0.5) * 2.0 * jitter_amp;
-                    let jy = (h2 - 0.5) * 2.0 * jitter_amp;
+                    // Cut out a real textured patch from the source image rather than a flat color.
+                    // Outer shards pull back toward the origin so fragments from the focal subject
+                    // scatter visibly across surrounding areas (including transparent regions).
+                    let b_x0 = bx * cw - ox;
+                    let b_y0 = by * ch - oy;
+                    let mut lx = xi - b_x0;
+                    let ly = yi - b_y0;
+                    // Occasional horizontal flip on some shards for crisp glitch-cutout variety.
+                    if h3 > 0.84 {
+                        lx = cw - 1 - lx;
+                    }
 
-                    let sx = (b_cx - dir_x * pull_px + jx)
-                        .round()
-                        .clamp(0.0, (w - 1) as f32) as usize;
-                    let sy = (b_cy - dir_y * pull_px + jy)
-                        .round()
-                        .clamp(0.0, (h - 1) as f32) as usize;
+                    let excess_dist = (dist - eff_radius * 0.35).max(0.0);
+                    let radial_pull = excess_dist * half_min * (0.72 + 0.48 * h2);
+                    let jitter_amp = (cw.max(ch) as f32) * 1.45;
+                    let mut shift_x = -dir_x * radial_pull + (h1 - 0.5) * 2.0 * jitter_amp;
+                    let mut shift_y = -dir_y * radial_pull + (h2 - 0.5) * 2.0 * jitter_amp;
+                    // Ensure even core blocks visibly detach from their original position.
+                    let min_shift = (cw.min(ch) as f32 * 0.38).max(2.0);
+                    if shift_x.hypot(shift_y) < min_shift {
+                        let a = h0 * std::f32::consts::TAU;
+                        shift_x = a.cos() * min_shift;
+                        shift_y = a.sin() * min_shift;
+                    }
+
+                    let max_x0 = (w as i32 - cw).max(0);
+                    let max_y0 = (h as i32 - ch).max(0);
+                    let src_x0 = (b_x0 as f32 + shift_x).round() as i32;
+                    let src_y0 = (b_y0 as f32 + shift_y).round() as i32;
+                    let sx = (src_x0.clamp(0, max_x0) + lx).clamp(0, w as i32 - 1) as usize;
+                    let sy = (src_y0.clamp(0, max_y0) + ly).clamp(0, h as i32 - 1) as usize;
                     let sample = src[sy * w + sx];
 
-                    // Subtle per-block digital tonal pop + configurable hue shift/jitter.
-                    let tone_gain = 0.84 + h3 * 0.34;
+                    // Skip completely transparent source pixels so empty space does not erase
+                    // visible artwork or hide coarser visible shards beneath.
+                    if sample.a == 0 {
+                        continue;
+                    }
+
+                    // Subtle per-block tonal pop + configurable hue shift/jitter while preserving
+                    // the cutout's full internal image detail.
+                    let tone_gain = 0.93 + h3 * 0.14;
                     let block_hue = hue_shift + (h1 - 0.5) * 360.0 * hue_jitter;
-                    picked = Some(cyber_rotate_hue_rgb(
+                    let (r, g, b) = cyber_rotate_hue_rgb(
                         sample.r, sample.g, sample.b, block_hue, tone_gain,
-                    ));
+                    );
+                    picked = Some(Rgba8::new(r, g, b, sample.a));
                 }
 
-                if let Some((r, g, b)) = picked {
+                if let Some(shard) = picked {
+                    let dst = src[dst_idx];
+                    let final_px = if dst.a == 0 || shard.a >= dst.a {
+                        shard
+                    } else {
+                        // Soft source-over blend when a semi-transparent shard edge lands on
+                        // a more opaque destination pixel.
+                        let sa = shard.a as f32 / 255.0;
+                        let da = dst.a as f32 / 255.0;
+                        let out_a = sa + da * (1.0 - sa);
+                        let inv = if out_a > 1e-5 { 1.0 / out_a } else { 0.0 };
+                        let blend = |sc: u8, dc: u8| -> u8 {
+                            (((sc as f32 * sa + dc as f32 * da * (1.0 - sa)) * inv) + 0.5)
+                                .clamp(0.0, 255.0) as u8
+                        };
+                        Rgba8::new(
+                            blend(shard.r, dst.r),
+                            blend(shard.g, dst.g),
+                            blend(shard.b, dst.b),
+                            (out_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+                        )
+                    };
                     unsafe {
-                        *base_ptr.add(dst_idx) = Rgba8::new(r, g, b, orig_a);
+                        *base_ptr.add(dst_idx) = final_px;
                     }
                 }
             }
@@ -1649,6 +1690,52 @@ mod tests {
             neutral.pixels(),
             shifted.pixels(),
             "hue shift/jitter should visibly recolor corrupted blocks"
+        );
+    }
+
+    #[test]
+    fn cyberpsychosis_scatters_textured_cutouts_onto_transparent_areas() {
+        let width = 128u32;
+        let height = 128u32;
+        let mut pixels = vec![Rgba8::new(0, 0, 0, 0); (width * height) as usize];
+        // Draw a detailed striped circle in the center surrounded by full transparency.
+        for y in 0..height {
+            for x in 0..width {
+                let dx = x as f32 - 64.0;
+                let dy = y as f32 - 64.0;
+                if dx.hypot(dy) <= 22.0 {
+                    let stripe = if ((x + y) / 2) % 2 == 0 { 240 } else { 30 };
+                    pixels[(y * width + x) as usize] = Rgba8::new(stripe, 90, 255 - stripe, 255);
+                }
+            }
+        }
+        let input = Surface::from_pixels(width, height, pixels).expect("size");
+        let out = cyberpsychosis(&input, 0, 0, 0.5, 0.5, 0.32, 0.45, 12, 0.92, 0.0, 0.0, 3);
+
+        // Verify opaque shards actually spread into the originally transparent ring (dist > 26).
+        let mut transparent_hits = 0usize;
+        let mut unique_colors = std::collections::HashSet::new();
+        for y in 0..height {
+            for x in 0..width {
+                let dx = x as f32 - 64.0;
+                let dy = y as f32 - 64.0;
+                if dx.hypot(dy) > 26.0 {
+                    let p = out.pixels()[(y * width + x) as usize];
+                    if p.a > 0 {
+                        transparent_hits += 1;
+                        unique_colors.insert((p.r, p.g, p.b));
+                    }
+                }
+            }
+        }
+        assert!(
+            transparent_hits > 60,
+            "expected shards to scatter onto transparent area, got only {transparent_hits} px"
+        );
+        assert!(
+            unique_colors.len() >= 4,
+            "expected textured multi-color cutouts, got only {} unique colors",
+            unique_colors.len()
         );
     }
 }
