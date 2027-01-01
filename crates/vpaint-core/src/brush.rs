@@ -923,15 +923,21 @@ pub enum SymmetryMode {
     Vertical,
     Horizontal,
     Both,
+    DiagonalMain,
+    DiagonalAnti,
+    DiagonalBoth,
     Radial,
 }
 
 impl SymmetryMode {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 8] = [
         Self::Off,
         Self::Vertical,
         Self::Horizontal,
         Self::Both,
+        Self::DiagonalMain,
+        Self::DiagonalAnti,
+        Self::DiagonalBoth,
         Self::Radial,
     ];
 
@@ -943,6 +949,9 @@ impl SymmetryMode {
             Self::Vertical => "Vertical",
             Self::Horizontal => "Horizontal",
             Self::Both => "Both",
+            Self::DiagonalMain => "Diagonal (\\)",
+            Self::DiagonalAnti => "Diagonal (/)",
+            Self::DiagonalBoth => "Diagonal (X)",
             Self::Radial => "Radial",
         }
     }
@@ -964,9 +973,9 @@ pub fn symmetry_points(
     mode: SymmetryMode,
     radial_segments: u8,
 ) -> Vec<Point> {
+    let clamp_i32 = |v: i64| -> i32 { v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32 };
     let mirror = |coord: i32, axis_coord: i32| -> i32 {
-        (2 * i64::from(axis_coord) - i64::from(coord))
-            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+        clamp_i32(2 * i64::from(axis_coord) - i64::from(coord))
     };
     match mode {
         SymmetryMode::Off => vec![point],
@@ -980,6 +989,40 @@ pub fn symmetry_points(
                 Point::new(mx, point.y),
                 Point::new(point.x, my),
                 Point::new(mx, my),
+            ]
+        }
+        SymmetryMode::DiagonalMain => {
+            let dx = i64::from(point.x) - i64::from(axis.x);
+            let dy = i64::from(point.y) - i64::from(axis.y);
+            vec![
+                point,
+                Point::new(
+                    clamp_i32(i64::from(axis.x) + dy),
+                    clamp_i32(i64::from(axis.y) + dx),
+                ),
+            ]
+        }
+        SymmetryMode::DiagonalAnti => {
+            let dx = i64::from(point.x) - i64::from(axis.x);
+            let dy = i64::from(point.y) - i64::from(axis.y);
+            vec![
+                point,
+                Point::new(
+                    clamp_i32(i64::from(axis.x) - dy),
+                    clamp_i32(i64::from(axis.y) - dx),
+                ),
+            ]
+        }
+        SymmetryMode::DiagonalBoth => {
+            let dx = i64::from(point.x) - i64::from(axis.x);
+            let dy = i64::from(point.y) - i64::from(axis.y);
+            let ax = i64::from(axis.x);
+            let ay = i64::from(axis.y);
+            vec![
+                point,
+                Point::new(clamp_i32(ax + dy), clamp_i32(ay + dx)),
+                Point::new(clamp_i32(ax - dy), clamp_i32(ay - dx)),
+                Point::new(clamp_i32(ax - dx), clamp_i32(ay - dy)),
             ]
         }
         SymmetryMode::Radial => {
@@ -3449,12 +3492,15 @@ mod tests {
     #[test]
     fn symmetry_mode_points_and_serde_roundtrip() {
         assert_eq!(SymmetryMode::ALL.len(), SymmetryMode::COUNT);
-        assert_eq!(SymmetryMode::COUNT, 5);
+        assert_eq!(SymmetryMode::COUNT, 8);
         assert_eq!(SymmetryMode::default(), SymmetryMode::Off);
         assert_eq!(SymmetryMode::Off.label(), "Off");
         assert_eq!(SymmetryMode::Vertical.label(), "Vertical");
         assert_eq!(SymmetryMode::Horizontal.label(), "Horizontal");
         assert_eq!(SymmetryMode::Both.label(), "Both");
+        assert_eq!(SymmetryMode::DiagonalMain.label(), "Diagonal (\\)");
+        assert_eq!(SymmetryMode::DiagonalAnti.label(), "Diagonal (/)");
+        assert_eq!(SymmetryMode::DiagonalBoth.label(), "Diagonal (X)");
         assert_eq!(SymmetryMode::Radial.label(), "Radial");
         assert_eq!(format!("{}", SymmetryMode::Radial), "Radial");
         for mode in SymmetryMode::ALL {
@@ -3481,6 +3527,26 @@ mod tests {
                 Point::new(40, 30),
                 Point::new(60, 50),
                 Point::new(40, 50),
+            ]
+        );
+        // Diagonal (\): (dx=+10, dy=-10) -> (ax+dy, ay+dx) = (40, 50)
+        assert_eq!(
+            symmetry_points(p, axis, SymmetryMode::DiagonalMain, 4),
+            vec![p, Point::new(40, 50)]
+        );
+        // Diagonal (/): (60, 40) (dx=+10, dy=0) -> (ax-dy, ay-dx) = (50, 30)
+        assert_eq!(
+            symmetry_points(Point::new(60, 40), axis, SymmetryMode::DiagonalAnti, 4),
+            vec![Point::new(60, 40), Point::new(50, 30)]
+        );
+        // Diagonal (X): (60, 40) -> (60,40), (50,50), (50,30), (40,40)
+        assert_eq!(
+            symmetry_points(Point::new(60, 40), axis, SymmetryMode::DiagonalBoth, 4),
+            vec![
+                Point::new(60, 40),
+                Point::new(50, 50),
+                Point::new(50, 30),
+                Point::new(40, 40),
             ]
         );
 

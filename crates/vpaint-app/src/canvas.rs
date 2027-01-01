@@ -3716,6 +3716,23 @@ impl EditorApp {
                     egui::pos2(image_rect.right(), axis_screen.y),
                 );
             }
+            vpaint_core::SymmetryMode::DiagonalMain => {
+                let max_len = image_rect.width().hypot(image_rect.height()) + 2.0;
+                let d = egui::vec2(max_len, max_len);
+                draw_guide(axis_screen - d, axis_screen + d);
+            }
+            vpaint_core::SymmetryMode::DiagonalAnti => {
+                let max_len = image_rect.width().hypot(image_rect.height()) + 2.0;
+                let d = egui::vec2(max_len, -max_len);
+                draw_guide(axis_screen - d, axis_screen + d);
+            }
+            vpaint_core::SymmetryMode::DiagonalBoth => {
+                let max_len = image_rect.width().hypot(image_rect.height()) + 2.0;
+                let d1 = egui::vec2(max_len, max_len);
+                let d2 = egui::vec2(max_len, -max_len);
+                draw_guide(axis_screen - d1, axis_screen + d1);
+                draw_guide(axis_screen - d2, axis_screen + d2);
+            }
             vpaint_core::SymmetryMode::Radial => {
                 let segments = self.symmetry_radial_segments.clamp(2, 16) as usize;
                 let max_len = image_rect.width().hypot(image_rect.height()) + 2.0;
