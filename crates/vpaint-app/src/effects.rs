@@ -3996,20 +3996,42 @@ impl EditorApp {
             "Live preview active: the canvas shows the current effect — no history entry until \"Apply\" is pressed.",
         );
 
-        // Optional mini preview from the base document (stable surface,
-        // so the thumbnail cache hits).
-        let (base_surface, base_selection) = match &self.live_effect_preview {
-            Some(preview) => (
-                &preview.base.active_layer().surface,
-                preview.base.selection(),
-            ),
-            None => (&self.doc.active_layer().surface, self.doc.selection()),
-        };
-        let (preview_width, preview_height) =
-            crate::preview::preview_dimensions(base_surface.width(), base_surface.height());
-        let texture = self
-            .effect_preview
-            .texture(ui.ctx(), base_surface, base_selection, &spec);
+        // When live canvas preview is active, derive the mini-preview directly
+        // from the already-computed canvas layer so both match 100% and we avoid
+        // running the effect a second time on a downscaled copy.
+        let (preview_width, preview_height, texture, preview_label) =
+            if self.live_effect_preview.is_some() {
+                let live_surface = &self.doc.active_layer().surface;
+                let (pw, ph) = crate::preview::preview_dimensions(
+                    live_surface.width(),
+                    live_surface.height(),
+                );
+                let tex = self
+                    .effect_preview
+                    .texture_from_surface(ui.ctx(), live_surface);
+                (
+                    pw,
+                    ph,
+                    tex,
+                    format!("Mini preview: {pw}×{ph} (matches live canvas)"),
+                )
+            } else {
+                let (base_surface, base_selection) =
+                    (&self.doc.active_layer().surface, self.doc.selection());
+                let (pw, ph) = crate::preview::preview_dimensions(
+                    base_surface.width(),
+                    base_surface.height(),
+                );
+                let tex = self
+                    .effect_preview
+                    .texture(ui.ctx(), base_surface, base_selection, &spec);
+                (
+                    pw,
+                    ph,
+                    tex,
+                    format!("Mini preview: {pw}×{ph} (CPU, optional)"),
+                )
+            };
         match texture {
             Some(texture) if preview_width > 0 && preview_height > 0 => {
                 let texture_size = egui::vec2(preview_width as f32, preview_height as f32);
@@ -4019,9 +4041,7 @@ impl EditorApp {
                     .min(1.0);
                 let size = texture_size * scale;
                 ui.add(egui::Image::new((texture, size)));
-                ui.label(format!(
-                    "Mini preview: {preview_width}×{preview_height} (CPU, optional)"
-                ));
+                ui.label(preview_label);
             }
             _ => {
                 ui.label("Mini preview not available (empty layer?).");

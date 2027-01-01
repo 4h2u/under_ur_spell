@@ -2882,6 +2882,8 @@ pub(crate) struct EditorApp {
     pub(crate) recent_effects: Vec<crate::effect_menu::EffectMenuId>,
     /// User-favorited effect-menu entries, preserved in insertion order.
     pub(crate) favorite_effects: Vec<crate::effect_menu::EffectMenuId>,
+    /// Screen rect of the active hover favorite popout beside the Effects menu (prevents menu close and canvas bleed).
+    pub(crate) fav_popout_rect: Option<egui::Rect>,
     /// Active live preview (canvas) with the base document.
     pub(crate) live_effect_preview: Option<LiveEffectPreview>,
     /// Active live gradient drag preview (snapshots only the active layer surface).
@@ -3711,6 +3713,7 @@ impl EditorApp {
             last_effect: None,
             recent_effects,
             favorite_effects,
+            fav_popout_rect: None,
             live_effect_preview: None,
             gradient_preview: None,
             show_layer_properties_dialog: false,

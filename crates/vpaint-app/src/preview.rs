@@ -168,12 +168,54 @@ impl PreviewKey {
 #[derive(Default)]
 pub(crate) struct EffectPreview {
     key: Option<PreviewKey>,
+    surface_key: Option<(vpaint_core::SurfaceRevision, u32, u32)>,
     texture: Option<egui::TextureHandle>,
     cached_base: Option<(vpaint_core::SurfaceRevision, (u32, u32), Surface)>,
     cached_selection: Option<(Option<vpaint_core::SelectionRevision>, (u32, u32), Option<Selection>)>,
 }
 
 impl EffectPreview {
+    /// Returns the texture id for a downscaled copy of an already-computed
+    /// surface (e.g. the live canvas layer), cached by `(revision, width, height)`.
+    pub(crate) fn texture_from_surface(
+        &mut self,
+        ctx: &egui::Context,
+        surface: &Surface,
+    ) -> Option<egui::TextureId> {
+        if surface.width() == 0 || surface.height() == 0 {
+            return None;
+        }
+        let skey = (surface.revision(), surface.width(), surface.height());
+        if self.surface_key == Some(skey)
+            && let Some(texture) = &self.texture
+        {
+            return Some(texture.id());
+        }
+        let (pw, ph) = preview_dimensions(surface.width(), surface.height());
+        let owned;
+        let display_surface = if (pw, ph) == (surface.width(), surface.height()) {
+            surface
+        } else {
+            owned = surface.resampled(pw, ph, ResampleFilter::Bilinear);
+            &owned
+        };
+        let size = [display_surface.width() as usize, display_surface.height() as usize];
+        let image = egui::ColorImage::from_rgba_unmultiplied(size, display_surface.as_bytes());
+        match &mut self.texture {
+            Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
+            None => {
+                self.texture = Some(ctx.load_texture(
+                    "vpaint-effect-preview",
+                    image,
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
+        }
+        self.surface_key = Some(skey);
+        self.key = None;
+        self.texture.as_ref().map(|texture| texture.id())
+    }
+
     /// Returns the texture id of the current preview (or `None` when no
     /// preview is possible, for example an empty surface).
     pub(crate) fn texture(
@@ -230,6 +272,7 @@ impl EffectPreview {
             }
         }
         self.key = Some(key);
+        self.surface_key = None;
         self.texture.as_ref().map(|texture| texture.id())
     }
 
@@ -247,6 +290,7 @@ impl EffectPreview {
     /// Drops the cache (for example when a dialog closes).
     pub(crate) fn clear(&mut self) {
         self.key = None;
+        self.surface_key = None;
         self.texture = None;
         self.cached_base = None;
         self.cached_selection = None;
@@ -688,6 +732,65 @@ mod tests {
         preview.clear();
         assert!(!preview.is_cached_for(&base, None, &EffectSpec::Grayscale));
     }
+
+    #[test]
+    fn texture_from_surface_caches_by_revision_and_updates_on_change() {
+        let ctx = egui::Context::default();
+        let mut preview = EffectPreview::default();
+
+        // Empty surface returns None without populating surface_key.
+        let empty = Surface::new(0, 0, Rgba8::BLACK);
+        assert!(preview.texture_from_surface(&ctx, &empty).is_none());
+        assert!(preview.surface_key.is_none());
+
+        // Large surface is downscaled and cached by (revision, w, h).
+        let mut live = gradient_surface(320, 240);
+        let first = preview.texture_from_surface(&ctx, &live);
+        assert!(first.is_some());
+        let first_key = preview.surface_key;
+        assert_eq!(first_key, Some((live.revision(), 320, 240)));
+        assert!(preview.key.is_none());
+
+        // Repeated call with identical revision hits cache cleanly.
+        let second = preview.texture_from_surface(&ctx, &live);
+        assert_eq!(first, second);
+        assert_eq!(preview.surface_key, first_key);
+
+        // Mutating the surface bumps revision and updates the cache key.
+        live.set(Point::new(10, 10), Rgba8::RED);
+        let third = preview.texture_from_surface(&ctx, &live);
+        assert_eq!(first, third, "reuses the existing TextureHandle in place");
+        assert_ne!(preview.surface_key, first_key);
+        let mutated_key = preview.surface_key;
+
+        // Replacing with a new effect result (different Surface identity) updates cache key.
+        let displaced = vpaint_core::apply_effect(
+            &live,
+            &EffectSpec::DisplacementMap {
+                scale_x: 24.0,
+                scale_y: 12.0,
+                frequency: 6.0,
+                seed: 1,
+            },
+        );
+        assert!(preview.texture_from_surface(&ctx, &displaced).is_some());
+        assert_ne!(preview.surface_key, mutated_key);
+        assert!(preview.key.is_none());
+
+        // Calling texture() invalidates surface_key and switches back to spec cache.
+        assert!(
+            preview
+                .texture(&ctx, &live, None, &EffectSpec::Invert)
+                .is_some()
+        );
+        assert!(preview.surface_key.is_none());
+        assert!(preview.is_cached_for(&live, None, &EffectSpec::Invert));
+
+        preview.clear();
+        assert!(preview.surface_key.is_none());
+        assert!(preview.key.is_none());
+    }
+
     #[test]
     fn glow_preview_matches_cpu_reference_and_identity() {
         let base = gradient_surface(300, 120);

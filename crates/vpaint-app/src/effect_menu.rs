@@ -1294,6 +1294,7 @@ impl EditorApp {
                             effect_resp.hovered() || effect_resp.has_focus(),
                             accent,
                             id.label(),
+                            &mut self.fav_popout_rect,
                         ) {
                             self.toggle_favorite_effect(id);
                         }
@@ -1936,14 +1937,15 @@ fn favorite_icon_hover_popout(
     effect_hovered: bool,
     accent: egui::Color32,
     label: &str,
+    out_popout_rect: &mut Option<egui::Rect>,
 ) -> bool {
     let tab_w = 32.0;
     let tab_h = effect_rect.height().max(26.0);
     let screen = ui.ctx().screen_rect();
-    let tab_x = if anchor_right_x + 4.0 + tab_w <= screen.max.x {
-        anchor_right_x + 4.0
+    let tab_x = if anchor_right_x + 2.0 + tab_w <= screen.max.x {
+        anchor_right_x + 2.0
     } else {
-        (effect_rect.min.x - 4.0 - tab_w).max(screen.min.x)
+        (effect_rect.min.x - 2.0 - tab_w).max(screen.min.x)
     };
     let tab_rect = egui::Rect::from_min_size(
         egui::pos2(tab_x, effect_rect.min.y),
@@ -1967,10 +1969,12 @@ fn favorite_icon_hover_popout(
 
     let bg = ui.visuals().window_fill().gamma_multiply(visibility);
     let mut clicked = false;
-    egui::Area::new(row_id.with("fav_popout"))
-        .order(egui::Order::Tooltip)
-        .fixed_pos(tab_rect.min)
+    let area_resp = egui::Area::new(row_id.with("fav_popout"))
+        .order(egui::Order::Foreground)
+        .movable(false)
         .interactable(true)
+        .sense(egui::Sense::hover())
+        .fixed_pos(tab_rect.min)
         .show(ui.ctx(), |ui| {
             egui::Frame::NONE
                 .fill(bg)
@@ -2018,6 +2022,11 @@ fn favorite_icon_hover_popout(
                     }
                 });
         });
+    let combined = area_resp.response.rect.union(tab_rect);
+    *out_popout_rect = Some(match *out_popout_rect {
+        Some(existing) => existing.union(combined),
+        None => combined,
+    });
     clicked
 }
 
@@ -2429,5 +2438,194 @@ mod tests {
                 app.show_effects_menu(ui);
             });
         });
+    }
+
+    fn find_text_center_in_shape(shape: &egui::Shape, needle: &str) -> Option<egui::Pos2> {
+        match shape {
+            egui::Shape::Text(text) if text.galley.text() == needle => {
+                Some(text.visual_bounding_rect().center())
+            }
+            egui::Shape::Vec(shapes) => shapes
+                .iter()
+                .find_map(|s| find_text_center_in_shape(s, needle)),
+            _ => None,
+        }
+    }
+
+    fn find_text_center(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::Pos2> {
+        shapes
+            .iter()
+            .find_map(|clipped| find_text_center_in_shape(&clipped.shape, needle))
+    }
+
+    #[test]
+    fn clicking_hover_favorite_popout_toggles_favorite_and_keeps_menu_open() {
+        let mut doc = vpaint_core::Document::new(64, 64);
+        doc.active_layer_mut()
+            .surface
+            .fill(vpaint_core::Rgba8::WHITE);
+        let original_pixels = doc.active_layer().surface.pixels().to_vec();
+
+        let mut app = EditorApp::test_new(doc);
+        app.tool = vpaint_core::Tool::Brush;
+        app.color = vpaint_core::Rgba8::RED;
+        app.brush.radius = 6.0;
+        app.fit_pending = false;
+        app.fit_retry_frames = 0;
+
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+        let mut time = 0.0_f64;
+
+        let run_frame = |app: &mut EditorApp,
+                         ctx: &egui::Context,
+                         time: &mut f64,
+                         events: Vec<egui::Event>| {
+            *time += 0.2;
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(*time),
+                events,
+                ..Default::default()
+            };
+            ctx.run(raw, |ctx| {
+                app.menu_bar(ctx);
+                app.canvas(ctx);
+            })
+        };
+
+        // 1. Initial frame to locate the "Effects" menu button.
+        let out = run_frame(&mut app, &ctx, &mut time, vec![]);
+        let effects_btn =
+            find_text_center(&out.shapes, "Effects").expect("Effects menu button present");
+
+        // 2. Open the "Effects" menu (press + release + layout frame).
+        let _ = run_frame(
+            &mut app,
+            &ctx,
+            &mut time,
+            vec![
+                egui::Event::PointerMoved(effects_btn),
+                egui::Event::PointerButton {
+                    pos: effects_btn,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = run_frame(
+            &mut app,
+            &ctx,
+            &mut time,
+            vec![egui::Event::PointerButton {
+                pos: effects_btn,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let out = run_frame(&mut app, &ctx, &mut time, vec![]);
+
+        // 3. Hover the Dither category button to open its submenu.
+        let dither_cat = find_text_center(&out.shapes, EffectCategory::Dither.label())
+            .expect("Dither category present");
+        let _ = run_frame(
+            &mut app,
+            &ctx,
+            &mut time,
+            vec![egui::Event::PointerMoved(dither_cat)],
+        );
+        let _ = run_frame(&mut app, &ctx, &mut time, vec![]);
+        let out = run_frame(&mut app, &ctx, &mut time, vec![]);
+
+        // 4. Hover the Bayer effect row to reveal its floating favorite popout.
+        let target = EffectMenuId::Bayer;
+        let effect_pos =
+            find_text_center(&out.shapes, target.label()).expect("Bayer effect row present");
+        let _ = run_frame(
+            &mut app,
+            &ctx,
+            &mut time,
+            vec![egui::Event::PointerMoved(effect_pos)],
+        );
+        let _ = run_frame(&mut app, &ctx, &mut time, vec![]);
+        let _ = run_frame(&mut app, &ctx, &mut time, vec![]);
+        let pop_rect = app
+            .fav_popout_rect
+            .expect("floating favorite popout rect recorded on hover");
+        let pop_center = pop_rect.center();
+
+        // 5. Move onto the popout and click once to add Favorite.
+        let _ = run_frame(
+            &mut app,
+            &ctx,
+            &mut time,
+            vec![egui::Event::PointerMoved(pop_center)],
+        );
+        let _ = run_frame(
+            &mut app,
+            &ctx,
+            &mut time,
+            vec![egui::Event::PointerButton {
+                pos: pop_center,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let _ = run_frame(
+            &mut app,
+            &ctx,
+            &mut time,
+            vec![egui::Event::PointerButton {
+                pos: pop_center,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+
+        assert!(
+            app.favorite_effects.contains(&target),
+            "clicking hover favorite popout must add {target:?} to favorites"
+        );
+        assert!(
+            app.fav_popout_rect.is_some(),
+            "Effects menu and favorite popout must remain open after toggling favorite"
+        );
+        assert_eq!(
+            app.doc.active_layer().surface.pixels(),
+            original_pixels.as_slice(),
+            "clicking favorite popout must not leak brush paint onto canvas"
+        );
+
+        // 6. Click a second time to remove Favorite.
+        let _ = run_frame(
+            &mut app,
+            &ctx,
+            &mut time,
+            vec![egui::Event::PointerButton {
+                pos: pop_center,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let _ = run_frame(
+            &mut app,
+            &ctx,
+            &mut time,
+            vec![egui::Event::PointerButton {
+                pos: pop_center,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(
+            !app.favorite_effects.contains(&target),
+            "clicking hover favorite popout again must remove {target:?} from favorites"
+        );
     }
 }

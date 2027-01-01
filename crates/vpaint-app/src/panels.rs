@@ -968,6 +968,22 @@ impl super::app::EditorApp {
                         }
                     });
 
+                    let prev_fav_popout_rect = self.fav_popout_rect.take();
+                    if let Some(pop_rect) = prev_fav_popout_rect {
+                        let ptr = ui
+                            .ctx()
+                            .input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()));
+                        if ptr.is_some_and(|p| pop_rect.contains(p)) {
+                            let bar_id = ui.id();
+                            let mut bar_state = egui::menu::BarState::load(ui.ctx(), bar_id);
+                            if let Some(root) = bar_state.as_mut() {
+                                let mut ms = root.menu_state.write();
+                                ms.rect = ms.rect.union(pop_rect);
+                                drop(ms);
+                                bar_state.store(ui.ctx(), bar_id);
+                            }
+                        }
+                    }
                     ui.menu_button("Effects", |ui| {
                         let effect_dialog_open = self.any_effect_or_ai_dialog_open();
                         if ui

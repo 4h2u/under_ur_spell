@@ -3561,7 +3561,9 @@ impl EditorApp {
                 self.liquify_options.radius,
                 self.zoom,
             )
-            && let Some(pointer) = response.hover_pos().filter(|p| rect.contains(*p))
+            && let Some(pointer) = response.hover_pos().filter(|p| {
+                rect.contains(*p) && !self.fav_popout_rect.is_some_and(|r| r.contains(*p))
+            })
         {
             let stroke = egui::Stroke::new(1.5_f32, self.accent_color());
             let uses_v2 = matches!(self.tool, Tool::Brush)
@@ -4280,6 +4282,15 @@ impl EditorApp {
         response: &egui::Response,
         rect: egui::Rect,
     ) {
+        // Ignore canvas clicks/hovers while the pointer is over the Effects favorite popout tab.
+        if self.stroke.is_none()
+            && let Some(pop_rect) = self.fav_popout_rect
+            && ctx
+                .input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()))
+                .is_some_and(|p| pop_rect.contains(p))
+        {
+            return;
+        }
         // Robust middle-mouse pan (drag > 4 px or middle+scroll) vs. short-click Krita-style color popup toggle.
         let modal_blocking = self.any_non_text_dialog_open() || self.show_text_dialog;
         let (
