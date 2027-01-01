@@ -70,7 +70,7 @@ impl EditLock {
 impl EditorApp {
     /// Returns the active interactive GUI edit lock, if any.
     pub(crate) fn active_gui_lock(&self) -> Option<EditLock> {
-        if self.live_effect_preview.is_some() {
+        if self.live_effect_preview.is_some() || self.workchain_live_preview.is_some() {
             return Some(EditLock::LiveEffectPreview);
         }
         if self.stroke.is_some()

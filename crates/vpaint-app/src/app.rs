@@ -209,9 +209,9 @@ impl FileDialog {
             Self::ExportPdf => &["pdf"],
             Self::SavePdn => &["pdn"],
             Self::ImportFont => &["ttf", "otf"],
-            Self::ReferenceImage
-            | Self::ReferenceDockerImage
-            | Self::ImportSpriteSheet => &["png", "jpg", "jpeg", "webp", "bmp", "gif"],
+            Self::ReferenceImage | Self::ReferenceDockerImage | Self::ImportSpriteSheet => {
+                &["png", "jpg", "jpeg", "webp", "bmp", "gif"]
+            }
             Self::ExportSvg => &["svg"],
             Self::SaveMacro | Self::LoadMacro => &["json"],
             Self::ExportSpriteSheet => &["png"],
@@ -987,6 +987,14 @@ pub(crate) struct LiveEffectPreview {
     /// State before the preview; restored on Apply/Cancel.
     pub(crate) base: Document,
     pub(crate) last_spec: EffectSpec,
+    pub(crate) last_update: std::time::Instant,
+}
+
+/// Live preview for the Workchain builder: base document + last applied classical chain.
+pub(crate) struct WorkchainLivePreview {
+    /// State before the preview; restored on Apply/Cancel/Close.
+    pub(crate) base: Document,
+    pub(crate) last_specs: Vec<EffectSpec>,
     pub(crate) last_update: std::time::Instant,
 }
 
@@ -2886,6 +2894,8 @@ pub(crate) struct EditorApp {
     pub(crate) fav_popout_rect: Option<egui::Rect>,
     /// Active live preview (canvas) with the base document.
     pub(crate) live_effect_preview: Option<LiveEffectPreview>,
+    /// Active live preview for the Workchain builder.
+    pub(crate) workchain_live_preview: Option<WorkchainLivePreview>,
     /// Active live gradient drag preview (snapshots only the active layer surface).
     pub(crate) gradient_preview: Option<GradientPreview>,
     /// “Layer properties” and “Image information” dialogs.
@@ -3416,6 +3426,9 @@ impl EditorApp {
         app.plugin_host = crate::plugins::PluginHost::load_default_in(
             app.portable.as_ref().map(|paths| paths.root.as_path()),
         );
+        if let Some(dir) = vpaint_headless::default_workflows_dir() {
+            app.mcp_workchains.refresh_from_dir(&dir);
+        }
         for path in initial_paths {
             app.load_path(path);
         }
@@ -3715,6 +3728,7 @@ impl EditorApp {
             favorite_effects,
             fav_popout_rect: None,
             live_effect_preview: None,
+            workchain_live_preview: None,
             gradient_preview: None,
             show_layer_properties_dialog: false,
             layer_properties: LayerPropertiesState::default(),
@@ -5349,15 +5363,12 @@ impl EditorApp {
         } else {
             None
         };
-        let onion_surfaces = if dirty
-            && !self.softproof
-            && self.onion_skin
-            && !self.animation_playing
-        {
-            self.active_onion_ghost_surfaces()
-        } else {
-            Vec::new()
-        };
+        let onion_surfaces =
+            if dirty && !self.softproof && self.onion_skin && !self.animation_playing {
+                self.active_onion_ghost_surfaces()
+            } else {
+                Vec::new()
+            };
         let onion_ghosts: Vec<vpaint_gpu::OnionGhost<'_>> = onion_surfaces
             .iter()
             .map(|(surface, opacity, tint)| vpaint_gpu::OnionGhost {
@@ -5543,6 +5554,7 @@ impl EditorApp {
         self.discard_advanced_transform_preview();
         self.discard_layer_styles_preview();
         self.discard_color_studio_preview();
+        self.discard_workchain_live_preview();
         if let Some(preview) = self.live_effect_preview.take() {
             let old_size = (self.doc.width(), self.doc.height());
             self.doc = preview.base;
@@ -5558,6 +5570,9 @@ impl EditorApp {
     pub(crate) fn finish_live_effect_preview(&mut self) {
         if !self.any_effect_dialog_open() && self.live_effect_preview.is_some() {
             self.discard_live_effect_preview();
+        }
+        if !self.show_mcp_workchains_dialog && self.workchain_live_preview.is_some() {
+            self.discard_workchain_live_preview();
         }
         if !self.krita_suite.transform.open && self.krita_suite.transform.preview_base.is_some() {
             self.discard_advanced_transform_preview();
@@ -5877,6 +5892,7 @@ impl EditorApp {
             self.show_layer_properties_dialog = false;
             self.show_image_info_dialog = false;
             self.show_mcp_workchains_dialog = false;
+            self.discard_workchain_live_preview();
         }
         any
     }
@@ -7505,10 +7521,7 @@ impl eframe::App for EditorApp {
 
         // Update the GPU texture for any mutations from shortcuts/menus/animation.
         self.sync_canvas_gpu_texture(ctx);
-        if self.thumbnails_dirty
-            && !self.animation_playing
-            && !self.is_interactive_canvas_drag()
-        {
+        if self.thumbnails_dirty && !self.animation_playing && !self.is_interactive_canvas_drag() {
             self.refresh_layer_thumbnails(ctx);
             self.thumbnails_dirty = false;
             self.last_thumbnail_refresh = Some(Instant::now());
@@ -9795,7 +9808,8 @@ mod tests {
     #[test]
     fn external_clipboard_image_overrides_stale_in_app_copy_for_plus_tab() {
         let mut app = EditorApp::test_new(Document::new(16, 16));
-        let in_app = crate::clipboard::ClipboardImage::new(5, 3, vec![1; 5 * 3 * 4]).expect("in-app");
+        let in_app =
+            crate::clipboard::ClipboardImage::new(5, 3, vec![1; 5 * 3 * 4]).expect("in-app");
         app.copied_from = crate::clipboard::ClipboardCopy::new(in_app, None);
         let external =
             crate::clipboard::ClipboardImage::new(320, 240, vec![2; 320 * 240 * 4]).expect("ext");
@@ -10330,11 +10344,7 @@ mod tests {
     fn theme_defaults_visuals_toggle_and_settings_roundtrip() {
         let ctx = egui::Context::default();
         let mut app = EditorApp::test_new(Document::new(4, 4));
-        assert_eq!(
-            app.theme,
-            crate::settings::Theme::Dark,
-            "default is Dark"
-        );
+        assert_eq!(app.theme, crate::settings::Theme::Dark, "default is Dark");
         assert_eq!(
             crate::settings::Theme::default(),
             crate::settings::Theme::Dark

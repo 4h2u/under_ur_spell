@@ -216,6 +216,19 @@ impl McpWorkchainState {
         }
     }
 
+    /// Duplicates the step at `idx` immediately after it and marks the workchain dirty.
+    pub(crate) fn duplicate_step(&mut self, idx: usize) {
+        if idx < self.steps.len() {
+            self.sync_step_expanded();
+            let cloned = self.steps[idx].clone();
+            self.steps.insert(idx + 1, cloned);
+            self.step_expanded.insert(idx + 1, true);
+            self.dragging_step = None;
+            self.dirty = true;
+            self.notice = None;
+        }
+    }
+
     /// Returns `true` if any step in the editor is an AI step.
     pub(crate) fn has_ai_step(&self) -> bool {
         self.steps.iter().any(|raw| {
@@ -534,6 +547,200 @@ impl EditorApp {
         self.show_mcp_workchains_dialog = true;
     }
 
+    /// Opens the Workchain builder with a fresh unsaved Workchain ("Make new Workchain…").
+    pub(crate) fn open_new_workchain_builder(&mut self) {
+        self.discard_workchain_live_preview();
+        if let Some(dir) = default_workflows_dir() {
+            self.mcp_workchains.refresh_from_dir(&dir);
+        }
+        self.mcp_workchains.new_workchain();
+        self.show_mcp_workchains_dialog = true;
+    }
+
+    /// Opens an existing saved Workchain in the builder (with live preview).
+    pub(crate) fn open_workchain_in_builder(&mut self, wf: &Workflow) {
+        self.discard_workchain_live_preview();
+        if let Some(dir) = default_workflows_dir() {
+            self.mcp_workchains.refresh_from_dir(&dir);
+        }
+        self.mcp_workchains.load_into_editor(wf);
+        self.show_mcp_workchains_dialog = true;
+    }
+
+    /// Drops the active Workchain live preview and restores the base document.
+    pub(crate) fn discard_workchain_live_preview(&mut self) {
+        if let Some(preview) = self.workchain_live_preview.take() {
+            let old_size = (self.doc.width(), self.doc.height());
+            self.doc = preview.base;
+            self.fit_pending = old_size != (self.doc.width(), self.doc.height());
+            self.gpu_dirty = true;
+            self.clear_partial_upload();
+            self.effect_preview.clear();
+        }
+    }
+
+    /// Applies a classical Workchain `specs` sequence as a non-destructive live preview
+    /// on the active layer of the base document.
+    ///
+    /// Returns `Some(wait)` when throttled so the caller can schedule an egui repaint.
+    pub(crate) fn update_workchain_live_preview(
+        &mut self,
+        specs: &[EffectSpec],
+    ) -> Option<std::time::Duration> {
+        if !self.show_effect_preview || self.doc.active_layer().is_group() || specs.is_empty() {
+            self.discard_workchain_live_preview();
+            return None;
+        }
+        let sanitized: Vec<EffectSpec> = specs.iter().map(|s| s.sanitized()).collect();
+        let now = std::time::Instant::now();
+        let (base_surface, base_selection) = match &mut self.workchain_live_preview {
+            Some(preview) => {
+                if preview.last_specs == sanitized {
+                    return None;
+                }
+                if !crate::app::live_effect_preview_due(preview.last_update, now) {
+                    let elapsed = now.duration_since(preview.last_update);
+                    let remaining =
+                        crate::app::LIVE_EFFECT_PREVIEW_INTERVAL.saturating_sub(elapsed);
+                    return Some(remaining.max(std::time::Duration::from_millis(1)));
+                }
+                preview.last_specs = sanitized.clone();
+                preview.last_update = now;
+                (
+                    preview.base.active_layer().surface.clone(),
+                    preview.base.selection().cloned(),
+                )
+            }
+            None => {
+                let base = self.doc.clone();
+                let surface = base.active_layer().surface.clone();
+                let selection = base.selection().cloned();
+                self.workchain_live_preview = Some(crate::app::WorkchainLivePreview {
+                    base,
+                    last_specs: sanitized.clone(),
+                    last_update: now,
+                });
+                (surface, selection)
+            }
+        };
+
+        let mut current = base_surface;
+        for spec in &sanitized {
+            if spec.is_identity() {
+                continue;
+            }
+            let Some((computed, _gpu_error)) =
+                self.compute_effect_surface_for(&current, spec, base_selection.as_ref())
+            else {
+                self.discard_workchain_live_preview();
+                return None;
+            };
+            if computed.width() != current.width() || computed.height() != current.height() {
+                self.discard_workchain_live_preview();
+                return None;
+            }
+            current = computed;
+        }
+        self.doc.active_layer_mut().surface = current;
+        self.gpu_dirty = true;
+        self.clear_partial_upload();
+        None
+    }
+
+    /// Renders the live preview toggle + mini thumbnail inside the Workchain builder.
+    fn workchain_preview_section(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.show_effect_preview, "Live preview on canvas");
+        });
+        if !self.show_effect_preview {
+            self.discard_workchain_live_preview();
+            self.effect_preview.clear();
+            return;
+        }
+        if self.doc.active_layer().is_group() {
+            self.discard_workchain_live_preview();
+            self.effect_preview.clear();
+            ui.label(
+                egui::RichText::new("Group selected: no preview (bitmap layers only).")
+                    .weak()
+                    .small(),
+            );
+            return;
+        }
+        if self.mcp_workchains.steps.is_empty() {
+            self.discard_workchain_live_preview();
+            self.effect_preview.clear();
+            ui.label(
+                egui::RichText::new("Add at least one classical step to see live preview.")
+                    .weak()
+                    .small(),
+            );
+            return;
+        }
+        if self.mcp_workchains.has_ai_step() {
+            self.discard_workchain_live_preview();
+            self.effect_preview.clear();
+            ui.label(
+                egui::RichText::new("Live preview unavailable while chain contains AI steps.")
+                    .weak()
+                    .small(),
+            );
+            return;
+        }
+        let specs: Vec<EffectSpec> = match self.mcp_workchains.parse_steps_for_run() {
+            Ok(parsed) => parsed
+                .into_iter()
+                .filter_map(|s| s.as_classical().copied())
+                .collect(),
+            Err(err) => {
+                self.discard_workchain_live_preview();
+                self.effect_preview.clear();
+                ui.colored_label(
+                    egui::Color32::from_rgb(235, 95, 95),
+                    egui::RichText::new(format!("Live preview paused: {err}")).small(),
+                );
+                return;
+            }
+        };
+        if let Some(wait) = self.update_workchain_live_preview(&specs) {
+            ui.ctx().request_repaint_after(wait);
+        }
+        ui.horizontal(|ui| {
+            let live_surface = &self.doc.active_layer().surface;
+            let (pw, ph) =
+                crate::preview::preview_dimensions(live_surface.width(), live_surface.height());
+            if let Some(texture) = self
+                .effect_preview
+                .texture_from_surface(ui.ctx(), live_surface)
+                && pw > 0
+                && ph > 0
+            {
+                let texture_size = egui::vec2(pw as f32, ph as f32);
+                let max_size = egui::vec2(160.0, 96.0);
+                let scale = (max_size.x / texture_size.x)
+                    .min(max_size.y / texture_size.y)
+                    .min(1.0);
+                ui.add(egui::Image::new((texture, texture_size * scale)));
+            }
+            ui.vertical(|ui| {
+                ui.label(
+                    egui::RichText::new(
+                        "Live preview active: canvas shows the full chain — no history entry until \"Run on Active Layer\".",
+                    )
+                    .weak()
+                    .small(),
+                );
+                if pw > 0 && ph > 0 {
+                    ui.label(
+                        egui::RichText::new(format!("Mini preview: {pw}×{ph} (matches canvas)"))
+                            .weak()
+                            .small(),
+                    );
+                }
+            });
+        });
+    }
+
     /// Copies the ready-to-paste `vpaint --mcp` client JSON snippet to the clipboard.
     pub(crate) fn copy_mcp_client_config(&mut self, ctx: &egui::Context) {
         ctx.copy_text(MCP_CLIENT_CONFIG_JSON.to_owned());
@@ -576,7 +783,7 @@ impl EditorApp {
 
         let (_apply, close) = crate::effects::effect_dialog_frame(
             ctx,
-            "MCP Workchains",
+            "Workchains",
             "vpaint_mcp_workchains_dialog",
             |ui| {
                 ui.set_min_width(660.0);
@@ -701,6 +908,7 @@ impl EditorApp {
 
                 let mut move_up: Option<usize> = None;
                 let mut move_down: Option<usize> = None;
+                let mut duplicate_idx: Option<usize> = None;
                 let mut remove_idx: Option<usize> = None;
                 let mut drag_move: Option<(usize, usize)> = None;
                 let accent = ui.visuals().selection.stroke.color;
@@ -802,6 +1010,12 @@ impl EditorApp {
                                             |ui| {
                                                 if crate::theme::button(ui, "×").clicked() {
                                                     remove_idx = Some(idx);
+                                                }
+                                                if crate::theme::button(ui, "Dup")
+                                                    .on_hover_text("Duplicate step")
+                                                    .clicked()
+                                                {
+                                                    duplicate_idx = Some(idx);
                                                 }
                                                 if ui
                                                     .add_enabled(
@@ -935,6 +1149,8 @@ impl EditorApp {
                     self.mcp_workchains.move_step_up(i);
                 } else if let Some(i) = move_down {
                     self.mcp_workchains.move_step_down(i);
+                } else if let Some(i) = duplicate_idx {
+                    self.mcp_workchains.duplicate_step(i);
                 } else if let Some(i) = remove_idx {
                     self.mcp_workchains.remove_step(i);
                 }
@@ -1117,6 +1333,10 @@ impl EditorApp {
                     ui.colored_label(color, msg);
                 }
 
+                ui.add_space(6.0);
+                ui.separator();
+                self.workchain_preview_section(ui);
+
                 ui.add_space(8.0);
                 ui.separator();
 
@@ -1164,10 +1384,12 @@ impl EditorApp {
                     let can_run = !has_ai_step && !self.mcp_workchains.steps.is_empty();
                     let run_resp = ui
                         .add_enabled(
-                            can_run,
+                            can_run && !self.doc.active_layer().is_group(),
                             crate::theme::CornerButton::new("Run on Active Layer"),
                         )
-                        .on_disabled_hover_text(if has_ai_step {
+                        .on_disabled_hover_text(if self.doc.active_layer().is_group() {
+                            "Active selection is a group — select a bitmap layer first."
+                        } else if has_ai_step {
                             "Workchains containing AI steps cannot run synchronously here — save and run via `vpaint --mcp` (`batch_apply`) or Effects → AI."
                         } else {
                             "Add at least one classical step to run on the active layer."
@@ -1203,11 +1425,12 @@ impl EditorApp {
         }
         if close {
             self.show_mcp_workchains_dialog = false;
+            self.discard_workchain_live_preview();
         }
     }
 
     /// Runs a Workchain's classical effect steps on the active bitmap layer as one undo step.
-    fn run_workchain_on_active_layer(&mut self, steps: &[ChainStep], wf_name: &str) {
+    pub(crate) fn run_workchain_on_active_layer(&mut self, steps: &[ChainStep], wf_name: &str) {
         self.discard_live_effect_preview();
         if self.doc.active_layer().is_group() {
             self.mcp_workchains.notice = Some((
@@ -1492,5 +1715,137 @@ mod tests {
         assert!(state.parse_steps_for_run().is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workchain_duplicate_step_and_stack_order() {
+        let mut state = McpWorkchainState::default();
+        state.new_workchain();
+        state.add_classical_step(EffectSpec::Invert);
+        state.add_classical_step(EffectSpec::Grayscale);
+        state.dirty = false;
+
+        state.duplicate_step(0);
+        assert!(state.dirty);
+        assert_eq!(state.steps.len(), 3);
+        assert_eq!(state.steps[0], state.steps[1]);
+        assert!(state.steps[2].contains("grayscale"));
+        assert!(state.step_expanded[1]);
+
+        state.move_step_down(0);
+        state.remove_step(2);
+        assert_eq!(state.steps.len(), 2);
+    }
+
+    #[test]
+    fn workchain_live_preview_updates_restores_and_respects_selection_and_undo() {
+        let mut doc = vpaint_core::Document::new(4, 4);
+        let red = vpaint_core::Rgba8::new(200, 40, 20, 255);
+        doc.active_layer_mut().surface.fill(red);
+        let mut sel = vpaint_core::Selection::empty(4, 4);
+        sel.add_rect(vpaint_core::geom::Rect::new(0, 0, 2, 2));
+        doc.set_selection(Some(sel));
+
+        let mut app = EditorApp::test_new(doc);
+        app.show_mcp_workchains_dialog = true;
+        app.show_effect_preview = true;
+
+        let orig_surface = app.doc.active_layer().surface.clone();
+        let initial_undo_len = app.history.undo_len();
+
+        // 1. Live preview of a 2-step chain updates only selected pixels, with 0 history entries.
+        let chain1 = vec![EffectSpec::Invert, EffectSpec::Grayscale];
+        assert!(app.update_workchain_live_preview(&chain1).is_none());
+        assert!(app.workchain_live_preview.is_some());
+        assert_eq!(
+            app.active_gui_lock(),
+            Some(crate::edit_lock::EditLock::LiveEffectPreview)
+        );
+        assert_eq!(app.history.undo_len(), initial_undo_len);
+        assert_ne!(
+            app.doc.active_layer().surface.pixels()[0],
+            red,
+            "selected pixel should reflect live workchain preview"
+        );
+        assert_eq!(
+            app.doc.active_layer().surface.pixels()[15],
+            red,
+            "unselected pixel must stay untouched"
+        );
+
+        // 2. Changing chain order/params after throttle updates the live preview.
+        if let Some(p) = &mut app.workchain_live_preview {
+            p.last_update -= std::time::Duration::from_secs(1);
+        }
+        let preview1_px = app.doc.active_layer().surface.pixels()[0];
+        let chain2 = vec![EffectSpec::Invert];
+        assert!(app.update_workchain_live_preview(&chain2).is_none());
+        assert_ne!(
+            app.doc.active_layer().surface.pixels()[0],
+            preview1_px,
+            "changing chain steps must update live preview"
+        );
+
+        // 3. Cancel / Close restores exact original document with no history entry.
+        app.show_mcp_workchains_dialog = false;
+        app.finish_live_effect_preview();
+        assert!(app.workchain_live_preview.is_none());
+        assert_eq!(app.doc.active_layer().surface, orig_surface);
+        assert_eq!(app.history.undo_len(), initial_undo_len);
+
+        // 4. Running while live preview is active commits exactly ONE undo step.
+        app.show_mcp_workchains_dialog = true;
+        assert!(app.update_workchain_live_preview(&chain1).is_none());
+        let steps = vec![
+            ChainStep::Classical(EffectSpec::Invert),
+            ChainStep::Classical(EffectSpec::Grayscale),
+        ];
+        app.run_workchain_on_active_layer(&steps, "Test Chain");
+        assert!(app.workchain_live_preview.is_none());
+        assert_eq!(app.history.undo_len(), initial_undo_len + 1);
+        let committed_surface = app.doc.active_layer().surface.clone();
+        assert_ne!(committed_surface.pixels()[0], red);
+        assert_eq!(committed_surface.pixels()[15], red);
+
+        // Undo restores original; redo reapplies committed result.
+        app.undo();
+        assert_eq!(app.doc.active_layer().surface, orig_surface);
+        app.redo();
+        assert_eq!(app.doc.active_layer().surface, committed_surface);
+    }
+
+    #[test]
+    fn workchain_live_preview_and_run_handle_group_ai_and_invalid_steps_safely() {
+        let doc = vpaint_core::Document::new(4, 4);
+        let orig_surface = doc.active_layer().surface.clone();
+        let mut app = EditorApp::test_new(doc);
+        let initial_undo_len = app.history.undo_len();
+
+        // 1. AI step cannot run synchronously: no mutation, no history entry, clear error notice.
+        app.mcp_workchains.new_workchain();
+        app.mcp_workchains.add_classical_step(EffectSpec::Invert);
+        app.mcp_workchains.add_ai_step("upscale", None);
+        let parsed = app.mcp_workchains.parse_steps_for_run().unwrap();
+        app.run_workchain_on_active_layer(&parsed, "With AI");
+        assert_eq!(app.doc.active_layer().surface, orig_surface);
+        assert_eq!(app.history.undo_len(), initial_undo_len);
+        assert!(matches!(app.mcp_workchains.notice, Some((true, _))));
+
+        // 2. Invalid JSON step is caught cleanly.
+        app.mcp_workchains.new_workchain();
+        app.mcp_workchains.steps.push("{not-json".to_owned());
+        assert!(app.mcp_workchains.parse_steps_for_run().is_err());
+
+        // 3. Group layer selected: live preview is discarded and run aborts cleanly.
+        app.add_group();
+        assert!(app.doc.active_layer().is_group());
+        assert!(
+            app.update_workchain_live_preview(&[EffectSpec::Invert])
+                .is_none()
+        );
+        assert!(app.workchain_live_preview.is_none());
+        app.run_workchain_on_active_layer(&[ChainStep::Classical(EffectSpec::Invert)], "On Group");
+        assert!(matches!(app.mcp_workchains.notice, Some((true, _))));
+        assert_eq!(app.history.undo_len(), initial_undo_len + 1); // only add_group_layer
     }
 }

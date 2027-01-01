@@ -1359,6 +1359,14 @@ impl EditorApp {
                 self.show_effect_menu_rows(ui, &favorites, has_active, true);
             }
         });
+        let workchains_label = if self.mcp_workchains.workflows.is_empty() {
+            "Workchains".to_owned()
+        } else {
+            format!("Workchains ({})", self.mcp_workchains.workflows.len())
+        };
+        ui.menu_button(workchains_label, |ui| {
+            self.show_workchains_menu_contents(ui, has_active, dialog_open);
+        });
         ui.separator();
         for category in EffectCategory::ALL {
             ui.menu_button(category.label(), |ui| {
@@ -1383,6 +1391,144 @@ impl EditorApp {
             ui.close_menu();
         }
         ui.label("Applies to the active layer; a selection masks it.");
+    }
+
+    /// Renders the `Effects → Workchains` submenu: saved Workchains (scrollable when >16)
+    /// plus the bottom `"Make new Workchain…"` entry.
+    fn show_workchains_menu_contents(
+        &mut self,
+        ui: &mut egui::Ui,
+        has_active: bool,
+        dialog_open: bool,
+    ) {
+        let workflows = self.mcp_workchains.workflows.clone();
+        let can_open_builder = !dialog_open || self.show_mcp_workchains_dialog;
+        if workflows.is_empty() {
+            ui.add_enabled(
+                false,
+                crate::theme::CornerButton::new("None yet — click \"Make new Workchain…\" below")
+                    .no_wrap(),
+            );
+        } else if workflows.len() > 16 {
+            egui::ScrollArea::vertical()
+                .max_height(520.0)
+                .auto_shrink([true, true])
+                .show(ui, |ui| {
+                    self.show_workchain_menu_rows(
+                        ui,
+                        &workflows,
+                        has_active,
+                        dialog_open,
+                        can_open_builder,
+                    );
+                });
+        } else {
+            self.show_workchain_menu_rows(
+                ui,
+                &workflows,
+                has_active,
+                dialog_open,
+                can_open_builder,
+            );
+        }
+        ui.separator();
+        let make_new_resp = ui
+            .add_enabled(
+                can_open_builder,
+                crate::theme::CornerButton::new("Make new Workchain…").no_wrap(),
+            )
+            .on_hover_text("Create a new stacked effect chain with live preview")
+            .on_disabled_hover_text("Close the active effect dialog first.");
+        if make_new_resp.clicked() {
+            self.open_new_workchain_builder();
+            ui.close_menu();
+        }
+    }
+
+    /// Renders rows for saved Workchains inside `Effects → Workchains`.
+    fn show_workchain_menu_rows(
+        &mut self,
+        ui: &mut egui::Ui,
+        workflows: &[vpaint_headless::Workflow],
+        has_active: bool,
+        dialog_open: bool,
+        can_open_builder: bool,
+    ) {
+        let font_id = egui::TextStyle::Button.resolve(ui.style());
+        let text_color = ui.visuals().text_color();
+        let max_text_width = ui.fonts(|fonts| {
+            workflows
+                .iter()
+                .map(|wf| {
+                    let label = format!("{} ({})", wf.name, wf.effects.len());
+                    fonts
+                        .layout_no_wrap(label, font_id.clone(), text_color)
+                        .size()
+                        .x
+                })
+                .fold(0.0_f32, f32::max)
+        });
+        let button_width = (max_text_width + 26.0).ceil().max(160.0);
+
+        for wf in workflows {
+            let label = format!("{} ({})", wf.name, wf.effects.len());
+            let has_ai = wf.effects.iter().any(|v| v.get("ai").is_some());
+            let hover_text = if wf.description.trim().is_empty() {
+                format!(
+                    "Open \"{}\" ({} step{}) in Workchain builder with live preview",
+                    wf.name,
+                    wf.effects.len(),
+                    if wf.effects.len() == 1 { "" } else { "s" }
+                )
+            } else {
+                format!(
+                    "{} — Open in Workchain builder with live preview",
+                    wf.description.trim()
+                )
+            };
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let open_resp = ui
+                    .add_enabled(
+                        can_open_builder,
+                        crate::theme::CornerButton::new(&label)
+                            .no_wrap()
+                            .min_width(button_width),
+                    )
+                    .on_hover_text(&hover_text)
+                    .on_disabled_hover_text("Close the active effect dialog first.");
+                if open_resp.clicked() {
+                    self.open_workchain_in_builder(wf);
+                    ui.close_menu();
+                }
+
+                let can_quick_run = !dialog_open && has_active && !has_ai && !wf.effects.is_empty();
+                let run_resp = ui
+                    .add_enabled(
+                        can_quick_run,
+                        crate::theme::CornerButton::new("▶").no_wrap(),
+                    )
+                    .on_hover_text(format!("Apply \"{}\" directly to active layer", wf.name))
+                    .on_disabled_hover_text(if dialog_open {
+                        "Close the active effect dialog first."
+                    } else if !has_active {
+                        "Select a bitmap layer first."
+                    } else if has_ai {
+                        "Chains with AI steps cannot run synchronously from the menu."
+                    } else {
+                        "Workchain has no steps."
+                    });
+                if run_resp.clicked() {
+                    match vpaint_headless::validate_workflow(wf) {
+                        Ok(steps) => self.run_workchain_on_active_layer(&steps, &wf.name),
+                        Err(err) => {
+                            self.error = Some(format!("Workchain \"{}\": {err}", wf.name));
+                        }
+                    }
+                    ui.close_menu();
+                }
+            });
+        }
     }
 }
 
@@ -1516,8 +1662,8 @@ fn paint_category_icon(
             // Traditional 5-petal Sakura blossom with the iconic V-notch on every petal tip.
             let mut contour = Vec::with_capacity(50);
             for i in 0..5 {
-                let base_a = -std::f32::consts::FRAC_PI_2
-                    + i as f32 * (std::f32::consts::TAU / 5.0);
+                let base_a =
+                    -std::f32::consts::FRAC_PI_2 + i as f32 * (std::f32::consts::TAU / 5.0);
                 let step = std::f32::consts::TAU / 5.0;
                 let p = |da: f32, rad: f32| {
                     let a = base_a + da;
@@ -1659,8 +1805,18 @@ fn paint_category_icon(
             let mut right_side = Vec::with_capacity(9);
             for i in 0..=8 {
                 let t = i as f32 / 8.0;
-                left_side.push(quad_bezier(pt(-0.30, -0.54), pt(-0.84, -0.03), pt(-0.28, 0.48), t));
-                right_side.push(quad_bezier(pt(0.30, -0.54), pt(0.84, -0.03), pt(0.28, 0.48), t));
+                left_side.push(quad_bezier(
+                    pt(-0.30, -0.54),
+                    pt(-0.84, -0.03),
+                    pt(-0.28, 0.48),
+                    t,
+                ));
+                right_side.push(quad_bezier(
+                    pt(0.30, -0.54),
+                    pt(0.84, -0.03),
+                    pt(0.28, 0.48),
+                    t,
+                ));
             }
             paint_rounded_polyline(painter, &left_side, stroke);
             paint_rounded_polyline(painter, &right_side, stroke);
@@ -1669,7 +1825,12 @@ fn paint_category_icon(
                 let mut rib = Vec::with_capacity(7);
                 for i in 0..=6 {
                     let t = i as f32 / 6.0;
-                    rib.push(quad_bezier(pt(-0.56, ry), pt(0.0, ry + 0.10), pt(0.56, ry), t));
+                    rib.push(quad_bezier(
+                        pt(-0.56, ry),
+                        pt(0.0, ry + 0.10),
+                        pt(0.56, ry),
+                        t,
+                    ));
                 }
                 paint_rounded_polyline(painter, &rib, fine);
             }
@@ -1715,7 +1876,12 @@ fn paint_category_icon(
             let v_bl_r = pt(-0.54, 0.74);
             let v_bl_u = pt(-0.78, 0.34);
             for i in 0..=6 {
-                pts.push(quad_bezier(v_top_l, pt(0.0, -0.94), v_top_r, i as f32 / 6.0));
+                pts.push(quad_bezier(
+                    v_top_l,
+                    pt(0.0, -0.94),
+                    v_top_r,
+                    i as f32 / 6.0,
+                ));
             }
             for i in 1..=6 {
                 pts.push(quad_bezier(v_br_u, pt(0.92, 0.74), v_br_l, i as f32 / 6.0));
@@ -1748,11 +1914,7 @@ fn paint_category_icon(
             let right_wing = [pt(0.0, 0.02), pt(0.88, -0.52), pt(0.34, 0.22)];
             paint_rounded_polyline(painter, &right_wing, stroke);
             // Neck + folded head & beak (left side).
-            let neck_head = [
-                pt(-0.34, 0.22),
-                pt(-0.58, -0.56),
-                pt(-0.84, -0.38),
-            ];
+            let neck_head = [pt(-0.34, 0.22), pt(-0.58, -0.56), pt(-0.84, -0.38)];
             paint_rounded_polyline(painter, &neck_head, fine);
             // Upturned tail (right side).
             paint_rounded_segment(painter, pt(0.34, 0.22), pt(0.76, -0.84), fine);
@@ -1815,8 +1977,18 @@ fn paint_category_icon(
             let mut kasagi_bot = Vec::with_capacity(13);
             for i in 0..=12 {
                 let t = i as f32 / 12.0;
-                kasagi_top.push(quad_bezier(pt(-0.92, -0.84), pt(0.0, -0.58), pt(0.92, -0.84), t));
-                kasagi_bot.push(quad_bezier(pt(-0.82, -0.60), pt(0.0, -0.40), pt(0.82, -0.60), t));
+                kasagi_top.push(quad_bezier(
+                    pt(-0.92, -0.84),
+                    pt(0.0, -0.58),
+                    pt(0.92, -0.84),
+                    t,
+                ));
+                kasagi_bot.push(quad_bezier(
+                    pt(-0.82, -0.60),
+                    pt(0.0, -0.40),
+                    pt(0.82, -0.60),
+                    t,
+                ));
             }
             let mut kasagi = Vec::with_capacity(26);
             kasagi.extend_from_slice(&kasagi_top);
@@ -1959,9 +2131,9 @@ fn favorite_icon_hover_popout(
         .input(|i| i.pointer.hover_pos())
         .is_some_and(|pos| hover_bridge.contains(pos));
     let show_icon = effect_hovered || pointer_in_row;
-    let visibility = ui
-        .ctx()
-        .animate_bool_with_time(row_id.with("fav_icon_reveal"), show_icon, 0.10);
+    let visibility =
+        ui.ctx()
+            .animate_bool_with_time(row_id.with("fav_icon_reveal"), show_icon, 0.10);
 
     if visibility <= 0.01 {
         return false;
@@ -2477,22 +2649,20 @@ mod tests {
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
         let mut time = 0.0_f64;
 
-        let run_frame = |app: &mut EditorApp,
-                         ctx: &egui::Context,
-                         time: &mut f64,
-                         events: Vec<egui::Event>| {
-            *time += 0.2;
-            let raw = egui::RawInput {
-                screen_rect: Some(screen),
-                time: Some(*time),
-                events,
-                ..Default::default()
+        let run_frame =
+            |app: &mut EditorApp, ctx: &egui::Context, time: &mut f64, events: Vec<egui::Event>| {
+                *time += 0.2;
+                let raw = egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(*time),
+                    events,
+                    ..Default::default()
+                };
+                ctx.run(raw, |ctx| {
+                    app.menu_bar(ctx);
+                    app.canvas(ctx);
+                })
             };
-            ctx.run(raw, |ctx| {
-                app.menu_bar(ctx);
-                app.canvas(ctx);
-            })
-        };
 
         // 1. Initial frame to locate the "Effects" menu button.
         let out = run_frame(&mut app, &ctx, &mut time, vec![]);
@@ -2627,5 +2797,49 @@ mod tests {
             !app.favorite_effects.contains(&target),
             "clicking hover favorite popout again must remove {target:?} from favorites"
         );
+    }
+
+    #[test]
+    fn effects_menu_workchains_list_make_new_and_open_existing() {
+        let mut app = EditorApp::test_new(vpaint_core::Document::new(8, 8));
+        let ctx = egui::Context::default();
+
+        // 1. Empty workchains menu renders cleanly with "Make new Workchain…" entry.
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                app.show_workchains_menu_contents(ui, true, false);
+            });
+        });
+
+        // 2. Populated workchains (>16 scrollable) render cleanly without panicking.
+        app.mcp_workchains.workflows = (0..20)
+            .map(|i| vpaint_headless::Workflow {
+                version: vpaint_headless::WORKFLOW_VERSION,
+                id: format!("chain-{i}"),
+                name: format!("Chain {i}"),
+                description: format!("Desc {i}"),
+                effects: vec![serde_json::json!("invert")],
+            })
+            .collect();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                app.show_effects_menu(ui);
+                app.show_workchains_menu_contents(ui, true, false);
+            });
+        });
+
+        // 3. Opening an existing Workchain loads it into the builder.
+        let wf = app.mcp_workchains.workflows[3].clone();
+        app.open_workchain_in_builder(&wf);
+        assert!(app.show_mcp_workchains_dialog);
+        assert_eq!(app.mcp_workchains.selected_id.as_deref(), Some("chain-3"));
+        assert_eq!(app.mcp_workchains.name, "Chain 3");
+        assert_eq!(app.mcp_workchains.steps.len(), 1);
+
+        // 4. "Make new Workchain…" opens a fresh unsaved Workchain in the builder.
+        app.open_new_workchain_builder();
+        assert!(app.show_mcp_workchains_dialog);
+        assert!(app.mcp_workchains.selected_id.is_none());
+        assert!(app.mcp_workchains.steps.is_empty());
     }
 }
