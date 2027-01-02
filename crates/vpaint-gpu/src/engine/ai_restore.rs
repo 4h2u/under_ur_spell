@@ -24,6 +24,12 @@ struct Params {
 pub(super) struct RestorePipeline {
     pipeline: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
+    uniform_buf: wgpu::Buffer,
+    src_buf: Option<wgpu::Buffer>,
+    dst_buf: Option<wgpu::Buffer>,
+    readback_buf: Option<wgpu::Buffer>,
+    bind_group: Option<wgpu::BindGroup>,
+    capacity_bytes: u64,
 }
 
 impl GpuEngine {
@@ -39,27 +45,69 @@ impl GpuEngine {
         self.ensure_ai_restore()?;
         let width = input.width();
         let height = input.height();
-        let pixels = pack(input);
-        let bytes = (pixels.len() * 4) as u64;
+        let pixel_count = input.pixels().len();
+        let bytes = ((pixel_count * 4) as u64).max(4);
         let device = std::sync::Arc::clone(&self.device);
         let queue = std::sync::Arc::clone(&self.queue);
         let pipeline = self
             .ai_restore
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| GpuError::Resource("AI restore pipeline was not created".into()))?;
-        let src = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("vpaint ai restore src"),
-            size: bytes.max(4),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&src, 0, bytemuck::cast_slice(&pixels));
-        let dst = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("vpaint ai restore dst"),
-            size: bytes.max(4),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
+        if pipeline.capacity_bytes < bytes
+            || pipeline.src_buf.is_none()
+            || pipeline.dst_buf.is_none()
+            || pipeline.readback_buf.is_none()
+            || pipeline.bind_group.is_none()
+        {
+            let alloc = bytes.next_power_of_two().max(4096);
+            let src = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("vpaint ai restore src"),
+                size: alloc,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let dst = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("vpaint ai restore dst"),
+                size: alloc,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let readback = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("vpaint ai restore readback"),
+                size: alloc,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("vpaint ai restore bind"),
+                layout: &pipeline.layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: pipeline.uniform_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: src.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: dst.as_entire_binding(),
+                    },
+                ],
+            });
+            pipeline.src_buf = Some(src);
+            pipeline.dst_buf = Some(dst);
+            pipeline.readback_buf = Some(readback);
+            pipeline.bind_group = Some(bind);
+            pipeline.capacity_bytes = alloc;
+        }
+        let src = pipeline.src_buf.as_ref().unwrap();
+        let dst = pipeline.dst_buf.as_ref().unwrap();
+        let readback = pipeline.readback_buf.as_ref().unwrap();
+        let bind = pipeline.bind_group.as_ref().unwrap();
+
+        queue.write_buffer(src, 0, input.as_bytes());
         let params = Params {
             width,
             height,
@@ -72,31 +120,8 @@ impl GpuEngine {
             },
             radius: 1,
         };
-        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("vpaint ai restore params"),
-            size: std::mem::size_of::<Params>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&uniform, 0, bytemuck::bytes_of(&params));
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("vpaint ai restore bind"),
-            layout: &pipeline.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: src.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: dst.as_entire_binding(),
-                },
-            ],
-        });
+        queue.write_buffer(&pipeline.uniform_buf, 0, bytemuck::bytes_of(&params));
+
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("vpaint ai restore"),
         });
@@ -106,12 +131,27 @@ impl GpuEngine {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&pipeline.pipeline);
-            pass.set_bind_group(0, &bind, &[]);
+            pass.set_bind_group(0, bind, &[]);
             pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
         }
+        encoder.copy_buffer_to_buffer(dst, 0, readback, 0, bytes);
         queue.submit(Some(encoder.finish()));
-        let read = read_u32(&device, &queue, &dst, pixels.len())?;
-        Ok(unpack(width, height, &read))
+
+        let slice = readback.slice(..bytes);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = sender.send(result);
+        });
+        let _ = device.poll(wgpu::Maintain::Wait);
+        receiver
+            .recv()
+            .map_err(|err| GpuError::Readback(err.to_string()))?
+            .map_err(|err| GpuError::Readback(err.to_string()))?;
+        let data = slice.get_mapped_range();
+        let out = unpack_bytes(width, height, &data[..pixel_count * 4]);
+        drop(data);
+        readback.unmap();
+        Ok(out)
     }
 
     fn ensure_ai_restore(&mut self) -> Result<(), GpuError> {
@@ -150,8 +190,23 @@ impl RestorePipeline {
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
+        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("vpaint ai restore params"),
+            size: std::mem::size_of::<Params>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         super::pop_error_scope(device, GpuError::Pipeline)?;
-        Ok(Self { pipeline, layout })
+        Ok(Self {
+            pipeline,
+            layout,
+            uniform_buf,
+            src_buf: None,
+            dst_buf: None,
+            readback_buf: None,
+            bind_group: None,
+            capacity_bytes: 0,
+        })
     }
 }
 
@@ -181,70 +236,12 @@ fn storage(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-fn pack(input: &Surface) -> Vec<u32> {
-    input
-        .pixels()
-        .iter()
-        .map(|px| {
-            u32::from(px.r)
-                | (u32::from(px.g) << 8)
-                | (u32::from(px.b) << 16)
-                | (u32::from(px.a) << 24)
-        })
-        .collect()
-}
-
-fn unpack(width: u32, height: u32, pixels: &[u32]) -> Surface {
+fn unpack_bytes(width: u32, height: u32, bytes: &[u8]) -> Surface {
     let mut out = Surface::transparent(width, height);
-    for (i, packed) in pixels.iter().enumerate() {
-        let x = (i as u32) % width;
-        let y = (i as u32) / width;
-        out.set(
-            vpaint_core::Point::new(x as i32, y as i32),
-            Rgba8::new(
-                (packed & 0xff) as u8,
-                ((packed >> 8) & 0xff) as u8,
-                ((packed >> 16) & 0xff) as u8,
-                ((packed >> 24) & 0xff) as u8,
-            ),
-        );
+    for (dst, chunk) in out.pixels_mut().iter_mut().zip(bytes.chunks_exact(4)) {
+        *dst = Rgba8::new(chunk[0], chunk[1], chunk[2], chunk[3]);
     }
     out
-}
-
-fn read_u32(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    source: &wgpu::Buffer,
-    count: usize,
-) -> Result<Vec<u32>, GpuError> {
-    let bytes = count * 4;
-    let readback = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("vpaint ai restore readback"),
-        size: bytes as u64,
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("vpaint ai restore readback"),
-    });
-    encoder.copy_buffer_to_buffer(source, 0, &readback, 0, bytes as u64);
-    queue.submit(Some(encoder.finish()));
-    let slice = readback.slice(..);
-    let (sender, receiver) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |result| {
-        let _ = sender.send(result);
-    });
-    let _ = device.poll(wgpu::Maintain::Wait);
-    receiver
-        .recv()
-        .map_err(|err| GpuError::Readback(err.to_string()))?
-        .map_err(|err| GpuError::Readback(err.to_string()))?;
-    let data = slice.get_mapped_range();
-    let pixels: Vec<u32> = bytemuck::cast_slice(&data).to_vec();
-    drop(data);
-    readback.unmap();
-    Ok(pixels)
 }
 
 #[cfg(test)]

@@ -216,10 +216,14 @@ impl GpuEngine {
             input.width(),
             input.height(),
         )?;
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("vpaint ai tile"),
+        });
         let input_bytes = super::ai_resources::buffer_bytes(input.width(), input.height())?;
         let restored = kernels.run_convs(
             &device,
             &queue,
+            &mut encoder,
             &mut pool,
             &mut peak,
             binding_limit,
@@ -241,6 +245,7 @@ impl GpuEngine {
             let features = kernels.run_convs(
                 &device,
                 &queue,
+                &mut encoder,
                 &mut pool,
                 &mut peak,
                 binding_limit,
@@ -255,6 +260,7 @@ impl GpuEngine {
             let next = kernels.depth_to_space(
                 &device,
                 &queue,
+                &mut encoder,
                 &mut pool,
                 &mut peak,
                 binding_limit,
@@ -277,7 +283,7 @@ impl GpuEngine {
                 reason: format!("AI upscale produced {width}×{height}, expected {out_w}×{out_h}"),
             });
         }
-        let pixels = read_f32(&device, &queue, &mut pool, &current, out_w, out_h)?;
+        let pixels = read_f32(&device, &queue, encoder, &mut pool, &current, out_w, out_h)?;
         let out_bytes = super::ai_resources::buffer_bytes(out_w, out_h)?;
         retired.push((out_bytes, current));
         for (bytes, buffer) in retired {
@@ -366,10 +372,12 @@ impl GpuKernels {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_convs(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
         pool: &mut AiBufferPool,
         peak: &mut u64,
         binding_limit: u64,
@@ -436,9 +444,6 @@ impl GpuKernels {
                     },
                 ],
             });
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("vpaint ai conv"),
-            });
             {
                 let mut compute = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("vpaint ai conv pass"),
@@ -452,7 +457,6 @@ impl GpuKernels {
                     1,
                 );
             }
-            queue.submit(Some(encoder.finish()));
             if let Some(old) = previous.take() {
                 retired.push((pass_bytes, old));
             }
@@ -461,10 +465,12 @@ impl GpuKernels {
         previous.ok_or_else(|| GpuError::Resource("AI upscale conv chain was empty".into()))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn depth_to_space(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
         pool: &mut AiBufferPool,
         peak: &mut u64,
         binding_limit: u64,
@@ -519,9 +525,6 @@ impl GpuKernels {
                 },
             ],
         });
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("vpaint ai dts"),
-        });
         {
             let mut compute = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("vpaint ai dts pass"),
@@ -535,7 +538,6 @@ impl GpuKernels {
                 1,
             );
         }
-        queue.submit(Some(encoder.finish()));
         Ok(output)
     }
 }
@@ -628,6 +630,7 @@ fn alloc_f32(
 fn read_f32(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
+    mut encoder: wgpu::CommandEncoder,
     pool: &mut AiBufferPool,
     source: &wgpu::Buffer,
     width: u32,
@@ -636,9 +639,6 @@ fn read_f32(
     let bytes = (width as usize) * (height as usize) * 16;
     let usage = wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST;
     let readback = pool.checkout(device, "vpaint ai readback", bytes as u64, usage);
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("vpaint ai readback"),
-    });
     encoder.copy_buffer_to_buffer(source, 0, &readback, 0, bytes as u64);
     queue.submit(Some(encoder.finish()));
     let slice = readback.slice(..);

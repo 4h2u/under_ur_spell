@@ -46,137 +46,92 @@ struct LayerParams {
 //
 // Mirrors `vpaint_core::blend::blend_channel`: inputs and the result are
 // clamped into [0, 1] (`unit()` in the core reference).
-fn blend_channel(mode: u32, base: f32, src: f32) -> f32 {
-    let b = clamp(base, 0.0, 1.0);
-    let s = clamp(src, 0.0, 1.0);
-    var out: f32;
-    if (mode == 0u) {
-        out = s;
-    } else if (mode == 1u) {
-        out = b * s;
-    } else if (mode == 2u) {
-        out = 1.0 - (1.0 - b) * (1.0 - s);
-    } else if (mode == 3u) {
-        if (b < 0.5) {
-            out = 2.0 * b * s;
-        } else {
-            out = 1.0 - 2.0 * (1.0 - b) * (1.0 - s);
+fn blend_rgb(mode: u32, base: vec3<f32>, src: vec3<f32>) -> vec3<f32> {
+    let b = clamp(base, vec3<f32>(0.0), vec3<f32>(1.0));
+    let s = clamp(src, vec3<f32>(0.0), vec3<f32>(1.0));
+    var out: vec3<f32>;
+    switch (mode) {
+        case 0u: { out = s; }
+        case 1u: { out = b * s; }
+        case 2u: { out = vec3<f32>(1.0) - (vec3<f32>(1.0) - b) * (vec3<f32>(1.0) - s); }
+        case 3u: {
+            let lo = 2.0 * b * s;
+            let hi = vec3<f32>(1.0) - 2.0 * (vec3<f32>(1.0) - b) * (vec3<f32>(1.0) - s);
+            out = select(hi, lo, b < vec3<f32>(0.5));
         }
-    } else if (mode == 4u) {
-        out = min(b, s);
-    } else if (mode == 5u) {
-        out = max(b, s);
-    } else if (mode == 6u) {
-        out = abs(b - s);
-    } else if (mode == 7u) {
-        out = min(b + s, 1.0);
-    } else if (mode == 8u) {
-        // ColorBurn: a zero source gives black.
-        if (s <= 0.0) {
-            out = 0.0;
-        } else {
-            out = 1.0 - min((1.0 - b) / s, 1.0);
+        case 4u: { out = min(b, s); }
+        case 5u: { out = max(b, s); }
+        case 6u: { out = abs(b - s); }
+        case 7u: { out = min(b + s, vec3<f32>(1.0)); }
+        case 8u: {
+            let safe_s = max(s, vec3<f32>(1e-6));
+            let burned = vec3<f32>(1.0) - min((vec3<f32>(1.0) - b) / safe_s, vec3<f32>(1.0));
+            out = select(burned, vec3<f32>(0.0), s <= vec3<f32>(0.0));
         }
-    } else if (mode == 9u) {
-        // ColorDodge: a full source gives white.
-        if (s >= 1.0) {
-            out = 1.0;
-        } else {
-            out = min(b / (1.0 - s), 1.0);
+        case 9u: {
+            let safe_d = max(vec3<f32>(1.0) - s, vec3<f32>(1e-6));
+            let dodged = min(b / safe_d, vec3<f32>(1.0));
+            out = select(dodged, vec3<f32>(1.0), s >= vec3<f32>(1.0));
         }
-    } else if (mode == 10u) {
-        // Reflect: s == 1 saturates to white.
-        if (s >= 1.0) {
-            out = 1.0;
-        } else {
-            out = min((b * b) / (1.0 - s), 1.0);
+        case 10u: {
+            let safe_d = max(vec3<f32>(1.0) - s, vec3<f32>(1e-6));
+            let refl = min((b * b) / safe_d, vec3<f32>(1.0));
+            out = select(refl, vec3<f32>(1.0), s >= vec3<f32>(1.0));
         }
-    } else if (mode == 11u) {
-        // Glow: b == 1 saturates to white.
-        if (b >= 1.0) {
-            out = 1.0;
-        } else {
-            out = min((s * s) / (1.0 - b), 1.0);
+        case 11u: {
+            let safe_d = max(vec3<f32>(1.0) - b, vec3<f32>(1e-6));
+            let glow = min((s * s) / safe_d, vec3<f32>(1.0));
+            out = select(glow, vec3<f32>(1.0), b >= vec3<f32>(1.0));
         }
-    } else if (mode == 12u) {
-        // Negation: 1 - |1 - b - s|.
-        out = 1.0 - abs(1.0 - b - s);
-    } else if (mode == 13u) {
-        // Xor: b + s - 2*b*s.
-        out = b + s - 2.0 * b * s;
-    } else if (mode == 14u) {
-        // Soft Light (W3C), including the nonlinear D(b) branch.
-        if (s <= 0.5) {
-            out = b - (1.0 - 2.0 * s) * b * (1.0 - b);
-        } else {
-            var d: f32;
-            if (b <= 0.25) {
-                d = ((16.0 * b - 12.0) * b + 4.0) * b;
-            } else {
-                d = sqrt(b);
-            }
-            out = b + (2.0 * s - 1.0) * (d - b);
+        case 12u: { out = vec3<f32>(1.0) - abs(vec3<f32>(1.0) - b - s); }
+        case 13u: { out = b + s - 2.0 * b * s; }
+        case 14u: {
+            let lo = b - (vec3<f32>(1.0) - 2.0 * s) * b * (vec3<f32>(1.0) - b);
+            let d_lo = ((16.0 * b - vec3<f32>(12.0)) * b + vec3<f32>(4.0)) * b;
+            let d_hi = sqrt(b);
+            let d = select(d_hi, d_lo, b <= vec3<f32>(0.25));
+            let hi = b + (2.0 * s - vec3<f32>(1.0)) * (d - b);
+            out = select(hi, lo, s <= vec3<f32>(0.5));
         }
-    } else if (mode == 15u) {
-        if (s <= 0.5) {
-            out = 2.0 * b * s;
-        } else {
-            out = 1.0 - 2.0 * (1.0 - b) * (1.0 - s);
+        case 15u: {
+            let lo = 2.0 * b * s;
+            let hi = vec3<f32>(1.0) - 2.0 * (vec3<f32>(1.0) - b) * (vec3<f32>(1.0) - s);
+            out = select(hi, lo, s <= vec3<f32>(0.5));
         }
-    } else if (mode == 16u) {
-        out = b + s - 2.0 * b * s;
-    } else if (mode == 21u) {
-        out = max(b + s - 1.0, 0.0);
-    } else if (mode == 22u) {
-        out = min(b + s, 1.0);
-    } else if (mode == 23u) {
-        out = clamp(b + 2.0 * s - 1.0, 0.0, 1.0);
-    } else if (mode == 24u) {
-        if (s <= 0.5) {
-            let s2 = 2.0 * s;
-            if (s2 <= 0.0) {
-                out = 0.0;
-            } else {
-                out = 1.0 - min((1.0 - b) / s2, 1.0);
-            }
-        } else {
-            let s2 = 2.0 * s - 1.0;
-            if (s2 >= 1.0) {
-                out = 1.0;
-            } else {
-                out = min(b / (1.0 - s2), 1.0);
-            }
+        case 16u: { out = b + s - 2.0 * b * s; }
+        case 17u, 18u, 19u, 20u: { return blend_hsl(mode, base, src); }
+        case 21u: { out = max(b + s - vec3<f32>(1.0), vec3<f32>(0.0)); }
+        case 22u: { out = min(b + s, vec3<f32>(1.0)); }
+        case 23u: { out = clamp(b + 2.0 * s - vec3<f32>(1.0), vec3<f32>(0.0), vec3<f32>(1.0)); }
+        case 24u: {
+            let s2_lo = 2.0 * s;
+            let safe_lo = max(s2_lo, vec3<f32>(1e-6));
+            let lo_v = vec3<f32>(1.0) - min((vec3<f32>(1.0) - b) / safe_lo, vec3<f32>(1.0));
+            let lo = select(lo_v, vec3<f32>(0.0), s2_lo <= vec3<f32>(0.0));
+            let s2_hi = 2.0 * s - vec3<f32>(1.0);
+            let safe_hi = max(vec3<f32>(1.0) - s2_hi, vec3<f32>(1e-6));
+            let hi_v = min(b / safe_hi, vec3<f32>(1.0));
+            let hi = select(hi_v, vec3<f32>(1.0), s2_hi >= vec3<f32>(1.0));
+            out = select(hi, lo, s <= vec3<f32>(0.5));
         }
-    } else if (mode == 25u) {
-        if (s <= 0.5) {
-            out = min(b, 2.0 * s);
-        } else {
-            out = max(b, 2.0 * s - 1.0);
+        case 25u: {
+            let lo = min(b, 2.0 * s);
+            let hi = max(b, 2.0 * s - vec3<f32>(1.0));
+            out = select(hi, lo, s <= vec3<f32>(0.5));
         }
-    } else if (mode == 26u) {
-        if (b + s >= 1.0) {
-            out = 1.0;
-        } else {
-            out = 0.0;
+        case 26u: { out = select(vec3<f32>(0.0), vec3<f32>(1.0), b + s >= vec3<f32>(1.0)); }
+        case 27u: { out = max(b - s, vec3<f32>(0.0)); }
+        case 28u: {
+            let safe_s = max(s, vec3<f32>(1e-6));
+            let div_v = min(b / safe_s, vec3<f32>(1.0));
+            out = select(div_v, vec3<f32>(1.0), s <= vec3<f32>(0.0));
         }
-    } else if (mode == 27u) {
-        out = max(b - s, 0.0);
-    } else if (mode == 28u) {
-        if (s <= 0.0) {
-            out = 1.0;
-        } else {
-            out = min(b / s, 1.0);
-        }
-    } else if (mode == 29u) {
-        out = clamp(b - s + 0.5, 0.0, 1.0);
-    } else if (mode == 30u) {
-        out = clamp(b + s - 0.5, 0.0, 1.0);
-    } else if (mode == 31u) {
-        out = (b + s) * 0.5;
-    } else {
-        out = s;
+        case 29u: { out = clamp(b - s + vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(1.0)); }
+        case 30u: { out = clamp(b + s - vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(1.0)); }
+        case 31u: { out = (b + s) * 0.5; }
+        default: { out = s; }
     }
-    return clamp(out, 0.0, 1.0);
+    return clamp(out, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 fn rgb_to_hsl(rgb: vec3<f32>) -> vec3<f32> {
@@ -238,17 +193,6 @@ fn blend_hsl(mode: u32, base: vec3<f32>, src: vec3<f32>) -> vec3<f32> {
     return hsl_to_rgb(vec3<f32>(b.x, b.y, s.z));
 }
 
-fn blend_rgb(mode: u32, base: vec3<f32>, src: vec3<f32>) -> vec3<f32> {
-    if (mode >= 17u && mode <= 20u) {
-        return blend_hsl(mode, base, src);
-    }
-    return vec3<f32>(
-        blend_channel(mode, base.x, src.x),
-        blend_channel(mode, base.y, src.y),
-        blend_channel(mode, base.z, src.z),
-    );
-}
-
 // The CPU stores every compositing step through `Rgba8::from_f32`, which is
 // `round(clamp(v, 0, 1) * 255)` with half away from zero. Doing the same
 // explicit rounding here (comparison-based, so `x + 0.5` cannot round up in
@@ -284,10 +228,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let raw_src = textureLoad(src_tex, coord, 0);
-    var base = textureLoad(base_tex, coord, 0);
-    if (params.first != 0u) {
-        // The CPU reference starts compositing on a transparent surface.
-        base = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    var base = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    if (params.first == 0u) {
+        base = textureLoad(base_tex, coord, 0);
     }
 
     let sa = clamp(raw_src.a * params.opacity, 0.0, 1.0);

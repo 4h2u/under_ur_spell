@@ -86,9 +86,80 @@ pub fn run_steps(
 ) -> Result<(Surface, Vec<StepRecord>), HeadlessError> {
     let mut current = input.clone();
     let mut records = Vec::with_capacity(chain.len());
-    for (index, step) in chain.iter().enumerate() {
+    let mut index = 0usize;
+    while index < chain.len() {
+        if mask.is_none()
+            && matches!(executor, Executor::Gpu { .. })
+            && let ChainStep::Classical(first) = &chain[index]
+            && !first.sanitized().runs_on_cpu_only()
+        {
+            let mut end = index + 1;
+            while end < chain.len() {
+                match &chain[end] {
+                    ChainStep::Classical(next) if !next.sanitized().runs_on_cpu_only() => {
+                        end += 1;
+                    }
+                    _ => break,
+                }
+            }
+            if end - index >= 2 {
+                let specs: Vec<EffectSpec> = chain[index..end]
+                    .iter()
+                    .map(|step| match step {
+                        ChainStep::Classical(spec) => spec.sanitized(),
+                        ChainStep::Ai(_) => unreachable!(),
+                    })
+                    .collect();
+                let started = Instant::now();
+                let outcome = match executor {
+                    Executor::Gpu { engine, strict } => {
+                        engine.apply_effect_chain(&current, &specs).map_err(|e| (e, *strict))
+                    }
+                    Executor::Cpu => unreachable!(),
+                };
+                match outcome {
+                    Ok(effected) => {
+                        if effected.width() != current.width()
+                            || effected.height() != current.height()
+                        {
+                            return Err(HeadlessError::Effect(format!(
+                                "GPU chain steps {index}..{end} changed the image size from {}x{} to {}x{}",
+                                current.width(),
+                                current.height(),
+                                effected.width(),
+                                effected.height()
+                            )));
+                        }
+                        let per_step_ms =
+                            started.elapsed().as_secs_f64() * 1000.0 / specs.len() as f64;
+                        current = effected;
+                        for spec in &specs {
+                            records.push(StepRecord {
+                                name: effect_name(spec),
+                                backend: StepBackend::Gpu,
+                                model: None,
+                                millis: per_step_ms,
+                                gpu_error: None,
+                            });
+                        }
+                        index = end;
+                        continue;
+                    }
+                    Err((error, true)) => {
+                        return Err(HeadlessError::Effect(format!(
+                            "GPU chain steps {index}..{end} failed on the GPU: {error}"
+                        )));
+                    }
+                    Err((_, false)) => {
+                        // Fall through to the step-by-step path so per-step fallback
+                        // warnings and CpuFallback records stay exact.
+                    }
+                }
+            }
+        }
+
         let started = Instant::now();
-        match step {
+        match &chain[index] {
             ChainStep::Classical(spec) => {
                 let spec = spec.sanitized();
                 let name = effect_name(&spec);
@@ -163,6 +234,7 @@ pub fn run_steps(
                 });
             }
         }
+        index += 1;
     }
     Ok((current, records))
 }

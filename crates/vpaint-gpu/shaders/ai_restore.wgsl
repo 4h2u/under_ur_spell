@@ -32,18 +32,36 @@ fn channel(px: u32, shift: u32) -> i32 {
     return i32((px >> shift) & 0xFFu);
 }
 
-fn median9(values_in: array<i32, 9>) -> i32 {
-    var values = values_in;
-    for (var i = 1; i < 9; i = i + 1) {
-        let key = values[i];
-        var j = i - 1;
-        while (j >= 0 && values[j] > key) {
-            values[j + 1] = values[j];
-            j = j - 1;
-        }
-        values[j + 1] = key;
-    }
-    return values[4];
+fn median9(v: array<i32, 9>) -> i32 {
+    var p0 = v[0]; var p1 = v[1]; var p2 = v[2];
+    var p3 = v[3]; var p4 = v[4]; var p5 = v[5];
+    var p6 = v[6]; var p7 = v[7]; var p8 = v[8];
+    var t: i32;
+    // Sort triples (0,1,2), (3,4,5), (6,7,8)
+    t = p0; p0 = min(t, p1); p1 = max(t, p1);
+    t = p3; p3 = min(t, p4); p4 = max(t, p4);
+    t = p6; p6 = min(t, p7); p7 = max(t, p7);
+    t = p1; p1 = min(t, p2); p2 = max(t, p2);
+    t = p4; p4 = min(t, p5); p5 = max(t, p5);
+    t = p7; p7 = min(t, p8); p8 = max(t, p8);
+    t = p0; p0 = min(t, p1); p1 = max(t, p1);
+    t = p3; p3 = min(t, p4); p4 = max(t, p4);
+    t = p6; p6 = min(t, p7); p7 = max(t, p7);
+    // p6 = max of triple minimums
+    t = p0; p0 = min(t, p3); p3 = max(t, p3);
+    t = p3; p3 = min(t, p6); p6 = max(t, p6);
+    // p4 = median of triple medians
+    t = p1; p1 = min(t, p4); p4 = max(t, p4);
+    t = p4; p4 = min(t, p7); p7 = max(t, p7);
+    t = p1; p1 = min(t, p4); p4 = max(t, p4);
+    // p2 = min of triple maximums
+    t = p5; p5 = min(t, p8); p8 = max(t, p8);
+    t = p2; p2 = min(t, p5); p5 = max(t, p5);
+    // p4 = median of (p2, p4, p6)
+    t = p2; p2 = min(t, p4); p4 = max(t, p4);
+    t = p4; p4 = min(t, p6); p6 = max(t, p6);
+    t = p2; p2 = min(t, p4); p4 = max(t, p4);
+    return p4;
 }
 
 fn pack(r: i32, g: i32, b: i32, a: u32) -> u32 {
@@ -61,7 +79,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let x = i32(gid.x);
     let y = i32(gid.y);
     let center = sample_at(x, y);
-    let alpha = center & 0xFF000000u;
+    let alpha = center >> 24u;
+    let src_r = channel(center, 0u);
+    let src_g = channel(center, 8u);
+    let src_b = channel(center, 16u);
+    let amount = params.amount_q;
     if (params.mode == 0u) {
         var red: array<i32, 9>;
         var green: array<i32, 9>;
@@ -69,17 +91,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         var index = 0;
         for (var dy = -1; dy <= 1; dy = dy + 1) {
             for (var dx = -1; dx <= 1; dx = dx + 1) {
-                let px = sample_at(x + dx, y + dy);
+                let px = select(sample_at(x + dx, y + dy), center, dx == 0 && dy == 0);
                 red[index] = channel(px, 0u);
                 green[index] = channel(px, 8u);
                 blue[index] = channel(px, 16u);
                 index = index + 1;
             }
         }
-        let amount = params.amount_q;
-        let src_r = channel(center, 0u);
-        let src_g = channel(center, 8u);
-        let src_b = channel(center, 16u);
         let med_r = median9(red);
         let med_g = median9(green);
         let med_b = median9(blue);
@@ -87,29 +105,28 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             src_r + (med_r - src_r) * amount / 256,
             src_g + (med_g - src_g) * amount / 256,
             src_b + (med_b - src_b) * amount / 256,
-            alpha >> 24u,
+            alpha,
         );
     } else {
-        var acc_r = 0;
-        var acc_g = 0;
-        var acc_b = 0;
+        var acc_r = src_r;
+        var acc_g = src_g;
+        var acc_b = src_b;
         for (var dy = -1; dy <= 1; dy = dy + 1) {
             for (var dx = -1; dx <= 1; dx = dx + 1) {
+                if (dx == 0 && dy == 0) {
+                    continue;
+                }
                 let px = sample_at(x + dx, y + dy);
                 acc_r = acc_r + channel(px, 0u);
                 acc_g = acc_g + channel(px, 8u);
                 acc_b = acc_b + channel(px, 16u);
             }
         }
-        let src_r = channel(center, 0u);
-        let src_g = channel(center, 8u);
-        let src_b = channel(center, 16u);
-        let amount = params.amount_q;
         dst[gid.y * params.width + gid.x] = pack(
             src_r + amount * (src_r - acc_r / 9) / 256,
             src_g + amount * (src_g - acc_g / 9) / 256,
             src_b + amount * (src_b - acc_b / 9) / 256,
-            alpha >> 24u,
+            alpha,
         );
     }
 }

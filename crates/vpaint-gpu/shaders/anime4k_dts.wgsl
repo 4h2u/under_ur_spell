@@ -32,15 +32,20 @@ fn luma_of(px: vec4<f32>) -> f32 {
 }
 
 fn local_range(sx: i32, sy: i32) -> f32 {
+    let max_x = i32(params.src_w) - 1;
+    let max_y = i32(params.src_h) - 1;
     var lo = 1.0;
     var hi = 0.0;
     for (var dy = -1; dy <= 1; dy = dy + 1) {
+        let y_off = u32(clamp(sy + dy, 0, max_y)) * params.src_w;
         for (var dx = -1; dx <= 1; dx = dx + 1) {
-            let x = clamp(sx + dx, 0, i32(params.src_w) - 1);
-            let y = clamp(sy + dy, 0, i32(params.src_h) - 1);
-            let value = luma_of(image[u32(y) * params.src_w + u32(x)]);
+            let x = u32(clamp(sx + dx, 0, max_x));
+            let value = luma_of(image[y_off + x]);
             lo = min(lo, value);
             hi = max(hi, value);
+            if (hi - lo >= FLAT_RESIDUAL_RANGE) {
+                return hi - lo;
+            }
         }
     }
     return hi - lo;

@@ -129,14 +129,19 @@ impl GpuEngine {
 
         // Pack all LayerParams into the dynamic-offset uniform buffer once.
         let stride = self.uniform_stride as usize;
-        let mut uniform_bytes = vec![0u8; params_list.len().max(1) * stride];
+        let uniform_len = params_list.len().max(1) * stride;
+        if self.uniform_scratch.len() < uniform_len {
+            self.uniform_scratch.resize(uniform_len, 0);
+        }
+        let uniform_bytes = &mut self.uniform_scratch[..uniform_len];
+        uniform_bytes.fill(0);
         for (slot, params) in params_list.iter().enumerate() {
             let start = slot * stride;
             uniform_bytes[start..start + PARAMS_SIZE as usize]
                 .copy_from_slice(bytemuck::bytes_of(params));
         }
         self.queue
-            .write_buffer(&self.uniform_buffer, 0, &uniform_bytes);
+            .write_buffer(&self.uniform_buffer, 0, uniform_bytes);
 
         self.execute_adjustment_ops(&ops, width, height)?;
         self.size = (width, height);
@@ -210,6 +215,8 @@ impl GpuEngine {
                         width,
                         height,
                         texture,
+                        bind_groups: [None, None],
+                        bind_gen: 0,
                     },
                 );
             }
@@ -456,6 +463,8 @@ impl GpuEngine {
                     width,
                     height,
                     texture,
+                    bind_groups: [None, None],
+                    bind_gen: 0,
                 },
             );
         }

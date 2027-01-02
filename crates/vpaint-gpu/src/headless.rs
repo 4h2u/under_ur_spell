@@ -7337,4 +7337,39 @@ fn partial_upload_masked_layer_and_dirty_scissor_match_cpu() {
     assert_gpu_document_matches_cpu(&mut engine, &doc, 1, "masked partial mask edit");
 }
 
+#[test]
+fn apply_effect_chain_matches_sequential_apply_effect_bit_for_bit() {
+    let Some(mut engine) = headless_engine() else {
+        return;
+    };
+    let input = effect_test_surface();
+    let specs = [
+        EffectSpec::BrightnessContrast {
+            brightness: 0.12,
+            contrast: 0.25,
+        },
+        EffectSpec::GaussianBlur { radius: 2.0 },
+        EffectSpec::Sharpen { amount: 0.4 },
+        EffectSpec::Invert,
+        EffectSpec::MedianBlur { radius: 1 },
+        EffectSpec::AutoLevel,
+        EffectSpec::Sepia,
+        EffectSpec::Soften { amount: 0.0 },
+        EffectSpec::Posterize { levels: 5 },
+    ];
+    let chained = engine
+        .apply_effect_chain(&input, &specs)
+        .expect("apply_effect_chain succeeds");
+    let mut sequential = input.clone();
+    for spec in &specs {
+        sequential = engine
+            .apply_effect(&sequential, spec)
+            .expect("apply_effect succeeds");
+    }
+    assert_eq!(
+        chained, sequential,
+        "apply_effect_chain must match sequential apply_effect bit-for-bit"
+    );
+}
+
 

@@ -86,31 +86,16 @@ fn wrap_coord(value: i32, size: i32) -> i32 {
 }
 
 // 4×4 Bayer index 0..15. Must match `BAYER4` in vpaint-core.
-fn bayer4(index: u32) -> u32 {
-    switch (index) {
-        case 0u: { return 0u; }
-        case 1u: { return 8u; }
-        case 2u: { return 2u; }
-        case 3u: { return 10u; }
-        case 4u: { return 12u; }
-        case 5u: { return 4u; }
-        case 6u: { return 14u; }
-        case 7u: { return 6u; }
-        case 8u: { return 3u; }
-        case 9u: { return 11u; }
-        case 10u: { return 1u; }
-        case 11u: { return 9u; }
-        case 12u: { return 15u; }
-        case 13u: { return 7u; }
-        case 14u: { return 13u; }
-        case 15u: { return 5u; }
-        default: { return 0u; }
-    }
-}
+const BAYER4: array<u32, 16> = array<u32, 16>(
+    0u, 8u, 2u, 10u,
+    12u, 4u, 14u, 6u,
+    3u, 11u, 1u, 9u,
+    15u, 7u, 13u, 5u,
+);
 
 fn bayer_channel(channel: u32, x: u32, y: u32, levels: u32) -> u32 {
     let steps = clamp(levels, 2u, 8u) - 1u;
-    let bayer = bayer4((y & 3u) * 4u + (x & 3u));
+    let bayer = BAYER4[(y & 3u) * 4u + (x & 3u)];
     let scaled = channel * steps + bayer * 16u;
     let quant = min(scaled / 256u, steps);
     return quant * 255u / steps;
@@ -693,803 +678,868 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var out_alpha = src.a;
 
     var out: vec3<f32>;
-    if (params.mode == 0u) {
-        // Invert: c' = 1 - c
-        out = vec3<f32>(1.0) - c;
-    } else if (params.mode == 1u) {
-        // Grayscale: Rec. 601 luma, same coefficients as vpaint-core.
-        let y = 0.299 * c.r + 0.587 * c.g + 0.114 * c.b;
-        out = vec3<f32>(y, y, y);
-    } else if (params.mode == 2u) {
-        // Brightness/Contrast: c' = (c - 0.5) * (1 + contrast) + 0.5 + brightness
-        out = (c - vec3<f32>(0.5)) * (1.0 + params.p1) + vec3<f32>(0.5)
-            + vec3<f32>(params.p0);
-    } else if (params.mode == 3u) {
-        // Sepia matrix, same coefficients as vpaint-core.
-        out = vec3<f32>(
-            0.393 * c.r + 0.769 * c.g + 0.189 * c.b,
-            0.349 * c.r + 0.686 * c.g + 0.168 * c.b,
-            0.272 * c.r + 0.534 * c.g + 0.131 * c.b,
-        );
-    } else if (params.mode == 5u || params.mode == 6u || params.mode == 13u) {
-        // Levels, Posterize and Curves: identical per-channel LUT path.
-        out = vec3<f32>(
-            lut_channel(c.r),
-            lut_channel(c.g),
-            lut_channel(c.b),
-        );
-    } else if (params.mode == 9u) {
-        // Threshold: black/white split of the Rec. 601 luma at `level` (p0).
-        // The CPU clamps the luma into [0, 1] before comparing.
-        let level = params.p0;
-        let y = 0.299 * exact_channel(c.r) + 0.587 * exact_channel(c.g)
-            + 0.114 * exact_channel(c.b);
-        if (clamp(y, 0.0, 1.0) >= level) {
-            out = vec3<f32>(1.0);
-        } else {
-            out = vec3<f32>(0.0);
+    switch (params.mode) {
+        case 0u: {
+            // Invert: c' = 1 - c
+            out = vec3<f32>(1.0) - c;
         }
-    } else if (params.mode == 10u) {
-        // Noise: deterministic additive noise from the integer pixel position.
-        let amount = params.p0;
-        let x = u32(coord.x);
-        let y = u32(coord.y);
-        let base = vec3<f32>(
-            exact_channel(c.r),
-            exact_channel(c.g),
-            exact_channel(c.b),
-        );
-        if (params.p1 != 0.0) {
-            // Monochrome: one noise value for R, G and B.
-            let n = noise_unit(x, y, 0u);
-            out = base + vec3<f32>((n - 0.5) * amount);
-        } else {
-            let nr = noise_unit(x, y, 0u);
-            let ng = noise_unit(x, y, 1u);
-            let nb = noise_unit(x, y, 2u);
-            out = base
-                + vec3<f32>(
-                    (nr - 0.5) * amount,
-                    (ng - 0.5) * amount,
-                    (nb - 0.5) * amount,
-                );
+        case 1u: {
+            // Grayscale: Rec. 601 luma, same coefficients as vpaint-core.
+            let y = 0.299 * c.r + 0.587 * c.g + 0.114 * c.b;
+            out = vec3<f32>(y, y, y);
         }
-    } else if (params.mode == 18u) {
-        // Hue/Saturation: RGB -> HSL, shift hue (wrap 360) and add the
-        // clamped saturation/lightness offsets, then HSL -> RGB.
-        let rgb = vec3<f32>(
-            exact_channel(c.r),
-            exact_channel(c.g),
-            exact_channel(c.b),
-        );
-        let hsl = rgb_to_hsl(rgb);
-        let shifted_hue = rem_euclid_f32(hsl.x + params.p0, 360.0);
-        let shifted_saturation = clamp(hsl.y + params.p1, 0.0, 1.0);
-        let shifted_lightness = clamp(hsl.z + params.p2, 0.0, 1.0);
-        out = hsl_to_rgb(shifted_hue, shifted_saturation, shifted_lightness);
-    } else if (params.mode == 19u) {
-        // Exposure: p0 is the CPU-precomputed factor `2^amount`.
-        let rgb = vec3<f32>(
-            exact_channel(c.r),
-            exact_channel(c.g),
-            exact_channel(c.b),
-        );
-        out = rgb * params.p0;
-    } else if (params.mode == 20u) {
-        // Temperature/tint: p0..p2 are the CPU-precomputed channel factors
-        // (`1 + 0.3*temperature`, `1 + 0.3*tint`, `1 - 0.3*temperature`), so the
-        // GPU does not fuse the factor computation differently from the CPU.
-        let rgb = vec3<f32>(
-            exact_channel(c.r),
-            exact_channel(c.g),
-            exact_channel(c.b),
-        );
-        out = vec3<f32>(
-            rgb.r * params.p0,
-            rgb.g * params.p1,
-            rgb.b * params.p2,
-        );
-    } else if (params.mode == 21u) {
-        // Desaturate: lerp towards the Rec.601 luma; the CPU special-cases the
-        // 0 and >= 1 endpoints, which we mirror exactly.
-        let rgb = vec3<f32>(
-            exact_channel(c.r),
-            exact_channel(c.g),
-            exact_channel(c.b),
-        );
-        let grey = 0.299 * rgb.r + 0.587 * rgb.g + 0.114 * rgb.b;
-        let amount = params.p0;
-        if (amount <= 0.0) {
-            out = rgb;
-        } else if (amount >= 1.0) {
-            out = vec3<f32>(grey, grey, grey);
-        } else {
-            out = rgb + (vec3<f32>(grey) - rgb) * amount;
+        case 2u: {
+            // Brightness/Contrast: c' = (c - 0.5) * (1 + contrast) + 0.5 + brightness
+            out = (c - vec3<f32>(0.5)) * (1.0 + params.p1) + vec3<f32>(0.5)
+                + vec3<f32>(params.p0);
         }
-    } else if (params.mode == 22u) {
-        // InvertAlpha: RGB bytes untouched, alpha' = 255 - alpha.
-        out = vec3<f32>(
-            exact_channel(c.r),
-            exact_channel(c.g),
-            exact_channel(c.b),
-        );
-        out_alpha = 1.0 - src.a;
-    } else if (params.mode == 23u) {
-        // AutoLevel: per-channel stretch with the CPU-computed (min, span).
-        // Span 0 means the CPU kept this channel unchanged (< 1/255 range).
-        let rgb = vec3<f32>(
-            exact_channel(c.r),
-            exact_channel(c.g),
-            exact_channel(c.b),
-        );
-        let mins = vec3<f32>(params.p0, params.p2, params.m0);
-        let spans = vec3<f32>(params.p1, params.p3, params.m1);
-        var stretched = rgb;
-        if (spans.r > 0.0) {
-            stretched.r = clamp((rgb.r - mins.r) / spans.r, 0.0, 1.0);
-        }
-        if (spans.g > 0.0) {
-            stretched.g = clamp((rgb.g - mins.g) / spans.g, 0.0, 1.0);
-        }
-        if (spans.b > 0.0) {
-            stretched.b = clamp((rgb.b - mins.b) / spans.b, 0.0, 1.0);
-        }
-        out = stretched;
-    } else if (params.mode == 24u) {
-        // Vignette: p0 = amount, p1 = radius. Normalized coordinates with the
-        // pixel centre offset, `0.70710677 = FRAC_1_SQRT_2` (ideal corner = 1),
-        // matching `vpaint_core::effects::vignette_factor`.
-        let size = vec2<f32>(f32(dims.x), f32(dims.y));
-        let nx = (f32(coord.x) + 0.5) / size.x - 0.5;
-        let ny = (f32(coord.y) + 0.5) / size.y - 0.5;
-        let distance = sqrt(nx * nx + ny * ny) / 0.70710677;
-        let amount = params.p0;
-        let radius = params.p1;
-        var t = 0.0;
-        if (radius >= 1.0) {
-            // radius 1: only the ideal corners reach the full falloff.
-            if (distance >= 1.0) {
-                t = 1.0;
-            }
-        } else {
-            t = clamp((distance - radius) / (1.0 - radius), 0.0, 1.0);
-        }
-        let falloff = t * t * (3.0 - 2.0 * t);
-        let factor = clamp(1.0 - amount * falloff, 0.0, 1.0);
-        out = vec3<f32>(
-            exact_channel(c.r),
-            exact_channel(c.g),
-            exact_channel(c.b),
-        ) * factor;
-    } else if (params.mode == 26u) {
-        // Clouds: deterministic greyscale value-noise fBm from the pixel index.
-        let value = clouds_value(u32(coord.x), u32(coord.y), params.p0, params.seed);
-        out = vec3<f32>(value, value, value);
-    } else if (params.mode == 35u) {
-        // Black & White: weighted RGB -> grey. The CPU pre-resolves the weights
-        // and their sum (including the epsilon fallback to Rec.601), p0..p2 are
-        // the weights and p3 the sum.
-        let rgb = vec3<f32>(
-            exact_channel(c.r),
-            exact_channel(c.g),
-            exact_channel(c.b),
-        );
-        let value = clamp(
-            (rgb.r * params.p0 + rgb.g * params.p1 + rgb.b * params.p2) / params.p3,
-            0.0,
-            1.0,
-        );
-        out = vec3<f32>(value, value, value);
-    } else if (params.mode == 38u) {
-        // Red-eye removal: reduce the red channel where it dominates G/B.
-        // p0 = sanitized amount; G, B and alpha are untouched.
-        let red = round(clamp(c.r, 0.0, 1.0) * 255.0);
-        let green = round(clamp(c.g, 0.0, 1.0) * 255.0);
-        let blue = round(clamp(c.b, 0.0, 1.0) * 255.0);
-        let redness = (red - max(green, blue)) / 255.0;
-        if (redness <= 0.15) {
+        case 3u: {
+            // Sepia matrix, same coefficients as vpaint-core.
             out = vec3<f32>(
-                exact_channel(c.r),
-                exact_channel(c.g),
-                exact_channel(c.b),
+                0.393 * c.r + 0.769 * c.g + 0.189 * c.b,
+                0.349 * c.r + 0.686 * c.g + 0.168 * c.b,
+                0.272 * c.r + 0.534 * c.g + 0.131 * c.b,
             );
-        } else {
-            let t = clamp((redness - 0.15) / 0.85, 0.0, 1.0) * params.p0;
-            let replacement = (green + blue) / 2.0;
-            let new_red = clamp(
-                round_half_away(red * (1.0 - t) + replacement * t),
-                0.0,
-                255.0,
-            );
+        }
+        case 5u, 6u, 13u: {
+            // Levels, Posterize and Curves: identical per-channel LUT path.
             out = vec3<f32>(
-                new_red / 255.0,
-                exact_channel(c.g),
-                exact_channel(c.b),
+                lut_channel(c.r),
+                lut_channel(c.g),
+                lut_channel(c.b),
             );
         }
-    } else if (params.mode == 41u) {
-        // Color balance: additive per-channel offsets (0.2 * component).
-        out = vec3<f32>(
-            exact_channel(c.r) + 0.2 * params.p0,
-            exact_channel(c.g) + 0.2 * params.p1,
-            exact_channel(c.b) + 0.2 * params.p2,
-        );
-    } else if (params.mode == 42u) {
-        // Highlights & shadows: lift/dampen by the Rec.601 luma.
-        // p0 = highlights, p1 = shadows.
-        let rgb = vec3<f32>(
-            exact_channel(c.r),
-            exact_channel(c.g),
-            exact_channel(c.b),
-        );
-        let luma_value = 0.299 * rgb.r + 0.587 * rgb.g + 0.114 * rgb.b;
-        let delta = params.p1 * 0.5 * (1.0 - luma_value) * (1.0 - luma_value)
-            - params.p0 * 0.5 * luma_value * luma_value;
-        out = rgb + vec3<f32>(delta, delta, delta);
-    } else if (params.mode == 43u || params.mode == 44u) {
-        // Julia (43) and Mandelbrot (44) share one code path so the backend
-        // contracts the f32 arithmetic identically for both modes; only the
-        // start value and the constant differ.
-        let dims = textureDimensions(src_tex);
-        let xmap = aux[u32(coord.x)];
-        let ymap = aux[dims.x + u32(coord.y)];
-        let is_julia = params.mode == 43u;
-        // Julia: z0 = axis maps, c = (p0, p1).
-        // Mandelbrot: z0 = 0, c = (p0, p1) + axis maps.
-        var zr = select(0.0, xmap, is_julia);
-        var zi = select(0.0, ymap, is_julia);
-        let cr = select(params.p0 + xmap, params.p0, is_julia);
-        let ci = select(params.p1 + ymap, params.p1, is_julia);
-        let iterations = params.seed;
-        var escape = iterations;
-        for (var step = 0u; step < iterations; step = step + 1u) {
-            // CPU core mirrors this exact rounding pattern (see
-            // `complex_square_add` in vpaint-core): real = fma(-zi, zi,
-            // fma(zr, zr, cr)) (nested FMA), imaginary = 2*zr*zi + ci (plain).
-            let next_r = fma(-zi, zi, fma(zr, zr, cr));
-            let next_i = 2.0 * zr * zi + ci;
-            zr = next_r;
-            zi = next_i;
-            if (fma(zr, zr, zi * zi) > 4.0) {
-                escape = step + 1u;
-                break;
-            }
-        }
-        let grey = f32(escape) / f32(iterations);
-        out = vec3<f32>(grey, grey, grey);
-    } else if (params.mode == 45u) {
-        // Lens: inverse radial map r_src = r / (1 + amount*(1-r)); stable at
-        // r == 0 (centre) and r == 1 (corners). nearest+bias+clamp, RGBA.
-        let size = vec2<f32>(textureDimensions(src_tex));
-        let centre = (size - vec2<f32>(1.0)) / 2.0;
-        let half_diag = sqrt(centre.x * centre.x + centre.y * centre.y);
-        if (half_diag <= 0.0) {
-            out = vec3<f32>(
-                exact_channel(c.r),
-                exact_channel(c.g),
-                exact_channel(c.b),
-            );
-        } else {
-            let vx = f32(coord.x) - centre.x;
-            let vy = f32(coord.y) - centre.y;
-            let radius = sqrt(vx * vx + vy * vy) / half_diag;
-            var factor = 1.0;
-            if (radius > 0.0) {
-                let source_radius = radius / (1.0 + params.p0 * (1.0 - radius));
-                factor = source_radius / radius;
-            }
-            let sampled = nearest_sample_rgba(vec2<f32>(
-                centre.x + vx * factor,
-                centre.y + vy * factor,
-            ));
-            out = sampled.rgb;
-            out_alpha = sampled.a;
-        }
-    } else if (params.mode == 46u) {
-        // Dents: deterministic Clouds fBm (seeds 0 and 1) displaces the sample
-        // by depth*(noise-0.5) pixels; nearest+bias+clamp, RGBA.
-        let noise_x = clouds_value(u32(coord.x), u32(coord.y), params.p0, 0u);
-        let noise_y = clouds_value(u32(coord.x), u32(coord.y), params.p0, 1u);
-        let sampled = nearest_sample_rgba(vec2<f32>(
-            f32(coord.x) + params.p1 * (noise_x - 0.5),
-            f32(coord.y) + params.p1 * (noise_y - 0.5),
-        ));
-        out = sampled.rgb;
-        out_alpha = sampled.a;
-    } else if (params.mode == 48u) {
-        // Polar inversion: factor = lerp(1, radius2/max(|d|^2, eps), amount);
-        // centre and corners are fixed points. nearest+bias+clamp, RGBA.
-        let size = vec2<f32>(textureDimensions(src_tex));
-        let centre = (size - vec2<f32>(1.0)) / 2.0;
-        let radius2 = centre.x * centre.x + centre.y * centre.y;
-        if (radius2 <= 0.0) {
-            out = vec3<f32>(
-                exact_channel(c.r),
-                exact_channel(c.g),
-                exact_channel(c.b),
-            );
-        } else {
-            let dx = f32(coord.x) - centre.x;
-            let dy = f32(coord.y) - centre.y;
-            let distance_sq = dx * dx + dy * dy;
-            let inverted = radius2 / max(distance_sq, 1e-6);
-            let factor = 1.0 + (inverted - 1.0) * params.p0;
-            let sampled = nearest_sample_rgba(vec2<f32>(
-                centre.x + dx * factor,
-                centre.y + dy * factor,
-            ));
-            out = sampled.rgb;
-            out_alpha = sampled.a;
-        }
-    } else if (params.mode == 51u) {
-        let threshold = params.p0;
-        let r = exact_channel(c.r);
-        let g = exact_channel(c.g);
-        let b = exact_channel(c.b);
-        out = vec3<f32>(
-            select(r, 1.0 - r, r > threshold),
-            select(g, 1.0 - g, g > threshold),
-            select(b, 1.0 - b, b > threshold),
-        );
-    } else if (params.mode == 52u) {
-        let r = exact_channel(c.r);
-        let g = exact_channel(c.g);
-        let b = exact_channel(c.b);
-        let amount = params.p0;
-        if (amount == 0.0) {
-            out = vec3<f32>(r, g, b);
-        } else {
-            let maxc = max(r, max(g, b));
-            let minc = min(r, min(g, b));
-            let saturation = clamp(maxc - minc, 0.0, 1.0);
-            var delta = amount * saturation;
-            if (amount >= 0.0) {
-                delta = amount * (1.0 - saturation);
-            }
-            let factor = max(1.0 + delta, 0.0);
-            let y = 0.299 * r + 0.587 * g + 0.114 * b;
-            out = vec3<f32>(
-                clamp(y + (r - y) * factor, 0.0, 1.0),
-                clamp(y + (g - y) * factor, 0.0, 1.0),
-                clamp(y + (b - y) * factor, 0.0, 1.0),
-            );
-        }
-    } else if (params.mode == 53u) {
-        let rgb = vec3<f32>(exact_channel(c.r), exact_channel(c.g), exact_channel(c.b));
-        let amount = params.p2;
-        if (amount <= 0.0) {
-            out = rgb;
-        } else {
-            let hsl = rgb_to_hsl(rgb);
-            let tinted = hsl_to_rgb(params.p0, params.p1, hsl.z);
-            out = rgb + (tinted - rgb) * amount;
-        }
-    } else if (params.mode == 54u) {
-        let spacing = max(u32(params.p0), 1u);
-        let strength = params.p1;
-        let rgb = vec3<f32>(exact_channel(c.r), exact_channel(c.g), exact_channel(c.b));
-        if (strength <= 0.0 || (u32(coord.y) % spacing) != spacing - 1u) {
-            out = rgb;
-        } else {
-            out = rgb * (1.0 - strength);
-        }
-    } else if (params.mode == 55u) {
-        let shift = i32(params.p0);
-        let center = sample_exact(coord.x, coord.y);
-        let left = sample_exact(coord.x - shift, coord.y);
-        let right = sample_exact(coord.x + shift, coord.y);
-        out = vec3<f32>(left.r, center.g, right.b);
-    } else if (params.mode == 56u) {
-        let radius = u32(params.p0);
-        if (radius == 0u) {
-            out = vec3<f32>(exact_channel(c.r), exact_channel(c.g), exact_channel(c.b));
-        } else {
-            let span = radius * 2u + 1u;
-            let hash = noise_hash(u32(coord.x), u32(coord.y), params.seed);
-            let dx = i32(hash % span) - i32(radius);
-            let dy = i32((hash / span) % span) - i32(radius);
-            let sample = sample_exact(coord.x + dx, coord.y + dy);
-            out = sample.rgb;
-        }
-    } else if (params.mode == 57u) {
-        let amplitude = u32(params.p1);
-        if (amplitude == 0u) {
-            out = vec3<f32>(exact_channel(c.r), exact_channel(c.g), exact_channel(c.b));
-        } else {
-            let period = max(u32(params.p0), 4u);
-            let half = period / 2u;
-            let t = u32(coord.y) % period;
-            var tri = t;
-            if (t >= half) {
-                tri = period - t;
-            }
-            let shift = i32(tri * 2u * amplitude / half) - i32(amplitude);
-            out = sample_exact(coord.x + shift, coord.y).rgb;
-        }
-    } else if (params.mode == 58u) {
-        let amount = params.seed;
-        if (amount == 0u) {
-            out = vec3<f32>(exact_channel(c.r), exact_channel(c.g), exact_channel(c.b));
-        } else {
-            let tile = max(u32(params.p0), 4u);
-            let span = tile * 2u;
-            let local = u32(coord.x) % span;
-            var folded = local;
-            if (local >= tile) {
-                folded = span - 1u - local;
-            }
-            let sample = sample_exact(i32(folded), coord.y);
-            if (amount == 255u) {
-                out = sample.rgb;
+        case 9u: {
+            // Threshold: black/white split of the Rec. 601 luma at `level` (p0).
+            // The CPU clamps the luma into [0, 1] before comparing.
+            let level = params.p0;
+            let y = 0.299 * exact_channel(c.r) + 0.587 * exact_channel(c.g)
+                + 0.114 * exact_channel(c.b);
+            if (clamp(y, 0.0, 1.0) >= level) {
+                out = vec3<f32>(1.0);
             } else {
-                let sr = u32(round(exact_channel(c.r) * 255.0));
-                let sg = u32(round(exact_channel(c.g) * 255.0));
-                let sb = u32(round(exact_channel(c.b) * 255.0));
-                let or = u32(round(sample.r * 255.0));
-                let og = u32(round(sample.g * 255.0));
-                let ob = u32(round(sample.b * 255.0));
+                out = vec3<f32>(0.0);
+            }
+        }
+        case 10u: {
+            // Noise: deterministic additive noise from the integer pixel position.
+            let amount = params.p0;
+            let x = u32(coord.x);
+            let y = u32(coord.y);
+            let base = vec3<f32>(
+                exact_channel(c.r),
+                exact_channel(c.g),
+                exact_channel(c.b),
+            );
+            if (params.p1 != 0.0) {
+                // Monochrome: one noise value for R, G and B.
+                let n = noise_unit(x, y, 0u);
+                out = base + vec3<f32>((n - 0.5) * amount);
+            } else {
+                let nr = noise_unit(x, y, 0u);
+                let ng = noise_unit(x, y, 1u);
+                let nb = noise_unit(x, y, 2u);
+                out = base
+                    + vec3<f32>(
+                        (nr - 0.5) * amount,
+                        (ng - 0.5) * amount,
+                        (nb - 0.5) * amount,
+                    );
+            }
+        }
+        case 18u: {
+            // Hue/Saturation: RGB -> HSL, shift hue (wrap 360) and add the
+            // clamped saturation/lightness offsets, then HSL -> RGB.
+            let rgb = vec3<f32>(
+                exact_channel(c.r),
+                exact_channel(c.g),
+                exact_channel(c.b),
+            );
+            let hsl = rgb_to_hsl(rgb);
+            let shifted_hue = rem_euclid_f32(hsl.x + params.p0, 360.0);
+            let shifted_saturation = clamp(hsl.y + params.p1, 0.0, 1.0);
+            let shifted_lightness = clamp(hsl.z + params.p2, 0.0, 1.0);
+            out = hsl_to_rgb(shifted_hue, shifted_saturation, shifted_lightness);
+        }
+        case 19u: {
+            // Exposure: p0 is the CPU-precomputed factor `2^amount`.
+            let rgb = vec3<f32>(
+                exact_channel(c.r),
+                exact_channel(c.g),
+                exact_channel(c.b),
+            );
+            out = rgb * params.p0;
+        }
+        case 20u: {
+            // Temperature/tint: p0..p2 are the CPU-precomputed channel factors
+            // (`1 + 0.3*temperature`, `1 + 0.3*tint`, `1 - 0.3*temperature`), so the
+            // GPU does not fuse the factor computation differently from the CPU.
+            let rgb = vec3<f32>(
+                exact_channel(c.r),
+                exact_channel(c.g),
+                exact_channel(c.b),
+            );
+            out = vec3<f32>(
+                rgb.r * params.p0,
+                rgb.g * params.p1,
+                rgb.b * params.p2,
+            );
+        }
+        case 21u: {
+            // Desaturate: lerp towards the Rec.601 luma; the CPU special-cases the
+            // 0 and >= 1 endpoints, which we mirror exactly.
+            let rgb = vec3<f32>(
+                exact_channel(c.r),
+                exact_channel(c.g),
+                exact_channel(c.b),
+            );
+            let grey = 0.299 * rgb.r + 0.587 * rgb.g + 0.114 * rgb.b;
+            let amount = params.p0;
+            if (amount <= 0.0) {
+                out = rgb;
+            } else if (amount >= 1.0) {
+                out = vec3<f32>(grey, grey, grey);
+            } else {
+                out = rgb + (vec3<f32>(grey) - rgb) * amount;
+            }
+        }
+        case 22u: {
+            // InvertAlpha: RGB bytes untouched, alpha' = 255 - alpha.
+            out = vec3<f32>(
+                exact_channel(c.r),
+                exact_channel(c.g),
+                exact_channel(c.b),
+            );
+            out_alpha = 1.0 - src.a;
+        }
+        case 23u: {
+            // AutoLevel: per-channel stretch with the CPU-computed (min, span).
+            // Span 0 means the CPU kept this channel unchanged (< 1/255 range).
+            let rgb = vec3<f32>(
+                exact_channel(c.r),
+                exact_channel(c.g),
+                exact_channel(c.b),
+            );
+            let mins = vec3<f32>(params.p0, params.p2, params.m0);
+            let spans = vec3<f32>(params.p1, params.p3, params.m1);
+            var stretched = rgb;
+            if (spans.r > 0.0) {
+                stretched.r = clamp((rgb.r - mins.r) / spans.r, 0.0, 1.0);
+            }
+            if (spans.g > 0.0) {
+                stretched.g = clamp((rgb.g - mins.g) / spans.g, 0.0, 1.0);
+            }
+            if (spans.b > 0.0) {
+                stretched.b = clamp((rgb.b - mins.b) / spans.b, 0.0, 1.0);
+            }
+            out = stretched;
+        }
+        case 24u: {
+            // Vignette: p0 = amount, p1 = radius. Normalized coordinates with the
+            // pixel centre offset, `0.70710677 = FRAC_1_SQRT_2` (ideal corner = 1),
+            // matching `vpaint_core::effects::vignette_factor`.
+            let size = vec2<f32>(f32(dims.x), f32(dims.y));
+            let nx = (f32(coord.x) + 0.5) / size.x - 0.5;
+            let ny = (f32(coord.y) + 0.5) / size.y - 0.5;
+            let distance = sqrt(nx * nx + ny * ny) / 0.70710677;
+            let amount = params.p0;
+            let radius = params.p1;
+            var t = 0.0;
+            if (radius >= 1.0) {
+                // radius 1: only the ideal corners reach the full falloff.
+                if (distance >= 1.0) {
+                    t = 1.0;
+                }
+            } else {
+                t = clamp((distance - radius) / (1.0 - radius), 0.0, 1.0);
+            }
+            let falloff = t * t * (3.0 - 2.0 * t);
+            let factor = clamp(1.0 - amount * falloff, 0.0, 1.0);
+            out = vec3<f32>(
+                exact_channel(c.r),
+                exact_channel(c.g),
+                exact_channel(c.b),
+            ) * factor;
+        }
+        case 26u: {
+            // Clouds: deterministic greyscale value-noise fBm from the pixel index.
+            let value = clouds_value(u32(coord.x), u32(coord.y), params.p0, params.seed);
+            out = vec3<f32>(value, value, value);
+        }
+        case 35u: {
+            // Black & White: weighted RGB -> grey. The CPU pre-resolves the weights
+            // and their sum (including the epsilon fallback to Rec.601), p0..p2 are
+            // the weights and p3 the sum.
+            let rgb = vec3<f32>(
+                exact_channel(c.r),
+                exact_channel(c.g),
+                exact_channel(c.b),
+            );
+            let value = clamp(
+                (rgb.r * params.p0 + rgb.g * params.p1 + rgb.b * params.p2) / params.p3,
+                0.0,
+                1.0,
+            );
+            out = vec3<f32>(value, value, value);
+        }
+        case 38u: {
+            // Red-eye removal: reduce the red channel where it dominates G/B.
+            // p0 = sanitized amount; G, B and alpha are untouched.
+            let red = round(clamp(c.r, 0.0, 1.0) * 255.0);
+            let green = round(clamp(c.g, 0.0, 1.0) * 255.0);
+            let blue = round(clamp(c.b, 0.0, 1.0) * 255.0);
+            let redness = (red - max(green, blue)) / 255.0;
+            if (redness <= 0.15) {
                 out = vec3<f32>(
-                    f32(blend_byte(sr, or, amount)) / 255.0,
-                    f32(blend_byte(sg, og, amount)) / 255.0,
-                    f32(blend_byte(sb, ob, amount)) / 255.0,
+                    exact_channel(c.r),
+                    exact_channel(c.g),
+                    exact_channel(c.b),
+                );
+            } else {
+                let t = clamp((redness - 0.15) / 0.85, 0.0, 1.0) * params.p0;
+                let replacement = (green + blue) / 2.0;
+                let new_red = clamp(
+                    round_half_away(red * (1.0 - t) + replacement * t),
+                    0.0,
+                    255.0,
+                );
+                out = vec3<f32>(
+                    new_red / 255.0,
+                    exact_channel(c.g),
+                    exact_channel(c.b),
                 );
             }
         }
-    } else if (params.mode == 59u) {
-        let amount = params.seed;
-        let r = u32(round(exact_channel(c.r) * 255.0));
-        let g = u32(round(exact_channel(c.g) * 255.0));
-        let b = u32(round(exact_channel(c.b) * 255.0));
-        if (amount == 0u) {
-            out = vec3<f32>(f32(r) / 255.0, f32(g) / 255.0, f32(b) / 255.0);
-        } else {
-            let cell = max(u32(params.p0), 4u);
-            let half = cell / 2u;
-            let luma = (299u * r + 587u * g + 114u * b) / 1000u;
-            let darkness = 255u - luma;
-            let dx = i32(u32(coord.x) % cell) - i32(half);
-            let dy = i32(u32(coord.y) % cell) - i32(half);
-            let dist2 = u32(dx * dx + dy * dy);
-            let ink = darkness > 0u && half > 0u && dist2 * 255u * 255u <= darkness * darkness * half * half;
-            var dot = 255u;
-            if (ink) {
-                dot = 0u;
-            }
+        case 41u: {
+            // Color balance: additive per-channel offsets (0.2 * component).
             out = vec3<f32>(
-                f32(blend_byte(r, dot, amount)) / 255.0,
-                f32(blend_byte(g, dot, amount)) / 255.0,
-                f32(blend_byte(b, dot, amount)) / 255.0,
+                exact_channel(c.r) + 0.2 * params.p0,
+                exact_channel(c.g) + 0.2 * params.p1,
+                exact_channel(c.b) + 0.2 * params.p2,
             );
         }
-    } else if (params.mode == 60u) {
-        let amount = params.seed;
-        let r = u32(round(exact_channel(c.r) * 255.0));
-        let g = u32(round(exact_channel(c.g) * 255.0));
-        let b = u32(round(exact_channel(c.b) * 255.0));
-        if (amount == 0u) {
-            out = vec3<f32>(f32(r) / 255.0, f32(g) / 255.0, f32(b) / 255.0);
-        } else {
-            let luma = (299u * r + 587u * g + 114u * b) / 1000u;
-            let mixed_r = blend_byte(u32(params.p0), u32(params.p3), luma);
-            let mixed_g = blend_byte(u32(params.p1), u32(params.m0), luma);
-            let mixed_b = blend_byte(u32(params.p2), u32(params.m1), luma);
-            out = vec3<f32>(
-                f32(blend_byte(r, mixed_r, amount)) / 255.0,
-                f32(blend_byte(g, mixed_g, amount)) / 255.0,
-                f32(blend_byte(b, mixed_b, amount)) / 255.0,
+        case 42u: {
+            // Highlights & shadows: lift/dampen by the Rec.601 luma.
+            // p0 = highlights, p1 = shadows.
+            let rgb = vec3<f32>(
+                exact_channel(c.r),
+                exact_channel(c.g),
+                exact_channel(c.b),
             );
+            let luma_value = 0.299 * rgb.r + 0.587 * rgb.g + 0.114 * rgb.b;
+            let delta = params.p1 * 0.5 * (1.0 - luma_value) * (1.0 - luma_value)
+                - params.p0 * 0.5 * luma_value * luma_value;
+            out = rgb + vec3<f32>(delta, delta, delta);
         }
-    } else if (params.mode == 61u) {
-        let amount = u32(params.p1);
-        if (amount == 0u) {
-            out = vec3<f32>(exact_channel(c.r), exact_channel(c.g), exact_channel(c.b));
-        } else {
-            let band = max(u32(params.p0), 2u);
-            let hash = noise_hash(u32(coord.y) / band, 0u, params.seed);
-            let span = amount * 2u + 1u;
-            let shift = i32(hash % span) - i32(amount);
-            out = sample_exact(coord.x + shift, coord.y).rgb;
-        }
-    } else if (params.mode == 62u) {
-        let amount = params.seed;
-        let r = u32(round(exact_channel(c.r) * 255.0));
-        let g = u32(round(exact_channel(c.g) * 255.0));
-        let b = u32(round(exact_channel(c.b) * 255.0));
-        if (amount == 0u) {
-            out = vec3<f32>(f32(r) / 255.0, f32(g) / 255.0, f32(b) / 255.0);
-        } else {
-            let luma = (299u * r + 587u * g + 114u * b) / 1000u;
-            let mapped_r = thermal_channel(luma, 0u, 0u, 180u, 255u, 255u);
-            let mapped_g = thermal_channel(luma, 0u, 0u, 0u, 140u, 255u);
-            let mapped_b = thermal_channel(luma, 40u, 255u, 180u, 0u, 210u);
-            out = vec3<f32>(
-                f32(blend_byte(r, mapped_r, amount)) / 255.0,
-                f32(blend_byte(g, mapped_g, amount)) / 255.0,
-                f32(blend_byte(b, mapped_b, amount)) / 255.0,
-            );
-        }
-    } else if (params.mode == 63u) {
-        let amount = params.seed;
-        if (amount == 0u) {
-            out = vec3<f32>(exact_channel(c.r), exact_channel(c.g), exact_channel(c.b));
-        } else {
-            let dims = textureDimensions(src_tex);
-            var sx = coord.x;
-            var sy = coord.y;
-            if (u32(params.p0) == 0u) {
-                if (u32(coord.x) >= dims.x / 2u && dims.x > 0u) {
-                    sx = i32(dims.x - 1u) - coord.x;
+        case 43u, 44u: {
+            // Julia (43) and Mandelbrot (44) share one code path so the backend
+            // contracts the f32 arithmetic identically for both modes; only the
+            // start value and the constant differ.
+            let xmap = aux[u32(coord.x)];
+            let ymap = aux[dims.x + u32(coord.y)];
+            let is_julia = params.mode == 43u;
+            // Julia: z0 = axis maps, c = (p0, p1).
+            // Mandelbrot: z0 = 0, c = (p0, p1) + axis maps.
+            var zr = select(0.0, xmap, is_julia);
+            var zi = select(0.0, ymap, is_julia);
+            let cr = select(params.p0 + xmap, params.p0, is_julia);
+            let ci = select(params.p1 + ymap, params.p1, is_julia);
+            let iterations = params.seed;
+            var escape = iterations;
+            for (var step = 0u; step < iterations; step = step + 1u) {
+                // CPU core mirrors this exact rounding pattern (see
+                // `complex_square_add` in vpaint-core): real = fma(-zi, zi,
+                // fma(zr, zr, cr)) (nested FMA), imaginary = 2*zr*zi + ci (plain).
+                let next_r = fma(-zi, zi, fma(zr, zr, cr));
+                let next_i = 2.0 * zr * zi + ci;
+                zr = next_r;
+                zi = next_i;
+                if (fma(zr, zr, zi * zi) > 4.0) {
+                    escape = step + 1u;
+                    break;
                 }
-            } else if (u32(coord.y) >= dims.y / 2u && dims.y > 0u) {
-                sy = i32(dims.y - 1u) - coord.y;
             }
-            let sample = sample_exact(sx, sy);
-            let sr = u32(round(exact_channel(c.r) * 255.0));
-            let sg = u32(round(exact_channel(c.g) * 255.0));
-            let sb = u32(round(exact_channel(c.b) * 255.0));
+            let grey = f32(escape) / f32(iterations);
+            out = vec3<f32>(grey, grey, grey);
+        }
+        case 45u: {
+            // Lens: inverse radial map r_src = r / (1 + amount*(1-r)); stable at
+            // r == 0 (centre) and r == 1 (corners). nearest+bias+clamp, RGBA.
+            let size = vec2<f32>(dims);
+            let centre = (size - vec2<f32>(1.0)) / 2.0;
+            let half_diag = sqrt(centre.x * centre.x + centre.y * centre.y);
+            if (half_diag <= 0.0) {
+                out = vec3<f32>(
+                    exact_channel(c.r),
+                    exact_channel(c.g),
+                    exact_channel(c.b),
+                );
+            } else {
+                let vx = f32(coord.x) - centre.x;
+                let vy = f32(coord.y) - centre.y;
+                let radius = sqrt(vx * vx + vy * vy) / half_diag;
+                var factor = 1.0;
+                if (radius > 0.0) {
+                    let source_radius = radius / (1.0 + params.p0 * (1.0 - radius));
+                    factor = source_radius / radius;
+                }
+                let sampled = nearest_sample_rgba(vec2<f32>(
+                    centre.x + vx * factor,
+                    centre.y + vy * factor,
+                ));
+                out = sampled.rgb;
+                out_alpha = sampled.a;
+            }
+        }
+        case 46u: {
+            // Dents: deterministic Clouds fBm (seeds 0 and 1) displaces the sample
+            // by depth*(noise-0.5) pixels; nearest+bias+clamp, RGBA.
+            let noise_x = clouds_value(u32(coord.x), u32(coord.y), params.p0, 0u);
+            let noise_y = clouds_value(u32(coord.x), u32(coord.y), params.p0, 1u);
+            let sampled = nearest_sample_rgba(vec2<f32>(
+                f32(coord.x) + params.p1 * (noise_x - 0.5),
+                f32(coord.y) + params.p1 * (noise_y - 0.5),
+            ));
+            out = sampled.rgb;
+            out_alpha = sampled.a;
+        }
+        case 48u: {
+            // Polar inversion: factor = lerp(1, radius2/max(|d|^2, eps), amount);
+            // centre and corners are fixed points. nearest+bias+clamp, RGBA.
+            let size = vec2<f32>(dims);
+            let centre = (size - vec2<f32>(1.0)) / 2.0;
+            let radius2 = centre.x * centre.x + centre.y * centre.y;
+            if (radius2 <= 0.0) {
+                out = vec3<f32>(
+                    exact_channel(c.r),
+                    exact_channel(c.g),
+                    exact_channel(c.b),
+                );
+            } else {
+                let dx = f32(coord.x) - centre.x;
+                let dy = f32(coord.y) - centre.y;
+                let distance_sq = dx * dx + dy * dy;
+                let inverted = radius2 / max(distance_sq, 1e-6);
+                let factor = 1.0 + (inverted - 1.0) * params.p0;
+                let sampled = nearest_sample_rgba(vec2<f32>(
+                    centre.x + dx * factor,
+                    centre.y + dy * factor,
+                ));
+                out = sampled.rgb;
+                out_alpha = sampled.a;
+            }
+        }
+        case 51u: {
+            let threshold = params.p0;
+            let r = exact_channel(c.r);
+            let g = exact_channel(c.g);
+            let b = exact_channel(c.b);
             out = vec3<f32>(
-                f32(blend_byte(sr, u32(round(sample.r * 255.0)), amount)) / 255.0,
-                f32(blend_byte(sg, u32(round(sample.g * 255.0)), amount)) / 255.0,
-                f32(blend_byte(sb, u32(round(sample.b * 255.0)), amount)) / 255.0,
+                select(r, 1.0 - r, r > threshold),
+                select(g, 1.0 - g, g > threshold),
+                select(b, 1.0 - b, b > threshold),
             );
         }
-    } else if (params.mode == 64u) {
-        let dx = i32(params.p0);
-        let dy = i32(params.p1);
-        if (dx == 0 && dy == 0) {
-            out = vec3<f32>(exact_channel(c.r), exact_channel(c.g), exact_channel(c.b));
-        } else {
-            let dims = vec2<i32>(textureDimensions(src_tex));
-            out = sample_exact(wrap_coord(coord.x + dx, dims.x), wrap_coord(coord.y + dy, dims.y)).rgb;
+        case 52u: {
+            let r = exact_channel(c.r);
+            let g = exact_channel(c.g);
+            let b = exact_channel(c.b);
+            let amount = params.p0;
+            if (amount == 0.0) {
+                out = vec3<f32>(r, g, b);
+            } else {
+                let maxc = max(r, max(g, b));
+                let minc = min(r, min(g, b));
+                let saturation = clamp(maxc - minc, 0.0, 1.0);
+                var delta = amount * saturation;
+                if (amount >= 0.0) {
+                    delta = amount * (1.0 - saturation);
+                }
+                let factor = max(1.0 + delta, 0.0);
+                let y = 0.299 * r + 0.587 * g + 0.114 * b;
+                out = vec3<f32>(
+                    clamp(y + (r - y) * factor, 0.0, 1.0),
+                    clamp(y + (g - y) * factor, 0.0, 1.0),
+                    clamp(y + (b - y) * factor, 0.0, 1.0),
+                );
+            }
         }
-    } else if (params.mode == 65u) {
-        let amount = clamp(i32(params.p0), -32, 32);
-        if (amount == 0) {
-            out = vec3<f32>(exact_channel(c.r), exact_channel(c.g), exact_channel(c.b));
-        } else {
-            let shift = (coord.y * amount) / 8;
-            out = sample_exact(coord.x + shift, coord.y).rgb;
+        case 53u: {
+            let rgb = vec3<f32>(exact_channel(c.r), exact_channel(c.g), exact_channel(c.b));
+            let amount = params.p2;
+            if (amount <= 0.0) {
+                out = rgb;
+            } else {
+                let hsl = rgb_to_hsl(rgb);
+                let tinted = hsl_to_rgb(params.p0, params.p1, hsl.z);
+                out = rgb + (tinted - rgb) * amount;
+            }
         }
-    } else if (params.mode == 66u) {
-        let amplitude = min(u32(params.p1), 16u);
-        if (amplitude == 0u) {
-            out = vec3<f32>(exact_channel(c.r), exact_channel(c.g), exact_channel(c.b));
-        } else {
-            let dims = textureDimensions(src_tex);
-            let dx = abs(coord.x - i32(dims.x) / 2);
-            let dy = abs(coord.y - i32(dims.y) / 2);
-            let period = clamp(u32(params.p0), 4u, 64u);
-            let shift = triangle_shift(u32(max(dx, dy)), period, amplitude);
-            out = sample_exact(coord.x + shift, coord.y).rgb;
+        case 54u: {
+            let spacing = max(u32(params.p0), 1u);
+            let strength = params.p1;
+            let rgb = vec3<f32>(exact_channel(c.r), exact_channel(c.g), exact_channel(c.b));
+            if (strength <= 0.0 || (u32(coord.y) % spacing) != spacing - 1u) {
+                out = rgb;
+            } else {
+                out = rgb * (1.0 - strength);
+            }
         }
-    } else if (params.mode == 67u) {
-        let amount = params.seed;
-        if (amount == 0u) {
-            out = vec3<f32>(exact_channel(c.r), exact_channel(c.g), exact_channel(c.b));
-        } else {
-            let levels = u32(params.p0);
+        case 55u: {
+            let shift = i32(params.p0);
+            let center = sample_exact(coord.x, coord.y);
+            let left = sample_exact(coord.x - shift, coord.y);
+            let right = sample_exact(coord.x + shift, coord.y);
+            out = vec3<f32>(left.r, center.g, right.b);
+        }
+        case 56u: {
+            let radius = u32(params.p0);
+            if (radius == 0u) {
+                out = vec3<f32>(exact_channel(c.r), exact_channel(c.g), exact_channel(c.b));
+            } else {
+                let span = radius * 2u + 1u;
+                let hash = noise_hash(u32(coord.x), u32(coord.y), params.seed);
+                let dx = i32(hash % span) - i32(radius);
+                let dy = i32((hash / span) % span) - i32(radius);
+                let sample = sample_exact(coord.x + dx, coord.y + dy);
+                out = sample.rgb;
+            }
+        }
+        case 57u: {
+            let amplitude = u32(params.p1);
+            if (amplitude == 0u) {
+                out = vec3<f32>(exact_channel(c.r), exact_channel(c.g), exact_channel(c.b));
+            } else {
+                let period = max(u32(params.p0), 4u);
+                let half = period / 2u;
+                let t = u32(coord.y) % period;
+                var tri = t;
+                if (t >= half) {
+                    tri = period - t;
+                }
+                let shift = i32(tri * 2u * amplitude / half) - i32(amplitude);
+                out = sample_exact(coord.x + shift, coord.y).rgb;
+            }
+        }
+        case 58u: {
+            let amount = params.seed;
+            if (amount == 0u) {
+                out = vec3<f32>(exact_channel(c.r), exact_channel(c.g), exact_channel(c.b));
+            } else {
+                let tile = max(u32(params.p0), 4u);
+                let span = tile * 2u;
+                let local = u32(coord.x) % span;
+                var folded = local;
+                if (local >= tile) {
+                    folded = span - 1u - local;
+                }
+                let sample = sample_exact(i32(folded), coord.y);
+                if (amount == 255u) {
+                    out = sample.rgb;
+                } else {
+                    let sr = u32(round(exact_channel(c.r) * 255.0));
+                    let sg = u32(round(exact_channel(c.g) * 255.0));
+                    let sb = u32(round(exact_channel(c.b) * 255.0));
+                    let or = u32(round(sample.r * 255.0));
+                    let og = u32(round(sample.g * 255.0));
+                    let ob = u32(round(sample.b * 255.0));
+                    out = vec3<f32>(
+                        f32(blend_byte(sr, or, amount)) / 255.0,
+                        f32(blend_byte(sg, og, amount)) / 255.0,
+                        f32(blend_byte(sb, ob, amount)) / 255.0,
+                    );
+                }
+            }
+        }
+        case 59u: {
+            let amount = params.seed;
             let r = u32(round(exact_channel(c.r) * 255.0));
             let g = u32(round(exact_channel(c.g) * 255.0));
             let b = u32(round(exact_channel(c.b) * 255.0));
-            let x = u32(coord.x);
-            let y = u32(coord.y);
-            out = vec3<f32>(
-                f32(blend_byte(r, bayer_channel(r, x, y, levels), amount)) / 255.0,
-                f32(blend_byte(g, bayer_channel(g, x, y, levels), amount)) / 255.0,
-                f32(blend_byte(b, bayer_channel(b, x, y, levels), amount)) / 255.0,
-            );
-        }
-    } else if (params.mode == 98u) {
-        let amount = params.seed;
-        let r = u32(round(exact_channel(c.r) * 255.0));
-        let g = u32(round(exact_channel(c.g) * 255.0));
-        let b = u32(round(exact_channel(c.b) * 255.0));
-        if (amount == 0u) {
-            out = vec3<f32>(f32(r) / 255.0, f32(g) / 255.0, f32(b) / 255.0);
-        } else {
-            let mono = blue_noise_channel(luma3(vec3<u32>(r,g,b)), u32(coord.x), u32(coord.y), u32(params.p0));
-            let mono_r = select(mono, blue_noise_channel(r, u32(coord.x), u32(coord.y), u32(params.p0)), params.p1 > 0.5);
-            let mono_g = select(mono, blue_noise_channel(g, u32(coord.x), u32(coord.y), u32(params.p0)), params.p1 > 0.5);
-            let mono_b = select(mono, blue_noise_channel(b, u32(coord.x), u32(coord.y), u32(params.p0)), params.p1 > 0.5);
-            out = vec3<f32>(
-                f32(blend_byte(r, mono_r, amount)) / 255.0,
-                f32(blend_byte(g, mono_g, amount)) / 255.0,
-                f32(blend_byte(b, mono_b, amount)) / 255.0,
-            );
-        }
-    } else if (params.mode == 68u) {
-        let amount = u32(params.p1);
-        if (amount == 0u) {
-            out = vec3<f32>(exact_channel(c.r), exact_channel(c.g), exact_channel(c.b));
-        } else {
-            let cell = max(u32(params.p0), 4u);
-            let hash = noise_hash(u32(coord.x) / cell, u32(coord.y) / cell, params.seed);
-            let span = amount * 2u + 1u;
-            let dx = i32(hash % span) - i32(amount);
-            let dy = i32((hash / span) % span) - i32(amount);
-            out = sample_exact(coord.x + dx, coord.y + dy).rgb;
-        }
-    } else if (params.mode == 69u) {
-        let amount = params.seed;
-        let r = u32(round(exact_channel(c.r) * 255.0));
-        let g = u32(round(exact_channel(c.g) * 255.0));
-        let b = u32(round(exact_channel(c.b) * 255.0));
-        if (amount == 0u) {
-            out = vec3<f32>(f32(r) / 255.0, f32(g) / 255.0, f32(b) / 255.0);
-        } else {
-            let luma = (299u * r + 587u * g + 114u * b) / 1000u;
-            var weight = (luma - 128u) * 2u;
-            var tr = u32(params.p3);
-            var tg = u32(params.m0);
-            var tb = u32(params.m1);
-            if (luma < 128u) {
-                weight = (128u - luma) * 2u;
-                tr = u32(params.p0);
-                tg = u32(params.p1);
-                tb = u32(params.p2);
+            if (amount == 0u) {
+                out = vec3<f32>(f32(r) / 255.0, f32(g) / 255.0, f32(b) / 255.0);
+            } else {
+                let cell = max(u32(params.p0), 4u);
+                let half = cell / 2u;
+                let luma = (299u * r + 587u * g + 114u * b) / 1000u;
+                let darkness = 255u - luma;
+                let dx = i32(u32(coord.x) % cell) - i32(half);
+                let dy = i32(u32(coord.y) % cell) - i32(half);
+                let dist2 = u32(dx * dx + dy * dy);
+                let ink = darkness > 0u && half > 0u && dist2 * 255u * 255u <= darkness * darkness * half * half;
+                var dot = 255u;
+                if (ink) {
+                    dot = 0u;
+                }
+                out = vec3<f32>(
+                    f32(blend_byte(r, dot, amount)) / 255.0,
+                    f32(blend_byte(g, dot, amount)) / 255.0,
+                    f32(blend_byte(b, dot, amount)) / 255.0,
+                );
             }
-            weight = min(weight, 255u);
-            out = vec3<f32>(
-                f32(blend_byte(r, blend_byte(r, tr, weight), amount)) / 255.0,
-                f32(blend_byte(g, blend_byte(g, tg, weight), amount)) / 255.0,
-                f32(blend_byte(b, blend_byte(b, tb, weight), amount)) / 255.0,
-            );
         }
-    } else if (params.mode == 70u) {
-        let amount = params.seed;
-        let r = u32(round(exact_channel(c.r) * 255.0));
-        let g = u32(round(exact_channel(c.g) * 255.0));
-        let b = u32(round(exact_channel(c.b) * 255.0));
-        if (amount == 0u) {
-            out = vec3<f32>(f32(r) / 255.0, f32(g) / 255.0, f32(b) / 255.0);
-        } else {
-            let luma = (299u * r + 587u * g + 114u * b) / 1000u;
-            out = vec3<f32>(
-                f32(blend_byte(r, bleach_channel(r, luma), amount)) / 255.0,
-                f32(blend_byte(g, bleach_channel(g, luma), amount)) / 255.0,
-                f32(blend_byte(b, bleach_channel(b, luma), amount)) / 255.0,
-            );
+        case 60u: {
+            let amount = params.seed;
+            let r = u32(round(exact_channel(c.r) * 255.0));
+            let g = u32(round(exact_channel(c.g) * 255.0));
+            let b = u32(round(exact_channel(c.b) * 255.0));
+            if (amount == 0u) {
+                out = vec3<f32>(f32(r) / 255.0, f32(g) / 255.0, f32(b) / 255.0);
+            } else {
+                let luma = (299u * r + 587u * g + 114u * b) / 1000u;
+                let mixed_r = blend_byte(u32(params.p0), u32(params.p3), luma);
+                let mixed_g = blend_byte(u32(params.p1), u32(params.m0), luma);
+                let mixed_b = blend_byte(u32(params.p2), u32(params.m1), luma);
+                out = vec3<f32>(
+                    f32(blend_byte(r, mixed_r, amount)) / 255.0,
+                    f32(blend_byte(g, mixed_g, amount)) / 255.0,
+                    f32(blend_byte(b, mixed_b, amount)) / 255.0,
+                );
+            }
         }
-    } else if (params.mode == 71u) {
-        let amount = params.seed;
-        let r = u32(round(exact_channel(c.r) * 255.0));
-        let g = u32(round(exact_channel(c.g) * 255.0));
-        let b = u32(round(exact_channel(c.b) * 255.0));
-        if (amount == 0u) {
-            out = vec3<f32>(f32(r) / 255.0, f32(g) / 255.0, f32(b) / 255.0);
-        } else {
-            let luma = (299u * r + 587u * g + 114u * b) / 1000u;
-            out = vec3<f32>(
-                f32(blend_byte(r, blend_byte(20u, 230u, luma), amount)) / 255.0,
-                f32(blend_byte(g, blend_byte(40u, 240u, luma), amount)) / 255.0,
-                f32(blend_byte(b, blend_byte(80u, 255u, luma), amount)) / 255.0,
-            );
+        case 61u: {
+            let amount = u32(params.p1);
+            if (amount == 0u) {
+                out = vec3<f32>(exact_channel(c.r), exact_channel(c.g), exact_channel(c.b));
+            } else {
+                let band = max(u32(params.p0), 2u);
+                let hash = noise_hash(u32(coord.y) / band, 0u, params.seed);
+                let span = amount * 2u + 1u;
+                let shift = i32(hash % span) - i32(amount);
+                out = sample_exact(coord.x + shift, coord.y).rgb;
+            }
         }
-    } else if (params.mode == 82u) {
-        // 3D LUT (.cube), sizes 2–4. The 64 packed RGB entries and the strength
-        // live in the storage buffers so a LUT change cannot reuse a stale table.
-        let n = params.seed;
-        let strength = aux[0];
-        let src_r = exact_channel(c.r);
-        let src_g = exact_channel(c.g);
-        let src_b = exact_channel(c.b);
-        let byte_r = round_half_away(src_r * 255.0);
-        let byte_g = round_half_away(src_g * 255.0);
-        let byte_b = round_half_away(src_b * 255.0);
-        if (n < 2u || n > 4u || strength == 0.0) {
-            out = vec3<f32>(src_r, src_g, src_b);
-        } else {
-            let nf = f32(n);
-            let coord_r = cube_coord(src_r, params.p0, params.p3, nf);
-            let coord_g = cube_coord(src_g, params.p1, params.m0, nf);
-            let coord_b = cube_coord(src_b, params.p2, params.m1, nf);
-            let low_r = u32(floor(coord_r));
-            let low_g = u32(floor(coord_g));
-            let low_b = u32(floor(coord_b));
-            let high_r = min(low_r + 1u, n - 1u);
-            let high_g = min(low_g + 1u, n - 1u);
-            let high_b = min(low_b + 1u, n - 1u);
-            let frac_r = coord_r - f32(low_r);
-            let frac_g = coord_g - f32(low_g);
-            let frac_b = coord_b - f32(low_b);
-            var sampled = vec3<f32>(0.0, 0.0, 0.0);
-            for (var db = 0u; db < 2u; db++) {
-                for (var dg = 0u; dg < 2u; dg++) {
-                    for (var dr = 0u; dr < 2u; dr++) {
-                        let r = select(low_r, high_r, dr == 1u);
-                        let g = select(low_g, high_g, dg == 1u);
-                        let b = select(low_b, high_b, db == 1u);
-                        let weight = select(1.0 - frac_r, frac_r, dr == 1u)
-                            * select(1.0 - frac_g, frac_g, dg == 1u)
-                            * select(1.0 - frac_b, frac_b, db == 1u);
-                        sampled += cube_sample(r, g, b, n) * weight;
+        case 62u: {
+            let amount = params.seed;
+            let r = u32(round(exact_channel(c.r) * 255.0));
+            let g = u32(round(exact_channel(c.g) * 255.0));
+            let b = u32(round(exact_channel(c.b) * 255.0));
+            if (amount == 0u) {
+                out = vec3<f32>(f32(r) / 255.0, f32(g) / 255.0, f32(b) / 255.0);
+            } else {
+                let luma = (299u * r + 587u * g + 114u * b) / 1000u;
+                let mapped_r = thermal_channel(luma, 0u, 0u, 180u, 255u, 255u);
+                let mapped_g = thermal_channel(luma, 0u, 0u, 0u, 140u, 255u);
+                let mapped_b = thermal_channel(luma, 40u, 255u, 180u, 0u, 210u);
+                out = vec3<f32>(
+                    f32(blend_byte(r, mapped_r, amount)) / 255.0,
+                    f32(blend_byte(g, mapped_g, amount)) / 255.0,
+                    f32(blend_byte(b, mapped_b, amount)) / 255.0,
+                );
+            }
+        }
+        case 63u: {
+            let amount = params.seed;
+            if (amount == 0u) {
+                out = vec3<f32>(exact_channel(c.r), exact_channel(c.g), exact_channel(c.b));
+            } else {
+                var sx = coord.x;
+                var sy = coord.y;
+                if (u32(params.p0) == 0u) {
+                    if (u32(coord.x) >= dims.x / 2u && dims.x > 0u) {
+                        sx = i32(dims.x - 1u) - coord.x;
+                    }
+                } else if (u32(coord.y) >= dims.y / 2u && dims.y > 0u) {
+                    sy = i32(dims.y - 1u) - coord.y;
+                }
+                let sample = sample_exact(sx, sy);
+                let sr = u32(round(exact_channel(c.r) * 255.0));
+                let sg = u32(round(exact_channel(c.g) * 255.0));
+                let sb = u32(round(exact_channel(c.b) * 255.0));
+                out = vec3<f32>(
+                    f32(blend_byte(sr, u32(round(sample.r * 255.0)), amount)) / 255.0,
+                    f32(blend_byte(sg, u32(round(sample.g * 255.0)), amount)) / 255.0,
+                    f32(blend_byte(sb, u32(round(sample.b * 255.0)), amount)) / 255.0,
+                );
+            }
+        }
+        case 64u: {
+            let dx = i32(params.p0);
+            let dy = i32(params.p1);
+            if (dx == 0 && dy == 0) {
+                out = vec3<f32>(exact_channel(c.r), exact_channel(c.g), exact_channel(c.b));
+            } else {
+                let dims = vec2<i32>(dims);
+                out = sample_exact(wrap_coord(coord.x + dx, dims.x), wrap_coord(coord.y + dy, dims.y)).rgb;
+            }
+        }
+        case 65u: {
+            let amount = clamp(i32(params.p0), -32, 32);
+            if (amount == 0) {
+                out = vec3<f32>(exact_channel(c.r), exact_channel(c.g), exact_channel(c.b));
+            } else {
+                let shift = (coord.y * amount) / 8;
+                out = sample_exact(coord.x + shift, coord.y).rgb;
+            }
+        }
+        case 66u: {
+            let amplitude = min(u32(params.p1), 16u);
+            if (amplitude == 0u) {
+                out = vec3<f32>(exact_channel(c.r), exact_channel(c.g), exact_channel(c.b));
+            } else {
+                let dx = abs(coord.x - i32(dims.x) / 2);
+                let dy = abs(coord.y - i32(dims.y) / 2);
+                let period = clamp(u32(params.p0), 4u, 64u);
+                let shift = triangle_shift(u32(max(dx, dy)), period, amplitude);
+                out = sample_exact(coord.x + shift, coord.y).rgb;
+            }
+        }
+        case 67u: {
+            let amount = params.seed;
+            if (amount == 0u) {
+                out = vec3<f32>(exact_channel(c.r), exact_channel(c.g), exact_channel(c.b));
+            } else {
+                let levels = u32(params.p0);
+                let r = u32(round(exact_channel(c.r) * 255.0));
+                let g = u32(round(exact_channel(c.g) * 255.0));
+                let b = u32(round(exact_channel(c.b) * 255.0));
+                let x = u32(coord.x);
+                let y = u32(coord.y);
+                out = vec3<f32>(
+                    f32(blend_byte(r, bayer_channel(r, x, y, levels), amount)) / 255.0,
+                    f32(blend_byte(g, bayer_channel(g, x, y, levels), amount)) / 255.0,
+                    f32(blend_byte(b, bayer_channel(b, x, y, levels), amount)) / 255.0,
+                );
+            }
+        }
+        case 98u: {
+            let amount = params.seed;
+            let r = u32(round(exact_channel(c.r) * 255.0));
+            let g = u32(round(exact_channel(c.g) * 255.0));
+            let b = u32(round(exact_channel(c.b) * 255.0));
+            if (amount == 0u) {
+                out = vec3<f32>(f32(r) / 255.0, f32(g) / 255.0, f32(b) / 255.0);
+            } else {
+                var mono_r: u32;
+                var mono_g: u32;
+                var mono_b: u32;
+                if (params.p1 > 0.5) {
+                    mono_r = blue_noise_channel(r, u32(coord.x), u32(coord.y), u32(params.p0));
+                    mono_g = blue_noise_channel(g, u32(coord.x), u32(coord.y), u32(params.p0));
+                    mono_b = blue_noise_channel(b, u32(coord.x), u32(coord.y), u32(params.p0));
+                } else {
+                    let mono = blue_noise_channel(luma3(vec3<u32>(r, g, b)), u32(coord.x), u32(coord.y), u32(params.p0));
+                    mono_r = mono;
+                    mono_g = mono;
+                    mono_b = mono;
+                }
+                out = vec3<f32>(
+                    f32(blend_byte(r, mono_r, amount)) / 255.0,
+                    f32(blend_byte(g, mono_g, amount)) / 255.0,
+                    f32(blend_byte(b, mono_b, amount)) / 255.0,
+                );
+            }
+        }
+        case 68u: {
+            let amount = u32(params.p1);
+            if (amount == 0u) {
+                out = vec3<f32>(exact_channel(c.r), exact_channel(c.g), exact_channel(c.b));
+            } else {
+                let cell = max(u32(params.p0), 4u);
+                let hash = noise_hash(u32(coord.x) / cell, u32(coord.y) / cell, params.seed);
+                let span = amount * 2u + 1u;
+                let dx = i32(hash % span) - i32(amount);
+                let dy = i32((hash / span) % span) - i32(amount);
+                out = sample_exact(coord.x + dx, coord.y + dy).rgb;
+            }
+        }
+        case 69u: {
+            let amount = params.seed;
+            let r = u32(round(exact_channel(c.r) * 255.0));
+            let g = u32(round(exact_channel(c.g) * 255.0));
+            let b = u32(round(exact_channel(c.b) * 255.0));
+            if (amount == 0u) {
+                out = vec3<f32>(f32(r) / 255.0, f32(g) / 255.0, f32(b) / 255.0);
+            } else {
+                let luma = (299u * r + 587u * g + 114u * b) / 1000u;
+                var weight = (luma - 128u) * 2u;
+                var tr = u32(params.p3);
+                var tg = u32(params.m0);
+                var tb = u32(params.m1);
+                if (luma < 128u) {
+                    weight = (128u - luma) * 2u;
+                    tr = u32(params.p0);
+                    tg = u32(params.p1);
+                    tb = u32(params.p2);
+                }
+                weight = min(weight, 255u);
+                out = vec3<f32>(
+                    f32(blend_byte(r, blend_byte(r, tr, weight), amount)) / 255.0,
+                    f32(blend_byte(g, blend_byte(g, tg, weight), amount)) / 255.0,
+                    f32(blend_byte(b, blend_byte(b, tb, weight), amount)) / 255.0,
+                );
+            }
+        }
+        case 70u: {
+            let amount = params.seed;
+            let r = u32(round(exact_channel(c.r) * 255.0));
+            let g = u32(round(exact_channel(c.g) * 255.0));
+            let b = u32(round(exact_channel(c.b) * 255.0));
+            if (amount == 0u) {
+                out = vec3<f32>(f32(r) / 255.0, f32(g) / 255.0, f32(b) / 255.0);
+            } else {
+                let luma = (299u * r + 587u * g + 114u * b) / 1000u;
+                out = vec3<f32>(
+                    f32(blend_byte(r, bleach_channel(r, luma), amount)) / 255.0,
+                    f32(blend_byte(g, bleach_channel(g, luma), amount)) / 255.0,
+                    f32(blend_byte(b, bleach_channel(b, luma), amount)) / 255.0,
+                );
+            }
+        }
+        case 71u: {
+            let amount = params.seed;
+            let r = u32(round(exact_channel(c.r) * 255.0));
+            let g = u32(round(exact_channel(c.g) * 255.0));
+            let b = u32(round(exact_channel(c.b) * 255.0));
+            if (amount == 0u) {
+                out = vec3<f32>(f32(r) / 255.0, f32(g) / 255.0, f32(b) / 255.0);
+            } else {
+                let luma = (299u * r + 587u * g + 114u * b) / 1000u;
+                out = vec3<f32>(
+                    f32(blend_byte(r, blend_byte(20u, 230u, luma), amount)) / 255.0,
+                    f32(blend_byte(g, blend_byte(40u, 240u, luma), amount)) / 255.0,
+                    f32(blend_byte(b, blend_byte(80u, 255u, luma), amount)) / 255.0,
+                );
+            }
+        }
+        case 82u: {
+            // 3D LUT (.cube), sizes 2–4. The 64 packed RGB entries and the strength
+            // live in the storage buffers so a LUT change cannot reuse a stale table.
+            let n = params.seed;
+            let strength = aux[0];
+            let src_r = exact_channel(c.r);
+            let src_g = exact_channel(c.g);
+            let src_b = exact_channel(c.b);
+            let byte_r = round_half_away(src_r * 255.0);
+            let byte_g = round_half_away(src_g * 255.0);
+            let byte_b = round_half_away(src_b * 255.0);
+            if (n < 2u || n > 4u || strength == 0.0) {
+                out = vec3<f32>(src_r, src_g, src_b);
+            } else {
+                let nf = f32(n);
+                let coord_r = cube_coord(src_r, params.p0, params.p3, nf);
+                let coord_g = cube_coord(src_g, params.p1, params.m0, nf);
+                let coord_b = cube_coord(src_b, params.p2, params.m1, nf);
+                let low_r = u32(floor(coord_r));
+                let low_g = u32(floor(coord_g));
+                let low_b = u32(floor(coord_b));
+                let high_r = min(low_r + 1u, n - 1u);
+                let high_g = min(low_g + 1u, n - 1u);
+                let high_b = min(low_b + 1u, n - 1u);
+                let frac_r = coord_r - f32(low_r);
+                let frac_g = coord_g - f32(low_g);
+                let frac_b = coord_b - f32(low_b);
+                var sampled = vec3<f32>(0.0, 0.0, 0.0);
+                for (var db = 0u; db < 2u; db++) {
+                    for (var dg = 0u; dg < 2u; dg++) {
+                        for (var dr = 0u; dr < 2u; dr++) {
+                            let r = select(low_r, high_r, dr == 1u);
+                            let g = select(low_g, high_g, dg == 1u);
+                            let b = select(low_b, high_b, db == 1u);
+                            let weight = select(1.0 - frac_r, frac_r, dr == 1u)
+                                * select(1.0 - frac_g, frac_g, dg == 1u)
+                                * select(1.0 - frac_b, frac_b, db == 1u);
+                            sampled += cube_sample(r, g, b, n) * weight;
+                        }
                     }
                 }
+                out = vec3<f32>(
+                    cube_mix(byte_r, sampled.x, strength) / 255.0,
+                    cube_mix(byte_g, sampled.y, strength) / 255.0,
+                    cube_mix(byte_b, sampled.z, strength) / 255.0,
+                );
             }
-            out = vec3<f32>(
-                cube_mix(byte_r, sampled.x, strength) / 255.0,
-                cube_mix(byte_g, sampled.y, strength) / 255.0,
-                cube_mix(byte_b, sampled.z, strength) / 255.0,
-            );
         }
-    } else if (params.mode == 72u) {
-        let amount = params.seed;
-        let r = u32(round(exact_channel(c.r) * 255.0));
-        let g = u32(round(exact_channel(c.g) * 255.0));
-        let b = u32(round(exact_channel(c.b) * 255.0));
-        if (amount == 0u) {
-            out = vec3<f32>(f32(r) / 255.0, f32(g) / 255.0, f32(b) / 255.0);
-        } else {
-            let luma = (299u * r + 587u * g + 114u * b) / 1000u;
-            var green = luma;
-            if (u32(coord.y) % 3u == 2u) {
-                green = green * 3u / 4u;
+        case 72u: {
+            let amount = params.seed;
+            let r = u32(round(exact_channel(c.r) * 255.0));
+            let g = u32(round(exact_channel(c.g) * 255.0));
+            let b = u32(round(exact_channel(c.b) * 255.0));
+            if (amount == 0u) {
+                out = vec3<f32>(f32(r) / 255.0, f32(g) / 255.0, f32(b) / 255.0);
+            } else {
+                let luma = (299u * r + 587u * g + 114u * b) / 1000u;
+                var green = luma;
+                if (u32(coord.y) % 3u == 2u) {
+                    green = green * 3u / 4u;
+                }
+                out = vec3<f32>(
+                    f32(blend_byte(r, luma / 5u, amount)) / 255.0,
+                    f32(blend_byte(g, green, amount)) / 255.0,
+                    f32(blend_byte(b, luma / 8u, amount)) / 255.0,
+                );
             }
-            out = vec3<f32>(
-                f32(blend_byte(r, luma / 5u, amount)) / 255.0,
-                f32(blend_byte(g, green, amount)) / 255.0,
-                f32(blend_byte(b, luma / 8u, amount)) / 255.0,
-            );
         }
-    } else if (params.mode == 85u) {
-        let length = min(u32(params.p0), 48u);
-        let threshold = u32(params.p1);
-        let decay = u32(params.p2);
-        let axis = u32(params.p3);
-        let src_rgb = sample_rgb_bytes(coord.x, coord.y);
-        if (length == 0u || decay == 0u) {
-            out = bytes_out(src_rgb);
-        } else {
-            var acc = src_rgb;
-            if (axis == 0u || axis == 2u) {
-                acc = streak_walk(acc, coord.x, coord.y, 0, 1, length, threshold, decay);
+        case 85u: {
+            let length = min(u32(params.p0), 48u);
+            let threshold = u32(params.p1);
+            let decay = u32(params.p2);
+            let axis = u32(params.p3);
+            let src_rgb = sample_rgb_bytes(coord.x, coord.y);
+            if (length == 0u || decay == 0u) {
+                out = bytes_out(src_rgb);
+            } else {
+                var acc = src_rgb;
+                if (axis == 0u || axis == 2u) {
+                    acc = streak_walk(acc, coord.x, coord.y, 0, 1, length, threshold, decay);
+                }
+                if (axis == 1u || axis == 2u) {
+                    acc = streak_walk(acc, coord.x, coord.y, 0, -1, length, threshold, decay);
+                }
+                if (axis == 3u) {
+                    acc = streak_walk(acc, coord.x, coord.y, 1, 0, length, threshold, decay);
+                    acc = streak_walk(acc, coord.x, coord.y, -1, 0, length, threshold, decay);
+                }
+                out = bytes_out(acc);
             }
-            if (axis == 1u || axis == 2u) {
-                acc = streak_walk(acc, coord.x, coord.y, 0, -1, length, threshold, decay);
-            }
-            if (axis == 3u) {
-                acc = streak_walk(acc, coord.x, coord.y, 1, 0, length, threshold, decay);
-                acc = streak_walk(acc, coord.x, coord.y, -1, 0, length, threshold, decay);
-            }
-            out = bytes_out(acc);
         }
-    } else if (params.mode == 87u) {
-        out = tracking_tear_rgb(coord.x, coord.y);
-    } else if (params.mode == 88u) {
-        let red = sample_rgb_bytes(coord.x + i32(params.p0), coord.y + i32(params.p1));
-        let green = sample_rgb_bytes(coord.x + i32(params.p2), coord.y + i32(params.p3));
-        let blue = sample_rgb_bytes(coord.x + i32(params.m0), coord.y + i32(params.m1));
-        out = bytes_out(vec3<u32>(red.x, green.y, blue.z));
-    } else if (params.mode == 89u) {
-        out = chroma_bleed_rgb(coord.x, coord.y);
-    } else if (params.mode == 90u) {
-        out = echo_trail_rgb(coord.x, coord.y);
-    } else if (params.mode == 91u) {
-        out = edge_displace_rgb(coord.x, coord.y);
-    } else if (params.mode == 92u) {
-        out = macroblock_rgb(coord.x, coord.y);
-    } else if (params.mode == 93u) {
-        out = bit_crush_rgb(coord.x, coord.y);
-    } else if (params.mode == 94u) {
-        out = signal_dropout_rgb(coord.x, coord.y);
-    } else if (params.mode == 107u) {
-        let r = c.r;
-        let g = c.g;
-        let b = c.b;
-        let nr = clamp(r * aux[0] + g * aux[1] + b * aux[2], 0.0, 1.0);
-        if (params.p0 > 0.5) {
-            out = vec3<f32>(nr, nr, nr);
-        } else {
-            let ng = clamp(r * aux[3] + g * aux[4] + b * aux[5], 0.0, 1.0);
-            let nb = clamp(r * aux[6] + g * aux[7] + b * aux[8], 0.0, 1.0);
-            out = vec3<f32>(nr, ng, nb);
+        case 87u: {
+            out = tracking_tear_rgb(coord.x, coord.y);
         }
-    } else {
-        // GaussianBlur (mode 4) goes through blur.wgsl and Pixelate/EdgeDetect
-        // (modes 7/8) through neighborhood.wgsl. Modes 84 (Neonfy) and 86 (PixelSort)
-        // are CPU-only and must not be dispatched here.
-        // Unknown ids stay identity so a stale mode cannot corrupt pixels.
-        out = c;
+        case 88u: {
+            let red = sample_rgb_bytes(coord.x + i32(params.p0), coord.y + i32(params.p1));
+            let green = sample_rgb_bytes(coord.x + i32(params.p2), coord.y + i32(params.p3));
+            let blue = sample_rgb_bytes(coord.x + i32(params.m0), coord.y + i32(params.m1));
+            out = bytes_out(vec3<u32>(red.x, green.y, blue.z));
+        }
+        case 89u: {
+            out = chroma_bleed_rgb(coord.x, coord.y);
+        }
+        case 90u: {
+            out = echo_trail_rgb(coord.x, coord.y);
+        }
+        case 91u: {
+            out = edge_displace_rgb(coord.x, coord.y);
+        }
+        case 92u: {
+            out = macroblock_rgb(coord.x, coord.y);
+        }
+        case 93u: {
+            out = bit_crush_rgb(coord.x, coord.y);
+        }
+        case 94u: {
+            out = signal_dropout_rgb(coord.x, coord.y);
+        }
+        case 107u: {
+            let r = c.r;
+            let g = c.g;
+            let b = c.b;
+            let nr = clamp(r * aux[0] + g * aux[1] + b * aux[2], 0.0, 1.0);
+            if (params.p0 > 0.5) {
+                out = vec3<f32>(nr, nr, nr);
+            } else {
+                let ng = clamp(r * aux[3] + g * aux[4] + b * aux[5], 0.0, 1.0);
+                let nb = clamp(r * aux[6] + g * aux[7] + b * aux[8], 0.0, 1.0);
+                out = vec3<f32>(nr, ng, nb);
+            }
+        }
+        default: {
+            // GaussianBlur (mode 4) goes through blur.wgsl and Pixelate/EdgeDetect
+            // (modes 7/8) through neighborhood.wgsl. Modes 84 (Neonfy) and 86 (PixelSort)
+            // are CPU-only and must not be dispatched here.
+            // Unknown ids stay identity so a stale mode cannot corrupt pixels.
+            out = c;
+        }
     }
 
     let rgb = vec3<f32>(cpu_round(out.r), cpu_round(out.g), cpu_round(out.b));
