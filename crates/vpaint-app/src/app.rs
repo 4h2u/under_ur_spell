@@ -3359,6 +3359,9 @@ pub(crate) struct EditorApp {
     pub(crate) layer_transform_scale: f32,
     /// Mode for combining new selections with the existing one.
     pub(crate) selection_mode: SelectionCombineMode,
+    /// Modifier-derived combine mode captured at selection drag start so releasing
+    /// Shift/Alt/Ctrl slightly before releasing the mouse button does not drop back to Replace.
+    pub(crate) drag_selection_mode: Option<SelectionCombineMode>,
 
     /// Prevents a slider drag from creating many history entries.
     pub(crate) opacity_edit: bool,
@@ -4122,6 +4125,7 @@ impl EditorApp {
             layer_transform_angle: 0.0,
             layer_transform_scale: 1.0,
             selection_mode: SelectionCombineMode::Replace,
+            drag_selection_mode: None,
             opacity_edit: false,
             row_opacity_edit: None,
             greyout_color_edit: None,
@@ -6466,7 +6470,9 @@ impl EditorApp {
             && !self.poly_lasso_points.is_empty()
             && ctx.input(|i| i.key_pressed(egui::Key::Enter))
         {
-            let mode = self.selection_mode;
+            let modifiers = ctx.input(|i| i.modifiers);
+            let mode =
+                crate::selection_ui::mode_with_modifiers(self.selection_mode, &modifiers);
             self.close_poly_lasso(mode);
         } else if self.tool == Tool::AiZone
             && !self.ai_zone_poly_points.is_empty()

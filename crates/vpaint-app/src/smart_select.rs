@@ -385,10 +385,32 @@ impl EditorApp {
                 last_ms: None,
                 last_error: None,
             });
-        } else if let Some(s) = self.smart_select_session.as_mut() {
-            s.combine_mode = mode;
         }
+        // Keep `s.combine_mode` intact across refinement points (+/-) in the same
+        // session so releasing Shift/Alt before adding a refinement click never
+        // clobbers the base selection back to Replace.
         self.smart_select_session.as_mut()
+    }
+
+    /// Updates the global `SelectionCombineMode` and live-refreshes any active
+    /// Smart Select or Magic Wand preview so the new combine mode is visible immediately.
+    pub(crate) fn set_selection_mode(&mut self, mode: SelectionCombineMode) {
+        if self.selection_mode == mode {
+            return;
+        }
+        self.selection_mode = mode;
+        if let Some(s) = self.smart_select_session.as_mut() {
+            s.combine_mode = mode;
+            self.refresh_smart_select_preview();
+        }
+        if let Some(mw) = self.magic_wand_live.as_mut() {
+            mw.mode = mode;
+            self.refresh_magic_wand_preview();
+        }
+        self.status = format!(
+            "Selection mode: {}",
+            crate::selection_ui::combine_label(mode)
+        );
     }
 
     pub(crate) fn set_smart_select_sub_mode(&mut self, next: SmartSelectSubMode) {
@@ -969,7 +991,9 @@ impl EditorApp {
             return;
         }
         if self.smart_select_session.is_some() {
-            self.cancel_smart_select_session();
+            // Preserve any existing Smart Select mask so Add/Subtract/Intersect/Xor
+            // with Select Subject combines cleanly against it instead of discarding it.
+            self.commit_smart_select_session();
         }
         let Some((model_id, runtime_path, model_path)) = self.resolve_select_subject_model() else {
             self.install_select_subject_model();
@@ -986,6 +1010,7 @@ impl EditorApp {
         let target = crate::ai_sidecar_job::AiSidecarTarget::for_active_layer(self);
         let source = self.doc.active_layer().surface.clone();
         let device = self.ai_tool_state.device.clone();
+        let combine_mode = self.selection_mode;
 
         self.spawn_ai_sidecar_job(
             format!("Select Subject ({model_id})"),
@@ -1011,6 +1036,7 @@ impl EditorApp {
                 Ok(crate::ai_sidecar_job::AiSidecarResult::SmartSelect {
                     selection,
                     point_count: 0,
+                    combine_mode,
                 })
             },
         );
@@ -1474,5 +1500,72 @@ mod tests {
         assert_eq!(app.smart_select_settings.granularity, SegmentGranularity::Small);
         app.set_smart_select_granularity(SegmentGranularity::Large);
         assert_eq!(app.smart_select_settings.granularity, SegmentGranularity::Large);
+    }
+
+    #[test]
+    fn selection_mode_causal_chains_preserve_and_live_refresh() {
+        let mut app = app_with_colored_rect();
+        app.smart_select_settings.edge_snap = false;
+        app.smart_select_settings.clip_transparent = false;
+
+        // Existing base selection A = left half (0..8, 0..16).
+        let base_a = Selection::rectangle(
+            app.doc.width(),
+            app.doc.height(),
+            vpaint_core::Rect::new(0, 0, 8, 16),
+        );
+        app.doc.set_selection(Some(base_a));
+
+        // 1. Start Smart Select session in Add mode, then call ensure_smart_select_session
+        //    again with Replace (simulating Shift released before a refinement click):
+        //    combine_mode MUST remain Add so base_a is never clobbered.
+        let raw_b = Selection::rectangle(
+            app.doc.width(),
+            app.doc.height(),
+            vpaint_core::Rect::new(4, 0, 8, 16),
+        );
+        let s = app
+            .ensure_smart_select_session(SelectionCombineMode::Add)
+            .unwrap();
+        s.raw_mask = Some(raw_b);
+        let s2 = app
+            .ensure_smart_select_session(SelectionCombineMode::Replace)
+            .unwrap();
+        assert_eq!(s2.combine_mode, SelectionCombineMode::Add);
+
+        app.refresh_smart_select_preview();
+        let sel_add = app.doc.selection().expect("add preview");
+        assert_eq!(sel_add.coverage(Point::new(1, 8)), 255); // from base_a
+        assert_eq!(sel_add.coverage(Point::new(10, 8)), 255); // from raw_b
+
+        // 2. Explicitly switching Selection mode live-updates the open Smart Select preview.
+        app.set_selection_mode(SelectionCombineMode::Subtract);
+        let sel_sub = app.doc.selection().expect("subtract preview");
+        assert_eq!(sel_sub.coverage(Point::new(1, 8)), 255); // in A only
+        assert_eq!(sel_sub.coverage(Point::new(6, 8)), 0); // overlap carved out
+        assert_eq!(sel_sub.coverage(Point::new(10, 8)), 0); // in B only
+
+        app.set_selection_mode(SelectionCombineMode::Intersect);
+        let sel_int = app.doc.selection().expect("intersect preview");
+        assert_eq!(sel_int.coverage(Point::new(1, 8)), 0);
+        assert_eq!(sel_int.coverage(Point::new(6, 8)), 255); // overlap only
+        assert_eq!(sel_int.coverage(Point::new(10, 8)), 0);
+
+        app.set_selection_mode(SelectionCombineMode::Xor);
+        let sel_xor = app.doc.selection().expect("xor preview");
+        assert_eq!(sel_xor.coverage(Point::new(1, 8)), 255);
+        assert_eq!(sel_xor.coverage(Point::new(6, 8)), 0);
+        assert_eq!(sel_xor.coverage(Point::new(10, 8)), 255);
+
+        // 3. Explicit set_selection_mode also live-refreshes an active Magic Wand preview.
+        app.cancel_smart_select_session();
+        app.apply_magic_wand(Point::new(8, 8), SelectionCombineMode::Add);
+        assert!(app.magic_wand_live.is_some());
+        app.set_selection_mode(SelectionCombineMode::Subtract);
+        assert_eq!(
+            app.magic_wand_live.as_ref().unwrap().mode,
+            SelectionCombineMode::Subtract
+        );
+        assert_eq!(app.doc.selection().unwrap().coverage(Point::new(6, 8)), 0);
     }
 }

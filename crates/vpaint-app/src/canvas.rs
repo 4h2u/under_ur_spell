@@ -5337,6 +5337,7 @@ impl EditorApp {
             Tool::RectSelect | Tool::EllipseSelect => {
                 let ellipse = self.tool == Tool::EllipseSelect;
                 if response.drag_started_by(primary) {
+                    self.capture_drag_selection_mode(ctx);
                     self.drag = Some(DragState::Select {
                         start: doc_point,
                         current: doc_point,
@@ -5347,7 +5348,8 @@ impl EditorApp {
                     *current = doc_point;
                 }
                 if response.drag_stopped_by(primary) {
-                    self.commit_selection(ellipse, selection_mode);
+                    let mode = self.take_drag_selection_mode(ctx);
+                    self.commit_selection(ellipse, mode);
                 } else if response.clicked_by(primary)
                     && selection_mode == SelectionCombineMode::Replace
                 {
@@ -5361,6 +5363,7 @@ impl EditorApp {
             Tool::LassoSelect => match self.lasso_mode {
                 crate::settings::LassoMode::Freehand => {
                     if response.drag_started_by(primary) {
+                        self.capture_drag_selection_mode(ctx);
                         self.drag = Some(DragState::Lasso {
                             points: vec![doc_point],
                             current: doc_point,
@@ -5374,7 +5377,8 @@ impl EditorApp {
                         }
                     }
                     if response.drag_stopped_by(primary) {
-                        self.commit_lasso(selection_mode);
+                        let mode = self.take_drag_selection_mode(ctx);
+                        self.commit_lasso(mode);
                     } else if response.clicked_by(primary)
                         && selection_mode == SelectionCombineMode::Replace
                     {
@@ -5436,70 +5440,55 @@ impl EditorApp {
                 }
             }
             Tool::SmartSelect => {
-                match self.smart_select_settings.sub_mode {
-                    crate::smart_select::SmartSelectSubMode::Prompt => {
-                        if point_inside && response.drag_started_by(primary) {
-                            let press_start = ctx
-                                .input(|i| i.pointer.press_origin())
-                                .map(|p| {
-                                    crate::ops::clamp_point_to_document(
-                                        self.screen_to_doc(p),
-                                        self.doc.width(),
-                                        self.doc.height(),
-                                    )
-                                })
-                                .unwrap_or(doc_point);
-                            if let Some(s) = self.smart_select_session.as_mut() {
-                                s.box_drag = Some((press_start, doc_point));
-                            } else {
-                                self.smart_select_settings.pending_box_drag =
-                                    Some((press_start, doc_point));
-                            }
-                        } else if response.dragged_by(primary) {
-                            if let Some(s) = self.smart_select_session.as_mut()
-                                && let Some((start, _)) = s.box_drag
-                            {
-                                s.box_drag = Some((start, doc_point));
-                            } else if let Some((start, _)) =
-                                self.smart_select_settings.pending_box_drag
-                            {
-                                self.smart_select_settings.pending_box_drag =
-                                    Some((start, doc_point));
-                            }
+                // RefineBrush sub-mode is handled globally by the `_ if self.refine_brush_is_active()` arm above.
+                if self.smart_select_settings.sub_mode
+                    == crate::smart_select::SmartSelectSubMode::Prompt
+                {
+                    if point_inside && response.drag_started_by(primary) {
+                        self.capture_drag_selection_mode(ctx);
+                        let press_start = ctx
+                            .input(|i| i.pointer.press_origin())
+                            .map(|p| {
+                                crate::ops::clamp_point_to_document(
+                                    self.screen_to_doc(p),
+                                    self.doc.width(),
+                                    self.doc.height(),
+                                )
+                            })
+                            .unwrap_or(doc_point);
+                        if let Some(s) = self.smart_select_session.as_mut() {
+                            s.box_drag = Some((press_start, doc_point));
+                        } else {
+                            self.smart_select_settings.pending_box_drag =
+                                Some((press_start, doc_point));
                         }
-                        if response.drag_stopped_by(primary) {
-                            let box_pair = self
-                                .smart_select_session
-                                .as_mut()
-                                .and_then(|s| s.box_drag.take())
-                                .or_else(|| self.smart_select_settings.pending_box_drag.take());
-                            if let Some((start, end)) = box_pair {
-                                self.smart_select_set_box(start, end, selection_mode);
-                            }
-                        } else if point_inside && response.clicked_by(primary) {
-                            let fg = !self.smart_select_settings.prompt_negative;
-                            self.smart_select_add_point(doc_point, fg, selection_mode);
-                        } else if point_inside && response.clicked_by(secondary) {
-                            self.smart_select_add_point(doc_point, false, selection_mode);
+                    } else if response.dragged_by(primary) {
+                        if let Some(s) = self.smart_select_session.as_mut()
+                            && let Some((start, _)) = s.box_drag
+                        {
+                            s.box_drag = Some((start, doc_point));
+                        } else if let Some((start, _)) =
+                            self.smart_select_settings.pending_box_drag
+                        {
+                            self.smart_select_settings.pending_box_drag =
+                                Some((start, doc_point));
                         }
                     }
-                    crate::smart_select::SmartSelectSubMode::RefineBrush => {
-                        let add = if response.dragged_by(secondary) || response.clicked_by(secondary) {
-                            false
-                        } else {
-                            self.smart_select_settings.refine_add
-                        };
-                        if point_inside && (response.drag_started_by(primary) || response.drag_started_by(secondary)) {
-                            self.begin_refine_selection_brush(doc_point, add);
-                        } else if response.dragged_by(primary) || response.dragged_by(secondary) {
-                            self.drag_refine_selection_brush(doc_point, add);
-                        } else if point_inside && (response.clicked_by(primary) || response.clicked_by(secondary)) {
-                            self.begin_refine_selection_brush(doc_point, add);
-                            self.end_refine_selection_brush();
+                    if response.drag_stopped_by(primary) {
+                        let mode = self.take_drag_selection_mode(ctx);
+                        let box_pair = self
+                            .smart_select_session
+                            .as_mut()
+                            .and_then(|s| s.box_drag.take())
+                            .or_else(|| self.smart_select_settings.pending_box_drag.take());
+                        if let Some((start, end)) = box_pair {
+                            self.smart_select_set_box(start, end, mode);
                         }
-                        if response.drag_stopped_by(primary) || response.drag_stopped_by(secondary) {
-                            self.end_refine_selection_brush();
-                        }
+                    } else if point_inside && response.clicked_by(primary) {
+                        let fg = !self.smart_select_settings.prompt_negative;
+                        self.smart_select_add_point(doc_point, fg, selection_mode);
+                    } else if point_inside && response.clicked_by(secondary) {
+                        self.smart_select_add_point(doc_point, false, selection_mode);
                     }
                 }
             }
@@ -6390,14 +6379,16 @@ impl EditorApp {
             return;
         }
         self.end_stroke();
-        let selection_mode = self.current_selection_mode(ctx);
+        self.end_refine_selection_brush();
         let ai_zone_mode = ctx.input(|input| {
             crate::selection_ui::mode_with_modifiers(self.ai_zone_combine, &input.modifiers)
         });
         if matches!(self.drag, Some(DragState::Select { .. })) {
             let ellipse = self.tool == Tool::EllipseSelect;
+            let selection_mode = self.take_drag_selection_mode(ctx);
             self.commit_selection(ellipse, selection_mode);
         } else if matches!(self.drag, Some(DragState::Lasso { .. })) {
+            let selection_mode = self.take_drag_selection_mode(ctx);
             self.commit_lasso(selection_mode);
         } else if matches!(self.drag, Some(DragState::AiZoneSelect { .. })) {
             let ellipse = self.ai_zone_shape == crate::app::AiZoneShape::Ellipse;
@@ -6425,6 +6416,17 @@ impl EditorApp {
         ) {
             self.drag = None;
         }
+        if let Some((start, end)) = self
+            .smart_select_session
+            .as_mut()
+            .and_then(|s| s.box_drag.take())
+            .or_else(|| self.smart_select_settings.pending_box_drag.take())
+        {
+            let selection_mode = self.take_drag_selection_mode(ctx);
+            self.smart_select_set_box(start, end, selection_mode);
+        } else {
+            self.drag_selection_mode = None;
+        }
         if self.clone_stroke.is_some() {
             self.end_clone_stroke();
         }
@@ -6436,9 +6438,37 @@ impl EditorApp {
         }
     }
 
-    /// Effective selection combine mode, including Shift/Alt modifiers.
+    /// Effective selection combine mode, including Shift/Alt/Ctrl modifiers.
     fn current_selection_mode(&self, ctx: &egui::Context) -> SelectionCombineMode {
         let modifiers = ctx.input(|i| i.modifiers);
         crate::selection_ui::mode_with_modifiers(self.selection_mode, &modifiers)
+    }
+
+    /// Captures any modifier-derived selection combine mode held when a selection drag begins.
+    fn capture_drag_selection_mode(&mut self, ctx: &egui::Context) {
+        let modifiers = ctx.input(|i| i.modifiers);
+        let any_mod = modifiers.shift || modifiers.alt || modifiers.ctrl || modifiers.command;
+        self.drag_selection_mode = if any_mod {
+            Some(crate::selection_ui::mode_with_modifiers(
+                self.selection_mode,
+                &modifiers,
+            ))
+        } else {
+            None
+        };
+    }
+
+    /// Resolves the combine mode when a selection drag finishes: honors a modifier
+    /// currently held at release, otherwise falls back to any modifier captured at
+    /// drag start, and finally to `self.selection_mode`.
+    fn take_drag_selection_mode(&mut self, ctx: &egui::Context) -> SelectionCombineMode {
+        let captured = self.drag_selection_mode.take();
+        let modifiers = ctx.input(|i| i.modifiers);
+        let any_mod = modifiers.shift || modifiers.alt || modifiers.ctrl || modifiers.command;
+        if any_mod {
+            crate::selection_ui::mode_with_modifiers(self.selection_mode, &modifiers)
+        } else {
+            captured.unwrap_or(self.selection_mode)
+        }
     }
 }

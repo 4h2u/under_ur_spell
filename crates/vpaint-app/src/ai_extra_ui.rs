@@ -817,6 +817,7 @@ impl EditorApp {
         let target = crate::ai_sidecar_job::AiSidecarTarget::for_active_layer(self);
         let source = self.doc.active_layer().surface.clone();
         let device = self.ai_tool_state.device.clone();
+        let combine_mode = self.selection_mode;
 
         self.spawn_ai_sidecar_job("AI Smart Select", target, 1, move |cancel, _progress| {
             let mut job = vpaint_ai::invoke::SidecarJob::new(
@@ -840,6 +841,7 @@ impl EditorApp {
             Ok(crate::ai_sidecar_job::AiSidecarResult::SmartSelect {
                 selection,
                 point_count,
+                combine_mode,
             })
         });
     }

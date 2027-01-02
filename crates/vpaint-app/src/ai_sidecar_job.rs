@@ -123,10 +123,11 @@ pub(crate) enum AiSidecarResult {
         working_doc: Document,
         report: AiUpscaleReport,
     },
-    /// MobileSAM smart selection (`segment`).
+    /// MobileSAM / Select Subject smart selection (`segment` / `matte`).
     SmartSelect {
         selection: Selection,
         point_count: usize,
+        combine_mode: vpaint_core::SelectionCombineMode,
     },
     /// RIFE frame interpolation (`interpolate`).
     Interpolate {
@@ -646,6 +647,7 @@ fn apply_result_to_doc(
         AiSidecarResult::SmartSelect {
             selection,
             point_count,
+            combine_mode,
         } => {
             if let Some(layer_id) = target.layer_id {
                 let Some(layer) = find_bitmap_layer(doc.layers(), layer_id) else {
@@ -662,14 +664,20 @@ fn apply_result_to_doc(
             if selection.width() != doc.width() || selection.height() != doc.height() {
                 return Err("Smart Select mask size did not match the document.".to_owned());
             }
+            let combined =
+                crate::selection_ui::combine_selection(doc.selection(), &selection, combine_mode);
             let before = doc.snapshot();
-            doc.set_selection(Some(selection));
+            doc.set_selection(combined);
+            let mode_label = crate::selection_ui::combine_label(combine_mode);
             let (hist_label, status_msg) = if point_count == 0 {
-                ("Select Subject", "Select Subject applied.".to_owned())
+                (
+                    "Select Subject",
+                    format!("Select Subject applied ({mode_label})."),
+                )
             } else {
                 (
                     "AI Smart Select",
-                    format!("Smart Select applied ({point_count} point(s))."),
+                    format!("Smart Select applied ({point_count} point(s), {mode_label})."),
                 )
             };
             history.record_transition_labeled(before, doc.snapshot(), hist_label);

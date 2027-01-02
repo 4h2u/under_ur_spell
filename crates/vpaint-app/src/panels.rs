@@ -6857,11 +6857,7 @@ impl super::app::EditorApp {
             }
         });
         if mode != self.selection_mode {
-            self.selection_mode = mode;
-            self.status = format!(
-                "Selection mode: {}",
-                crate::selection_ui::combine_label(mode)
-            );
+            self.set_selection_mode(mode);
         }
         ui.label(
             egui::RichText::new("Shift = add · Alt = subtract · Shift+Alt = intersect · Ctrl = XOR")
@@ -7223,24 +7219,26 @@ impl super::app::EditorApp {
                         }
                     }
                 });
-        });
-
-        if active_subject_installed {
-            if ui
-                .add_enabled(
-                    !self.active_is_group(),
-                    crate::theme::CornerButton::new("Select Subject"),
-                )
-                .on_hover_text(
-                    "One-click automatic foreground selection using the chosen Subject model.",
-                )
+            if active_subject_installed {
+                if ui
+                    .add_enabled(
+                        !self.active_is_group(),
+                        crate::theme::CornerButton::new("Update"),
+                    )
+                    .on_hover_text(
+                        "Run automatic foreground selection with the chosen Subject model (combines using the active Selection mode).",
+                    )
+                    .clicked()
+                {
+                    self.start_select_subject();
+                }
+            } else if crate::theme::button(ui, "Install")
+                .on_hover_text(format!("Download and install {active_subject_id}"))
                 .clicked()
             {
-                self.start_select_subject();
+                self.install_matte_model(&active_subject_id);
             }
-        } else if crate::theme::button(ui, format!("Install {active_subject_id}")).clicked() {
-            self.install_matte_model(&active_subject_id);
-        }
+        });
 
         // --- Model Status / Install Progress / Fallback Warning ---
         let wants_ai = self.smart_select_settings.prompt_engine.is_ai();
