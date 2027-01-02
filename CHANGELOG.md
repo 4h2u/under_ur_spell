@@ -20,8 +20,9 @@
   duplicable steps, per-effect settings, live preview, save/delete and
   one-undo apply.
 - **Macro Studio**: folders, `+ New`/Deselect, duplicate, move, grouped Macros
-  menu, effect picker/parameter editor, `+ Add Current History` for Macros and
-  Workchains, and hardened hotkey conflict handling.
+  menu, top-level **Macros** menu with **REC** indicator, effect
+  picker/parameter editor, `+ Add Current History` for Macros and Workchains,
+  and hardened hotkey conflict handling.
 - **Eternal Black** theme, synced Floating/Radial window styles and borderless
   panel handling.
 - **SAM 2.1 Small model packs** and sidecar runtime updates in the central
@@ -36,6 +37,8 @@
 - Selection combine-mode causal chains now stay correct across all selection
   tools.
 - AI model download progress is deduplicated into one top-bar indicator.
+- Floating/Radial window styling is synced with Eternal Black, Smart Select,
+  live color previews and hotkeys.
 - `.vpaint` format fixes, per-tab animation isolation, Save All/Quit/CloseTab
   behavior, and Save/Load transient handling.
 - Layer logic fixes across Free Transform, Move, Alpha Lock, hidden layers,
@@ -49,6 +52,10 @@
 - Fixed release workflow publishing by verifying the tag against Cargo.toml in
   both Linux and Windows jobs.
 - Workchain Delete button styling and Glitch preset/macro playback repaint lag.
+- Chroma Bleed 4:2:2 pair subsampling now quantizes into horizontal chroma
+  blocks of width `max(radius, 2)`.
+- Smart Select installs accept the license and respect bundled sidecars;
+  warning banners avoid overlap, and tool hover badges show `Alt+S`.
 - Windows pure-Rust AVIF build now validates dimensions through `avif-parse`
   (the Windows release job also fails immediately on Cargo errors).
 
