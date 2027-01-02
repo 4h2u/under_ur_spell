@@ -1286,9 +1286,10 @@ mod api_contract {
         assert!(Tool::ALL.contains(&Tool::EllipseShape));
         assert!(Tool::ALL.contains(&Tool::LineShape));
         assert!(Tool::ALL.contains(&Tool::Text));
-        assert_eq!(Tool::COUNT, 36);
+        assert_eq!(Tool::COUNT, 37);
         assert!(Tool::ALL.contains(&Tool::Sponge));
         assert!(Tool::ALL.contains(&Tool::PolygonShape));
+        assert!(Tool::ALL.contains(&Tool::SmartSelect));
         assert_eq!(SpongeMode::ALL.len(), SpongeMode::COUNT);
         assert_eq!(SymmetryMode::ALL.len(), SymmetryMode::COUNT);
         assert_eq!(ArrowheadStyle::ALL.len(), ArrowheadStyle::COUNT);

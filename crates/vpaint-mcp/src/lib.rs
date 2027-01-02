@@ -7,6 +7,8 @@
 //! Zero GUI dependencies (`egui` / `eframe` / `vpaint-app`): runs without a
 //! window or display server. All diagnostics go strictly to `stderr`.
 
+#![recursion_limit = "256"]
+
 pub mod contact_sheet;
 pub mod draw_ops;
 pub mod gallery;

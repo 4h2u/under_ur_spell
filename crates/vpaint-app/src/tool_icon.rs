@@ -169,6 +169,13 @@ pub(crate) fn paint(painter: &egui::Painter, rect: egui::Rect, tool: Tool, color
             line(painter, rect, (11.0, 2.0), (11.0, 6.0), color);
             line(painter, rect, (9.0, 4.0), (13.0, 4.0), color);
         }
+        Tool::SmartSelect => {
+            corners(painter, rect, color);
+            line(painter, rect, (8.0, 4.5), (8.0, 11.5), color);
+            line(painter, rect, (4.5, 8.0), (11.5, 8.0), color);
+            line(painter, rect, (6.2, 6.2), (9.8, 9.8), color);
+            line(painter, rect, (9.8, 6.2), (6.2, 9.8), color);
+        }
         Tool::Move => {
             line(painter, rect, (8.0, 2.0), (8.0, 14.0), color);
             line(painter, rect, (2.0, 8.0), (14.0, 8.0), color);

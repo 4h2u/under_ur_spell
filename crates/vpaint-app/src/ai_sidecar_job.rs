@@ -664,11 +664,16 @@ fn apply_result_to_doc(
             }
             let before = doc.snapshot();
             doc.set_selection(Some(selection));
-            history.record_transition_labeled(before, doc.snapshot(), "AI Smart Select");
-            Ok((
-                format!("Smart Select applied ({point_count} point(s))."),
-                false,
-            ))
+            let (hist_label, status_msg) = if point_count == 0 {
+                ("Select Subject", "Select Subject applied.".to_owned())
+            } else {
+                (
+                    "AI Smart Select",
+                    format!("Smart Select applied ({point_count} point(s))."),
+                )
+            };
+            history.record_transition_labeled(before, doc.snapshot(), hist_label);
+            Ok((status_msg, false))
         }
         AiSidecarResult::Interpolate { .. } => {
             Err(format!("{label}: unexpected interpolation result."))

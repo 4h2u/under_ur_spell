@@ -5661,6 +5661,13 @@ impl EditorApp {
         self.fill_live = None;
         self.pencil_last = None;
         self.paste_drag = None;
+        self.smart_select_settings.refine_drag_before = None;
+        self.smart_select_settings.refine_last_point = None;
+        self.smart_select_settings.refine_changed = false;
+        self.smart_select_settings.pending_box_drag = None;
+        if let Some(s) = self.smart_select_session.as_mut() {
+            s.box_drag = None;
+        }
         if had_transient {
             self.status = "Transient tool preview cancelled".to_owned();
         }
@@ -5702,6 +5709,9 @@ impl EditorApp {
     pub(crate) fn select_tool(&mut self, tool: Tool) {
         if tool == self.tool {
             return;
+        }
+        if tool != Tool::SmartSelect && self.smart_select_session.is_some() {
+            self.commit_smart_select_session();
         }
         if tool != Tool::MagicWand {
             self.magic_wand_live = None;

@@ -1088,6 +1088,116 @@ impl Selection {
             .collect();
         Selection::from_mask(self.width, self.height, out).expect("dimensions match")
     }
+
+    /// Paint a single soft circular dab onto the selection coverage mask.
+    ///
+    /// When `add` is true, coverage increases via `max(dst, alpha)`.
+    /// When `add` is false, coverage decreases via `min(dst, 255 - alpha)`.
+    /// Returns `true` if at least one byte changed (and bumps `generation`).
+    pub fn paint_brush_dab(
+        &mut self,
+        center: Point,
+        radius: f32,
+        hardness: f32,
+        add: bool,
+    ) -> bool {
+        if self.width == 0 || self.height == 0 {
+            return false;
+        }
+        let r = if radius.is_finite() {
+            radius.clamp(0.5, 256.0)
+        } else {
+            return false;
+        };
+        let h = if hardness.is_finite() {
+            hardness.clamp(0.0, 1.0)
+        } else {
+            0.75
+        };
+        let inner = r * h;
+        let span = (r - inner).max(1e-5);
+        let x0 = (center.x as f32 - r).floor().max(0.0) as i32;
+        let y0 = (center.y as f32 - r).floor().max(0.0) as i32;
+        let x1 = (center.x as f32 + r).ceil().min(self.width as f32 - 1.0) as i32;
+        let y1 = (center.y as f32 + r).ceil().min(self.height as f32 - 1.0) as i32;
+        if x1 < x0 || y1 < y0 {
+            return false;
+        }
+        let w = self.width as usize;
+        let r_sq = r * r;
+        let mask = Arc::make_mut(&mut self.mask);
+        let mut changed = false;
+        for y in y0..=y1 {
+            let dy = y as f32 - center.y as f32;
+            let dy_sq = dy * dy;
+            let row = (y as usize) * w;
+            for x in x0..=x1 {
+                let dx = x as f32 - center.x as f32;
+                let d_sq = dx * dx + dy_sq;
+                if d_sq > r_sq {
+                    continue;
+                }
+                let alpha = if h >= 1.0 || d_sq <= inner * inner {
+                    255u8
+                } else {
+                    let d = d_sq.sqrt();
+                    let t = (1.0 - (d - inner) / span).clamp(0.0, 1.0);
+                    (t * 255.0).round() as u8
+                };
+                if alpha == 0 {
+                    continue;
+                }
+                let dst = &mut mask[row + x as usize];
+                let next = if add {
+                    (*dst).max(alpha)
+                } else {
+                    (*dst).min(255 - alpha)
+                };
+                if next != *dst {
+                    *dst = next;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        changed
+    }
+
+    /// Paint a continuous soft brush stroke from `from` to `to` onto the selection
+    /// coverage mask with spacing `max(1.0, radius * 0.25)`. Returns `true` if any
+    /// byte changed.
+    pub fn paint_brush_stroke(
+        &mut self,
+        from: Point,
+        to: Point,
+        radius: f32,
+        hardness: f32,
+        add: bool,
+    ) -> bool {
+        if self.width == 0 || self.height == 0 || !radius.is_finite() {
+            return false;
+        }
+        let r = radius.clamp(0.5, 256.0);
+        let spacing = (r * 0.25).max(1.0);
+        let dx = (to.x - from.x) as f32;
+        let dy = (to.y - from.y) as f32;
+        let dist = (dx * dx + dy * dy).sqrt();
+        let steps = (dist / spacing).ceil().max(1.0) as usize;
+        let mut changed = false;
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            let p = Point::new(
+                (from.x as f32 + dx * t).round() as i32,
+                (from.y as f32 + dy * t).round() as i32,
+            );
+            if self.paint_brush_dab(p, r, hardness, add) {
+                changed = true;
+            }
+        }
+        changed
+    }
 }
 
 fn circular_kernel_offsets(r: i32) -> Vec<(i32, i32)> {
@@ -2455,5 +2565,33 @@ mod tests {
             assert!((0..=64).contains(&a.x) && (0..=64).contains(&a.y));
             assert!((0..=64).contains(&b.x) && (0..=64).contains(&b.y));
         }
+    }
+
+    #[test]
+    fn paint_brush_dab_and_stroke_update_coverage_and_generation() {
+        let mut sel = Selection::empty(32, 32);
+        let gen0 = sel.revision().generation;
+        assert!(sel.paint_brush_dab(Point::new(10, 10), 4.0, 0.5, true));
+        assert!(sel.revision().generation > gen0);
+        assert_eq!(sel.coverage(Point::new(10, 10)), 255);
+        let edge = sel.coverage(Point::new(13, 10));
+        assert!(edge > 0 && edge < 255, "soft edge expected, got {edge}");
+        assert_eq!(sel.coverage(Point::new(20, 20)), 0);
+
+        // No-op dab outside bounds does not bump generation.
+        let gen1 = sel.revision().generation;
+        assert!(!sel.paint_brush_dab(Point::new(200, 200), 2.0, 1.0, true));
+        assert_eq!(sel.revision().generation, gen1);
+
+        // Continuous stroke bridges distant endpoints without gaps.
+        assert!(sel.paint_brush_stroke(Point::new(4, 24), Point::new(24, 24), 3.0, 1.0, true));
+        for x in 4..=24 {
+            assert_eq!(sel.coverage(Point::new(x, 24)), 255, "gap at x={x}");
+        }
+
+        // Subtract clears coverage back down.
+        assert!(sel.paint_brush_dab(Point::new(14, 24), 2.0, 1.0, false));
+        assert_eq!(sel.coverage(Point::new(14, 24)), 0);
+        assert_eq!(sel.coverage(Point::new(4, 24)), 255);
     }
 }

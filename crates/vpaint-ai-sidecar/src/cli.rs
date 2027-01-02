@@ -98,6 +98,10 @@ pub struct Args {
     pub help: bool,
     pub timeout: u64,
     pub model_only: Option<PathBuf>,
+    pub interactive_segment: bool,
+    pub decoder_only: Option<PathBuf>,
+    pub device_only: DevicePreference,
+    pub threads_only: i32,
 }
 
 fn parse_clamped_f32(flag: &str, raw: &str, min: f32, max: f32) -> Result<f32, CliError> {
@@ -119,6 +123,8 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, CliErr
     let mut decoder = None;
     let mut mask = None;
     let mut points = None;
+    let mut mask_index: Option<usize> = None;
+    let mut interactive_segment = false;
     let mut timestep = 0.5f32;
     let mut depth_blur = 0.0f32;
     let mut focus = 0.5f32;
@@ -144,6 +150,13 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, CliErr
             "--version" => version = true,
             "--licenses" => licenses = true,
             "--inspect" => inspect = true,
+            "--interactive-segment" => interactive_segment = true,
+            "--mask-index" => {
+                let parsed: usize = value("--mask-index", &mut iter)?
+                    .parse()
+                    .map_err(|_| CliError("--mask-index must be a non-negative integer".into()))?;
+                mask_index = Some(parsed);
+            }
             "--effect" => effect = Some(EffectName::parse(&value("--effect", &mut iter)?)?),
             "--input" => input = Some(PathBuf::from(value("--input", &mut iter)?)),
             "--input2" => input2 = Some(PathBuf::from(value("--input2", &mut iter)?)),
@@ -233,9 +246,30 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, CliErr
             help,
             timeout,
             model_only: model,
+            interactive_segment: false,
+            decoder_only: decoder,
+            device_only: device,
+            threads_only: threads,
         });
     }
     let model = model.ok_or_else(|| CliError("missing --model".into()))?;
+    if interactive_segment {
+        let decoder = decoder
+            .ok_or_else(|| CliError("--interactive-segment requires --decoder".into()))?;
+        return Ok(Args {
+            job: None,
+            inspect: false,
+            version: false,
+            licenses: false,
+            help: false,
+            timeout,
+            model_only: Some(model),
+            interactive_segment: true,
+            decoder_only: Some(decoder),
+            device_only: device,
+            threads_only: threads,
+        });
+    }
     if inspect {
         return Ok(Args {
             job: None,
@@ -245,6 +279,10 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, CliErr
             help: false,
             timeout,
             model_only: Some(model),
+            interactive_segment: false,
+            decoder_only: decoder,
+            device_only: device,
+            threads_only: threads,
         });
     }
     let effect = effect.ok_or_else(|| CliError("missing --effect".into()))?;
@@ -260,6 +298,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, CliErr
             decoder,
             mask,
             points,
+            mask_index,
             timestep,
             depth_blur,
             focus,
@@ -276,6 +315,10 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, CliErr
         help: false,
         timeout,
         model_only: None,
+        interactive_segment: false,
+        decoder_only: None,
+        device_only: device,
+        threads_only: threads,
     })
 }
 
@@ -286,9 +329,12 @@ pub fn help_text() -> &'static str {
      vpaint-ai-sidecar --effect inpaint|matte|colorize|upscale|segment|lineart|depth|deblur|face-restore|interpolate \\\n\
          --input <png> --output <png> --model <local model> \\\n\
          [--input2 <png>] [--decoder <local model>] [--mask <png>] [--points <x,y,label;...>] \\\n\
-         [--timestep 0..1] [--depth-blur 0..64] [--focus 0..1] [--scale 2|4] \\\n\
+         [--mask-index N] [--timestep 0..1] [--depth-blur 0..64] [--focus 0..1] [--scale 2|4] \\\n\
          [--mask-polarity erase|known] [--mask-channel luma|alpha|auto] \\\n\
          [--device auto|gpu|cpu] [--threads N] [--timeout SEC] [--metrics <json>]\n\
+     \n\
+     vpaint-ai-sidecar --interactive-segment --model <encoder> --decoder <decoder> \\\n\
+         [--device auto|gpu|cpu] [--threads N]\n\
      \n\
      inpaint requires --mask. Non-zero coverage is the region to erase unless\n\
      --mask-polarity known (official MI-GAN: 255 = keep). matte ignores --mask\n\
@@ -319,6 +365,51 @@ mod tests {
         assert_eq!(job.effect, EffectName::Matte);
         assert!(job.mask.is_none());
         assert_eq!(args.timeout, 110);
+    }
+
+    #[test]
+    fn parses_interactive_segment_and_mask_index() {
+        let args = parse_args([
+            "--interactive-segment".into(),
+            "--model".into(),
+            "enc.onnx".into(),
+            "--decoder".into(),
+            "dec.onnx".into(),
+            "--threads".into(),
+            "4".into(),
+        ])
+        .unwrap();
+        assert!(args.interactive_segment);
+        assert_eq!(args.model_only.unwrap(), PathBuf::from("enc.onnx"));
+        assert_eq!(args.decoder_only.unwrap(), PathBuf::from("dec.onnx"));
+        assert_eq!(args.threads_only, 4);
+
+        let err = parse_args([
+            "--interactive-segment".into(),
+            "--model".into(),
+            "enc.onnx".into(),
+        ])
+        .unwrap_err();
+        assert!(err.to_string().contains("--decoder"));
+
+        let seg = parse_args([
+            "--effect".into(),
+            "segment".into(),
+            "--input".into(),
+            "in.png".into(),
+            "--output".into(),
+            "out.png".into(),
+            "--model".into(),
+            "enc.onnx".into(),
+            "--decoder".into(),
+            "dec.onnx".into(),
+            "--points".into(),
+            "10,12,1".into(),
+            "--mask-index".into(),
+            "2".into(),
+        ])
+        .unwrap();
+        assert_eq!(seg.job.unwrap().mask_index, Some(2));
     }
 
     #[test]

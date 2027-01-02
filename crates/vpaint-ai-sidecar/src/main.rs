@@ -56,6 +56,21 @@ fn main() -> ExitCode {
             Err(err) => fail(err),
         };
     }
+    if parsed.interactive_segment {
+        let (Some(model), Some(decoder)) = (parsed.model_only, parsed.decoder_only) else {
+            eprintln!("vpaint-ai-sidecar: --interactive-segment requires --model and --decoder");
+            return ExitCode::from(2);
+        };
+        return match vpaint_ai_sidecar::run_interactive_segment(
+            &model,
+            &decoder,
+            parsed.device_only,
+            parsed.threads_only,
+        ) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => fail(err),
+        };
+    }
     let Some(job) = parsed.job else {
         eprintln!(
             "vpaint-ai-sidecar: missing effect arguments\n{}",

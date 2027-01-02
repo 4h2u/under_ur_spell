@@ -69,10 +69,12 @@ pub enum Tool {
     Sponge,
     /// Regular polygon or star shape in the shape group (`O`).
     PolygonShape,
+    /// AI Smart Select (MobileSAM prompt/box + refine brush).
+    SmartSelect,
 }
 
 impl Tool {
-    pub const ALL: [Self; 36] = [
+    pub const ALL: [Self; 37] = [
         Self::Brush,
         Self::Eraser,
         Self::RectSelect,
@@ -109,6 +111,7 @@ impl Tool {
         Self::AiZone,
         Self::Sponge,
         Self::PolygonShape,
+        Self::SmartSelect,
     ];
 
     pub const COUNT: usize = Self::ALL.len();
@@ -151,13 +154,18 @@ impl Tool {
             Self::AiZone => "AI Work Zone",
             Self::Sponge => "Sponge",
             Self::PolygonShape => "Polygon / Star",
+            Self::SmartSelect => "Smart Select",
         }
     }
 
     pub const fn is_selection(self) -> bool {
         matches!(
             self,
-            Self::RectSelect | Self::EllipseSelect | Self::LassoSelect | Self::MagicWand
+            Self::RectSelect
+                | Self::EllipseSelect
+                | Self::LassoSelect
+                | Self::MagicWand
+                | Self::SmartSelect
         )
     }
 
@@ -275,6 +283,16 @@ impl Tool {
             Self::Liquify => Some('w'),
             Self::AiZone => None,
             Self::Sponge => Some('y'),
+            Self::SmartSelect => None,
+        }
+    }
+
+    /// Display text for multi-key tool shortcuts (such as `Alt+S` for Smart Select).
+    /// Callers fall back to [`Self::shortcut`] when this returns `None`.
+    pub const fn shortcut_display(self) -> Option<&'static str> {
+        match self {
+            Self::SmartSelect => Some("Alt+S"),
+            _ => None,
         }
     }
 
@@ -384,6 +402,9 @@ mod tests {
         assert!(Tool::EllipseSelect.is_selection());
         assert!(Tool::LassoSelect.is_selection());
         assert!(Tool::MagicWand.is_selection());
+        assert!(Tool::SmartSelect.is_selection());
+        assert_eq!(Tool::SmartSelect.shortcut(), None);
+        assert_eq!(Tool::SmartSelect.shortcut_display(), Some("Alt+S"));
         assert!(!Tool::Brush.is_selection());
         assert!(Tool::Brush.is_paint());
         assert!(Tool::Eraser.is_paint());

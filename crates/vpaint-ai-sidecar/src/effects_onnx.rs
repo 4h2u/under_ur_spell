@@ -633,23 +633,28 @@ pub(crate) fn run_upscale(
 }
 
 /// MobileSAM two-stage ONNX segmentation (encoder + decoder with point prompts).
-pub(crate) fn run_segment(
+pub(crate) struct EncodedSegmentImage {
+    pub width: u32,
+    pub height: u32,
+    pub scaled_w: u32,
+    pub scaled_h: u32,
+    pub shape: Vec<i64>,
+    pub bytes: Vec<u8>,
+}
+
+pub(crate) struct DecodedSegmentResult {
+    pub mask: RgbaImage,
+    pub mask_count: usize,
+    pub selected_index: usize,
+    pub ious: Vec<f32>,
+    pub low_res_mask: Option<Vec<f32>>,
+}
+
+pub(crate) fn encode_segment_image(
     session: &Session,
     described: &str,
     input: &RgbaImage,
-    job: &Job,
-) -> Result<RgbaImage, SidecarError> {
-    let decoder_path = job
-        .decoder
-        .as_deref()
-        .ok_or_else(|| SidecarError::Usage("segment requires --decoder".into()))?;
-    reject_remote(decoder_path)?;
-    let points_raw = job
-        .points
-        .as_deref()
-        .ok_or_else(|| SidecarError::Usage("segment requires --points".into()))?;
-    let points = parse_points(points_raw)?;
-
+) -> Result<EncodedSegmentImage, SidecarError> {
     let enc_info = ort_backend::parse_describe(described)?;
     let (enc_in, enc_out) = first_input_output(&enc_info, "segment encoder")?;
     if enc_in.dtype != 1 {
@@ -688,7 +693,8 @@ pub(crate) fn run_segment(
         &[&enc_out.name],
     )?;
     let embeddings = enc_outputs
-        .first()
+        .into_iter()
+        .next()
         .ok_or_else(|| SidecarError::Runtime("segment encoder returned no embeddings".into()))?;
     if embeddings.dtype != 1 {
         return Err(SidecarError::Runtime(
@@ -696,23 +702,51 @@ pub(crate) fn run_segment(
         ));
     }
 
-    let prefer_gpu = cfg!(target_os = "windows") && job.device != crate::DevicePreference::Cpu;
-    let decoder = Session::open_with_device(decoder_path, job.threads, prefer_gpu)?;
-    let dec_desc = decoder.describe()?;
-    let dec_info = ort_backend::parse_describe(&dec_desc)?;
+    Ok(EncodedSegmentImage {
+        width,
+        height,
+        scaled_w,
+        scaled_h,
+        shape: embeddings.shape,
+        bytes: embeddings.bytes,
+    })
+}
 
+pub(crate) fn decode_segment_masks(
+    decoder: &Session,
+    dec_desc: &str,
+    encoded: &EncodedSegmentImage,
+    points: &[(f32, f32, f32)],
+    mask_index: Option<usize>,
+    prev_low_res: Option<&[f32]>,
+) -> Result<DecodedSegmentResult, SidecarError> {
+    if points.is_empty() {
+        return Err(SidecarError::Usage(
+            "segment requires at least one prompt point".into(),
+        ));
+    }
+    let dec_info = ort_backend::parse_describe(dec_desc)?;
+    let (width, height) = (encoded.width, encoded.height);
+    let (scaled_w, scaled_h) = (encoded.scaled_w, encoded.scaled_h);
     let sx = scaled_w as f32 / width as f32;
     let sy = scaled_h as f32 / height as f32;
     let n_pts = points.len();
     let mut point_coords = Vec::with_capacity(n_pts * 2);
     let mut point_labels = Vec::with_capacity(n_pts);
-    for (x, y, label) in points {
+    for &(x, y, label) in points {
         point_coords.push((x * sx).clamp(0.0, 1024.0));
         point_coords.push((y * sy).clamp(0.0, 1024.0));
         point_labels.push(label);
     }
-    let mask_input = vec![0.0f32; 256 * 256];
-    let has_mask_input = [0.0f32];
+    let zero_mask: Vec<f32>;
+    let (mask_input, has_mask_val): (&[f32], f32) = match prev_low_res {
+        Some(m) if m.len() == 256 * 256 => (m, 1.0),
+        _ => {
+            zero_mask = vec![0.0f32; 256 * 256];
+            (&zero_mask, 0.0)
+        }
+    };
+    let has_mask_input = [has_mask_val];
     let orig_im_size = [height as f32, width as f32];
 
     let coords_shape = [1i64, n_pts as i64, 2];
@@ -728,8 +762,8 @@ pub(crate) fn run_segment(
             dec_inputs.push(ort_backend::Input {
                 name: &item.name,
                 dtype: 1,
-                shape: &embeddings.shape,
-                bytes: &embeddings.bytes,
+                shape: &encoded.shape,
+                bytes: &encoded.bytes,
             });
         } else if lower == "point_coords" {
             dec_inputs.push(ort_backend::Input {
@@ -750,7 +784,7 @@ pub(crate) fn run_segment(
                 name: &item.name,
                 dtype: 1,
                 shape: &mask_in_shape,
-                bytes: bytemuck_f32(&mask_input),
+                bytes: bytemuck_f32(mask_input),
             });
         } else if lower == "has_mask_input" {
             dec_inputs.push(ort_backend::Input {
@@ -784,11 +818,23 @@ pub(crate) fn run_segment(
         .iter()
         .find(|t| t.role == "output" && t.name.eq_ignore_ascii_case("iou_predictions"))
         .map(|t| t.name.as_str());
+    let low_res_out_name = dec_info
+        .iter()
+        .find(|t| t.role == "output" && t.name.eq_ignore_ascii_case("low_res_masks"))
+        .map(|t| t.name.as_str());
 
-    let out_names: Vec<&str> = match iou_out_name {
-        Some(iou) => vec![masks_out_name, iou],
-        None => vec![masks_out_name],
-    };
+    let mut out_names = vec![masks_out_name];
+    let iou_slot = iou_out_name.map(|name| {
+        let idx = out_names.len();
+        out_names.push(name);
+        idx
+    });
+    let low_res_slot = low_res_out_name.map(|name| {
+        let idx = out_names.len();
+        out_names.push(name);
+        idx
+    });
+
     let dec_outputs = decoder.run(&dec_inputs, &out_names)?;
     let masks_tensor = dec_outputs
         .first()
@@ -819,23 +865,39 @@ pub(crate) fn run_segment(
         ));
     }
 
-    let best_idx = if n_masks > 1 {
-        if let Some(iou_tensor) = dec_outputs.get(1) {
-            let ious = bytes_to_f32(&iou_tensor.bytes).unwrap_or_default();
-            ious.iter()
-                .take(n_masks)
-                .enumerate()
-                .max_by(|a, b| a.1.total_cmp(b.1))
-                .map(|(idx, _)| idx)
-                .unwrap_or(0)
-        } else {
-            0
-        }
-    } else {
-        0
+    let ious: Vec<f32> = iou_slot
+        .and_then(|slot| dec_outputs.get(slot))
+        .and_then(|t| bytes_to_f32(&t.bytes).ok())
+        .map(|vals| vals.into_iter().take(n_masks).collect())
+        .unwrap_or_else(|| vec![1.0; n_masks]);
+
+    let selected_index = match mask_index {
+        Some(idx) => idx % n_masks,
+        None if n_masks > 1 => ious
+            .iter()
+            .take(n_masks)
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(idx, _)| idx)
+            .unwrap_or(0),
+        None => 0,
     };
-    let offset = (best_idx * plane).min(logits.len() - plane);
+    let offset = (selected_index * plane).min(logits.len() - plane);
     let selected = &logits[offset..offset + plane];
+
+    // Capture the 256×256 low-res logit mask for optional iterative feedback.
+    let low_res_mask = low_res_slot
+        .and_then(|slot| dec_outputs.get(slot))
+        .and_then(|t| bytes_to_f32(&t.bytes).ok())
+        .and_then(|vals| {
+            let lr_plane = 256usize * 256usize;
+            if vals.len() >= lr_plane {
+                let lr_offset = (selected_index * lr_plane).min(vals.len() - lr_plane);
+                Some(vals[lr_offset..lr_offset + lr_plane].to_vec())
+            } else {
+                None
+            }
+        });
 
     // If logits are in padded square space (256 or 1024), crop valid region first.
     let mask_full = if mw == width && mh == height {
@@ -864,7 +926,37 @@ pub(crate) fn run_segment(
         let m = (prob * 255.0).round().clamp(0.0, 255.0) as u8;
         px.0 = [m, m, m, m];
     }
-    Ok(out)
+    Ok(DecodedSegmentResult {
+        mask: out,
+        mask_count: n_masks,
+        selected_index,
+        ious,
+        low_res_mask,
+    })
+}
+
+pub(crate) fn run_segment(
+    session: &Session,
+    described: &str,
+    input: &RgbaImage,
+    job: &Job,
+) -> Result<RgbaImage, SidecarError> {
+    let decoder_path = job
+        .decoder
+        .as_deref()
+        .ok_or_else(|| SidecarError::Usage("segment requires --decoder".into()))?;
+    reject_remote(decoder_path)?;
+    let points_raw = job
+        .points
+        .as_deref()
+        .ok_or_else(|| SidecarError::Usage("segment requires --points".into()))?;
+    let points = parse_points(points_raw)?;
+    let encoded = encode_segment_image(session, described, input)?;
+    let prefer_gpu = cfg!(target_os = "windows") && job.device != crate::DevicePreference::Cpu;
+    let decoder = Session::open_with_device(decoder_path, job.threads, prefer_gpu)?;
+    let dec_desc = decoder.describe()?;
+    let decoded = decode_segment_masks(&decoder, &dec_desc, &encoded, &points, job.mask_index, None)?;
+    Ok(decoded.mask)
 }
 
 /// Tiled 512x512 line art extraction with 128px feathered overlap (white padding).

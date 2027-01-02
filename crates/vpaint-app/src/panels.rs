@@ -32,6 +32,7 @@ const TOOL_GROUPS: &[(&str, &str, &[Tool])] = &[
             Tool::EllipseSelect,
             Tool::LassoSelect,
             Tool::MagicWand,
+            Tool::SmartSelect,
             Tool::MoveSelection,
             Tool::AiZone,
         ],
@@ -303,14 +304,19 @@ fn layer_icon_button(
 fn radial_action_hotkey(action: &crate::radial::RadialAction) -> Option<String> {
     use crate::radial::RadialAction;
     match action {
-        RadialAction::Tool(tool) => tool.shortcut().map(|key| {
-            let upper = key.to_ascii_uppercase();
-            if tool.shortcut_group().is_some() {
-                format!("{upper} ⇄")
-            } else {
-                upper.to_string()
-            }
-        }),
+        RadialAction::Tool(tool) => tool
+            .shortcut_display()
+            .map(str::to_owned)
+            .or_else(|| {
+                tool.shortcut().map(|key| {
+                    let upper = key.to_ascii_uppercase();
+                    if tool.shortcut_group().is_some() {
+                        format!("{upper} ⇄")
+                    } else {
+                        upper.to_string()
+                    }
+                })
+            }),
         RadialAction::Undo => Some("Ctrl+Z".to_owned()),
         RadialAction::Redo => Some("Ctrl+Y".to_owned()),
         RadialAction::AddLayer => Some("Ctrl+Shift+N".to_owned()),
@@ -337,6 +343,7 @@ fn radial_tool_label(tool: Tool) -> &'static str {
         Tool::EllipseSelect => "Ellip Sel",
         Tool::LassoSelect => "Lasso",
         Tool::MagicWand => "Wand",
+        Tool::SmartSelect => "Smart",
         Tool::MoveSelection => "Move Sel",
         Tool::AiZone => "AI Zone",
         Tool::LineShape => "Line",
@@ -574,6 +581,19 @@ impl super::app::EditorApp {
                             .clicked()
                         {
                             self.open_selection_transform_dialog();
+                            ui.close_menu();
+                        }
+                        if ui
+                            .add_enabled(
+                                !self.active_is_group(),
+                                crate::theme::CornerButton::new("Select Subject (AI)"),
+                            )
+                            .on_hover_text(
+                                "Automatically detect and select the main subject using the installed Matte model (U²-Net GPU preferred).",
+                            )
+                            .clicked()
+                        {
+                            self.start_select_subject();
                             ui.close_menu();
                         }
                         ui.menu_button("Modify Selection", |ui| {
@@ -1857,16 +1877,20 @@ impl super::app::EditorApp {
                             ui.add_space(5.0);
                             crate::theme::tool_group_heading(ui, en, jp);
                             for &tool in tools {
-                                let hint = match tool.shortcut() {
-                                    Some(key) if tool.shortcut_group().is_some() => format!(
-                                        "{} (group: press repeatedly, Shift backwards) — {}",
-                                        key.to_ascii_uppercase(),
-                                        tool.label()
-                                    ),
-                                    Some(key) => {
-                                        format!("{} — {}", key.to_ascii_uppercase(), tool.label())
+                                let hint = if let Some(display) = tool.shortcut_display() {
+                                    format!("{display} — {}", tool.label())
+                                } else {
+                                    match tool.shortcut() {
+                                        Some(key) if tool.shortcut_group().is_some() => format!(
+                                            "{} (group: press repeatedly, Shift backwards) — {}",
+                                            key.to_ascii_uppercase(),
+                                            tool.label()
+                                        ),
+                                        Some(key) => {
+                                            format!("{} — {}", key.to_ascii_uppercase(), tool.label())
+                                        }
+                                        None => tool.label().to_owned(),
                                     }
-                                    None => tool.label().to_owned(),
                                 };
                                 if crate::tool_icon::tool_row(ui, self.tool == tool, tool)
                                     .on_hover_text(hint)
@@ -1967,18 +1991,22 @@ impl super::app::EditorApp {
                             |ui| {
                                 ui.spacing_mut().item_spacing.x = gap;
                                 for tool in chunk {
-                                    let hint = match tool.shortcut() {
-                                        Some(key) if tool.shortcut_group().is_some() => format!(
-                                            "{} (group: press repeatedly, Shift backwards) — {}",
-                                            key.to_ascii_uppercase(),
-                                            tool.label()
-                                        ),
-                                        Some(key) => format!(
-                                            "{} — {}",
-                                            key.to_ascii_uppercase(),
-                                            tool.label()
-                                        ),
-                                        None => tool.label().to_owned(),
+                                    let hint = if let Some(display) = tool.shortcut_display() {
+                                        format!("{display} — {}", tool.label())
+                                    } else {
+                                        match tool.shortcut() {
+                                            Some(key) if tool.shortcut_group().is_some() => format!(
+                                                "{} (group: press repeatedly, Shift backwards) — {}",
+                                                key.to_ascii_uppercase(),
+                                                tool.label()
+                                            ),
+                                            Some(key) => format!(
+                                                "{} — {}",
+                                                key.to_ascii_uppercase(),
+                                                tool.label()
+                                            ),
+                                            None => tool.label().to_owned(),
+                                        }
                                     };
                                     let response = crate::tool_icon::tool_icon_button(
                                         ui,
@@ -4024,7 +4052,11 @@ impl super::app::EditorApp {
                 );
                 self.symmetry_section(ui);
             }
-            Tool::RectSelect | Tool::EllipseSelect | Tool::LassoSelect | Tool::MagicWand => {
+            Tool::RectSelect
+            | Tool::EllipseSelect
+            | Tool::LassoSelect
+            | Tool::MagicWand
+            | Tool::SmartSelect => {
                 self.selection_section(ui);
             }
             Tool::Text => self.text_tool_section(ui),
@@ -6925,6 +6957,204 @@ impl super::app::EditorApp {
             {
                 self.refresh_magic_wand_preview();
             }
+        }
+
+        if self.tool == Tool::SmartSelect {
+            ui.separator();
+            ui.horizontal(|ui| {
+                crate::theme::selectable_value(
+                    ui,
+                    &mut self.smart_select_settings.sub_mode,
+                    crate::smart_select::SmartSelectSubMode::Prompt,
+                    "AI Prompt",
+                );
+                crate::theme::selectable_value(
+                    ui,
+                    &mut self.smart_select_settings.sub_mode,
+                    crate::smart_select::SmartSelectSubMode::RefineBrush,
+                    "Refine Brush",
+                );
+            });
+
+            // 1-click Select Subject (auto-matte -> selection).
+            if let Some((model_id, _, _)) = self.resolve_select_subject_model() {
+                if ui
+                    .add_enabled(
+                        !self.active_is_group(),
+                        crate::theme::CornerButton::new(format!("Select Subject ({model_id})")),
+                    )
+                    .on_hover_text(
+                        "Automatically select the main subject using the installed Matte model (GPU preferred).",
+                    )
+                    .clicked()
+                {
+                    self.start_select_subject();
+                }
+            } else if crate::theme::button(ui, "Install Select Subject (U²-Net GPU)").clicked() {
+                self.install_select_subject_model();
+            }
+
+            // MobileSAM installation status / 1-click CTA.
+            let sam_installed = self.resolve_smart_select_models().is_some();
+            if !sam_installed {
+                ui.colored_label(
+                    egui::Color32::from_rgb(245, 196, 105),
+                    "MobileSAM (~45 MB) not installed — clicks use Magic Wand fallback.",
+                );
+                if crate::theme::button(ui, "Install MobileSAM (~45 MB)").clicked() {
+                    self.install_smart_select_models();
+                }
+            } else if let Some(s) = self.smart_select_session.as_ref() {
+                let state = if s.in_flight {
+                    "Analyzing…".to_owned()
+                } else {
+                    let mode = if s.last_used_worker {
+                        "worker cache"
+                    } else {
+                        "one-shot"
+                    };
+                    match s.last_ms {
+                        Some(ms) => format!("Ready ({mode}, {ms} ms)"),
+                        None => format!("Ready ({mode})"),
+                    }
+                };
+                ui.label(egui::RichText::new(state).small());
+            } else {
+                ui.label(egui::RichText::new("MobileSAM ready (Alt+S)").small());
+            }
+
+            match self.smart_select_settings.sub_mode {
+                crate::smart_select::SmartSelectSubMode::Prompt => {
+                    ui.horizontal(|ui| {
+                        crate::theme::selectable_value(
+                            ui,
+                            &mut self.smart_select_settings.prompt_negative,
+                            false,
+                            "+ Include",
+                        );
+                        crate::theme::selectable_value(
+                            ui,
+                            &mut self.smart_select_settings.prompt_negative,
+                            true,
+                            "− Exclude",
+                        );
+                    });
+                    if let Some((has_pts, mask_count, mask_index, has_raw)) =
+                        self.smart_select_session.as_ref().map(|s| {
+                            (!s.points.is_empty(), s.mask_count, s.mask_index, s.raw_mask.is_some())
+                        })
+                    {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add_enabled(has_pts, crate::theme::CornerButton::new("Undo Pt"))
+                                .clicked()
+                            {
+                                self.smart_select_undo_point();
+                            }
+                            if ui
+                                .add_enabled(has_pts, crate::theme::CornerButton::new("Clear (Esc)"))
+                                .clicked()
+                            {
+                                self.smart_select_clear_points();
+                            }
+                            if ui
+                                .add_enabled(has_raw, crate::theme::CornerButton::new("Apply (Enter)"))
+                                .clicked()
+                            {
+                                self.commit_smart_select_session();
+                            }
+                            if mask_count > 1
+                                && crate::theme::button(
+                                    ui,
+                                    format!("Mask {}/{mask_count} (Tab)", mask_index + 1),
+                                )
+                                .clicked()
+                            {
+                                self.smart_select_cycle_mask();
+                            }
+                        });
+                    }
+                    ui.label(
+                        egui::RichText::new(
+                            "Click = +, Right-click = −, Drag = Box, Tab = Mask, Enter = Apply, Esc = Cancel",
+                        )
+                        .small(),
+                    );
+                }
+                crate::smart_select::SmartSelectSubMode::RefineBrush => {
+                    ui.horizontal(|ui| {
+                        crate::theme::selectable_value(
+                            ui,
+                            &mut self.smart_select_settings.refine_add,
+                            true,
+                            "Add (+)",
+                        );
+                        crate::theme::selectable_value(
+                            ui,
+                            &mut self.smart_select_settings.refine_add,
+                            false,
+                            "Subtract (−)",
+                        );
+                    });
+                    crate::theme::note_slider(ui.ctx());
+                    ui.add(
+                        egui::Slider::new(&mut self.smart_select_settings.refine_radius, 2.0..=128.0)
+                            .text("Size")
+                            .suffix(" px"),
+                    );
+                    crate::theme::note_slider(ui.ctx());
+                    ui.add(
+                        egui::Slider::new(&mut self.smart_select_settings.refine_hardness, 0.0..=1.0)
+                            .text("Hardness"),
+                    );
+                    ui.label(
+                        egui::RichText::new("Drag to paint mask edge; Right-drag subtracts.").small(),
+                    );
+                }
+            }
+
+            ui.separator();
+            ui.label("Quick Actions");
+            let has_any = self.doc.selection().is_some()
+                || self
+                    .smart_select_session
+                    .as_ref()
+                    .is_some_and(|s| s.raw_mask.is_some());
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(
+                        has_any && !self.active_is_group(),
+                        crate::theme::CornerButton::new("Cutout → Layer"),
+                    )
+                    .clicked()
+                {
+                    self.smart_select_cutout_to_new_layer();
+                }
+                if ui
+                    .add_enabled(
+                        has_any && !self.active_is_group(),
+                        crate::theme::CornerButton::new("Layer Mask"),
+                    )
+                    .clicked()
+                {
+                    self.smart_select_layer_mask();
+                }
+                if ui
+                    .add_enabled(has_any, crate::theme::CornerButton::new("Copy Subject"))
+                    .clicked()
+                {
+                    self.smart_select_copy_subject();
+                }
+                if ui
+                    .add_enabled(
+                        has_any && !self.active_is_group(),
+                        crate::theme::CornerButton::new("Remove BG"),
+                    )
+                    .clicked()
+                {
+                    self.smart_select_remove_background();
+                }
+            });
         }
     }
 
@@ -11344,6 +11574,7 @@ impl super::app::EditorApp {
                         ("V/W/U/I/Y", "Healing / Liquify / Path / Measure / Sponge"),
                         ("Z/H", "Zoom (left in, right out) / Pan"),
                         ("S (repeatedly)", "Rectangle → Lasso → Ellipse → Magic Wand"),
+                        ("Alt+S", "Smart Select (AI) — Click +, Right-click −, Drag Box, Tab cycle mask, Enter apply, Esc cancel"),
                         ("O (repeatedly)", "Line → Curve → Rectangle → Ellipse → Freeform → Rounded Rect → Polygon"),
                         ("M (repeatedly)", "Move → Move Selection"),
                         ("Shift + key", "Cycle group backwards"),

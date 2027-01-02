@@ -3341,6 +3341,9 @@ pub(crate) struct EditorApp {
     pub(crate) magic_wand_sample_all_layers: bool,
     /// Last magic-wand click for live updates of tolerance/contiguous.
     pub(crate) magic_wand_live: Option<MagicWandLive>,
+    pub(crate) smart_select_session: Option<crate::smart_select::SmartSelectSession>,
+    pub(crate) smart_select_worker: crate::smart_select::SmartSelectWorkerState,
+    pub(crate) smart_select_settings: crate::smart_select::SmartSelectSettings,
     pub(crate) selection_preview: Option<SelectionPreview>,
     pub(crate) recolor_live: Option<RecolorLive>,
     pub(crate) fill_live: Option<FillLive>,
@@ -4105,6 +4108,9 @@ impl EditorApp {
             magic_wand_contiguous: settings.magic_wand_contiguous,
             magic_wand_sample_all_layers: settings.magic_wand_sample_all_layers,
             magic_wand_live: None,
+            smart_select_session: None,
+            smart_select_worker: crate::smart_select::SmartSelectWorkerState::default(),
+            smart_select_settings: crate::smart_select::SmartSelectSettings::default(),
             selection_preview: None,
             recolor_live: None,
             fill_live: None,
@@ -6200,6 +6206,22 @@ impl EditorApp {
         if path_open && path_enter {
             self.commit_path();
         }
+        let smart_select_open = self.smart_select_session.is_some();
+        let smart_select_tab = ctx.input(|input| {
+            !input.modifiers.ctrl
+                && !input.modifiers.command
+                && !input.modifiers.alt
+                && !input.modifiers.shift
+                && input.key_pressed(egui::Key::Tab)
+        });
+        if smart_select_open && path_enter && !text_focused {
+            self.commit_smart_select_session();
+            return;
+        }
+        if smart_select_open && smart_select_tab && !text_focused {
+            self.smart_select_cycle_mask();
+            return;
+        }
         if path_open && path_undo_key {
             self.undo_last_path_point();
         } else if path_open && path_backspace && !text_focused {
@@ -6210,6 +6232,8 @@ impl EditorApp {
             self.undo_last_freeform_point();
         } else if ai_zone_poly_open && path_backspace && !text_focused {
             self.undo_last_ai_zone_poly_point();
+        } else if smart_select_open && path_backspace && !text_focused {
+            self.smart_select_undo_point();
         }
         if self.tool == Tool::Path
             && !self.show_text_dialog
@@ -6338,6 +6362,7 @@ impl EditorApp {
                 layer_bottom: alt && ctrl && shift && key(egui::Key::PageDown),
                 layer_properties: key(egui::Key::F4),
                 settings_dialog: alt && key(egui::Key::X),
+                smart_select_tool: alt && !cmd && !ctrl && !shift && key(egui::Key::S),
                 repeat_effect: cmd && key(egui::Key::F),
                 print_dialog: ctrl && !shift && key(egui::Key::P),
                 levels_dialog: ctrl && !shift && key(egui::Key::L),
@@ -6423,6 +6448,7 @@ impl EditorApp {
                     _ if self.pending.is_some() => self.pending = None,
                     _ if self.paste_transform.is_some() => self.cancel_paste_transform(),
                     _ if self.pending_crop.is_some() => self.cancel_pending_crop(),
+                    _ if self.cancel_smart_select_session() => {}
                     _ if self.cancel_magic_wand_live() => {}
                     _ if self.cancel_fill_live() => {}
                     _ if self.cancel_canvas_transients() => {}
@@ -6720,6 +6746,9 @@ impl EditorApp {
                 self.toggle_animation_playback();
             }
         }
+        if shortcut.smart_select_tool {
+            self.select_tool(Tool::SmartSelect);
+        }
         if let Some(key) = shortcut.tool_key {
             self.select_tool_shortcut(key, shortcut.tool_shift);
         }
@@ -6942,6 +6971,8 @@ impl EditorApp {
         // preview into the layer and, on return, the still-marked selection
         // sat on a document whose original pixels were already gone.
         self.cancel_canvas_transients();
+        self.cancel_smart_select_session();
+        self.shutdown_smart_select_worker();
         self.discard_live_effect_preview();
         self.close_transient_dialogs();
         self.stash_active_session();
@@ -7101,6 +7132,10 @@ impl EditorApp {
             self.sessions[index].id
         };
         self.cancel_ai_jobs_for_session(closing_session_id);
+        if index == self.active_session {
+            self.cancel_smart_select_session();
+            self.shutdown_smart_select_worker();
+        }
         self.discard_live_effect_preview();
         self.close_transient_dialogs();
         if index == self.active_session {
@@ -7395,6 +7430,7 @@ struct Shortcuts {
     layer_bottom: bool,
     layer_properties: bool,
     settings_dialog: bool,
+    smart_select_tool: bool,
     repeat_effect: bool,
     print_dialog: bool,
     levels_dialog: bool,
@@ -7541,6 +7577,7 @@ impl eframe::App for EditorApp {
         self.poll_ai_scan(ctx);
         self.poll_ai_colorize(ctx);
         self.poll_ai_sidecar(ctx);
+        self.poll_smart_select_worker(ctx);
         self.tick_animation();
         self.apply_theme(ctx);
         self.drain_instance_messages();
@@ -10183,7 +10220,7 @@ mod tests {
         assert!(!Tool::CurveShape.is_paint());
         assert_eq!(Tool::CurveShape.shortcut(), Some('o'));
         assert_eq!(Tool::CurveShape.label(), "Curve");
-        assert_eq!(Tool::COUNT, 36);
+        assert_eq!(Tool::COUNT, 37);
         assert_eq!(Tool::from_shortcut('c'), Some(Tool::Crop));
         assert_eq!(Tool::from_shortcut('n'), Some(Tool::Smudge));
         assert_eq!(tool_key_char(egui::Key::C), Some('c'));

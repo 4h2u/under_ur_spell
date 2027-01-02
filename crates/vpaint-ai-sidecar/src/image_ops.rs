@@ -308,24 +308,11 @@ pub fn run_fixture(
                     "segment-circle fixture requires --effect segment".into(),
                 ));
             }
-            let (w, h) = input.dimensions();
-            let (cx, cy) = match job.points.as_deref() {
-                Some(raw) => {
-                    let pts = crate::effects_onnx::parse_points(raw)?;
-                    (pts[0].0, pts[0].1)
-                }
-                None => (w as f32 * 0.5, h as f32 * 0.5),
+            let points = match job.points.as_deref() {
+                Some(raw) => crate::effects_onnx::parse_points(raw)?,
+                None => Vec::new(),
             };
-            let radius = (w.min(h) as f32 / 4.0).max(1.0);
-            let mut out = RgbaImage::new(w, h);
-            for (x, y, px) in out.enumerate_pixels_mut() {
-                let dx = x as f32 + 0.5 - cx;
-                let dy = y as f32 + 0.5 - cy;
-                let dist = (dx * dx + dy * dy).sqrt();
-                let t = ((radius - dist) / 1.5 + 0.5).clamp(0.0, 1.0);
-                let m = (t * 255.0).round() as u8;
-                *px = Rgba([m, m, m, m]);
-            }
+            let (out, _, _, _) = fixture_segment_mask(input, &points, job.mask_index);
             Ok(out)
         }
         FixtureKind::LineArtEdges => {
@@ -787,4 +774,106 @@ mod tests {
         assert!((i16::from(out3.get_pixel(1, 0).0[3]) - 64).abs() <= 1);
         assert_eq!(out3.get_pixel(2, 0).0[3], 255);
     }
+
+    #[test]
+    fn fixture_segment_supports_box_negative_and_multi_mask() {
+        let input = RgbaImage::from_pixel(40, 40, Rgba([100, 100, 100, 255]));
+        let (m0, count, idx0, ious) =
+            fixture_segment_mask(&input, &[(20.0, 20.0, 1.0)], Some(0));
+        let (m1, _, idx1, _) = fixture_segment_mask(&input, &[(20.0, 20.0, 1.0)], Some(1));
+        assert_eq!(count, 3);
+        assert_eq!(idx0, 0);
+        assert_eq!(idx1, 1);
+        assert_eq!(ious.len(), 3);
+        let a0: usize = m0.pixels().filter(|p| p.0[3] > 128).count();
+        let a1: usize = m1.pixels().filter(|p| p.0[3] > 128).count();
+        assert!(a1 < a0);
+
+        // Negative prompt carves a hole at the center.
+        let (carved, _, _, _) =
+            fixture_segment_mask(&input, &[(20.0, 20.0, 1.0), (20.0, 20.0, 0.0)], Some(0));
+        assert!(carved.get_pixel(20, 20).0[3] < 64);
+
+        // Box prompt selects inside the box and excludes outside corners.
+        let (boxed, _, _, _) =
+            fixture_segment_mask(&input, &[(10.0, 10.0, 2.0), (30.0, 30.0, 3.0)], Some(0));
+        assert_eq!(boxed.get_pixel(20, 20).0[3], 255);
+        assert_eq!(boxed.get_pixel(1, 1).0[3], 0);
+    }
+}
+
+pub(crate) fn fixture_segment_mask(
+    input: &RgbaImage,
+    points: &[(f32, f32, f32)],
+    mask_index: Option<usize>,
+) -> (RgbaImage, usize, usize, Vec<f32>) {
+    let (w, h) = input.dimensions();
+    let ious = vec![0.92f32, 0.81, 0.68];
+    let selected_index = mask_index.unwrap_or(0) % ious.len();
+    let scale = match selected_index {
+        1 => 0.65f32,
+        2 => 1.35f32,
+        _ => 1.0f32,
+    };
+
+    let tl = points.iter().find(|p| (p.2 - 2.0).abs() < 0.25);
+    let br = points.iter().find(|p| (p.2 - 3.0).abs() < 0.25);
+    let mut out = RgbaImage::new(w, h);
+    if let (Some(a), Some(b)) = (tl, br) {
+        let x0 = a.0.min(b.0);
+        let x1 = a.0.max(b.0);
+        let y0 = a.1.min(b.1);
+        let y1 = a.1.max(b.1);
+        let cx = (x0 + x1) * 0.5;
+        let cy = (y0 + y1) * 0.5;
+        let rx = ((x1 - x0) * 0.5 * scale).max(1.0);
+        let ry = ((y1 - y0) * 0.5 * scale).max(1.0);
+        for (x, y, px) in out.enumerate_pixels_mut() {
+            let nx = (x as f32 + 0.5 - cx) / rx;
+            let ny = (y as f32 + 0.5 - cy) / ry;
+            let d = (nx * nx + ny * ny).sqrt();
+            let t = ((1.0 - d) * 6.0 + 0.5).clamp(0.0, 1.0);
+            let m = (t * 255.0).round() as u8;
+            *px = Rgba([m, m, m, m]);
+        }
+    } else {
+        let fg: Vec<(f32, f32)> = points
+            .iter()
+            .filter(|p| (p.2 - 1.0).abs() < 0.25)
+            .map(|p| (p.0, p.1))
+            .collect();
+        let (cx, cy) = if !fg.is_empty() {
+            let sx: f32 = fg.iter().map(|p| p.0).sum();
+            let sy: f32 = fg.iter().map(|p| p.1).sum();
+            (sx / fg.len() as f32, sy / fg.len() as f32)
+        } else if let Some(first) = points.first() {
+            (first.0, first.1)
+        } else {
+            (w as f32 * 0.5, h as f32 * 0.5)
+        };
+        let radius = ((w.min(h) as f32 / 4.0) * scale).max(1.0);
+        for (x, y, px) in out.enumerate_pixels_mut() {
+            let dx = x as f32 + 0.5 - cx;
+            let dy = y as f32 + 0.5 - cy;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let t = ((radius - dist) / 1.5 + 0.5).clamp(0.0, 1.0);
+            let m = (t * 255.0).round() as u8;
+            *px = Rgba([m, m, m, m]);
+        }
+    }
+
+    let neg_radius = (w.min(h) as f32 / 10.0).max(2.0);
+    for neg in points.iter().filter(|p| p.2.abs() < 0.25) {
+        for (x, y, px) in out.enumerate_pixels_mut() {
+            let dx = x as f32 + 0.5 - neg.0;
+            let dy = y as f32 + 0.5 - neg.1;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist <= neg_radius {
+                let carve = ((dist - (neg_radius - 1.5)) / 1.5).clamp(0.0, 1.0);
+                let m = (f32::from(px.0[3]) * carve).round() as u8;
+                *px = Rgba([m, m, m, m]);
+            }
+        }
+    }
+    (out, ious.len(), selected_index, ious)
 }

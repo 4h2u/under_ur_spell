@@ -7,14 +7,17 @@
 mod cli;
 mod effects_onnx;
 mod image_ops;
+mod interactive;
 mod ncnn_backend;
 mod ort_backend;
 
 pub use cli::{Args, CliError, DevicePreference, EffectName, help_text, parse_args};
 pub use image::RgbaImage;
 pub use image_ops::{
-    MAX_EDGE, MAX_PIXELS, MaskChannel, MaskPolarity, coverage_from_mask, read_png, write_png,
+    MAX_EDGE, MAX_PIXELS, MaskChannel, MaskPolarity, check_dimensions, coverage_from_mask,
+    read_png, write_png,
 };
+pub use interactive::run_interactive_segment;
 pub use ncnn_backend::{
     gpu_count as ncnn_gpu_count, gpu_name as ncnn_gpu_name, ncnn_feature_linked,
 };
@@ -45,6 +48,7 @@ pub struct Job {
     pub decoder: Option<PathBuf>,
     pub mask: Option<PathBuf>,
     pub points: Option<String>,
+    pub mask_index: Option<usize>,
     pub timestep: f32,
     pub depth_blur: f32,
     pub focus: f32,
@@ -1045,6 +1049,7 @@ mod tests {
             decoder: None,
             mask,
             points: None,
+            mask_index: None,
             timestep: 0.5,
             depth_blur: 0.0,
             focus: 0.5,

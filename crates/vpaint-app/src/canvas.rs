@@ -1822,6 +1822,7 @@ fn tool_allows_right_click_eyedropper(tool: Tool) -> bool {
             Tool::Brush
                 | Tool::Eraser
                 | Tool::MagicWand
+                | Tool::SmartSelect
                 | Tool::CloneStamp
                 | Tool::Recolor
                 | Tool::Pencil
@@ -2937,6 +2938,85 @@ impl EditorApp {
             }
         }
 
+        // Smart Select prompt markers (+ green / - red), box prompt preview,
+        // and non-blocking "Analyzing…" status pill.
+        if let Some((a, b)) = self.smart_select_settings.pending_box_drag {
+            let box_color = self.accent_color();
+            let r = egui::Rect::from_two_pos(self.doc_to_screen(a), self.doc_to_screen(b));
+            painter.rect_filled(
+                r,
+                0.0,
+                egui::Color32::from_rgba_unmultiplied(
+                    box_color.r(),
+                    box_color.g(),
+                    box_color.b(),
+                    28,
+                ),
+            );
+            painter.rect_stroke(
+                r,
+                0.0,
+                egui::Stroke::new(1.8_f32, box_color),
+                egui::StrokeKind::Inside,
+            );
+        }
+        if let Some(session) = self.smart_select_session.as_ref() {
+            let fg_color = egui::Color32::from_rgb(52, 211, 153);
+            let bg_color = egui::Color32::from_rgb(248, 113, 113);
+            let box_color = self.accent_color();
+            let mut box_tl: Option<egui::Pos2> = None;
+            let mut box_br: Option<egui::Pos2> = None;
+            for pt in &session.points {
+                let sp = self.doc_to_screen(Point::new(pt.x, pt.y));
+                match pt.label {
+                    vpaint_ai::invoke::SamPromptPoint::LABEL_FG => {
+                        painter.circle_filled(sp, 6.0, fg_color);
+                        painter.circle_stroke(sp, 6.0, egui::Stroke::new(1.5_f32, egui::Color32::BLACK));
+                        painter.line_segment(
+                            [sp + egui::vec2(-3.0, 0.0), sp + egui::vec2(3.0, 0.0)],
+                            egui::Stroke::new(1.6_f32, egui::Color32::BLACK),
+                        );
+                        painter.line_segment(
+                            [sp + egui::vec2(0.0, -3.0), sp + egui::vec2(0.0, 3.0)],
+                            egui::Stroke::new(1.6_f32, egui::Color32::BLACK),
+                        );
+                    }
+                    vpaint_ai::invoke::SamPromptPoint::LABEL_BG => {
+                        painter.circle_filled(sp, 6.0, bg_color);
+                        painter.circle_stroke(sp, 6.0, egui::Stroke::new(1.5_f32, egui::Color32::BLACK));
+                        painter.line_segment(
+                            [sp + egui::vec2(-3.0, 0.0), sp + egui::vec2(3.0, 0.0)],
+                            egui::Stroke::new(1.6_f32, egui::Color32::BLACK),
+                        );
+                    }
+                    vpaint_ai::invoke::SamPromptPoint::LABEL_BOX_TL => box_tl = Some(sp),
+                    vpaint_ai::invoke::SamPromptPoint::LABEL_BOX_BR => box_br = Some(sp),
+                    _ => {}
+                }
+            }
+            if let Some((a, b)) = session.box_drag {
+                let r = egui::Rect::from_two_pos(self.doc_to_screen(a), self.doc_to_screen(b));
+                painter.rect_filled(r, 0.0, egui::Color32::from_rgba_unmultiplied(box_color.r(), box_color.g(), box_color.b(), 28));
+                painter.rect_stroke(r, 0.0, egui::Stroke::new(1.8_f32, box_color), egui::StrokeKind::Inside);
+            } else if let (Some(a), Some(b)) = (box_tl, box_br) {
+                let r = egui::Rect::from_two_pos(a, b);
+                painter.rect_stroke(r, 0.0, egui::Stroke::new(1.4_f32, box_color), egui::StrokeKind::Inside);
+            }
+            if session.in_flight {
+                let pill_pos = self.canvas_rect.left_top() + egui::vec2(12.0, 12.0);
+                let pill_rect = egui::Rect::from_min_size(pill_pos, egui::vec2(118.0, 24.0));
+                painter.rect_filled(pill_rect, 6.0, egui::Color32::from_black_alpha(190));
+                painter.rect_stroke(pill_rect, 6.0, egui::Stroke::new(1.0_f32, box_color), egui::StrokeKind::Inside);
+                painter.text(
+                    pill_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "Analyzing…",
+                    egui::FontId::proportional(12.0),
+                    egui::Color32::WHITE,
+                );
+            }
+        }
+
         // Preview of the AI Zone polygonal lasso (edges, rubber-band segment,
         // vertex markers, and close-to-first-vertex highlight ring).
         if self.tool == Tool::AiZone
@@ -3556,14 +3636,24 @@ impl EditorApp {
         self.draw_path(painter);
         self.draw_paste_transform(painter);
         self.draw_rulers(painter, rect, image_rect);
+        let smart_refine_radius = if self.tool == Tool::SmartSelect
+            && self.smart_select_settings.sub_mode
+                == crate::smart_select::SmartSelectSubMode::RefineBrush
+        {
+            brush_cursor_screen_radius(self.smart_select_settings.refine_radius, self.zoom)
+        } else {
+            None
+        };
         if !self.spacebar_pan_active(ctx)
-            && let Some(radius) = tool_brush_cursor_radius(
-                self.tool,
-                self.eraser_mode,
-                self.brush.radius,
-                self.liquify_options.radius,
-                self.zoom,
-            )
+            && let Some(radius) = smart_refine_radius.or_else(|| {
+                tool_brush_cursor_radius(
+                    self.tool,
+                    self.eraser_mode,
+                    self.brush.radius,
+                    self.liquify_options.radius,
+                    self.zoom,
+                )
+            })
             && let Some(pointer) = response.hover_pos().filter(|p| {
                 rect.contains(*p) && !self.fav_popout_rect.is_some_and(|r| r.contains(*p))
             })
@@ -3629,6 +3719,121 @@ impl EditorApp {
                 }
             } else {
                 painter.circle_stroke(pointer, radius, stroke);
+            }
+        }
+
+        if self.tool == Tool::SmartSelect
+            && (self.smart_select_session.is_some() || self.doc.selection().is_some())
+        {
+            let has_session = self.smart_select_session.is_some();
+            let (has_pts, has_raw, mask_count, mask_index) = self
+                .smart_select_session
+                .as_ref()
+                .map(|s| (!s.points.is_empty(), s.raw_mask.is_some(), s.mask_count, s.mask_index))
+                .unwrap_or((false, false, 1, 0));
+            let has_sel = self.doc.selection().is_some();
+            let accent = self.accent_color();
+            let anchor_pos = egui::pos2(rect.center().x, rect.bottom() - 18.0);
+            let mut do_apply = false;
+            let mut do_cancel = false;
+            let mut do_cycle = false;
+            let mut do_undo_pt = false;
+            let mut do_cutout = false;
+            let mut do_layer_mask = false;
+            let mut do_copy = false;
+            let mut do_remove_bg = false;
+            let mut do_toggle_refine = false;
+
+            egui::Area::new(egui::Id::new("smart_select_quick_bar"))
+                .order(egui::Order::Foreground)
+                .pivot(egui::Align2::CENTER_BOTTOM)
+                .fixed_pos(anchor_pos)
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style())
+                        .stroke(egui::Stroke::new(1.0_f32, accent))
+                        .corner_radius(6.0)
+                        .inner_margin(egui::Margin::symmetric(8, 4))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                if has_session {
+                                    if has_raw && crate::theme::button(ui, "Apply (Enter)").clicked() {
+                                        do_apply = true;
+                                    }
+                                    if crate::theme::button(ui, "Cancel (Esc)").clicked() {
+                                        do_cancel = true;
+                                    }
+                                    if mask_count > 1
+                                        && crate::theme::button(
+                                            ui,
+                                            format!("Mask {}/{mask_count} (Tab)", mask_index + 1),
+                                        )
+                                        .clicked()
+                                    {
+                                        do_cycle = true;
+                                    }
+                                    if has_pts && crate::theme::button(ui, "Undo Pt").clicked() {
+                                        do_undo_pt = true;
+                                    }
+                                }
+                                if has_sel {
+                                    if !self.active_is_group()
+                                        && crate::theme::button(ui, "Cutout → Layer").clicked()
+                                    {
+                                        do_cutout = true;
+                                    }
+                                    if !self.active_is_group()
+                                        && crate::theme::button(ui, "Layer Mask").clicked()
+                                    {
+                                        do_layer_mask = true;
+                                    }
+                                    if crate::theme::button(ui, "Copy").clicked() {
+                                        do_copy = true;
+                                    }
+                                    if !self.active_is_group()
+                                        && crate::theme::button(ui, "Remove BG").clicked()
+                                    {
+                                        do_remove_bg = true;
+                                    }
+                                    let is_refine = self.smart_select_settings.sub_mode
+                                        == crate::smart_select::SmartSelectSubMode::RefineBrush;
+                                    if crate::theme::button(
+                                        ui,
+                                        if is_refine { "AI Prompt" } else { "Refine Brush" },
+                                    )
+                                    .clicked()
+                                    {
+                                        do_toggle_refine = true;
+                                    }
+                                }
+                            });
+                        });
+                });
+
+            if do_apply {
+                self.commit_smart_select_session();
+            } else if do_cancel {
+                self.cancel_smart_select_session();
+            } else if do_cycle {
+                self.smart_select_cycle_mask();
+            } else if do_undo_pt {
+                self.smart_select_undo_point();
+            } else if do_cutout {
+                self.smart_select_cutout_to_new_layer();
+            } else if do_layer_mask {
+                self.smart_select_layer_mask();
+            } else if do_copy {
+                self.smart_select_copy_subject();
+            } else if do_remove_bg {
+                self.smart_select_remove_background();
+            } else if do_toggle_refine {
+                self.smart_select_settings.sub_mode = match self.smart_select_settings.sub_mode {
+                    crate::smart_select::SmartSelectSubMode::Prompt => {
+                        crate::smart_select::SmartSelectSubMode::RefineBrush
+                    }
+                    crate::smart_select::SmartSelectSubMode::RefineBrush => {
+                        crate::smart_select::SmartSelectSubMode::Prompt
+                    }
+                };
             }
         }
         ai_zone_close_resp
@@ -4594,6 +4799,7 @@ impl EditorApp {
                     | Tool::EllipseSelect
                     | Tool::LassoSelect
                     | Tool::MagicWand
+                    | Tool::SmartSelect
                     | Tool::CloneStamp
                     | Tool::Recolor
                     | Tool::Pencil
@@ -4974,6 +5180,74 @@ impl EditorApp {
                 }
                 if response.clicked_by(secondary) {
                     self.deselect();
+                }
+            }
+            Tool::SmartSelect => {
+                match self.smart_select_settings.sub_mode {
+                    crate::smart_select::SmartSelectSubMode::Prompt => {
+                        if point_inside && response.drag_started_by(primary) {
+                            let press_start = ctx
+                                .input(|i| i.pointer.press_origin())
+                                .map(|p| {
+                                    crate::ops::clamp_point_to_document(
+                                        self.screen_to_doc(p),
+                                        self.doc.width(),
+                                        self.doc.height(),
+                                    )
+                                })
+                                .unwrap_or(doc_point);
+                            if let Some(s) = self.smart_select_session.as_mut() {
+                                s.box_drag = Some((press_start, doc_point));
+                            } else {
+                                self.smart_select_settings.pending_box_drag =
+                                    Some((press_start, doc_point));
+                            }
+                        } else if response.dragged_by(primary) {
+                            if let Some(s) = self.smart_select_session.as_mut()
+                                && let Some((start, _)) = s.box_drag
+                            {
+                                s.box_drag = Some((start, doc_point));
+                            } else if let Some((start, _)) =
+                                self.smart_select_settings.pending_box_drag
+                            {
+                                self.smart_select_settings.pending_box_drag =
+                                    Some((start, doc_point));
+                            }
+                        }
+                        if response.drag_stopped_by(primary) {
+                            let box_pair = self
+                                .smart_select_session
+                                .as_mut()
+                                .and_then(|s| s.box_drag.take())
+                                .or_else(|| self.smart_select_settings.pending_box_drag.take());
+                            if let Some((start, end)) = box_pair {
+                                self.smart_select_set_box(start, end, selection_mode);
+                            }
+                        } else if point_inside && response.clicked_by(primary) {
+                            let fg = !self.smart_select_settings.prompt_negative;
+                            self.smart_select_add_point(doc_point, fg, selection_mode);
+                        } else if point_inside && response.clicked_by(secondary) {
+                            self.smart_select_add_point(doc_point, false, selection_mode);
+                        }
+                    }
+                    crate::smart_select::SmartSelectSubMode::RefineBrush => {
+                        let add = if response.dragged_by(secondary) || response.clicked_by(secondary) {
+                            false
+                        } else {
+                            self.smart_select_settings.refine_add
+                        };
+                        if point_inside && (response.drag_started_by(primary) || response.drag_started_by(secondary)) {
+                            self.begin_refine_selection_brush(doc_point, add);
+                        } else if response.dragged_by(primary) || response.dragged_by(secondary) {
+                            self.drag_refine_selection_brush(doc_point, add);
+                        } else if point_inside && (response.clicked_by(primary) || response.clicked_by(secondary)) {
+                            self.begin_refine_selection_brush(doc_point, add);
+                            self.end_refine_selection_brush();
+                        }
+                        if response.drag_stopped_by(primary) || response.drag_stopped_by(secondary) {
+                            self.end_refine_selection_brush();
+                        }
+                    }
                 }
             }
             Tool::RectangleShape

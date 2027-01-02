@@ -204,6 +204,7 @@ impl EditorApp {
             | Tool::EllipseSelect
             | Tool::LassoSelect
             | Tool::MagicWand
+            | Tool::SmartSelect
             | Tool::MoveSelection
             | Tool::AiZone
             | Tool::Move
@@ -248,6 +249,7 @@ impl EditorApp {
             | Tool::EllipseSelect
             | Tool::LassoSelect
             | Tool::MagicWand
+            | Tool::SmartSelect
             | Tool::MoveSelection
             | Tool::AiZone
             | Tool::Move

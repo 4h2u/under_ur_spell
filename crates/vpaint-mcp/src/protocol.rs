@@ -2027,4 +2027,159 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn set_mask_morphology_combine_and_smart_select_validation() {
+        let mut server = McpServer::new();
+        let created = call_tool(
+            &mut server,
+            1,
+            "session_create",
+            json!({ "width": 40, "height": 40, "background": [0, 0, 0, 255], "device": "cpu" }),
+        );
+        let sid = tool_json(&created)["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Morphology without an active mask returns an error.
+        for mode in ["grow", "shrink", "border", "smooth"] {
+            let err = call_tool(
+                &mut server,
+                2,
+                "set_mask",
+                json!({ "session_id": sid, "mode": mode }),
+            );
+            assert_eq!(err["result"]["isError"], true, "expected error for {mode}");
+        }
+
+        // Base rect 10x10 at (10,10) -> 100/1600 = 6.25%.
+        let base = call_tool(
+            &mut server,
+            3,
+            "set_mask",
+            json!({ "session_id": sid, "mode": "rect", "x": 10, "y": 10, "width": 10, "height": 10 }),
+        );
+        assert!(base["result"].get("isError").is_none(), "{base}");
+        assert_eq!(tool_json(&base)["masked_pct"], 6.25);
+
+        // Add disjoint 10x10 at (24,10) -> 200/1600 = 12.5%.
+        let added = call_tool(
+            &mut server,
+            4,
+            "set_mask",
+            json!({ "session_id": sid, "mode": "rect", "x": 24, "y": 10, "width": 10, "height": 10, "combine": "add" }),
+        );
+        assert!(added["result"].get("isError").is_none(), "{added}");
+        assert_eq!(tool_json(&added)["masked_pct"], 12.5);
+
+        // Subtract second rect -> back to 6.25%.
+        let sub = call_tool(
+            &mut server,
+            5,
+            "set_mask",
+            json!({ "session_id": sid, "mode": "rect", "x": 24, "y": 10, "width": 10, "height": 10, "combine": "subtract" }),
+        );
+        assert!(sub["result"].get("isError").is_none(), "{sub}");
+        assert_eq!(tool_json(&sub)["masked_pct"], 6.25);
+
+        // Intersect with half-overlapping rect (15,10,10,10) -> 5x10 = 50/1600 = 3.13%.
+        let inter = call_tool(
+            &mut server,
+            6,
+            "set_mask",
+            json!({ "session_id": sid, "mode": "rect", "x": 15, "y": 10, "width": 10, "height": 10, "combine": "intersect" }),
+        );
+        assert!(inter["result"].get("isError").is_none(), "{inter}");
+        let inter_pct = tool_json(&inter)["masked_pct"].as_f64().unwrap();
+        assert!((inter_pct - 3.13).abs() < 0.05, "got {inter_pct}");
+
+        // XOR with same rect -> 0%.
+        let xored = call_tool(
+            &mut server,
+            7,
+            "set_mask",
+            json!({ "session_id": sid, "mode": "rect", "x": 15, "y": 10, "width": 5, "height": 10, "combine": "xor" }),
+        );
+        assert!(xored["result"].get("isError").is_none(), "{xored}");
+        assert_eq!(tool_json(&xored)["masked_pct"], 0.0);
+
+        // Reset to 10x10 rect and test grow, shrink, border, smooth.
+        let _ = call_tool(
+            &mut server,
+            8,
+            "set_mask",
+            json!({ "session_id": sid, "mode": "rect", "x": 15, "y": 15, "width": 10, "height": 10 }),
+        );
+        let grown = call_tool(
+            &mut server,
+            9,
+            "set_mask",
+            json!({ "session_id": sid, "mode": "grow", "radius": 2 }),
+        );
+        assert!(grown["result"].get("isError").is_none(), "{grown}");
+        let grown_pct = tool_json(&grown)["masked_pct"].as_f64().unwrap();
+        assert!(grown_pct > 6.25, "grow should increase area, got {grown_pct}");
+
+        let shrunk = call_tool(
+            &mut server,
+            10,
+            "set_mask",
+            json!({ "session_id": sid, "mode": "shrink", "radius": 2 }),
+        );
+        assert!(shrunk["result"].get("isError").is_none(), "{shrunk}");
+        let shrunk_pct = tool_json(&shrunk)["masked_pct"].as_f64().unwrap();
+        assert!(shrunk_pct < grown_pct, "shrink should decrease area, got {shrunk_pct}");
+
+        let bordered = call_tool(
+            &mut server,
+            11,
+            "set_mask",
+            json!({ "session_id": sid, "mode": "border", "width": 2 }),
+        );
+        assert!(bordered["result"].get("isError").is_none(), "{bordered}");
+        let border_pct = tool_json(&bordered)["masked_pct"].as_f64().unwrap();
+        assert!(border_pct > 0.0 && border_pct < 20.0, "border got {border_pct}");
+
+        let smoothed = call_tool(
+            &mut server,
+            12,
+            "set_mask",
+            json!({ "session_id": sid, "mode": "smooth", "radius": 1 }),
+        );
+        assert!(smoothed["result"].get("isError").is_none(), "{smoothed}");
+
+        // segment / smart_select prompt & combine validation.
+        let missing_prompt = call_tool(
+            &mut server,
+            13,
+            "set_mask",
+            json!({ "session_id": sid, "mode": "smart_select" }),
+        );
+        assert_eq!(missing_prompt["result"]["isError"], true);
+
+        let bad_label = call_tool(
+            &mut server,
+            14,
+            "set_mask",
+            json!({ "session_id": sid, "mode": "segment", "points": [[10, 10, 5]] }),
+        );
+        assert_eq!(bad_label["result"]["isError"], true);
+
+        let bad_box = call_tool(
+            &mut server,
+            15,
+            "set_mask",
+            json!({ "session_id": sid, "mode": "smart_select", "box": [10, 10, 10, 20] }),
+        );
+        assert_eq!(bad_box["result"]["isError"], true);
+
+        let bad_combine = call_tool(
+            &mut server,
+            16,
+            "set_mask",
+            json!({ "session_id": sid, "mode": "rect", "x": 0, "y": 0, "width": 5, "height": 5, "combine": "multiply" }),
+        );
+        assert_eq!(bad_combine["result"]["isError"], true);
+    }
 }

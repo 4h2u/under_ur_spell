@@ -34,6 +34,7 @@
 
 pub mod colorize;
 mod fixture;
+pub mod interactive_segment;
 pub mod invoke;
 mod sidecar;
 

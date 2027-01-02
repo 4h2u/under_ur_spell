@@ -36,10 +36,12 @@ use vpaint_mcp::contact_sheet::{
     decode_image_base64, encode_surface_png_base64, prepare_preview_surface_with_grid,
 };
 use vpaint_mcp::draw_ops::{execute_draw_batch, parse_points_array};
+use vpaint_ai::invoke::{SidecarJob, format_sam_prompt_points, run_sidecar_job};
 use vpaint_mcp::mask_ops::{
-    HoleFillMode, clear_masked, compute_mask_stats, extract_cutout, fill_masked_color,
-    fill_masked_content_aware, mask_ellipse, mask_from_alpha, mask_magic_wand, mask_polygon,
-    mask_rect, move_selection, render_mask_preview,
+    HoleFillMode, clear_masked, combine_optional_mask, compute_mask_stats, extract_cutout,
+    fill_masked_color, fill_masked_content_aware, finalize_ai_mask, mask_ellipse, mask_from_alpha,
+    mask_magic_wand, mask_polygon, mask_rect, move_selection, parse_optional_mask_index,
+    parse_sam_prompt_points_and_box, parse_selection_combine_mode, render_mask_preview,
 };
 use vpaint_mcp::metrics::compute_metrics;
 use vpaint_mcp::tools::ToolResult;
@@ -1518,28 +1520,35 @@ impl EditorApp {
         let grid_overlay = parse_grid_overlay(args);
         let invert = args.get("invert").and_then(Value::as_bool).unwrap_or(false);
         let feather = args.get("feather").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+        let combine = parse_selection_combine_mode(args)?;
 
         let surf = self.doc.active_layer().surface.clone();
         let (w, h) = (self.doc.width(), self.doc.height());
 
-        let new_mask: Option<Selection> = match mode.as_str() {
+        let (new_mask, apply_combine): (Option<Selection>, bool) = match mode.as_str() {
             "rect" => {
                 let x = require_i32(args, "x")?;
                 let y = require_i32(args, "y")?;
                 let width = require_u32(args, "width")?;
                 let height = require_u32(args, "height")?;
-                Some(mask_rect(w, h, x, y, width, height, feather, invert)?)
+                (
+                    Some(mask_rect(w, h, x, y, width, height, feather, invert)?),
+                    true,
+                )
             }
             "ellipse" => {
                 let cx = require_f32(args, "cx")?;
                 let cy = require_f32(args, "cy")?;
                 let rx = require_f32(args, "rx")?;
                 let ry = require_f32(args, "ry")?;
-                Some(mask_ellipse(w, h, cx, cy, rx, ry, feather, invert)?)
+                (
+                    Some(mask_ellipse(w, h, cx, cy, rx, ry, feather, invert)?),
+                    true,
+                )
             }
             "polygon" => {
                 let points = parse_points_array(args, "points", 3)?;
-                Some(mask_polygon(w, h, &points, feather, invert)?)
+                (Some(mask_polygon(w, h, &points, feather, invert)?), true)
             }
             "magic_wand" => {
                 let x = require_u32(args, "x")?;
@@ -1557,17 +1566,66 @@ impl EditorApp {
                     .get("contiguous")
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
-                Some(mask_magic_wand(
-                    &surf, x, y, tolerance, contiguous, feather, invert,
-                )?)
+                (
+                    Some(mask_magic_wand(
+                        &surf, x, y, tolerance, contiguous, feather, invert,
+                    )?),
+                    true,
+                )
             }
-            "from_alpha" => Some(mask_from_alpha(&surf, feather, invert)?),
+            "segment" | "smart_select" => {
+                let prompts = parse_sam_prompt_points_and_box(args)?;
+                let mask_index = parse_optional_mask_index(args)?;
+                let (program, encoder, decoder) =
+                    self.resolve_smart_select_models().ok_or_else(|| {
+                        "MobileSAM is not installed (requires ai-sidecar, mobilesam-encoder, and mobilesam-decoder). Install them in AI Models or use `magic_wand`."
+                            .to_owned()
+                    })?;
+                let program_str = program.display().to_string();
+                let encoder_str = encoder.display().to_string();
+                let points_str = format_sam_prompt_points(&prompts);
+                let device = self.ai_tool_state.device.as_str();
+                let mut job = SidecarJob::new(
+                    &program_str,
+                    "segment",
+                    &encoder_str,
+                    device,
+                    &surf,
+                    Duration::from_secs(120),
+                );
+                job.decoder = Some(&decoder);
+                job.points = Some(&points_str);
+                job.mask_index = mask_index;
+                let mask_surface = run_sidecar_job(&job)?;
+                (Some(finalize_ai_mask(&mask_surface, feather, invert)?), true)
+            }
+            "select_subject" => {
+                let (_model_id, program, model_path) =
+                    self.resolve_select_subject_model().ok_or_else(|| {
+                        "No Matte model is installed for select_subject (install u2net-ncnn, birefnet-lite, isnet-anime, or u2net in AI Models)."
+                            .to_owned()
+                    })?;
+                let program_str = program.display().to_string();
+                let model_str = model_path.display().to_string();
+                let device = self.ai_tool_state.device.as_str();
+                let job = SidecarJob::new(
+                    &program_str,
+                    "matte",
+                    &model_str,
+                    device,
+                    &surf,
+                    Duration::from_secs(120),
+                );
+                let mask_surface = run_sidecar_job(&job)?;
+                (Some(finalize_ai_mask(&mask_surface, feather, invert)?), true)
+            }
+            "from_alpha" => (Some(mask_from_alpha(&surf, feather, invert)?), true),
             "invert" => {
                 let current = self
                     .doc
                     .selection()
                     .ok_or_else(|| "cannot invert selection: no active selection".to_owned())?;
-                Some(current.inverted())
+                (Some(current.inverted()), false)
             }
             "feather" => {
                 let radius = require_f32(args, "radius")?;
@@ -1578,17 +1636,97 @@ impl EditorApp {
                     .doc
                     .selection()
                     .ok_or_else(|| "cannot feather selection: no active selection".to_owned())?;
-                Some(current.feather(radius))
+                (Some(current.feather(radius)), false)
             }
-            "clear" => None,
+            "grow" => {
+                let radius = args
+                    .get("radius")
+                    .filter(|v| !v.is_null())
+                    .map(|v| {
+                        v.as_u64()
+                            .and_then(|n| u32::try_from(n).ok())
+                            .ok_or_else(|| "grow `radius` must be a non-negative integer".to_owned())
+                    })
+                    .transpose()?
+                    .unwrap_or(2);
+                let current = self
+                    .doc
+                    .selection()
+                    .ok_or_else(|| "cannot grow selection: no active selection".to_owned())?;
+                (Some(current.grow(radius)), false)
+            }
+            "shrink" => {
+                let radius = args
+                    .get("radius")
+                    .filter(|v| !v.is_null())
+                    .map(|v| {
+                        v.as_u64()
+                            .and_then(|n| u32::try_from(n).ok())
+                            .ok_or_else(|| {
+                                "shrink `radius` must be a non-negative integer".to_owned()
+                            })
+                    })
+                    .transpose()?
+                    .unwrap_or(2);
+                let current = self
+                    .doc
+                    .selection()
+                    .ok_or_else(|| "cannot shrink selection: no active selection".to_owned())?;
+                (Some(current.shrink(radius)), false)
+            }
+            "border" => {
+                let width = args
+                    .get("width")
+                    .or_else(|| args.get("radius"))
+                    .filter(|v| !v.is_null())
+                    .map(|v| {
+                        v.as_u64()
+                            .and_then(|n| u32::try_from(n).ok())
+                            .ok_or_else(|| {
+                                "border `width` (or `radius`) must be a non-negative integer"
+                                    .to_owned()
+                            })
+                    })
+                    .transpose()?
+                    .unwrap_or(4);
+                let current = self
+                    .doc
+                    .selection()
+                    .ok_or_else(|| "cannot border selection: no active selection".to_owned())?;
+                (Some(current.border(width)), false)
+            }
+            "smooth" => {
+                let radius = args
+                    .get("radius")
+                    .filter(|v| !v.is_null())
+                    .map(|v| {
+                        v.as_u64()
+                            .and_then(|n| u32::try_from(n).ok())
+                            .ok_or_else(|| {
+                                "smooth `radius` must be a non-negative integer".to_owned()
+                            })
+                    })
+                    .transpose()?
+                    .unwrap_or(2);
+                let current = self
+                    .doc
+                    .selection()
+                    .ok_or_else(|| "cannot smooth selection: no active selection".to_owned())?;
+                (Some(current.smooth(radius)), false)
+            }
+            "clear" => (None, false),
             other => {
                 return Err(format!(
-                    "invalid live_selection `mode` `{other}` (expected rect, ellipse, polygon, magic_wand, from_alpha, invert, feather, or clear)"
+                    "invalid live_selection `mode` `{other}` (expected rect, ellipse, polygon, magic_wand, segment, smart_select, select_subject, from_alpha, invert, feather, grow, shrink, border, smooth, or clear)"
                 ));
             }
         };
 
-        self.doc.set_selection(new_mask);
+        let resolved_mask = match new_mask {
+            Some(mask) if apply_combine => combine_optional_mask(self.doc.selection(), mask, combine),
+            other => other,
+        };
+        self.doc.set_selection(resolved_mask);
         self.gpu_dirty = true;
         self.status = format!("Live MCP: selection ({mode})");
         self.error = None;
@@ -2510,6 +2648,15 @@ mod tests {
         panic!("missing text block in ToolResult");
     }
 
+    fn extract_text(result: &ToolResult) -> String {
+        for block in &result.content {
+            if let ContentBlock::Text { text } = block {
+                return text.clone();
+            }
+        }
+        panic!("missing text block in ToolResult: {result:?}");
+    }
+
     fn has_image(result: &ToolResult) -> bool {
         result
             .content
@@ -3202,5 +3349,107 @@ mod tests {
         assert!(err_res.is_error);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn live_selection_morphology_combine_and_smart_select_validation() {
+        let mut doc = Document::new(40, 40);
+        doc.active_layer_mut().surface.fill(Rgba8::opaque(0, 0, 0));
+        let mut app = EditorApp::test_new(doc);
+        let empty_ai_dir = std::env::temp_dir().join(format!(
+            "vpaint_live_smart_select_empty_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&empty_ai_dir);
+        std::fs::create_dir_all(&empty_ai_dir).unwrap();
+        app.ai_store_root = empty_ai_dir.clone();
+
+        // Morphology fails cleanly when no selection exists.
+        for mode in ["grow", "shrink", "border", "smooth"] {
+            let res = app.execute_live_tool("live_selection", &json!({ "mode": mode }));
+            assert!(res.is_error, "expected error for {mode}");
+        }
+
+        // Base 10x10 rect -> 6.25%.
+        let base = app.execute_live_tool(
+            "live_selection",
+            &json!({ "mode": "rect", "x": 10, "y": 10, "width": 10, "height": 10 }),
+        );
+        assert!(!base.is_error);
+        assert_eq!(extract_json(&base)["masked_pct"], 6.25);
+
+        // Combine: add -> 12.5%, subtract -> 6.25%.
+        let add = app.execute_live_tool(
+            "live_selection",
+            &json!({ "mode": "rect", "x": 24, "y": 10, "width": 10, "height": 10, "combine": "add" }),
+        );
+        assert!(!add.is_error);
+        assert_eq!(extract_json(&add)["masked_pct"], 12.5);
+
+        let sub = app.execute_live_tool(
+            "live_selection",
+            &json!({ "mode": "rect", "x": 24, "y": 10, "width": 10, "height": 10, "combine": "subtract" }),
+        );
+        assert!(!sub.is_error);
+        assert_eq!(extract_json(&sub)["masked_pct"], 6.25);
+
+        // Morphology: grow, shrink, border, smooth.
+        let grown = app.execute_live_tool("live_selection", &json!({ "mode": "grow", "radius": 2 }));
+        assert!(!grown.is_error);
+        let grown_pct = extract_json(&grown)["masked_pct"].as_f64().unwrap();
+        assert!(grown_pct > 6.25);
+
+        let shrunk = app.execute_live_tool("live_selection", &json!({ "mode": "shrink", "radius": 2 }));
+        assert!(!shrunk.is_error);
+        let shrunk_pct = extract_json(&shrunk)["masked_pct"].as_f64().unwrap();
+        assert!(shrunk_pct < grown_pct);
+
+        let border = app.execute_live_tool("live_selection", &json!({ "mode": "border", "width": 2 }));
+        assert!(!border.is_error);
+        assert!(extract_json(&border)["masked_pct"].as_f64().unwrap() > 0.0);
+
+        let smooth = app.execute_live_tool("live_selection", &json!({ "mode": "smooth", "radius": 1 }));
+        assert!(!smooth.is_error);
+
+        // Input validation errors for smart_select / segment / combine.
+        assert!(
+            app.execute_live_tool("live_selection", &json!({ "mode": "smart_select" }))
+                .is_error
+        );
+        assert!(
+            app.execute_live_tool(
+                "live_selection",
+                &json!({ "mode": "segment", "points": [[10, 10, 9]] })
+            )
+            .is_error
+        );
+        assert!(
+            app.execute_live_tool(
+                "live_selection",
+                &json!({ "mode": "smart_select", "box": [5, 5, 5, 15] })
+            )
+            .is_error
+        );
+
+        // Missing models produce actionable error messages.
+        let sam_missing = app.execute_live_tool(
+            "live_selection",
+            &json!({ "mode": "smart_select", "points": [[15, 15, 1]] }),
+        );
+        assert!(sam_missing.is_error);
+        assert!(extract_text(&sam_missing).contains("MobileSAM"));
+
+        let matte_missing =
+            app.execute_live_tool("live_selection", &json!({ "mode": "select_subject" }));
+        assert!(matte_missing.is_error);
+        assert!(extract_text(&matte_missing).contains("Matte"));
+
+        // AI Work Zone guard blocks live_selection mutations.
+        app.set_ai_zone_from_selection();
+        let guarded = app.execute_live_tool("live_selection", &json!({ "mode": "grow", "radius": 1 }));
+        assert!(guarded.is_error);
+        assert!(extract_text(&guarded).contains("AI Work Zone"));
+
+        let _ = std::fs::remove_dir_all(&empty_ai_dir);
     }
 }

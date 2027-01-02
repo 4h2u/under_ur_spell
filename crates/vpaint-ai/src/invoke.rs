@@ -78,6 +78,7 @@ pub struct ExtraSidecarArgs<'a> {
     pub scale: Option<u32>,
     pub decoder: Option<&'a Path>,
     pub points: Option<&'a str>,
+    pub mask_index: Option<usize>,
     pub depth_blur: Option<f32>,
     pub focus: Option<f32>,
     pub input2: Option<&'a Path>,
@@ -103,6 +104,7 @@ impl<'a> ExtraSidecarArgs<'a> {
             scale: None,
             decoder: None,
             points: None,
+            mask_index: None,
             depth_blur: None,
             focus: None,
             input2: None,
@@ -112,11 +114,67 @@ impl<'a> ExtraSidecarArgs<'a> {
     }
 }
 
+/// Prompt entry for MobileSAM (`label`: 0 = background, 1 = foreground, 2 = box top-left, 3 = box bottom-right).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SamPromptPoint {
+    pub x: i32,
+    pub y: i32,
+    pub label: u8,
+}
+
+impl SamPromptPoint {
+    pub const LABEL_BG: u8 = 0;
+    pub const LABEL_FG: u8 = 1;
+    pub const LABEL_BOX_TL: u8 = 2;
+    pub const LABEL_BOX_BR: u8 = 3;
+
+    pub const fn fg(x: i32, y: i32) -> Self {
+        Self {
+            x,
+            y,
+            label: Self::LABEL_FG,
+        }
+    }
+
+    pub const fn bg(x: i32, y: i32) -> Self {
+        Self {
+            x,
+            y,
+            label: Self::LABEL_BG,
+        }
+    }
+
+    pub const fn box_tl(x: i32, y: i32) -> Self {
+        Self {
+            x,
+            y,
+            label: Self::LABEL_BOX_TL,
+        }
+    }
+
+    pub const fn box_br(x: i32, y: i32) -> Self {
+        Self {
+            x,
+            y,
+            label: Self::LABEL_BOX_BR,
+        }
+    }
+}
+
 /// `x,y,1;x,y,0` (1 = foreground, 0 = background) as MobileSAM expects.
 pub fn format_sam_points(points: &[(i32, i32, bool)]) -> String {
     points
         .iter()
         .map(|(x, y, fg)| format!("{x},{y},{}", if *fg { 1 } else { 0 }))
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+/// `x,y,label;...` supporting foreground (1), background (0), and box corners (2, 3).
+pub fn format_sam_prompt_points(points: &[SamPromptPoint]) -> String {
+    points
+        .iter()
+        .map(|p| format!("{},{},{}", p.x, p.y, p.label))
         .collect::<Vec<_>>()
         .join(";")
 }
@@ -164,6 +222,10 @@ pub fn sidecar_args_extra(params: &ExtraSidecarArgs<'_>) -> Vec<String> {
             {
                 args.push("--points".into());
                 args.push(points.to_owned());
+            }
+            if let Some(mask_index) = params.mask_index {
+                args.push("--mask-index".into());
+                args.push(mask_index.to_string());
             }
         }
         "depth" => {
@@ -319,6 +381,7 @@ pub struct SidecarJob<'a> {
     pub scale: Option<u32>,
     pub decoder: Option<&'a Path>,
     pub points: Option<&'a str>,
+    pub mask_index: Option<usize>,
     pub depth_blur: Option<f32>,
     pub focus: Option<f32>,
     pub timestep: Option<f32>,
@@ -348,6 +411,7 @@ impl<'a> SidecarJob<'a> {
             scale: None,
             decoder: None,
             points: None,
+            mask_index: None,
             depth_blur: None,
             focus: None,
             timestep: None,
@@ -475,6 +539,7 @@ pub fn run_sidecar_job_detailed(job: &SidecarJob<'_>) -> Result<Surface, InvokeE
         scale: job.scale,
         decoder: job.decoder,
         points: job.points,
+        mask_index: job.mask_index,
         depth_blur: job.depth_blur,
         focus: job.focus,
         input2: input2_path,

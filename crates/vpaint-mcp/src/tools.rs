@@ -3,11 +3,15 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::{Value, json};
-use vpaint_core::ai_models::{PackKind, builtin_registry, list_installed};
+use vpaint_ai::invoke::{SidecarJob, format_sam_prompt_points, run_sidecar_job};
+use vpaint_core::ai_models::{
+    AiTask, PackKind, builtin_registry, list_installed, resolve_installed_models_for_task,
+    resolve_sam_triple,
+};
 use vpaint_core::{BlendMode, Document, EffectSpec, Rgba8, Surface};
 use vpaint_headless::ai::{ai_store_root, validate_ai_step_with_cli};
 use vpaint_headless::{
@@ -27,10 +31,11 @@ use crate::image_ops::{
     parse_blend_mode, resize_lanczos3, rotate_surface,
 };
 use crate::mask_ops::{
-    HoleFillMode, clear_masked, compute_mask_stats, extract_cutout, fill_masked_color,
-    fill_masked_content_aware, mask_color_range, mask_ellipse, mask_from_alpha, mask_from_file,
-    mask_linear_gradient, mask_luma_range, mask_magic_wand, mask_polygon, mask_radial_gradient,
-    mask_rect, move_selection, render_mask_preview,
+    HoleFillMode, clear_masked, combine_optional_mask, compute_mask_stats, extract_cutout,
+    fill_masked_color, fill_masked_content_aware, finalize_ai_mask, mask_color_range, mask_ellipse,
+    mask_from_alpha, mask_from_file, mask_linear_gradient, mask_luma_range, mask_magic_wand,
+    mask_polygon, mask_radial_gradient, mask_rect, move_selection, parse_optional_mask_index,
+    parse_sam_prompt_points_and_box, parse_selection_combine_mode, render_mask_preview,
 };
 use crate::metrics::{SamplePointRequest, compute_metrics, sample_surface_colors};
 use crate::session::{
@@ -435,6 +440,9 @@ pub fn tool_definitions() -> Vec<Value> {
                             "ellipse",
                             "polygon",
                             "magic_wand",
+                            "segment",
+                            "smart_select",
+                            "select_subject",
                             "linear_gradient",
                             "radial_gradient",
                             "luma_range",
@@ -443,13 +451,17 @@ pub fn tool_definitions() -> Vec<Value> {
                             "from_file",
                             "invert",
                             "feather",
+                            "grow",
+                            "shrink",
+                            "border",
+                            "smooth",
                             "clear"
                         ],
                         "description": "Mask operation mode."
                     },
                     "x": { "type": "integer", "description": "rect: left X coordinate; magic_wand: seed X coordinate." },
                     "y": { "type": "integer", "description": "rect: top Y coordinate; magic_wand: seed Y coordinate." },
-                    "width": { "type": "integer", "minimum": 1, "description": "rect: width in pixels." },
+                    "width": { "type": "integer", "minimum": 1, "description": "rect: width in pixels; border: border width in pixels (default 4)." },
                     "height": { "type": "integer", "minimum": 1, "description": "rect: height in pixels." },
                     "cx": { "type": "number", "description": "ellipse / radial_gradient: center X." },
                     "cy": { "type": "number", "description": "ellipse / radial_gradient: center Y." },
@@ -457,14 +469,31 @@ pub fn tool_definitions() -> Vec<Value> {
                     "ry": { "type": "number", "description": "ellipse: vertical radius > 0." },
                     "points": {
                         "type": "array",
-                        "minItems": 3,
                         "items": {
                             "type": "array",
                             "items": { "type": "number" },
                             "minItems": 2,
-                            "maxItems": 2
+                            "maxItems": 3
                         },
-                        "description": "polygon: ordered array of [x, y] vertices (at least 3 points)."
+                        "description": "polygon: ordered [x, y] vertices (min 3). segment/smart_select: prompt points [x, y] or [x, y, label] (0=bg, 1=fg, 2=box_tl, 3=box_br)."
+                    },
+                    "box": {
+                        "type": "array",
+                        "items": { "type": "number" },
+                        "minItems": 4,
+                        "maxItems": 4,
+                        "description": "segment/smart_select: optional bounding box [x0, y0, x1, y1]."
+                    },
+                    "mask_index": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "segment/smart_select: optional MobileSAM candidate mask index."
+                    },
+                    "combine": {
+                        "type": "string",
+                        "enum": ["replace", "add", "subtract", "intersect", "xor"],
+                        "default": "replace",
+                        "description": "How to combine a newly created mask with the existing active_mask."
                     },
                     "contiguous": {
                         "type": "boolean",
@@ -484,8 +513,8 @@ pub fn tool_definitions() -> Vec<Value> {
                     "tolerance": { "type": "number", "minimum": 0, "maximum": 255, "description": "color_range: normalized RGB distance tolerance (0.0..=1.0); magic_wand: per-channel byte tolerance (0..=255, default: 24)." },
                     "softness": { "type": "number", "minimum": 0, "maximum": 1, "description": "luma_range / color_range: falloff softness (default: 0.0)." },
                     "path": { "type": "string", "description": "from_file: path to mask image matching surface dimensions." },
-                    "feather": { "type": "number", "minimum": 0, "description": "Optional Gaussian feather radius in pixels (for rect, ellipse, polygon, magic_wand, from_alpha)." },
-                    "radius": { "type": "number", "minimum": 0, "description": "feather mode: Gaussian feather radius in pixels." },
+                    "feather": { "type": "number", "minimum": 0, "description": "Optional Gaussian feather radius in pixels (for newly created masks)." },
+                    "radius": { "type": "number", "minimum": 0, "description": "feather/grow/shrink/border/smooth mode: radius in pixels." },
                     "invert": { "type": "boolean", "description": "Invert resulting mask coverage (default: false)." },
                     "preview_max_dim": {
                         "type": "integer",
@@ -1752,29 +1781,36 @@ fn handle_set_mask(store: &mut SessionStore, args: &Value) -> Result<ToolResult,
     let invert = args.get("invert").and_then(Value::as_bool).unwrap_or(false);
     let feather = args.get("feather").and_then(Value::as_f64).unwrap_or(0.0) as f32;
     let softness = args.get("softness").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+    let combine = parse_selection_combine_mode(args)?;
 
     let session = store.get_mut(session_id)?;
     let surf = session.current_surface().clone();
     let (w, h) = (surf.width(), surf.height());
 
-    let new_mask = match mode.as_str() {
+    let (new_mask, apply_combine) = match mode.as_str() {
         "rect" => {
             let x = require_i32(args, "x")?;
             let y = require_i32(args, "y")?;
             let width = require_u32(args, "width")?;
             let height = require_u32(args, "height")?;
-            Some(mask_rect(w, h, x, y, width, height, feather, invert)?)
+            (
+                Some(mask_rect(w, h, x, y, width, height, feather, invert)?),
+                true,
+            )
         }
         "ellipse" => {
             let cx = require_f32(args, "cx")?;
             let cy = require_f32(args, "cy")?;
             let rx = require_f32(args, "rx")?;
             let ry = require_f32(args, "ry")?;
-            Some(mask_ellipse(w, h, cx, cy, rx, ry, feather, invert)?)
+            (
+                Some(mask_ellipse(w, h, cx, cy, rx, ry, feather, invert)?),
+                true,
+            )
         }
         "polygon" => {
             let points = parse_points_array(args, "points", 3)?;
-            Some(mask_polygon(w, h, &points, feather, invert)?)
+            (Some(mask_polygon(w, h, &points, feather, invert)?), true)
         }
         "magic_wand" => {
             let x = require_u32(args, "x")?;
@@ -1792,57 +1828,126 @@ fn handle_set_mask(store: &mut SessionStore, args: &Value) -> Result<ToolResult,
                 .get("contiguous")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
-            Some(mask_magic_wand(
-                &surf, x, y, tolerance, contiguous, feather, invert,
-            )?)
+            (
+                Some(mask_magic_wand(
+                    &surf, x, y, tolerance, contiguous, feather, invert,
+                )?),
+                true,
+            )
+        }
+        "segment" | "smart_select" => {
+            let prompts = parse_sam_prompt_points_and_box(args)?;
+            let mask_index = parse_optional_mask_index(args)?;
+            let root = ai_store_root();
+            let (program, encoder, decoder) = resolve_sam_triple(&root)
+                .map_err(|e| format!("failed to inspect installed AI models: {e}"))?
+                .ok_or_else(|| {
+                    "MobileSAM is not installed (requires ai-sidecar, mobilesam-encoder, and mobilesam-decoder). Install them in AI Models or use `magic_wand`."
+                        .to_owned()
+                })?;
+            let program_str = program.display().to_string();
+            let encoder_str = encoder.display().to_string();
+            let points_str = format_sam_prompt_points(&prompts);
+            let mut job = SidecarJob::new(
+                &program_str,
+                "segment",
+                &encoder_str,
+                "auto",
+                &surf,
+                Duration::from_secs(120),
+            );
+            job.decoder = Some(&decoder);
+            job.points = Some(&points_str);
+            job.mask_index = mask_index;
+            let mask_surface = run_sidecar_job(&job)?;
+            (Some(finalize_ai_mask(&mask_surface, feather, invert)?), true)
+        }
+        "select_subject" => {
+            let root = ai_store_root();
+            let (_model_id, program, model_path) =
+                resolve_installed_models_for_task(&root, AiTask::Matte)
+                    .map_err(|e| format!("failed to inspect installed AI models: {e}"))?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| {
+                        "No Matte model is installed for select_subject (install u2net-ncnn, birefnet-lite, isnet-anime, or u2net in AI Models)."
+                            .to_owned()
+                    })?;
+            let program_str = program.display().to_string();
+            let model_str = model_path.display().to_string();
+            let job = SidecarJob::new(
+                &program_str,
+                "matte",
+                &model_str,
+                "auto",
+                &surf,
+                Duration::from_secs(120),
+            );
+            let mask_surface = run_sidecar_job(&job)?;
+            (Some(finalize_ai_mask(&mask_surface, feather, invert)?), true)
         }
         "linear_gradient" => {
             let x0 = require_f32(args, "x0")?;
             let y0 = require_f32(args, "y0")?;
             let x1 = require_f32(args, "x1")?;
             let y1 = require_f32(args, "y1")?;
-            Some(mask_linear_gradient(w, h, x0, y0, x1, y1, invert)?)
+            (
+                Some(mask_linear_gradient(w, h, x0, y0, x1, y1, invert)?),
+                true,
+            )
         }
         "radial_gradient" => {
             let cx = require_f32(args, "cx")?;
             let cy = require_f32(args, "cy")?;
             let inner_radius = require_f32(args, "inner_radius")?;
             let outer_radius = require_f32(args, "outer_radius")?;
-            Some(mask_radial_gradient(
-                w,
-                h,
-                cx,
-                cy,
-                inner_radius,
-                outer_radius,
-                invert,
-            )?)
+            (
+                Some(mask_radial_gradient(
+                    w,
+                    h,
+                    cx,
+                    cy,
+                    inner_radius,
+                    outer_radius,
+                    invert,
+                )?),
+                true,
+            )
         }
         "luma_range" => {
             let min = require_f32(args, "min")?;
             let max = require_f32(args, "max")?;
-            Some(mask_luma_range(&surf, min, max, softness, invert)?)
+            (
+                Some(mask_luma_range(&surf, min, max, softness, invert)?),
+                true,
+            )
         }
         "color_range" => {
             let r = require_u8(args, "r")?;
             let g = require_u8(args, "g")?;
             let b = require_u8(args, "b")?;
             let tolerance = require_f32(args, "tolerance")?;
-            Some(mask_color_range(
-                &surf, r, g, b, tolerance, softness, invert,
-            )?)
+            (
+                Some(mask_color_range(
+                    &surf, r, g, b, tolerance, softness, invert,
+                )?),
+                true,
+            )
         }
-        "from_alpha" => Some(mask_from_alpha(&surf, feather, invert)?),
+        "from_alpha" => (Some(mask_from_alpha(&surf, feather, invert)?), true),
         "from_file" => {
             let path = require_string(args, "path")?;
-            Some(mask_from_file(std::path::Path::new(path), w, h, invert)?)
+            (
+                Some(mask_from_file(std::path::Path::new(path), w, h, invert)?),
+                true,
+            )
         }
         "invert" => {
             let current = session
                 .active_mask
                 .as_ref()
                 .ok_or_else(|| "cannot invert mask: no active mask is set".to_owned())?;
-            Some(current.inverted())
+            (Some(current.inverted()), false)
         }
         "feather" => {
             let radius = require_f32(args, "radius")?;
@@ -1853,17 +1958,91 @@ fn handle_set_mask(store: &mut SessionStore, args: &Value) -> Result<ToolResult,
                 .active_mask
                 .as_ref()
                 .ok_or_else(|| "cannot feather mask: no active mask is set".to_owned())?;
-            Some(current.feather(radius))
+            (Some(current.feather(radius)), false)
         }
-        "clear" => None,
+        "grow" => {
+            let radius = args
+                .get("radius")
+                .filter(|v| !v.is_null())
+                .map(|v| {
+                    v.as_u64()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .ok_or_else(|| "grow `radius` must be a non-negative integer".to_owned())
+                })
+                .transpose()?
+                .unwrap_or(2);
+            let current = session
+                .active_mask
+                .as_ref()
+                .ok_or_else(|| "cannot grow mask: no active mask is set".to_owned())?;
+            (Some(current.grow(radius)), false)
+        }
+        "shrink" => {
+            let radius = args
+                .get("radius")
+                .filter(|v| !v.is_null())
+                .map(|v| {
+                    v.as_u64()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .ok_or_else(|| "shrink `radius` must be a non-negative integer".to_owned())
+                })
+                .transpose()?
+                .unwrap_or(2);
+            let current = session
+                .active_mask
+                .as_ref()
+                .ok_or_else(|| "cannot shrink mask: no active mask is set".to_owned())?;
+            (Some(current.shrink(radius)), false)
+        }
+        "border" => {
+            let width = args
+                .get("width")
+                .or_else(|| args.get("radius"))
+                .filter(|v| !v.is_null())
+                .map(|v| {
+                    v.as_u64()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .ok_or_else(|| {
+                            "border `width` (or `radius`) must be a non-negative integer".to_owned()
+                        })
+                })
+                .transpose()?
+                .unwrap_or(4);
+            let current = session
+                .active_mask
+                .as_ref()
+                .ok_or_else(|| "cannot border mask: no active mask is set".to_owned())?;
+            (Some(current.border(width)), false)
+        }
+        "smooth" => {
+            let radius = args
+                .get("radius")
+                .filter(|v| !v.is_null())
+                .map(|v| {
+                    v.as_u64()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .ok_or_else(|| "smooth `radius` must be a non-negative integer".to_owned())
+                })
+                .transpose()?
+                .unwrap_or(2);
+            let current = session
+                .active_mask
+                .as_ref()
+                .ok_or_else(|| "cannot smooth mask: no active mask is set".to_owned())?;
+            (Some(current.smooth(radius)), false)
+        }
+        "clear" => (None, false),
         other => {
             return Err(format!(
-                "invalid set_mask `mode` `{other}` (expected rect, ellipse, polygon, magic_wand, linear_gradient, radial_gradient, luma_range, color_range, from_alpha, from_file, invert, feather, or clear)"
+                "invalid set_mask `mode` `{other}` (expected rect, ellipse, polygon, magic_wand, segment, smart_select, select_subject, linear_gradient, radial_gradient, luma_range, color_range, from_alpha, from_file, invert, feather, grow, shrink, border, smooth, or clear)"
             ));
         }
     };
 
-    session.active_mask = new_mask;
+    session.active_mask = match new_mask {
+        Some(mask) if apply_combine => combine_optional_mask(session.active_mask.as_ref(), mask, combine),
+        other => other,
+    };
     let stats = compute_mask_stats(session.active_mask.as_ref(), w, h);
     let preview = render_mask_preview(
         &surf,

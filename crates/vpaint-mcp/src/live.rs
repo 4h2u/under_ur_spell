@@ -167,14 +167,6 @@ pub fn live_tool_definitions() -> Vec<Value> {
         "description": "RGBA color as [r, g, b, a] with 0..=255 channels."
     });
 
-    let point_schema = json!({
-        "type": "array",
-        "items": { "type": "number" },
-        "minItems": 2,
-        "maxItems": 2,
-        "description": "[x, y] pixel coordinate."
-    });
-
     vec![
         json!({
             "name": "live_status",
@@ -490,7 +482,7 @@ pub fn live_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "live_selection",
-            "description": "Create, modify, or clear the live GUI selection mask (`rect`, `ellipse`, `polygon`, `magic_wand`, `from_alpha`, `invert`, `feather`, `clear`). Updates marching ants immediately in the open editor and returns a sakura-tinted mask preview.",
+            "description": "Create, modify, or clear the live GUI selection mask (`rect`, `ellipse`, `polygon`, `magic_wand`, `segment`/`smart_select`, `select_subject`, `from_alpha`, `invert`, `feather`, `grow`, `shrink`, `border`, `smooth`, `clear`). Updates marching ants immediately in the open editor and returns a sakura-tinted mask preview.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -501,15 +493,22 @@ pub fn live_tool_definitions() -> Vec<Value> {
                             "ellipse",
                             "polygon",
                             "magic_wand",
+                            "segment",
+                            "smart_select",
+                            "select_subject",
                             "from_alpha",
                             "invert",
                             "feather",
+                            "grow",
+                            "shrink",
+                            "border",
+                            "smooth",
                             "clear"
                         ]
                     },
                     "x": { "type": "integer", "description": "X coordinate for `rect` or `magic_wand`." },
                     "y": { "type": "integer", "description": "Y coordinate for `rect` or `magic_wand`." },
-                    "width": { "type": "integer", "minimum": 1, "description": "Width for `rect`." },
+                    "width": { "type": "integer", "minimum": 1, "description": "Width for `rect` or `border` (default 4)." },
                     "height": { "type": "integer", "minimum": 1, "description": "Height for `rect`." },
                     "cx": { "type": "number", "description": "Center X for `ellipse`." },
                     "cy": { "type": "number", "description": "Center Y for `ellipse`." },
@@ -517,9 +516,31 @@ pub fn live_tool_definitions() -> Vec<Value> {
                     "ry": { "type": "number", "minimum": 0.1, "description": "Y radius for `ellipse`." },
                     "points": {
                         "type": "array",
-                        "minItems": 3,
-                        "items": point_schema,
-                        "description": "Polygon vertices [[x, y], ...] for `polygon`."
+                        "items": {
+                            "type": "array",
+                            "items": { "type": "number" },
+                            "minItems": 2,
+                            "maxItems": 3
+                        },
+                        "description": "Polygon vertices [[x, y], ...] for `polygon` (min 3), or prompt points [[x, y], [x, y, label], ...] for `segment`/`smart_select` (0=bg, 1=fg, 2=box_tl, 3=box_br)."
+                    },
+                    "box": {
+                        "type": "array",
+                        "items": { "type": "number" },
+                        "minItems": 4,
+                        "maxItems": 4,
+                        "description": "Optional bounding box [x0, y0, x1, y1] for `segment`/`smart_select`."
+                    },
+                    "mask_index": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Optional MobileSAM candidate mask index for `segment`/`smart_select`."
+                    },
+                    "combine": {
+                        "type": "string",
+                        "enum": ["replace", "add", "subtract", "intersect", "xor"],
+                        "default": "replace",
+                        "description": "How to combine a newly created selection with the existing one."
                     },
                     "tolerance": {
                         "type": "integer",
@@ -536,7 +557,7 @@ pub fn live_tool_definitions() -> Vec<Value> {
                     "radius": {
                         "type": "number",
                         "minimum": 0.0,
-                        "description": "Feather radius in pixels for `mode: \"feather\"`."
+                        "description": "Radius in pixels for `feather`, `grow`, `shrink`, `border`, or `smooth`."
                     },
                     "feather": {
                         "type": "number",

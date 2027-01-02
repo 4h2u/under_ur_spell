@@ -58,6 +58,7 @@ mod mcp_live;
 mod mcp_ui;
 mod ops;
 mod panels;
+mod smart_select;
 mod photo_effects_ui;
 mod picker;
 mod plugins;

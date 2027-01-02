@@ -3,10 +3,12 @@
 use std::path::Path;
 
 use serde::Serialize;
+use serde_json::Value;
+use vpaint_ai::invoke::{SamPromptPoint, mask_surface_to_selection};
 use vpaint_core::geom::{Point, Rect};
 use vpaint_core::{
-    BlendMode, ContentFillOptions, MagicWandOptions, Rgba8, Selection, Surface, blend_over,
-    content_aware_fill, magic_wand,
+    BlendMode, ContentFillOptions, MagicWandOptions, Rgba8, Selection, SelectionCombineMode,
+    Surface, blend_over, content_aware_fill, magic_wand,
 };
 use vpaint_headless::load_mask;
 
@@ -376,6 +378,156 @@ pub fn mask_magic_wand(
         MagicWandOptions::Global
     };
     let sel = magic_wand(surface, Point::new(x as i32, y as i32), tolerance, opts);
+    finalize_mask(sel, feather, invert)
+}
+
+/// Parses optional `combine` mode (`replace`, `add`, `subtract`, `intersect`, `xor`).
+pub fn parse_selection_combine_mode(args: &Value) -> Result<SelectionCombineMode, String> {
+    let Some(raw) = args.get("combine").filter(|v| !v.is_null()) else {
+        return Ok(SelectionCombineMode::Replace);
+    };
+    let s = raw
+        .as_str()
+        .ok_or_else(|| "`combine` must be a string (replace, add, subtract, intersect, or xor)".to_owned())?;
+    match s.trim().to_ascii_lowercase().as_str() {
+        "replace" => Ok(SelectionCombineMode::Replace),
+        "add" => Ok(SelectionCombineMode::Add),
+        "subtract" => Ok(SelectionCombineMode::Subtract),
+        "intersect" => Ok(SelectionCombineMode::Intersect),
+        "xor" => Ok(SelectionCombineMode::Xor),
+        other => Err(format!(
+            "invalid `combine` mode `{other}` (expected replace, add, subtract, intersect, or xor)"
+        )),
+    }
+}
+
+/// Combines a newly generated mask with an optional existing mask.
+pub fn combine_optional_mask(
+    existing: Option<&Selection>,
+    incoming: Selection,
+    mode: SelectionCombineMode,
+) -> Option<Selection> {
+    if mode == SelectionCombineMode::Replace {
+        return Some(incoming);
+    }
+    match existing {
+        Some(cur) if cur.width() == incoming.width() && cur.height() == incoming.height() => {
+            cur.combined(&incoming, mode)
+        }
+        _ => match mode {
+            SelectionCombineMode::Add | SelectionCombineMode::Xor | SelectionCombineMode::Replace => {
+                Some(incoming)
+            }
+            SelectionCombineMode::Subtract | SelectionCombineMode::Intersect => None,
+        },
+    }
+}
+
+/// Parses MobileSAM prompt `points` (`[[x, y]]` or `[[x, y, label]]`, labels 0..=3)
+/// and/or `box` (`[x0, y0, x1, y1]`). Requires at least one point or box.
+pub fn parse_sam_prompt_points_and_box(args: &Value) -> Result<Vec<SamPromptPoint>, String> {
+    let mut prompts = Vec::new();
+
+    if let Some(raw_pts) = args.get("points").filter(|v| !v.is_null()) {
+        let arr = raw_pts
+            .as_array()
+            .ok_or_else(|| "segment/smart_select `points` must be an array of [x, y] or [x, y, label]".to_owned())?;
+        for (i, item) in arr.iter().enumerate() {
+            let entry = item.as_array().ok_or_else(|| {
+                format!("segment/smart_select `points[{i}]` must be [x, y] or [x, y, label]")
+            })?;
+            if entry.len() != 2 && entry.len() != 3 {
+                return Err(format!(
+                    "segment/smart_select `points[{i}]` must have 2 or 3 elements (got {})",
+                    entry.len()
+                ));
+            }
+            let x = entry[0].as_f64().filter(|v| v.is_finite()).ok_or_else(|| {
+                format!("segment/smart_select `points[{i}][0]` must be a finite number")
+            })?;
+            let y = entry[1].as_f64().filter(|v| v.is_finite()).ok_or_else(|| {
+                format!("segment/smart_select `points[{i}][1]` must be a finite number")
+            })?;
+            let label = if entry.len() == 3 {
+                let raw_label = entry[2].as_u64().ok_or_else(|| {
+                    format!("segment/smart_select `points[{i}][2]` must be an integer label in 0..=3")
+                })?;
+                if raw_label > 3 {
+                    return Err(format!(
+                        "segment/smart_select `points[{i}][2]` must be in 0..=3 (0=bg, 1=fg, 2=box_tl, 3=box_br; got {raw_label})"
+                    ));
+                }
+                raw_label as u8
+            } else {
+                SamPromptPoint::LABEL_FG
+            };
+            prompts.push(SamPromptPoint {
+                x: x.round() as i32,
+                y: y.round() as i32,
+                label,
+            });
+        }
+    }
+
+    if let Some(raw_box) = args.get("box").filter(|v| !v.is_null()) {
+        let b = raw_box.as_array().ok_or_else(|| {
+            "segment/smart_select `box` must be an array [x0, y0, x1, y1]".to_owned()
+        })?;
+        if b.len() != 4 {
+            return Err(format!(
+                "segment/smart_select `box` must have exactly 4 elements [x0, y0, x1, y1] (got {})",
+                b.len()
+            ));
+        }
+        let coords: Vec<f64> = b
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                v.as_f64().filter(|n| n.is_finite()).ok_or_else(|| {
+                    format!("segment/smart_select `box[{i}]` must be a finite number")
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        let x0 = coords[0].min(coords[2]).round() as i32;
+        let y0 = coords[1].min(coords[3]).round() as i32;
+        let x1 = coords[0].max(coords[2]).round() as i32;
+        let y1 = coords[1].max(coords[3]).round() as i32;
+        if x0 >= x1 || y0 >= y1 {
+            return Err(
+                "segment/smart_select `box` must have non-zero width and height".to_owned(),
+            );
+        }
+        prompts.push(SamPromptPoint::box_tl(x0, y0));
+        prompts.push(SamPromptPoint::box_br(x1, y1));
+    }
+
+    if prompts.is_empty() {
+        return Err(
+            "segment/smart_select requires at least one prompt in `points` or a `box` [x0, y0, x1, y1]"
+                .to_owned(),
+        );
+    }
+
+    Ok(prompts)
+}
+
+/// Parses optional non-negative `mask_index` for MobileSAM candidate selection.
+pub fn parse_optional_mask_index(args: &Value) -> Result<Option<usize>, String> {
+    let Some(raw) = args.get("mask_index").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let idx = raw
+        .as_u64()
+        .ok_or_else(|| "segment/smart_select `mask_index` must be a non-negative integer".to_owned())?;
+    usize::try_from(idx)
+        .map(Some)
+        .map_err(|_| "segment/smart_select `mask_index` is out of range".to_owned())
+}
+
+/// Converts a sidecar mask output surface into a [`Selection`] with optional feather/invert.
+pub fn finalize_ai_mask(surface: &Surface, feather: f32, invert: bool) -> Result<Selection, String> {
+    let sel = mask_surface_to_selection(surface)
+        .ok_or_else(|| "AI sidecar returned an empty or invalid mask surface".to_owned())?;
     finalize_mask(sel, feather, invert)
 }
 
