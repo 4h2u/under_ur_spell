@@ -12,8 +12,14 @@ use std::thread;
 /// overhead on tiny surfaces, icons, and unit tests).
 const PAR_THRESHOLD: usize = 16_384;
 
-/// Maximum total threads (1 caller + up to 15 background workers).
-const MAX_THREADS: usize = 16;
+/// Maximum total threads (1 caller + up to 31 background workers).
+const MAX_THREADS: usize = 32;
+
+/// Brief spin-wait before parking on the condvar cuts wake latency on multi-pass filters.
+const SPIN_ITERS: usize = 64;
+
+#[repr(align(64))]
+struct AlignedAtomic(AtomicUsize);
 
 thread_local! {
     /// Prevents nested parallel calls from contending on the global pool lock.
@@ -26,7 +32,6 @@ struct JobSlot {
     workers_to_wake: usize,
     job_fn: unsafe fn(*const (), usize),
     job_data: *const (),
-    finished_workers: usize,
     panic_payload: Option<Box<dyn std::any::Any + Send>>,
 }
 
@@ -38,7 +43,11 @@ struct PoolShared {
     state: Mutex<JobSlot>,
     wake_workers: Condvar,
     wake_caller: Condvar,
-    next_task: AtomicUsize,
+    /// Isolated on its own 64-byte cache line so worker `fetch_add` never
+    /// invalidates the mutex/condvar line.
+    next_task: AlignedAtomic,
+    /// Atomic countdown so workers only lock `state` when the final worker finishes.
+    remaining_workers: AlignedAtomic,
 }
 
 struct ThreadPool {
@@ -67,12 +76,12 @@ impl ThreadPool {
                     workers_to_wake: 0,
                     job_fn: noop_job,
                     job_data: std::ptr::null(),
-                    finished_workers: 0,
                     panic_payload: None,
                 }),
                 wake_workers: Condvar::new(),
                 wake_caller: Condvar::new(),
-                next_task: AtomicUsize::new(0),
+                next_task: AlignedAtomic(AtomicUsize::new(0)),
+                remaining_workers: AlignedAtomic(AtomicUsize::new(0)),
             }));
             for worker_idx in 0..num_workers {
                 let _ = thread::Builder::new()
@@ -108,20 +117,23 @@ impl ThreadPool {
 
         unsafe fn trampoline<F: Fn(usize) + Sync>(data: *const (), idx: usize) {
             // Safety: caller guarantees `data` points to a live `&F` for the
-            // entire duration until all woken workers increment `finished_workers`.
+            // entire duration until `remaining_workers` reaches 0.
             let func = unsafe { &*data.cast::<F>() };
             func(idx);
         }
 
         let workers_to_wake = (task_count - 1).min(self.num_workers);
-        self.shared.next_task.store(0, Ordering::Relaxed);
+        self.shared.next_task.0.store(0, Ordering::Relaxed);
+        self.shared
+            .remaining_workers
+            .0
+            .store(workers_to_wake, Ordering::Release);
         {
             let mut slot = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             slot.task_count = task_count;
             slot.workers_to_wake = workers_to_wake;
             slot.job_fn = trampoline::<F>;
             slot.job_data = (f as *const F).cast::<()>();
-            slot.finished_workers = 0;
             slot.panic_payload = None;
             slot.generation = slot.generation.wrapping_add(1);
             self.shared.wake_workers.notify_all();
@@ -131,12 +143,18 @@ impl ThreadPool {
         // returns, even if the caller's own work panics.
         struct WaitGuard<'a> {
             shared: &'a PoolShared,
-            workers_to_wake: usize,
+            panic_out: &'a mut Option<Box<dyn std::any::Any + Send>>,
         }
         impl Drop for WaitGuard<'_> {
             fn drop(&mut self) {
+                for _ in 0..SPIN_ITERS {
+                    if self.shared.remaining_workers.0.load(Ordering::Acquire) == 0 {
+                        break;
+                    }
+                    std::hint::spin_loop();
+                }
                 let mut slot = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                while slot.finished_workers < self.workers_to_wake {
+                while self.shared.remaining_workers.0.load(Ordering::Acquire) > 0 {
                     slot = self
                         .shared
                         .wake_caller
@@ -147,19 +165,21 @@ impl ThreadPool {
                 slot.job_fn = noop_job;
                 slot.task_count = 0;
                 slot.workers_to_wake = 0;
+                *self.panic_out = slot.panic_payload.take();
             }
         }
 
+        let mut worker_panic: Option<Box<dyn std::any::Any + Send>> = None;
         let wait_guard = WaitGuard {
             shared: self.shared,
-            workers_to_wake,
+            panic_out: &mut worker_panic,
         };
 
         // Calling thread participates directly so we never waste a core.
         let caller_result = catch_unwind(AssertUnwindSafe(|| {
             IN_POOL_WORKER.with(|flag| flag.set(true));
             loop {
-                let idx = self.shared.next_task.fetch_add(1, Ordering::Relaxed);
+                let idx = self.shared.next_task.0.fetch_add(1, Ordering::Relaxed);
                 if idx >= task_count {
                     break;
                 }
@@ -173,10 +193,6 @@ impl ThreadPool {
 
         drop(wait_guard);
 
-        let worker_panic = {
-            let mut slot = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            slot.panic_payload.take()
-        };
         if let Err(payload) = caller_result {
             resume_unwind(payload);
         }
@@ -204,23 +220,23 @@ fn worker_loop(shared: &'static PoolShared, worker_idx: usize) {
 
         let res = catch_unwind(AssertUnwindSafe(|| {
             loop {
-                let idx = shared.next_task.fetch_add(1, Ordering::Relaxed);
+                let idx = shared.next_task.0.fetch_add(1, Ordering::Relaxed);
                 if idx >= task_count {
                     break;
                 }
-                // Safety: valid until this worker signals `finished_workers`.
+                // Safety: valid until `remaining_workers` reaches 0.
                 unsafe { job_fn(job_data, idx) };
             }
         }));
 
-        let mut slot = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(payload) = res
-            && slot.panic_payload.is_none()
-        {
-            slot.panic_payload = Some(payload);
+        if let Err(payload) = res {
+            let mut slot = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.panic_payload.is_none() {
+                slot.panic_payload = Some(payload);
+            }
         }
-        slot.finished_workers += 1;
-        if slot.finished_workers >= slot.workers_to_wake {
+        if shared.remaining_workers.0.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let _guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             shared.wake_caller.notify_one();
         }
     }
@@ -381,19 +397,38 @@ pub fn euclidean_distance_sq_2d(mask: &[bool], width: usize, height: usize) -> V
     const INF: f32 = 1e15;
     let mut horiz = vec![INF; n];
 
-    // Pass 1: 1D EDT along each row (parallelized!)
-    par_rows_mut(&mut horiz, width, height, |y, row_out| {
-        let row_in = &mask[y * width..(y + 1) * width];
-        let mut f = vec![INF; width];
-        for x in 0..width {
-            if row_in[x] {
-                f[x] = 0.0;
+    // Pass 1: 1D EDT along each row (parallelized with per-band scratch reuse)
+    let f_bufs = width;
+    let workers1 = worker_count(n, height);
+    if workers1 <= 1 {
+        let mut f = vec![INF; f_bufs];
+        let mut v = vec![0usize; f_bufs];
+        let mut z = vec![0.0_f32; f_bufs + 1];
+        for (y, row_out) in horiz.chunks_exact_mut(width).enumerate() {
+            let row_in = &mask[y * width..(y + 1) * width];
+            for x in 0..width {
+                f[x] = if row_in[x] { 0.0 } else { INF };
             }
+            edt_1d(&f, row_out, &mut v, &mut z);
         }
-        let mut v = vec![0usize; width];
-        let mut z = vec![0.0_f32; width + 1];
-        edt_1d(&f, row_out, &mut v, &mut z);
-    });
+    } else {
+        let band_count = (workers1 * 4).min(height);
+        let rows_per_band = height.div_ceil(band_count);
+        par_chunks_mut(&mut horiz, rows_per_band * width, |band_idx, band_out| {
+            let y_start = band_idx * rows_per_band;
+            let mut f = vec![INF; width];
+            let mut v = vec![0usize; width];
+            let mut z = vec![0.0_f32; width + 1];
+            for (local_y, row_out) in band_out.chunks_exact_mut(width).enumerate() {
+                let y = y_start + local_y;
+                let row_in = &mask[y * width..(y + 1) * width];
+                for x in 0..width {
+                    f[x] = if row_in[x] { 0.0 } else { INF };
+                }
+                edt_1d(&f, row_out, &mut v, &mut z);
+            }
+        });
+    }
 
     // Pass 2: 1D EDT along each column (transpose-friendly column bands)
     let mut out = vec![INF; n];
@@ -415,23 +450,42 @@ pub fn euclidean_distance_sq_2d(mask: &[bool], width: usize, height: usize) -> V
     } else {
         // Transpose horiz -> horiz_t so column workers write contiguous rows!
         let mut horiz_t = vec![0.0_f32; n];
-        for y in 0..height {
-            let row = &horiz[y * width..(y + 1) * width];
-            for x in 0..width {
-                horiz_t[x * height + y] = row[x];
+        const TILE: usize = 32;
+        for y0 in (0..height).step_by(TILE) {
+            let y1 = (y0 + TILE).min(height);
+            for x0 in (0..width).step_by(TILE) {
+                let x1 = (x0 + TILE).min(width);
+                for y in y0..y1 {
+                    let row = &horiz[y * width..];
+                    for x in x0..x1 {
+                        horiz_t[x * height + y] = row[x];
+                    }
+                }
             }
         }
         let mut out_t = vec![0.0_f32; n];
-        par_rows_mut(&mut out_t, height, width, |x, col_out| {
-            let col_in = &horiz_t[x * height..(x + 1) * height];
+        let band_count = (workers * 4).min(width);
+        let cols_per_band = width.div_ceil(band_count);
+        par_chunks_mut(&mut out_t, cols_per_band * height, |band_idx, band_out| {
+            let x_start = band_idx * cols_per_band;
             let mut v = vec![0usize; height];
             let mut z = vec![0.0_f32; height + 1];
-            edt_1d(col_in, col_out, &mut v, &mut z);
+            for (local_x, col_out) in band_out.chunks_exact_mut(height).enumerate() {
+                let x = x_start + local_x;
+                let col_in = &horiz_t[x * height..(x + 1) * height];
+                edt_1d(col_in, col_out, &mut v, &mut z);
+            }
         });
-        for x in 0..width {
-            let col = &out_t[x * height..(x + 1) * height];
-            for y in 0..height {
-                out[y * width + x] = col[y];
+        for x0 in (0..width).step_by(TILE) {
+            let x1 = (x0 + TILE).min(width);
+            for y0 in (0..height).step_by(TILE) {
+                let y1 = (y0 + TILE).min(height);
+                for x in x0..x1 {
+                    let col = &out_t[x * height..];
+                    for y in y0..y1 {
+                        out[y * width + x] = col[y];
+                    }
+                }
             }
         }
     }

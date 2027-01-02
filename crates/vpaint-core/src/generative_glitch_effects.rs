@@ -1013,107 +1013,204 @@ pub fn low_poly(
         return input.clone();
     }
 
-    // 5. Rasterize triangles with mean source RGB and optional wireframe edges
-    let mut out = src.to_vec();
+    // 5. Precompute triangle descriptors (parallel fill sampling) and rasterize by horizontal row bands.
+    #[derive(Clone, Copy)]
+    struct TriDraw {
+        ax: f32,
+        ay: f32,
+        bx: f32,
+        by: f32,
+        cx: f32,
+        cy: f32,
+        area_abs: f32,
+        inv_area: f32,
+        min_x: i32,
+        max_x: i32,
+        min_y: i32,
+        max_y: i32,
+        fill: [u8; 3],
+        inv_len_bc: f32,
+        inv_len_ca: f32,
+        inv_len_ab: f32,
+    }
+
     let wi = w as i32;
     let hi = h as i32;
-
-    for &[ia, ib, ic] in &tris {
-        let [ax, ay] = pts[ia];
-        let [bx, by] = pts[ib];
-        let [cx, cy] = pts[ic];
-        let (ax, ay, bx, by, cx, cy) = (ax as f32, ay as f32, bx as f32, by as f32, cx as f32, cy as f32);
-
-        let area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
-        if area.abs() < 1e-3 {
-            continue;
-        }
-        let inv_area = 1.0 / area;
-
-        let min_x = ax.min(bx).min(cx).floor().max(0.0) as i32;
-        let max_x = ax.max(bx).max(cx).ceil().min((wi - 1) as f32) as i32;
-        let min_y = ay.min(by).min(cy).floor().max(0.0) as i32;
-        let max_y = ay.max(by).max(cy).ceil().min((hi - 1) as f32) as i32;
-        if min_x > max_x || min_y > max_y {
-            continue;
-        }
-
-        // Fast average RGB sampling (strided on large triangles)
-        let box_w = (max_x - min_x + 1) as usize;
-        let box_h = (max_y - min_y + 1) as usize;
-        let sample_step = ((box_w * box_h) as f32 / 96.0).sqrt().ceil().max(1.0) as i32;
-        let mut sr = 0u64;
-        let mut sg = 0u64;
-        let mut sb = 0u64;
-        let mut count = 0u64;
-
-        let mut y = min_y;
-        while y <= max_y {
-            let py = y as f32 + 0.5;
-            let mut x = min_x;
-            while x <= max_x {
-                let px = x as f32 + 0.5;
-                let w0 = ((bx - px) * (cy - py) - (by - py) * (cx - px)) * inv_area;
-                let w1 = ((cx - px) * (ay - py) - (cy - py) * (ax - px)) * inv_area;
-                let w2 = 1.0 - w0 - w1;
-                if w0 >= -0.02 && w1 >= -0.02 && w2 >= -0.02 {
-                    let p = src[y as usize * w + x as usize];
-                    sr += u64::from(p.r);
-                    sg += u64::from(p.g);
-                    sb += u64::from(p.b);
-                    count += 1;
-                }
-                x += sample_step;
+    let mut prepared: Vec<Option<TriDraw>> = vec![None; tris.len()];
+    let pts_ref = &pts;
+    let tris_ref = &tris;
+    let tri_workers = crate::parallel::worker_count(tris.len() * 64, tris.len());
+    let tri_chunk = if tri_workers <= 1 {
+        tris.len().max(1)
+    } else {
+        tris.len().div_ceil(tri_workers * 2).max(16)
+    };
+    crate::parallel::par_chunks_mut(&mut prepared, tri_chunk, |chunk_idx, slice| {
+        let base = chunk_idx * tri_chunk;
+        for (offset, slot) in slice.iter_mut().enumerate() {
+            let &[ia, ib, ic] = &tris_ref[base + offset];
+            let [ax, ay] = pts_ref[ia];
+            let [bx, by] = pts_ref[ib];
+            let [cx, cy] = pts_ref[ic];
+            let (ax, ay, bx, by, cx, cy) = (
+                ax as f32, ay as f32, bx as f32, by as f32, cx as f32, cy as f32,
+            );
+            let area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+            let area_abs = area.abs();
+            if area_abs < 1e-3 {
+                continue;
             }
-            y += sample_step;
-        }
+            let inv_area = 1.0 / area;
 
-        let fill = if count > 0 {
-            [
-                (sr / count) as u8,
-                (sg / count) as u8,
-                (sb / count) as u8,
-            ]
-        } else {
-            let mx = (((ax + bx + cx) / 3.0).round() as i32).clamp(0, wi - 1) as usize;
-            let my = (((ay + by + cy) / 3.0).round() as i32).clamp(0, hi - 1) as usize;
-            let p = src[my * w + mx];
-            [p.r, p.g, p.b]
-        };
+            let min_x = ax.min(bx).min(cx).floor().max(0.0) as i32;
+            let max_x = ax.max(bx).max(cx).ceil().min((wi - 1) as f32) as i32;
+            let min_y = ay.min(by).min(cy).floor().max(0.0) as i32;
+            let max_y = ay.max(by).max(cy).ceil().min((hi - 1) as f32) as i32;
+            if min_x > max_x || min_y > max_y {
+                continue;
+            }
 
-        let len_ab = ((bx - ax).powi(2) + (by - ay).powi(2)).sqrt().max(1.0);
-        let len_bc = ((cx - bx).powi(2) + (cy - by).powi(2)).sqrt().max(1.0);
-        let len_ca = ((ax - cx).powi(2) + (ay - cy).powi(2)).sqrt().max(1.0);
-        let draw_wire = wireframe > 0.005;
+            // Fast average RGB sampling (strided on large triangles)
+            let box_w = (max_x - min_x + 1) as usize;
+            let box_h = (max_y - min_y + 1) as usize;
+            let sample_step = ((box_w * box_h) as f32 / 96.0).sqrt().ceil().max(1.0) as i32;
+            let mut sr = 0u64;
+            let mut sg = 0u64;
+            let mut sb = 0u64;
+            let mut count = 0u64;
 
-        for py_i in min_y..=max_y {
-            let py = py_i as f32 + 0.5;
-            let row = &mut out[py_i as usize * w..(py_i as usize + 1) * w];
-            for px_i in min_x..=max_x {
-                let px = px_i as f32 + 0.5;
-                let w0 = ((bx - px) * (cy - py) - (by - py) * (cx - px)) * inv_area;
-                let w1 = ((cx - px) * (ay - py) - (cy - py) * (ax - px)) * inv_area;
-                let w2 = 1.0 - w0 - w1;
-                if w0 >= -0.005 && w1 >= -0.005 && w2 >= -0.005 {
-                    let dst = &mut row[px_i as usize];
-                    if draw_wire {
-                        let d0 = (w0 * area.abs()) / len_bc;
-                        let d1 = (w1 * area.abs()) / len_ca;
-                        let d2 = (w2 * area.abs()) / len_ab;
-                        let min_d = d0.min(d1).min(d2);
-                        let edge = (1.0 - (min_d / 1.35)).clamp(0.0, 1.0) * wireframe;
-                        dst.r = to_u8(f32::from(fill[0]) * (1.0 - edge) + 255.0 * edge * 0.85);
-                        dst.g = to_u8(f32::from(fill[1]) * (1.0 - edge) + 255.0 * edge * 0.85);
-                        dst.b = to_u8(f32::from(fill[2]) * (1.0 - edge) + 255.0 * edge * 0.85);
-                    } else {
-                        dst.r = fill[0];
-                        dst.g = fill[1];
-                        dst.b = fill[2];
+            let mut y = min_y;
+            while y <= max_y {
+                let py = y as f32 + 0.5;
+                let row_off = y as usize * w;
+                let mut x = min_x;
+                while x <= max_x {
+                    let px = x as f32 + 0.5;
+                    let w0 = ((bx - px) * (cy - py) - (by - py) * (cx - px)) * inv_area;
+                    let w1 = ((cx - px) * (ay - py) - (cy - py) * (ax - px)) * inv_area;
+                    let w2 = 1.0 - w0 - w1;
+                    if w0 >= -0.02 && w1 >= -0.02 && w2 >= -0.02 {
+                        let p = src[row_off + x as usize];
+                        sr += u64::from(p.r);
+                        sg += u64::from(p.g);
+                        sb += u64::from(p.b);
+                        count += 1;
                     }
+                    x += sample_step;
                 }
+                y += sample_step;
             }
+
+            let fill = if count > 0 {
+                [
+                    (sr / count) as u8,
+                    (sg / count) as u8,
+                    (sb / count) as u8,
+                ]
+            } else {
+                let mx = (((ax + bx + cx) / 3.0).round() as i32).clamp(0, wi - 1) as usize;
+                let my = (((ay + by + cy) / 3.0).round() as i32).clamp(0, hi - 1) as usize;
+                let p = src[my * w + mx];
+                [p.r, p.g, p.b]
+            };
+
+            let len_ab = ((bx - ax).powi(2) + (by - ay).powi(2)).sqrt().max(1.0);
+            let len_bc = ((cx - bx).powi(2) + (cy - by).powi(2)).sqrt().max(1.0);
+            let len_ca = ((ax - cx).powi(2) + (ay - cy).powi(2)).sqrt().max(1.0);
+
+            *slot = Some(TriDraw {
+                ax,
+                ay,
+                bx,
+                by,
+                cx,
+                cy,
+                area_abs,
+                inv_area,
+                min_x,
+                max_x,
+                min_y,
+                max_y,
+                fill,
+                inv_len_bc: 1.0 / len_bc,
+                inv_len_ca: 1.0 / len_ca,
+                inv_len_ab: 1.0 / len_ab,
+            });
+        }
+    });
+
+    let active_tris: Vec<TriDraw> = prepared.into_iter().flatten().collect();
+    let mut out = src.to_vec();
+    let draw_wire = wireframe > 0.005;
+    let total_px = w * h;
+    let workers = crate::parallel::worker_count(total_px, h);
+    let band_h = if workers <= 1 {
+        h
+    } else {
+        (h.div_ceil(workers * 4)).max(16)
+    };
+    let num_bands = h.div_ceil(band_h);
+    let mut band_bins: Vec<Vec<u32>> = vec![Vec::new(); num_bands];
+    for (ti, tri) in active_tris.iter().enumerate() {
+        let b0 = (tri.min_y as usize) / band_h;
+        let b1 = (tri.max_y as usize) / band_h;
+        for bin in &mut band_bins[b0..=b1.min(num_bands - 1)] {
+            bin.push(ti as u32);
         }
     }
+
+    let active_ref = &active_tris;
+    let bins_ref = &band_bins;
+    crate::parallel::par_chunks_mut(&mut out, band_h * w, |band_idx, band_slice| {
+        let band_y0 = (band_idx * band_h) as i32;
+        let band_rows = (band_slice.len() / w) as i32;
+        let band_y1 = band_y0 + band_rows - 1;
+        for &ti in &bins_ref[band_idx] {
+            let tri = &active_ref[ti as usize];
+            let y0 = tri.min_y.max(band_y0);
+            let y1 = tri.max_y.min(band_y1);
+            let fill = tri.fill;
+            let fill_r = f32::from(fill[0]);
+            let fill_g = f32::from(fill[1]);
+            let fill_b = f32::from(fill[2]);
+            let dw0_dx = (tri.by - tri.cy) * tri.inv_area;
+            let dw1_dx = (tri.cy - tri.ay) * tri.inv_area;
+            let start_px = tri.min_x as f32 + 0.5;
+            for py_i in y0..=y1 {
+                let py = py_i as f32 + 0.5;
+                let row_off = (py_i - band_y0) as usize * w;
+                let row = &mut band_slice[row_off..row_off + w];
+                let mut w0 = ((tri.bx - start_px) * (tri.cy - py)
+                    - (tri.by - py) * (tri.cx - start_px))
+                    * tri.inv_area;
+                let mut w1 = ((tri.cx - start_px) * (tri.ay - py)
+                    - (tri.cy - py) * (tri.ax - start_px))
+                    * tri.inv_area;
+                for px_i in tri.min_x..=tri.max_x {
+                    let w2 = 1.0 - w0 - w1;
+                    if w0 >= -0.005 && w1 >= -0.005 && w2 >= -0.005 {
+                        let dst = &mut row[px_i as usize];
+                        if draw_wire {
+                            let d0 = w0 * tri.area_abs * tri.inv_len_bc;
+                            let d1 = w1 * tri.area_abs * tri.inv_len_ca;
+                            let d2 = w2 * tri.area_abs * tri.inv_len_ab;
+                            let min_d = d0.min(d1).min(d2);
+                            let edge = (1.0 - (min_d * (1.0 / 1.35))).clamp(0.0, 1.0) * wireframe;
+                            dst.r = to_u8(fill_r * (1.0 - edge) + 255.0 * edge * 0.85);
+                            dst.g = to_u8(fill_g * (1.0 - edge) + 255.0 * edge * 0.85);
+                            dst.b = to_u8(fill_b * (1.0 - edge) + 255.0 * edge * 0.85);
+                        } else {
+                            dst.r = fill[0];
+                            dst.g = fill[1];
+                            dst.b = fill[2];
+                        }
+                    }
+                    w0 += dw0_dx;
+                    w1 += dw1_dx;
+                }
+            }
+        }
+    });
 
     Surface::from_pixels(input.width(), input.height(), out).expect("low_poly size")
 }
@@ -1422,7 +1519,7 @@ impl NormShape {
     }
 }
 
-/// Evaluates optimal shape color analytically and returns `(color, delta_error)`.
+/// Evaluates optimal shape color analytically and returns `(color, delta_error)` in a single pass.
 fn eval_shape_candidate(
     shape: &NormShape,
     target: &[[f32; 3]],
@@ -1433,13 +1530,14 @@ fn eval_shape_candidate(
     let (x0, y0, x1, y1) = shape.bounds_px(gw, gh);
     let inv_w = 1.0 / (gw - 1).max(1) as f32;
     let inv_h = 1.0 / (gh - 1).max(1) as f32;
-    let alpha = shape.opacity;
-    let inv_a = 1.0 / alpha.max(0.01);
+    let alpha = shape.opacity as f64;
+    let inv_a = 1.0 / shape.opacity.max(0.01) as f64;
 
-    let mut sum_r = 0.0_f32;
-    let mut sum_g = 0.0_f32;
-    let mut sum_b = 0.0_f32;
-    let mut count = 0.0_f32;
+    let mut sum_c = [0.0_f64; 3];
+    let mut sum_c2 = [0.0_f64; 3];
+    let mut sum_d = [0.0_f64; 3];
+    let mut sum_dc = [0.0_f64; 3];
+    let mut count = 0u64;
 
     for y in y0..=y1 {
         let ny = y as f32 * inv_h;
@@ -1449,41 +1547,52 @@ fn eval_shape_candidate(
             if shape.contains(nx, ny) {
                 let t = target[row + x];
                 let c = current[row + x];
-                sum_r += (t[0] - c[0]) * inv_a + c[0];
-                sum_g += (t[1] - c[1]) * inv_a + c[1];
-                sum_b += (t[2] - c[2]) * inv_a + c[2];
-                count += 1.0;
+                let c0 = f64::from(c[0]);
+                let c1 = f64::from(c[1]);
+                let c2 = f64::from(c[2]);
+                let d0 = f64::from(t[0]) - c0;
+                let d1 = f64::from(t[1]) - c1;
+                let d2 = f64::from(t[2]) - c2;
+                sum_c[0] += c0;
+                sum_c[1] += c1;
+                sum_c[2] += c2;
+                sum_c2[0] += c0 * c0;
+                sum_c2[1] += c1 * c1;
+                sum_c2[2] += c2 * c2;
+                sum_d[0] += d0;
+                sum_d[1] += d1;
+                sum_d[2] += d2;
+                sum_dc[0] += d0 * c0;
+                sum_dc[1] += d1 * c1;
+                sum_dc[2] += d2 * c2;
+                count += 1;
             }
         }
     }
-    if count < 1.0 {
+    if count == 0 {
         return ([128, 128, 128], 0.0);
     }
-    let col = [
-        (sum_r / count).clamp(0.0, 255.0),
-        (sum_g / count).clamp(0.0, 255.0),
-        (sum_b / count).clamp(0.0, 255.0),
-    ];
+    let n = count as f64;
+    let inv_n = 1.0 / n;
+    let a2 = alpha * alpha;
+    let two_a = 2.0 * alpha;
 
-    let mut delta = 0.0_f32;
-    for y in y0..=y1 {
-        let ny = y as f32 * inv_h;
-        let row = y * gw;
-        for x in x0..=x1 {
-            let nx = x as f32 * inv_w;
-            if shape.contains(nx, ny) {
-                let t = target[row + x];
-                let c = current[row + x];
-                let nr = c[0] + (col[0] - c[0]) * alpha;
-                let ng = c[1] + (col[1] - c[1]) * alpha;
-                let nb = c[2] + (col[2] - c[2]) * alpha;
-                let old_e = (t[0] - c[0]).powi(2) + (t[1] - c[1]).powi(2) + (t[2] - c[2]).powi(2);
-                let new_e = (t[0] - nr).powi(2) + (t[1] - ng).powi(2) + (t[2] - nb).powi(2);
-                delta += new_e - old_e;
-            }
-        }
+    let mut col = [0.0_f64; 3];
+    let mut delta = 0.0_f64;
+    for k in 0..3 {
+        let q = ((sum_d[k] * inv_a + sum_c[k]) * inv_n).clamp(0.0, 255.0);
+        col[k] = q;
+        delta += a2 * (n * q * q - 2.0 * q * sum_c[k] + sum_c2[k])
+            - two_a * (q * sum_d[k] - sum_dc[k]);
     }
-    ([to_u8(col[0]), to_u8(col[1]), to_u8(col[2])], delta)
+    (
+        [
+            to_u8(col[0] as f32),
+            to_u8(col[1] as f32),
+            to_u8(col[2] as f32),
+        ],
+        delta as f32,
+    )
 }
 
 /// Iteratively reconstructs the image from triangles, ellipses, or rectangles using

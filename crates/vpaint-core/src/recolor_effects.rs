@@ -222,23 +222,28 @@ pub fn gradient_map(
     }
     let lut = cached_gradient_lut(positions, colors);
     let mut out = input.clone();
+    let chunk = 4096usize;
     if amount == 255 {
-        for pixel in out.pixels_mut() {
-            let mapped = lut[super::effects::luma_byte(pixel.r, pixel.g, pixel.b) as usize];
-            *pixel = mapped.with_alpha(pixel.a);
-        }
+        crate::parallel::par_chunks_mut(out.pixels_mut(), chunk, |_, slice| {
+            for pixel in slice {
+                let mapped = lut[super::effects::luma_byte(pixel.r, pixel.g, pixel.b) as usize];
+                *pixel = mapped.with_alpha(pixel.a);
+            }
+        });
     } else {
-        for pixel in out.pixels_mut() {
-            let original = *pixel;
-            let luma = super::effects::luma_byte(pixel.r, pixel.g, pixel.b) as usize;
-            let mapped = lut[luma];
-            *pixel = Rgba8::new(
-                super::effects::blend_byte(original.r, mapped.r, amount),
-                super::effects::blend_byte(original.g, mapped.g, amount),
-                super::effects::blend_byte(original.b, mapped.b, amount),
-                original.a,
-            );
-        }
+        crate::parallel::par_chunks_mut(out.pixels_mut(), chunk, |_, slice| {
+            for pixel in slice {
+                let original = *pixel;
+                let luma = super::effects::luma_byte(pixel.r, pixel.g, pixel.b) as usize;
+                let mapped = lut[luma];
+                *pixel = Rgba8::new(
+                    super::effects::blend_byte(original.r, mapped.r, amount),
+                    super::effects::blend_byte(original.g, mapped.g, amount),
+                    super::effects::blend_byte(original.b, mapped.b, amount),
+                    original.a,
+                );
+            }
+        });
     }
     out
 }
@@ -267,39 +272,50 @@ pub fn oklch_tint(
     if strength == 0.0 || input.is_empty() {
         return out;
     }
+    let chroma_ratio = chroma / OKLCH_DEFAULT_CHROMA;
+    let pixels = out.pixels_mut();
+    let total = pixels.len();
+    let workers = crate::parallel::worker_count(total, total.div_ceil(4096));
+    let chunk_len = if workers <= 1 {
+        total
+    } else {
+        total.div_ceil(workers * 2).max(4096)
+    };
     const CACHE_SIZE: usize = 4096;
-    let mut cache_keys = vec![u32::MAX; CACHE_SIZE];
-    let mut cache_values = vec![Rgba8::BLACK; CACHE_SIZE];
-    for pixel in out.pixels_mut() {
-        let original = *pixel;
-        let key = (original.r as u32) << 16 | (original.g as u32) << 8 | original.b as u32;
-        let slot = (key.wrapping_mul(0x9E37_79B1) as usize >> 16) & (CACHE_SIZE - 1);
-        if cache_keys[slot] == key {
-            *pixel = cache_values[slot].with_alpha(original.a);
-            continue;
-        }
-        let lab = rgba_to_oklab(original);
-        let original_chroma = lab[1].hypot(lab[2]);
-        let neutral = original_chroma <= threshold;
-        let mapped = if neutrals_only && !neutral {
-            original
-        } else {
-            let target_chroma = if neutral {
-                let knee = smoothstep01(lab[0] / 0.04) * smoothstep01((1.0 - lab[0]) / 0.04);
-                chroma * knee
+    crate::parallel::par_chunks_mut(pixels, chunk_len, |_, slice| {
+        let mut cache_keys = vec![u32::MAX; CACHE_SIZE];
+        let mut cache_values = vec![Rgba8::BLACK; CACHE_SIZE];
+        for pixel in slice {
+            let original = *pixel;
+            let key = (original.r as u32) << 16 | (original.g as u32) << 8 | original.b as u32;
+            let slot = (key.wrapping_mul(0x9E37_79B1) as usize >> 16) & (CACHE_SIZE - 1);
+            if cache_keys[slot] == key {
+                *pixel = cache_values[slot].with_alpha(original.a);
+                continue;
+            }
+            let lab = rgba_to_oklab(original);
+            let original_chroma = lab[1].hypot(lab[2]);
+            let neutral = original_chroma <= threshold;
+            let mapped = if neutrals_only && !neutral {
+                original
             } else {
-                original_chroma * (chroma / OKLCH_DEFAULT_CHROMA)
+                let target_chroma = if neutral {
+                    let knee = smoothstep01(lab[0] / 0.04) * smoothstep01((1.0 - lab[0]) / 0.04);
+                    chroma * knee
+                } else {
+                    original_chroma * chroma_ratio
+                };
+                let target_a = target_chroma * hue_cos;
+                let target_b = target_chroma * hue_sin;
+                let a = lab[1] + (target_a - lab[1]) * strength;
+                let b = lab[2] + (target_b - lab[2]) * strength;
+                oklab_to_rgba_gamut([lab[0], a, b])
             };
-            let target_a = target_chroma * hue_cos;
-            let target_b = target_chroma * hue_sin;
-            let a = lab[1] + (target_a - lab[1]) * strength;
-            let b = lab[2] + (target_b - lab[2]) * strength;
-            oklab_to_rgba_gamut([lab[0], a, b])
-        };
-        cache_keys[slot] = key;
-        cache_values[slot] = mapped;
-        *pixel = mapped.with_alpha(original.a);
-    }
+            cache_keys[slot] = key;
+            cache_values[slot] = mapped;
+            *pixel = mapped.with_alpha(original.a);
+        }
+    });
     out
 }
 
@@ -312,6 +328,7 @@ pub const PALETTE_MAP_DEFAULT_COLORS: [Rgba8; 6] = [
     Rgba8::WHITE,
 ];
 
+#[inline]
 fn blend_rgb_strength(original: Rgba8, mapped: Rgba8, strength: f32) -> Rgba8 {
     let mix = |a: u8, b: u8| {
         (a as f32 + (b as f32 - a as f32) * strength)
@@ -351,66 +368,76 @@ pub fn palette_map(
     let inv_chroma_l = 1.0 / 0.30;
     let inv_chroma_ab = 1.0 / 0.02;
     let inv_softness = 1.0 / (0.002 + softness * 0.20);
-    // Direct-mapped cache: many images have large flat regions, so caching the
+    // Direct-mapped cache per band: many images have large flat regions, so caching the
     // mapped output for repeated RGB keys avoids the expensive OkLab roundtrip.
+    let pixels = out.pixels_mut();
+    let total = pixels.len();
+    let workers = crate::parallel::worker_count(total, total.div_ceil(4096));
+    let chunk_len = if workers <= 1 {
+        total
+    } else {
+        total.div_ceil(workers * 2).max(4096)
+    };
     const CACHE_SIZE: usize = 8192;
-    let mut cache_keys = vec![u32::MAX; CACHE_SIZE];
-    let mut cache_values = vec![Rgba8::BLACK; CACHE_SIZE];
-    for pixel in out.pixels_mut() {
-        let original = *pixel;
-        let key = (original.r as u32) << 16 | (original.g as u32) << 8 | original.b as u32;
-        let slot = (key.wrapping_mul(0x9E37_79B1) as usize >> 16) & (CACHE_SIZE - 1);
-        let mapped = if cache_keys[slot] == key {
-            cache_values[slot]
-        } else {
-            let lab = color_oklab(original);
-            let neutral = lab[1] * lab[1] + lab[2] * lab[2] <= 0.02 * 0.02;
-            let mut distances = [0.0_f32; 6];
-            for (index, candidate) in palette.iter().enumerate() {
-                let dl = lab[0] - candidate[0];
-                distances[index] = if neutral {
-                    let t = dl * inv_neutral;
-                    t * t
-                } else {
-                    let tl = dl * inv_chroma_l;
-                    let da = lab[1] - candidate[1];
-                    let db = lab[2] - candidate[2];
-                    tl * tl + (da * da + db * db) * inv_chroma_ab
-                };
-            }
-            let minimum = distances.iter().copied().fold(f32::INFINITY, f32::min);
-            let mut weights = [0.0_f32; 6];
-            let mut total = 0.0_f32;
-            for index in 0..6 {
-                let weight = (-(distances[index] - minimum) * inv_softness).exp();
-                weights[index] = weight;
-                total += weight;
-            }
-            if total <= f32::EPSILON {
-                let nearest = (0..6)
-                    .min_by(|a, b| distances[*a].total_cmp(&distances[*b]))
-                    .unwrap_or(0);
-                weights[nearest] = 1.0;
-                total = 1.0;
-            }
-            let inv_total = 1.0 / total;
-            let mut mapped = [0.0_f32; 3];
-            for (index, candidate) in palette.iter().enumerate() {
-                let w = weights[index] * inv_total;
-                mapped[0] += candidate[0] * w;
-                mapped[1] += candidate[1] * w;
-                mapped[2] += candidate[2] * w;
-            }
-            if preserve_luminance {
-                mapped[0] = lab[0];
-            }
-            let mapped = oklab_to_rgba_gamut(mapped);
-            cache_keys[slot] = key;
-            cache_values[slot] = mapped;
-            mapped
-        };
-        *pixel = blend_rgb_strength(original, mapped, strength);
-    }
+    crate::parallel::par_chunks_mut(pixels, chunk_len, |_, slice| {
+        let mut cache_keys = vec![u32::MAX; CACHE_SIZE];
+        let mut cache_values = vec![Rgba8::BLACK; CACHE_SIZE];
+        for pixel in slice {
+            let original = *pixel;
+            let key = (original.r as u32) << 16 | (original.g as u32) << 8 | original.b as u32;
+            let slot = (key.wrapping_mul(0x9E37_79B1) as usize >> 16) & (CACHE_SIZE - 1);
+            let mapped = if cache_keys[slot] == key {
+                cache_values[slot]
+            } else {
+                let lab = color_oklab(original);
+                let neutral = lab[1] * lab[1] + lab[2] * lab[2] <= 0.02 * 0.02;
+                let mut distances = [0.0_f32; 6];
+                for (index, candidate) in palette.iter().enumerate() {
+                    let dl = lab[0] - candidate[0];
+                    distances[index] = if neutral {
+                        let t = dl * inv_neutral;
+                        t * t
+                    } else {
+                        let tl = dl * inv_chroma_l;
+                        let da = lab[1] - candidate[1];
+                        let db = lab[2] - candidate[2];
+                        tl * tl + (da * da + db * db) * inv_chroma_ab
+                    };
+                }
+                let minimum = distances.iter().copied().fold(f32::INFINITY, f32::min);
+                let mut weights = [0.0_f32; 6];
+                let mut total_w = 0.0_f32;
+                for index in 0..6 {
+                    let weight = (-(distances[index] - minimum) * inv_softness).exp();
+                    weights[index] = weight;
+                    total_w += weight;
+                }
+                if total_w <= f32::EPSILON {
+                    let nearest = (0..6)
+                        .min_by(|a, b| distances[*a].total_cmp(&distances[*b]))
+                        .unwrap_or(0);
+                    weights[nearest] = 1.0;
+                    total_w = 1.0;
+                }
+                let inv_total = 1.0 / total_w;
+                let mut mapped = [0.0_f32; 3];
+                for (index, candidate) in palette.iter().enumerate() {
+                    let w = weights[index] * inv_total;
+                    mapped[0] += candidate[0] * w;
+                    mapped[1] += candidate[1] * w;
+                    mapped[2] += candidate[2] * w;
+                }
+                if preserve_luminance {
+                    mapped[0] = lab[0];
+                }
+                let mapped = oklab_to_rgba_gamut(mapped);
+                cache_keys[slot] = key;
+                cache_values[slot] = mapped;
+                mapped
+            };
+            *pixel = blend_rgb_strength(original, mapped, strength);
+        }
+    });
     out
 }
 
@@ -452,36 +479,53 @@ pub fn color_transfer(
         return out;
     }
     let source = reference_moments(input);
-    for pixel in out.pixels_mut() {
-        let original = *pixel;
-        let mut lab = color_oklab(original);
-        let start = usize::from(preserve_luminance);
-        for channel in start..3 {
-            let source_mean = if source[channel].is_finite() {
-                source[channel]
-            } else {
-                0.0
-            };
-            let source_std = if source[channel + 3].is_finite() {
-                source[channel + 3].abs().max(0.02)
-            } else {
-                0.02
-            };
-            let target_mean = if target[channel].is_finite() {
-                target[channel]
-            } else {
-                source_mean
-            };
-            let target_std = if target[channel + 3].is_finite() {
-                target[channel + 3].abs().clamp(0.0, 1.0)
-            } else {
-                source_std
-            };
-            lab[channel] = (lab[channel] - source_mean) / source_std * target_std + target_mean;
-        }
-        let mapped = oklab_to_rgba_gamut(lab);
-        *pixel = blend_rgb_strength(original, mapped, strength);
+    let start = usize::from(preserve_luminance);
+    let mut src_mean = [0.0_f32; 3];
+    let mut inv_src_std = [1.0_f32; 3];
+    let mut tgt_mean = [0.0_f32; 3];
+    let mut tgt_std = [1.0_f32; 3];
+    for channel in start..3 {
+        let sm = if source[channel].is_finite() {
+            source[channel]
+        } else {
+            0.0
+        };
+        let ss = if source[channel + 3].is_finite() {
+            source[channel + 3].abs().max(0.02)
+        } else {
+            0.02
+        };
+        let tm = if target[channel].is_finite() {
+            target[channel]
+        } else {
+            sm
+        };
+        let ts = if target[channel + 3].is_finite() {
+            target[channel + 3].abs().clamp(0.0, 1.0)
+        } else {
+            ss
+        };
+        src_mean[channel] = sm;
+        inv_src_std[channel] = 1.0 / ss;
+        tgt_mean[channel] = tm;
+        tgt_std[channel] = ts;
     }
+    let scale = [
+        tgt_std[0] * inv_src_std[0],
+        tgt_std[1] * inv_src_std[1],
+        tgt_std[2] * inv_src_std[2],
+    ];
+    crate::parallel::par_chunks_mut(out.pixels_mut(), 4096, |_, slice| {
+        for pixel in slice {
+            let original = *pixel;
+            let mut lab = color_oklab(original);
+            for channel in start..3 {
+                lab[channel] = (lab[channel] - src_mean[channel]) * scale[channel] + tgt_mean[channel];
+            }
+            let mapped = oklab_to_rgba_gamut(lab);
+            *pixel = blend_rgb_strength(original, mapped, strength);
+        }
+    });
     out
 }
 
@@ -503,13 +547,15 @@ const fn identity_quantiles() -> [[u8; REFERENCE_QUANTILE_COUNT]; 3] {
 
 pub const IDENTITY_QUANTILES: [[u8; REFERENCE_QUANTILE_COUNT]; 3] = identity_quantiles();
 
+#[inline]
 fn encode_lab_channel(value: f32, channel: usize) -> u8 {
     let value = if channel == 0 { value } else { value + 0.5 };
     (value.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
+#[inline]
 fn decode_lab_channel(value: u8, channel: usize) -> f32 {
-    let value = value as f32 / 255.0;
+    let value = value as f32 * (1.0 / 255.0);
     if channel == 0 { value } else { value - 0.5 }
 }
 
@@ -618,17 +664,19 @@ pub fn histogram_match(
         histogram_mapping(&source[1], &target[1]),
         histogram_mapping(&source[2], &target[2]),
     ];
-    for pixel in out.pixels_mut() {
-        let original = *pixel;
-        let lab = color_oklab(original);
-        let mut mapped = [0.0_f32; 3];
-        for channel in 0..3 {
-            let encoded = encode_lab_channel(lab[channel], channel);
-            mapped[channel] = decode_lab_channel(mappings[channel][encoded as usize], channel);
+    crate::parallel::par_chunks_mut(out.pixels_mut(), 4096, |_, slice| {
+        for pixel in slice {
+            let original = *pixel;
+            let lab = color_oklab(original);
+            let mut mapped = [0.0_f32; 3];
+            for channel in 0..3 {
+                let encoded = encode_lab_channel(lab[channel], channel);
+                mapped[channel] = decode_lab_channel(mappings[channel][encoded as usize], channel);
+            }
+            let mapped = oklab_to_rgba_gamut(mapped);
+            *pixel = blend_rgb_strength(original, mapped, strength);
         }
-        let mapped = oklab_to_rgba_gamut(mapped);
-        *pixel = blend_rgb_strength(original, mapped, strength);
-    }
+    });
     out
 }
 
@@ -645,11 +693,13 @@ pub fn selective_chroma(
 ) -> Surface {
     let source_hue = sanitize_oklch_hue(source_hue);
     let target_hue = sanitize_oklch_hue(target_hue).to_radians();
+    let (target_sin, target_cos) = target_hue.sin_cos();
     let width = if hue_width.is_finite() {
         hue_width.clamp(1.0, 180.0)
     } else {
         30.0
     };
+    let inv_width = 1.0 / width;
     let scale = if chroma_scale.is_finite() {
         chroma_scale.clamp(0.0, 2.0)
     } else {
@@ -661,28 +711,29 @@ pub fn selective_chroma(
     if strength == 0.0 || input.is_empty() {
         return out;
     }
-    for pixel in out.pixels_mut() {
-        let original = *pixel;
-        let lab = color_oklab(original);
-        let chroma = lab[1].hypot(lab[2]);
-        if chroma <= threshold {
-            continue;
+    crate::parallel::par_chunks_mut(out.pixels_mut(), 4096, |_, slice| {
+        for pixel in slice {
+            let original = *pixel;
+            let lab = color_oklab(original);
+            let chroma = lab[1].hypot(lab[2]);
+            if chroma <= threshold {
+                continue;
+            }
+            let hue = lab[2].atan2(lab[1]).to_degrees().rem_euclid(360.0);
+            let raw_dist = (hue - source_hue).abs();
+            let distance = raw_dist.min(360.0 - raw_dist);
+            if distance >= width {
+                continue;
+            }
+            let t = 1.0 - distance * inv_width;
+            let weight = t * t * (3.0 - 2.0 * t) * strength;
+            let target_c = chroma * scale;
+            let a = lab[1] + (target_c * target_cos - lab[1]) * weight;
+            let b = lab[2] + (target_c * target_sin - lab[2]) * weight;
+            let mapped = oklab_to_rgba_gamut([lab[0], a, b]);
+            *pixel = mapped.with_alpha(original.a);
         }
-        let hue = lab[2].atan2(lab[1]).to_degrees().rem_euclid(360.0);
-        let distance = (hue - source_hue)
-            .abs()
-            .min(360.0 - (hue - source_hue).abs());
-        if distance >= width {
-            continue;
-        }
-        let t = 1.0 - distance / width;
-        let weight = t * t * (3.0 - 2.0 * t) * strength;
-        let target_c = chroma * scale;
-        let a = lab[1] + (target_c * target_hue.cos() - lab[1]) * weight;
-        let b = lab[2] + (target_c * target_hue.sin() - lab[2]) * weight;
-        let mapped = oklab_to_rgba_gamut([lab[0], a, b]);
-        *pixel = mapped.with_alpha(original.a);
-    }
+    });
     out
 }
 

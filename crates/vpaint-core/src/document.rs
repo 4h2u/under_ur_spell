@@ -471,10 +471,11 @@ pub fn transform_surface_freeform_xy(
     }
     let perspective_k = perspective / (width / 2.0).max(1.0);
     let mut out = Surface::transparent(out_width, out_height);
+    let out_pixels = out.pixels_mut();
     for y in 0..out_height {
         let ty = y as f32 + 0.5 - target_cy;
         let start = y as usize * out_width as usize;
-        let row = &mut out.pixels_mut()[start..start + out_width as usize];
+        let row = &mut out_pixels[start..start + out_width as usize];
         for (x, slot) in row.iter_mut().enumerate() {
             let tx = x as f32 + 0.5 - target_cx;
             let (u, v) = if perspective == 0.0 {
@@ -688,24 +689,76 @@ fn composite_over(
     }
     let src_px = source.pixels();
     let full_opacity = opacity >= 1.0;
-    let opaque_normal = blend_mode == BlendMode::Normal && full_opacity;
+    let is_normal = blend_mode == BlendMode::Normal;
+    let opaque_normal = is_normal && full_opacity;
     crate::parallel::par_rows_mut(destination.pixels_mut(), w, h, |y, dst_row| {
         let src_row = &src_px[y * w..(y + 1) * w];
-        for (dst, &raw_src) in dst_row.iter_mut().zip(src_row) {
-            if raw_src.a == 0 {
-                continue;
+        match greyout {
+            None if opaque_normal => {
+                for (dst, &src) in dst_row.iter_mut().zip(src_row) {
+                    if src.a == 0 {
+                        continue;
+                    }
+                    if src.a == 255 || dst.a == 0 {
+                        *dst = src;
+                    } else {
+                        *dst = blend_over(*dst, src, BlendMode::Normal, 1.0);
+                    }
+                }
             }
-            let src = match greyout {
-                Some(color) => crate::blend::greyout_pixel(raw_src, color),
-                None => raw_src,
-            };
-            if (opaque_normal && src.a == 255) || (full_opacity && dst.a == 0) {
-                *dst = src;
-            } else if dst.a == 0 {
-                let out_a = ((f32::from(src.a) / 255.0) * opacity * 255.0).round() as u8;
-                *dst = Rgba8::new(src.r, src.g, src.b, out_a);
-            } else {
-                *dst = blend_over(*dst, src, blend_mode, opacity);
+            None if is_normal => {
+                for (dst, &src) in dst_row.iter_mut().zip(src_row) {
+                    if src.a == 0 {
+                        continue;
+                    }
+                    if dst.a == 0 {
+                        let out_a = ((f32::from(src.a) * (1.0 / 255.0)) * opacity * 255.0).round() as u8;
+                        *dst = Rgba8::new(src.r, src.g, src.b, out_a);
+                    } else {
+                        *dst = blend_over(*dst, src, BlendMode::Normal, opacity);
+                    }
+                }
+            }
+            None if full_opacity => {
+                for (dst, &src) in dst_row.iter_mut().zip(src_row) {
+                    if src.a == 0 {
+                        continue;
+                    }
+                    if dst.a == 0 {
+                        *dst = src;
+                    } else {
+                        *dst = blend_over(*dst, src, blend_mode, 1.0);
+                    }
+                }
+            }
+            None => {
+                for (dst, &src) in dst_row.iter_mut().zip(src_row) {
+                    if src.a == 0 {
+                        continue;
+                    }
+                    if dst.a == 0 {
+                        let out_a = ((f32::from(src.a) * (1.0 / 255.0)) * opacity * 255.0).round() as u8;
+                        *dst = Rgba8::new(src.r, src.g, src.b, out_a);
+                    } else {
+                        *dst = blend_over(*dst, src, blend_mode, opacity);
+                    }
+                }
+            }
+            Some(color) => {
+                for (dst, &raw_src) in dst_row.iter_mut().zip(src_row) {
+                    if raw_src.a == 0 {
+                        continue;
+                    }
+                    let src = crate::blend::greyout_pixel(raw_src, color);
+                    if (opaque_normal && src.a == 255) || (full_opacity && dst.a == 0) {
+                        *dst = src;
+                    } else if dst.a == 0 {
+                        let out_a = ((f32::from(src.a) * (1.0 / 255.0)) * opacity * 255.0).round() as u8;
+                        *dst = Rgba8::new(src.r, src.g, src.b, out_a);
+                    } else {
+                        *dst = blend_over(*dst, src, blend_mode, opacity);
+                    }
+                }
             }
         }
     });
