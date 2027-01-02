@@ -477,3 +477,11 @@ CPU reference, also with `--device gpu`.
 | Line Modulation Dither | `{"line_mod_dither":{"style":1,"spacing":6,"angle_deg":0.0,"contrast":1.25,"color":false,"amount":1.0}}` | yes |
 | Glitch Dither | `{"glitch_dither":{"levels":3,"block_jitter":0.55,"channel_offset":4,"bitplane_drop":1,"amount":1.0,"seed":1}}` | yes |
 | Error Diffusion (JJN/Stucki) | `{"error_diffuse_dither":{"kernel":0,"levels":2,"serpentine":true,"color":false,"amount":1.0}}` | yes |
+| Rutt-Etra Scanlines | `{"rutt_etra":{"line_spacing":6,"depth":36.0,"tilt_deg":22.0,"yaw_deg":0.0,"line_thickness":1,"style":0,"bg_fade":0.15}}` | yes |
+| Sonification (Audio DSP) | `{"sonification":{"dsp_mode":0,"intensity":0.65,"delay_ms":24,"channel_mode":0,"mix":1.0}}` | yes |
+| Delaunay Low-Poly | `{"low_poly":{"point_count":400,"edge_bias":0.75,"wireframe":0.0,"seed":42}}` | yes |
+| Flow-Field Line Art | `{"flow_field_art":{"agent_count":800,"steps":60,"line_width":1.2,"flow_mode":0,"backdrop":0,"seed":7}}` | yes |
+| Primitive Shape Reconstruct | `{"primitive_shapes":{"shape_count":120,"shape_kind":0,"opacity":0.65,"seed":1}}` | yes |
+| Keyed Pixel Encrypt | `{"pixel_encrypt":{"key":1337,"block_size":16,"mode":0,"decrypt":false}}` | yes |
+| C64 Attribute-Cell Dither | `{"c64_dither":{"mode":0,"dither":0,"dither_strength":0.75}}` | yes |
+| Raw Stride / Format Bend | `{"raw_format_bend":{"format_mode":0,"byte_offset":0,"stride_skew":0,"mix":1.0}}` | yes |

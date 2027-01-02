@@ -644,6 +644,72 @@ pub(crate) fn effect_spec_summary(spec: &EffectSpec) -> String {
             let k = ["JJN", "Stucki", "SierraLite", "Burkes"][(kernel as usize).min(3)];
             format!("{k}, {levels}lv{}", if color { " RGB" } else { "" })
         }
+        EffectSpec::RuttEtra {
+            line_spacing,
+            depth,
+            style,
+            ..
+        } => {
+            let s = ["CRT", "Wire", "Neon"][(style as usize).min(2)];
+            format!("{s}, sp {line_spacing}px, d {depth:.0}")
+        }
+        EffectSpec::Sonification {
+            dsp_mode,
+            intensity,
+            delay_ms,
+            ..
+        } => {
+            let m = ["Echo", "Phaser", "Reverb", "Filter", "Crush"][(dsp_mode as usize).min(4)];
+            format!("{m}, {:.0}%, {delay_ms}ms", intensity * 100.0)
+        }
+        EffectSpec::LowPoly {
+            point_count,
+            wireframe,
+            ..
+        } => format!("{point_count}pts, wire {:.0}%", wireframe * 100.0),
+        EffectSpec::FlowFieldArt {
+            agent_count,
+            steps,
+            flow_mode,
+            ..
+        } => {
+            let m = ["Edge", "Grad", "Curl"][(flow_mode as usize).min(2)];
+            format!("{m}, {agent_count}ag×{steps}")
+        }
+        EffectSpec::PrimitiveShapes {
+            shape_count,
+            shape_kind,
+            ..
+        } => {
+            let k = ["Tri", "Ell", "Rect", "Mix"][(shape_kind as usize).min(3)];
+            format!("{shape_count} {k}")
+        }
+        EffectSpec::PixelEncrypt {
+            key,
+            block_size,
+            mode,
+            decrypt,
+        } => {
+            let m = ["Blk", "RC", "XOR"][(mode as usize).min(2)];
+            format!(
+                "{} {m} k={key} b={block_size}",
+                if decrypt { "Dec" } else { "Enc" }
+            )
+        }
+        EffectSpec::C64Dither { mode, dither, .. } => {
+            let hw = ["C64-HR", "C64-MC", "ZX"][(mode as usize).min(2)];
+            let d = ["Bayer", "FS", "Near"][(dither as usize).min(2)];
+            format!("{hw} {d}")
+        }
+        EffectSpec::RawFormatBend {
+            format_mode,
+            byte_offset,
+            stride_skew,
+            ..
+        } => {
+            let f = ["YUV", "565", "YUYV", "Planar"][(format_mode as usize).min(3)];
+            format!("{f} off={byte_offset} skew={stride_skew}")
+        }
     }
 }
 
@@ -2614,6 +2680,181 @@ pub(crate) fn edit_effect_spec_ui(ui: &mut egui::Ui, spec: &mut EffectSpec) -> b
             changed |= ui.checkbox(color, "Color (RGB)").changed();
             changed |= ui.add(egui::Slider::new(amount, 0.0_f32..=1.0_f32).text("Amount")).changed();
         }
+        EffectSpec::RuttEtra {
+            line_spacing,
+            depth,
+            tilt_deg,
+            yaw_deg,
+            line_thickness,
+            style,
+            bg_fade,
+        } => {
+            use vpaint_core::generative_glitch_effects as g;
+            let styles = ["Occluded CRT", "Wireframe Additive", "Neon Phosphor"];
+            egui::ComboBox::from_id_salt("mcp_rutt_etra_style")
+                .selected_text(styles[(*style as usize).min(2)])
+                .show_ui(ui, |ui| {
+                    for (i, l) in styles.iter().enumerate() {
+                        changed |= ui.selectable_value(style, i as u8, *l).changed();
+                    }
+                });
+            changed |= ui.add(egui::Slider::new(line_spacing, g::RUTT_ETRA_MIN_SPACING..=g::RUTT_ETRA_MAX_SPACING).text("Spacing")).changed();
+            changed |= ui.add(egui::Slider::new(depth, g::RUTT_ETRA_MIN_DEPTH..=g::RUTT_ETRA_MAX_DEPTH).text("Depth")).changed();
+            changed |= ui.add(egui::Slider::new(tilt_deg, g::RUTT_ETRA_MIN_TILT..=g::RUTT_ETRA_MAX_TILT).text("Tilt")).changed();
+            changed |= ui.add(egui::Slider::new(yaw_deg, g::RUTT_ETRA_MIN_YAW..=g::RUTT_ETRA_MAX_YAW).text("Yaw")).changed();
+            changed |= ui.add(egui::Slider::new(line_thickness, g::RUTT_ETRA_MIN_THICKNESS..=g::RUTT_ETRA_MAX_THICKNESS).text("Thickness")).changed();
+            changed |= ui.add(egui::Slider::new(bg_fade, 0.0_f32..=1.0_f32).text("Backdrop")).changed();
+        }
+        EffectSpec::Sonification {
+            dsp_mode,
+            intensity,
+            delay_ms,
+            channel_mode,
+            mix,
+        } => {
+            use vpaint_core::generative_glitch_effects as g;
+            let modes = ["Echo", "Phaser", "Reverb", "Filter", "BitCrush + RingMod"];
+            egui::ComboBox::from_id_salt("mcp_sonification_dsp")
+                .selected_text(modes[(*dsp_mode as usize).min(4)])
+                .show_ui(ui, |ui| {
+                    for (i, l) in modes.iter().enumerate() {
+                        changed |= ui.selectable_value(dsp_mode, i as u8, *l).changed();
+                    }
+                });
+            let chs = ["Planar RGB", "Interleaved RGB", "Luma Only"];
+            egui::ComboBox::from_id_salt("mcp_sonification_ch")
+                .selected_text(chs[(*channel_mode as usize).min(2)])
+                .show_ui(ui, |ui| {
+                    for (i, l) in chs.iter().enumerate() {
+                        changed |= ui.selectable_value(channel_mode, i as u8, *l).changed();
+                    }
+                });
+            changed |= ui.add(egui::Slider::new(intensity, 0.0_f32..=1.0_f32).text("Intensity")).changed();
+            changed |= ui.add(egui::Slider::new(delay_ms, g::SONIFICATION_MIN_DELAY_MS..=g::SONIFICATION_MAX_DELAY_MS).text("Delay ms")).changed();
+            changed |= ui.add(egui::Slider::new(mix, 0.0_f32..=1.0_f32).text("Mix")).changed();
+        }
+        EffectSpec::LowPoly {
+            point_count,
+            edge_bias,
+            wireframe,
+            seed,
+        } => {
+            use vpaint_core::generative_glitch_effects as g;
+            changed |= ui.add(egui::Slider::new(point_count, g::LOW_POLY_MIN_POINTS..=g::LOW_POLY_MAX_POINTS).text("Points")).changed();
+            changed |= ui.add(egui::Slider::new(edge_bias, 0.0_f32..=1.0_f32).text("Edge bias")).changed();
+            changed |= ui.add(egui::Slider::new(wireframe, 0.0_f32..=1.0_f32).text("Wireframe")).changed();
+            changed |= ui.add(egui::DragValue::new(seed).prefix("Seed ")).changed();
+        }
+        EffectSpec::FlowFieldArt {
+            agent_count,
+            steps,
+            line_width,
+            flow_mode,
+            backdrop,
+            seed,
+        } => {
+            use vpaint_core::generative_glitch_effects as g;
+            let modes = ["Edge Tangent", "Gradient Flow", "Curl + Edge"];
+            egui::ComboBox::from_id_salt("mcp_flow_mode")
+                .selected_text(modes[(*flow_mode as usize).min(2)])
+                .show_ui(ui, |ui| {
+                    for (i, l) in modes.iter().enumerate() {
+                        changed |= ui.selectable_value(flow_mode, i as u8, *l).changed();
+                    }
+                });
+            let bgs = ["Dark", "Light", "Faded Original"];
+            egui::ComboBox::from_id_salt("mcp_flow_bg")
+                .selected_text(bgs[(*backdrop as usize).min(2)])
+                .show_ui(ui, |ui| {
+                    for (i, l) in bgs.iter().enumerate() {
+                        changed |= ui.selectable_value(backdrop, i as u8, *l).changed();
+                    }
+                });
+            changed |= ui.add(egui::Slider::new(agent_count, g::FLOW_FIELD_MIN_AGENTS..=g::FLOW_FIELD_MAX_AGENTS).text("Agents")).changed();
+            changed |= ui.add(egui::Slider::new(steps, g::FLOW_FIELD_MIN_STEPS..=g::FLOW_FIELD_MAX_STEPS).text("Steps")).changed();
+            changed |= ui.add(egui::Slider::new(line_width, g::FLOW_FIELD_MIN_WIDTH..=g::FLOW_FIELD_MAX_WIDTH).text("Width")).changed();
+            changed |= ui.add(egui::DragValue::new(seed).prefix("Seed ")).changed();
+        }
+        EffectSpec::PrimitiveShapes {
+            shape_count,
+            shape_kind,
+            opacity,
+            seed,
+        } => {
+            use vpaint_core::generative_glitch_effects as g;
+            let kinds = ["Triangles", "Ellipses", "Rectangles", "Mixed"];
+            egui::ComboBox::from_id_salt("mcp_prim_kind")
+                .selected_text(kinds[(*shape_kind as usize).min(3)])
+                .show_ui(ui, |ui| {
+                    for (i, l) in kinds.iter().enumerate() {
+                        changed |= ui.selectable_value(shape_kind, i as u8, *l).changed();
+                    }
+                });
+            changed |= ui.add(egui::Slider::new(shape_count, g::PRIMITIVE_MIN_SHAPES..=g::PRIMITIVE_MAX_SHAPES).text("Shapes")).changed();
+            changed |= ui.add(egui::Slider::new(opacity, g::PRIMITIVE_MIN_OPACITY..=g::PRIMITIVE_MAX_OPACITY).text("Opacity")).changed();
+            changed |= ui.add(egui::DragValue::new(seed).prefix("Seed ")).changed();
+        }
+        EffectSpec::PixelEncrypt {
+            key,
+            block_size,
+            mode,
+            decrypt,
+        } => {
+            use vpaint_core::generative_glitch_effects as g;
+            let modes = ["Block Permutation", "Row + Column", "Pixel + XOR"];
+            egui::ComboBox::from_id_salt("mcp_encrypt_mode")
+                .selected_text(modes[(*mode as usize).min(2)])
+                .show_ui(ui, |ui| {
+                    for (i, l) in modes.iter().enumerate() {
+                        changed |= ui.selectable_value(mode, i as u8, *l).changed();
+                    }
+                });
+            changed |= ui.add(egui::DragValue::new(key).range(0..=g::PIXEL_ENCRYPT_MAX_KEY).prefix("Key ")).changed();
+            changed |= ui.add(egui::Slider::new(block_size, g::PIXEL_ENCRYPT_MIN_BLOCK..=g::PIXEL_ENCRYPT_MAX_BLOCK).text("Block px")).changed();
+            changed |= ui.checkbox(decrypt, "Decrypt").changed();
+        }
+        EffectSpec::C64Dither {
+            mode,
+            dither,
+            dither_strength,
+        } => {
+            let hw = ["C64 Hi-Res", "C64 Multicolor", "ZX Spectrum"];
+            egui::ComboBox::from_id_salt("mcp_c64_mode")
+                .selected_text(hw[(*mode as usize).min(2)])
+                .show_ui(ui, |ui| {
+                    for (i, l) in hw.iter().enumerate() {
+                        changed |= ui.selectable_value(mode, i as u8, *l).changed();
+                    }
+                });
+            let algos = ["Bayer 4×4", "Floyd-Steinberg", "Nearest"];
+            egui::ComboBox::from_id_salt("mcp_c64_dither")
+                .selected_text(algos[(*dither as usize).min(2)])
+                .show_ui(ui, |ui| {
+                    for (i, l) in algos.iter().enumerate() {
+                        changed |= ui.selectable_value(dither, i as u8, *l).changed();
+                    }
+                });
+            changed |= ui.add(egui::Slider::new(dither_strength, 0.0_f32..=1.0_f32).text("Strength")).changed();
+        }
+        EffectSpec::RawFormatBend {
+            format_mode,
+            byte_offset,
+            stride_skew,
+            mix,
+        } => {
+            use vpaint_core::generative_glitch_effects as g;
+            let fmts = ["RGB24→YUV444", "RGB24→RGB565", "RGB24→YUYV", "Planar Shift"];
+            egui::ComboBox::from_id_salt("mcp_raw_fmt")
+                .selected_text(fmts[(*format_mode as usize).min(3)])
+                .show_ui(ui, |ui| {
+                    for (i, l) in fmts.iter().enumerate() {
+                        changed |= ui.selectable_value(format_mode, i as u8, *l).changed();
+                    }
+                });
+            changed |= ui.add(egui::Slider::new(byte_offset, g::RAW_FORMAT_MIN_OFFSET..=g::RAW_FORMAT_MAX_OFFSET).text("Offset")).changed();
+            changed |= ui.add(egui::Slider::new(stride_skew, g::RAW_FORMAT_MIN_SKEW..=g::RAW_FORMAT_MAX_SKEW).text("Skew")).changed();
+            changed |= ui.add(egui::Slider::new(mix, 0.0_f32..=1.0_f32).text("Mix")).changed();
+        }
     }
 
     if changed {
@@ -3052,7 +3293,7 @@ mod tests {
 
     #[test]
     fn mcp_all_effect_specs_have_category_and_display_name() {
-        assert_eq!(EffectSpec::ALL.len(), 130);
+        assert_eq!(EffectSpec::ALL.len(), 138);
         for spec in EffectSpec::ALL {
             let cat = effect_category(&spec);
             assert_ne!(

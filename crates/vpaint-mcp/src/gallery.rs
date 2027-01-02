@@ -201,6 +201,7 @@ pub fn category_presets(category: &str) -> Result<Vec<(String, EffectSpec)>, Str
             "line_mod_dither",
             "glitch_dither",
             "error_diffuse_dither",
+            "c64_dither",
         ],
         "color" => &[
             "sepia",
@@ -248,6 +249,9 @@ pub fn category_presets(category: &str) -> Result<Vec<(String, EffectSpec)>, Str
             "pixel_melt",
             "droste",
             "rolling_shutter",
+            "low_poly",
+            "flow_field_art",
+            "primitive_shapes",
         ],
         "retro" => &[
             "scanlines",
@@ -284,6 +288,10 @@ pub fn category_presets(category: &str) -> Result<Vec<(String, EffectSpec)>, Str
             "crt_phosphor",
             "interlace_tear",
             "ntsc_phase",
+            "rutt_etra",
+            "sonification",
+            "pixel_encrypt",
+            "raw_format_bend",
         ],
         "blur" => &[
             "gaussian_blur",

@@ -3248,6 +3248,8 @@ pub(crate) struct EditorApp {
     pub(crate) slice_params: SliceParams,
     pub(crate) glitch_dialogs: GlitchDialogs,
     pub(crate) glitch_art_dialogs: crate::glitch_art_ui::GlitchArtDialogs,
+    pub(crate) generative_glitch_dialogs: crate::generative_glitch_ui::GenerativeGlitchDialogs,
+    pub(crate) glitch_sweep: crate::glitch_sweep_ui::GlitchSweepState,
     pub(crate) show_thermal_dialog: bool,
     pub(crate) thermal_params: ThermalParams,
     pub(crate) show_mirror_dialog: bool,
@@ -4024,6 +4026,9 @@ impl EditorApp {
             slice_params: SliceParams::default(),
             glitch_dialogs: GlitchDialogs::default(),
             glitch_art_dialogs: crate::glitch_art_ui::GlitchArtDialogs::default(),
+            generative_glitch_dialogs:
+                crate::generative_glitch_ui::GenerativeGlitchDialogs::default(),
+            glitch_sweep: crate::glitch_sweep_ui::GlitchSweepState::default(),
             show_thermal_dialog: false,
             thermal_params: ThermalParams::default(),
             show_mirror_dialog: false,
@@ -5490,6 +5495,8 @@ impl EditorApp {
             || self.show_slice_dialog
             || self.glitch_dialogs.any_open()
             || self.glitch_art_dialogs.any_open()
+            || self.generative_glitch_dialogs.any_open()
+            || self.glitch_sweep.open
             || self.show_thermal_dialog
             || self.show_mirror_dialog
             || self.show_offset_dialog
@@ -5849,6 +5856,8 @@ impl EditorApp {
             self.show_slice_dialog = false;
             self.glitch_dialogs.close_all();
             self.glitch_art_dialogs.close_all();
+            self.generative_glitch_dialogs.close_all();
+            self.glitch_sweep.open = false;
             self.show_thermal_dialog = false;
             self.show_mirror_dialog = false;
             self.show_offset_dialog = false;

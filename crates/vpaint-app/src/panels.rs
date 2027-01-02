@@ -7247,6 +7247,12 @@ impl super::app::EditorApp {
                     }
 
                     ui.separator();
+                    if crate::theme::small_button(ui, "Sweep…")
+                        .on_hover_text("Generate animated glitch parameter sweep keyframes")
+                        .clicked()
+                    {
+                        self.open_glitch_sweep_dialog();
+                    }
                     if crate::theme::small_button(ui, "Export…")
                         .on_hover_text("Export GIF, APNG, WebP, or PNG sequence")
                         .clicked()

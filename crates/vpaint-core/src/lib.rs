@@ -24,6 +24,7 @@ pub mod content_fill;
 pub mod cube_lut;
 pub mod document;
 pub mod effects;
+pub mod generative_glitch_effects;
 pub mod geom;
 pub mod glitch_art_effects;
 pub mod glitch_effects;
@@ -215,8 +216,9 @@ pub use transform::{
 pub use krita_pro::{
     ActionMacro, EasingCurve, GamutMaskKind, MacroHotkey, MacroLayerAction, MacroSelectionAction,
     MacroStep, MacroViewAction, SurfaceF32, apply_gamut_mask, apply_gamut_mask_into,
-    apply_gamut_mask_to_surface, apply_hdr_tonemap_into, apply_paint_patch, cmyk_to_rgba,
-    encode_surface_diff_patch, rgba_to_cmyk, run_macro_on_surface,
+    apply_gamut_mask_to_surface, apply_hdr_tonemap_into, apply_paint_patch,
+    builtin_glitch_macros, cmyk_to_rgba, encode_surface_diff_patch, rgba_to_cmyk,
+    run_macro_on_surface,
 };
 pub use vector_layer::{VectorLayer, VectorObject, VectorObjectKind};
 
@@ -551,7 +553,7 @@ mod api_contract {
                 strength: 0.5
             })
         );
-        assert_eq!(EffectSpec::from_mode_id(130), None);
+        assert_eq!(EffectSpec::from_mode_id(138), None);
         let _: fn(&Surface, f32, f32) -> Surface = crate::vignette;
         let _: fn(u32, u32, u32, u32, f32, f32) -> f32 = crate::vignette_factor;
         let _: fn(f32) -> f32 = crate::sanitize_vignette_amount;
@@ -868,7 +870,7 @@ mod api_contract {
                 strength: 0.5
             })
         );
-        assert_eq!(EffectSpec::from_mode_id(130), None);
+        assert_eq!(EffectSpec::from_mode_id(138), None);
     }
 
     /// Compile-time check that every signature promised by
@@ -1189,7 +1191,7 @@ mod api_contract {
         // Enum contract
         assert_eq!(BlendMode::ALL.len(), 32);
         assert_eq!(EffectSpec::ALL.len(), EffectSpec::COUNT);
-        assert_eq!(EffectSpec::COUNT, 130);
+        assert_eq!(EffectSpec::COUNT, 138);
         assert_eq!(EffectSpec::GaussianBlur { radius: 0.0 }.mode_id(), 4);
         assert_eq!(
             EffectSpec::Levels {

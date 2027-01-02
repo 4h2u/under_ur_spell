@@ -189,6 +189,16 @@ pub(crate) enum EffectMenuId {
     LineModDither,
     GlitchDither,
     ErrorDiffuseDither,
+    RuttEtra,
+    Sonification,
+    LowPoly,
+    FlowFieldArt,
+    PrimitiveShapes,
+    PixelEncrypt,
+    C64Dither,
+    RawFormatBend,
+    GlitchSweep,
+    GlitchChains,
     AiUpscale,
     AiDenoise,
     AiSharpen,
@@ -206,7 +216,7 @@ pub(crate) enum EffectMenuId {
 }
 
 impl EffectMenuId {
-    pub(crate) const ALL: [Self; 142] = [
+    pub(crate) const ALL: [Self; 152] = [
         Self::Invert,
         Self::Grayscale,
         Self::BrightnessContrast,
@@ -318,6 +328,16 @@ impl EffectMenuId {
         Self::LineModDither,
         Self::GlitchDither,
         Self::ErrorDiffuseDither,
+        Self::RuttEtra,
+        Self::Sonification,
+        Self::LowPoly,
+        Self::FlowFieldArt,
+        Self::PrimitiveShapes,
+        Self::PixelEncrypt,
+        Self::C64Dither,
+        Self::RawFormatBend,
+        Self::GlitchSweep,
+        Self::GlitchChains,
         Self::Atkinson,
         Self::FloydSteinberg,
         Self::PaletteDither,
@@ -442,7 +462,13 @@ impl EffectMenuId {
             | Self::SlitScan
             | Self::CrtPhosphor
             | Self::InterlaceTear
-            | Self::NtscPhase => EffectCategory::Glitch,
+            | Self::NtscPhase
+            | Self::RuttEtra
+            | Self::Sonification
+            | Self::PixelEncrypt
+            | Self::RawFormatBend
+            | Self::GlitchSweep
+            | Self::GlitchChains => EffectCategory::Glitch,
             Self::Bayer
             | Self::Atkinson
             | Self::FloydSteinberg
@@ -452,7 +478,8 @@ impl EffectMenuId {
             | Self::ClusteredDot
             | Self::LineModDither
             | Self::GlitchDither
-            | Self::ErrorDiffuseDither => EffectCategory::Dither,
+            | Self::ErrorDiffuseDither
+            | Self::C64Dither => EffectCategory::Dither,
             Self::PencilSketch
             | Self::InkSketch
             | Self::XdogInk
@@ -477,7 +504,10 @@ impl EffectMenuId {
             | Self::ShatterGlass
             | Self::PixelMelt
             | Self::Droste
-            | Self::RollingShutter => EffectCategory::Distort,
+            | Self::RollingShutter
+            | Self::LowPoly
+            | Self::FlowFieldArt
+            | Self::PrimitiveShapes => EffectCategory::Distort,
             Self::Clouds | Self::Julia | Self::Mandelbrot => EffectCategory::Render,
             Self::AiUpscale
             | Self::AiDenoise
@@ -604,6 +634,16 @@ impl EffectMenuId {
             Self::LineModDither => "Line Modulation Dither…",
             Self::GlitchDither => "Glitch Dither…",
             Self::ErrorDiffuseDither => "Error Diffusion (JJN/Stucki)…",
+            Self::RuttEtra => "Rutt-Etra Scanlines…",
+            Self::Sonification => "Sonification (Audio DSP)…",
+            Self::LowPoly => "Delaunay Low-Poly…",
+            Self::FlowFieldArt => "Flow-Field Line Art…",
+            Self::PrimitiveShapes => "Primitive Shape Reconstruct…",
+            Self::PixelEncrypt => "Keyed Pixel Encrypt…",
+            Self::C64Dither => "C64 Attribute-Cell Dither…",
+            Self::RawFormatBend => "Raw Stride / Format Bend…",
+            Self::GlitchSweep => "Animate Parameter Sweep…",
+            Self::GlitchChains => "Glitch Chains (Macros)…",
             Self::Atkinson => "Atkinson Dither…",
             Self::FloydSteinberg => "Floyd–Steinberg Dither…",
             Self::PaletteDither => "Palette Dither…",
@@ -756,6 +796,16 @@ impl EffectMenuId {
             Self::LineModDither => "line_mod_dither",
             Self::GlitchDither => "glitch_dither",
             Self::ErrorDiffuseDither => "error_diffuse_dither",
+            Self::RuttEtra => "rutt_etra",
+            Self::Sonification => "sonification",
+            Self::LowPoly => "low_poly",
+            Self::FlowFieldArt => "flow_field_art",
+            Self::PrimitiveShapes => "primitive_shapes",
+            Self::PixelEncrypt => "pixel_encrypt",
+            Self::C64Dither => "c64_dither",
+            Self::RawFormatBend => "raw_format_bend",
+            Self::GlitchSweep => "glitch_sweep",
+            Self::GlitchChains => "glitch_chains",
             Self::Atkinson => "atkinson",
             Self::FloydSteinberg => "floyd_steinberg",
             Self::PaletteDither => "palette_dither",
@@ -912,6 +962,14 @@ impl EffectMenuId {
             EffectSpec::LineModDither { .. } => Self::LineModDither,
             EffectSpec::GlitchDither { .. } => Self::GlitchDither,
             EffectSpec::ErrorDiffuseDither { .. } => Self::ErrorDiffuseDither,
+            EffectSpec::RuttEtra { .. } => Self::RuttEtra,
+            EffectSpec::Sonification { .. } => Self::Sonification,
+            EffectSpec::LowPoly { .. } => Self::LowPoly,
+            EffectSpec::FlowFieldArt { .. } => Self::FlowFieldArt,
+            EffectSpec::PrimitiveShapes { .. } => Self::PrimitiveShapes,
+            EffectSpec::PixelEncrypt { .. } => Self::PixelEncrypt,
+            EffectSpec::C64Dither { .. } => Self::C64Dither,
+            EffectSpec::RawFormatBend { .. } => Self::RawFormatBend,
             EffectSpec::Atkinson { .. } => Self::Atkinson,
             EffectSpec::FloydSteinberg { .. } => Self::FloydSteinberg,
             EffectSpec::PaletteDither { .. } => Self::PaletteDither,
@@ -1175,6 +1233,18 @@ impl EditorApp {
             EffectMenuId::LineModDither => self.open_line_mod_dither_dialog(),
             EffectMenuId::GlitchDither => self.open_glitch_dither_dialog(),
             EffectMenuId::ErrorDiffuseDither => self.open_error_diffuse_dither_dialog(),
+            EffectMenuId::RuttEtra => self.open_rutt_etra_dialog(),
+            EffectMenuId::Sonification => self.open_sonification_dialog(),
+            EffectMenuId::LowPoly => self.open_low_poly_dialog(),
+            EffectMenuId::FlowFieldArt => self.open_flow_field_art_dialog(),
+            EffectMenuId::PrimitiveShapes => self.open_primitive_shapes_dialog(),
+            EffectMenuId::PixelEncrypt => self.open_pixel_encrypt_dialog(),
+            EffectMenuId::C64Dither => self.open_c64_dither_dialog(),
+            EffectMenuId::RawFormatBend => self.open_raw_format_bend_dialog(),
+            EffectMenuId::GlitchSweep => self.open_glitch_sweep_dialog(),
+            EffectMenuId::GlitchChains => {
+                self.krita_suite.show_macro_recorder = true;
+            }
             EffectMenuId::Atkinson => self.open_atkinson_dialog(),
             EffectMenuId::FloydSteinberg => self.open_floyd_steinberg_dialog(),
             EffectMenuId::PaletteDither => self.open_palette_dither_dialog(),
@@ -2230,13 +2300,18 @@ mod tests {
                 }
             }
         }
-        let ai_only = EffectMenuId::ALL
+        let non_spec_tools = EffectMenuId::ALL
             .iter()
-            .filter(|id| id.category() == EffectCategory::Ai)
+            .filter(|id| {
+                id.category() == EffectCategory::Ai
+                    || matches!(id, EffectMenuId::GlitchSweep | EffectMenuId::GlitchChains)
+            })
             .count();
-        assert_eq!(seen.len() + ai_only, EffectMenuId::ALL.len());
+        assert_eq!(seen.len() + non_spec_tools, EffectMenuId::ALL.len());
         for id in EffectMenuId::ALL {
-            if id.category() != EffectCategory::Ai {
+            if id.category() != EffectCategory::Ai
+                && !matches!(id, EffectMenuId::GlitchSweep | EffectMenuId::GlitchChains)
+            {
                 assert!(seen.contains(id.as_str()));
             }
             assert!(!id.label().is_empty());

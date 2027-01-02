@@ -3061,6 +3061,9 @@ impl EditorApp {
         let mut run_saved: Option<usize> = None;
         let mut load_saved: Option<usize> = None;
         let mut delete_saved: Option<usize> = None;
+        let mut run_glitch_preset: Option<vpaint_core::ActionMacro> = None;
+        let mut load_glitch_preset: Option<vpaint_core::ActionMacro> = None;
+        let mut save_glitch_preset: Option<vpaint_core::ActionMacro> = None;
         let accent = self.accent_color();
         egui::Window::new("Action Macro Recorder & Hotkeys")
             .id(egui::Id::new("vpaint_macro_recorder_docker"))
@@ -3297,8 +3300,64 @@ impl EditorApp {
                             });
                         }
                     });
+
+                ui.separator();
+                egui::CollapsingHeader::new("Glitch Chains (Presets)")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.weak("Run in one click, edit in draft, or save to bind a hotkey.");
+                        egui::ScrollArea::vertical()
+                            .id_salt("vpaint_glitch_chain_presets_scroll")
+                            .max_height(150.0)
+                            .show(ui, |ui| {
+                                for preset in vpaint_core::builtin_glitch_macros() {
+                                    ui.horizontal(|ui| {
+                                        if crate::theme::small_button(ui, "▶")
+                                            .on_hover_text("Run glitch chain on active layer")
+                                            .clicked()
+                                        {
+                                            run_glitch_preset = Some(preset.clone());
+                                        }
+                                        if crate::theme::small_button(ui, "✎")
+                                            .on_hover_text("Load steps into draft editor")
+                                            .clicked()
+                                        {
+                                            load_glitch_preset = Some(preset.clone());
+                                        }
+                                        if crate::theme::small_button(ui, "+")
+                                            .on_hover_text("Save to Saved Macros library")
+                                            .clicked()
+                                        {
+                                            save_glitch_preset = Some(preset.clone());
+                                        }
+                                        ui.label(format!(
+                                            "{} ({})",
+                                            preset.name,
+                                            preset.steps.len()
+                                        ));
+                                    });
+                                }
+                            });
+                    });
             });
 
+        if let Some(preset) = run_glitch_preset {
+            self.execute_macro_steps(&preset.name, &preset.steps);
+        }
+        if let Some(preset) = load_glitch_preset {
+            self.krita_suite.macro_draft_name = preset.name;
+            self.krita_suite.macro_steps = preset.steps;
+        }
+        if let Some(preset) = save_glitch_preset {
+            let name = preset.name.clone();
+            if let Some(existing) = self.saved_macros.iter_mut().find(|m| m.name == name) {
+                existing.steps = preset.steps;
+            } else {
+                self.saved_macros.push(preset);
+            }
+            self.settings_dirty = true;
+            self.status = format!("Saved glitch chain '{name}' to library");
+        }
         if save_to_library && !self.krita_suite.macro_steps.is_empty() {
             let name = if self.krita_suite.macro_draft_name.trim().is_empty() {
                 format!("Macro {}", self.saved_macros.len() + 1)

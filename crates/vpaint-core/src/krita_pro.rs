@@ -826,6 +826,212 @@ pub fn run_macro_on_surface(surface: &Surface, steps: &[MacroStep]) -> Surface {
     cur
 }
 
+/// Curated, chainable multi-step glitch art macro presets that users can run
+/// in one click, customize in the Macro Recorder, chain further, or bind to hotkeys.
+pub fn builtin_glitch_macros() -> Vec<ActionMacro> {
+    vec![
+        ActionMacro {
+            name: "VHS Tape Rot".to_owned(),
+            hotkey: None,
+            steps: vec![
+                MacroStep::ApplyEffect(EffectSpec::ChromaBleed {
+                    radius: 18,
+                    subsample: 1,
+                }),
+                MacroStep::ApplyEffect(EffectSpec::TrackingTear {
+                    band: 12,
+                    chance: 28,
+                    amount: 22,
+                    bar: 6,
+                    skew: 4,
+                    wrap: 1,
+                    seed: 77,
+                }),
+                MacroStep::ApplyEffect(EffectSpec::NtscPhase {
+                    phase_shift: 42.0,
+                    crosstalk: 0.55,
+                    chroma_blur: 4,
+                    line_jitter: 0.35,
+                    amount: 0.75,
+                    seed: 13,
+                }),
+            ],
+        },
+        ActionMacro {
+            name: "Corrupted Broadcast".to_owned(),
+            hotkey: None,
+            steps: vec![
+                MacroStep::ApplyEffect(EffectSpec::RawFormatBend {
+                    format_mode: 2,
+                    byte_offset: 3,
+                    stride_skew: 1,
+                    mix: 0.65,
+                }),
+                MacroStep::ApplyEffect(EffectSpec::InterlaceTear {
+                    shift: 12,
+                    field_height: 2,
+                    chroma_offset: 0.45,
+                    jitter: 0.35,
+                    vertical: false,
+                    seed: 29,
+                }),
+                MacroStep::ApplyEffect(EffectSpec::SignalDropout {
+                    chance: 18,
+                    max_bars: 5,
+                    max_width: 24,
+                    mode: 1,
+                    seed: 101,
+                    axis: 0,
+                }),
+            ],
+        },
+        ActionMacro {
+            name: "Cyberpunk CRT".to_owned(),
+            hotkey: None,
+            steps: vec![
+                MacroStep::ApplyEffect(EffectSpec::RgbSplit {
+                    rx: -5,
+                    ry: 0,
+                    gx: 0,
+                    gy: 0,
+                    bx: 5,
+                    by: 1,
+                }),
+                MacroStep::ApplyEffect(EffectSpec::RuttEtra {
+                    line_spacing: 5,
+                    depth: 38.0,
+                    tilt_deg: 20.0,
+                    yaw_deg: 4.0,
+                    line_thickness: 1,
+                    style: 2,
+                    bg_fade: 0.18,
+                }),
+                MacroStep::ApplyEffect(EffectSpec::CrtPhosphor {
+                    mask_type: 0,
+                    curvature: 0.22,
+                    scanline: 0.45,
+                    phosphor_scale: 2,
+                    bloom: 0.42,
+                    v_hold: 0.0,
+                    amount: 0.85,
+                }),
+            ],
+        },
+        ActionMacro {
+            name: "8-Bit C64 Glitch".to_owned(),
+            hotkey: None,
+            steps: vec![
+                MacroStep::ApplyEffect(EffectSpec::RawFormatBend {
+                    format_mode: 1,
+                    byte_offset: 1,
+                    stride_skew: 0,
+                    mix: 0.45,
+                }),
+                MacroStep::ApplyEffect(EffectSpec::C64Dither {
+                    mode: 1,
+                    dither: 0,
+                    dither_strength: 0.8,
+                }),
+                MacroStep::ApplyEffect(EffectSpec::RgbSplit {
+                    rx: -2,
+                    ry: 0,
+                    gx: 0,
+                    gy: 0,
+                    bx: 2,
+                    by: 0,
+                }),
+            ],
+        },
+        ActionMacro {
+            name: "Audio-Bent Datamosh".to_owned(),
+            hotkey: None,
+            steps: vec![
+                MacroStep::ApplyEffect(EffectSpec::Sonification {
+                    dsp_mode: 0,
+                    intensity: 0.72,
+                    delay_ms: 28,
+                    channel_mode: 1,
+                    mix: 0.85,
+                }),
+                MacroStep::ApplyEffect(EffectSpec::Datamosh {
+                    block_size: 16,
+                    strength: 0.65,
+                    mode: 0,
+                    angle_deg: 18.0,
+                    iterations: 4,
+                    seed: 55,
+                }),
+            ],
+        },
+        ActionMacro {
+            name: "Low-Poly Neon".to_owned(),
+            hotkey: None,
+            steps: vec![
+                MacroStep::ApplyEffect(EffectSpec::LowPoly {
+                    point_count: 360,
+                    edge_bias: 0.82,
+                    wireframe: 0.35,
+                    seed: 42,
+                }),
+                MacroStep::ApplyEffect(EffectSpec::RgbSplit {
+                    rx: -3,
+                    ry: 0,
+                    gx: 0,
+                    gy: 0,
+                    bx: 3,
+                    by: 0,
+                }),
+            ],
+        },
+        ActionMacro {
+            name: "Chromata Ink Flow".to_owned(),
+            hotkey: None,
+            steps: vec![
+                MacroStep::ApplyEffect(EffectSpec::FlowFieldArt {
+                    agent_count: 900,
+                    steps: 55,
+                    line_width: 1.2,
+                    flow_mode: 0,
+                    backdrop: 2,
+                    seed: 7,
+                }),
+                MacroStep::ApplyEffect(EffectSpec::ChromaBleed {
+                    radius: 8,
+                    subsample: 0,
+                }),
+            ],
+        },
+        ActionMacro {
+            name: "Encrypted Signal Leak".to_owned(),
+            hotkey: None,
+            steps: vec![
+                MacroStep::ApplyEffect(EffectSpec::PixelEncrypt {
+                    key: 2077,
+                    block_size: 24,
+                    mode: 0,
+                    decrypt: false,
+                }),
+                MacroStep::ApplyEffect(EffectSpec::PixelSort {
+                    lo: 80,
+                    hi: 220,
+                    direction: 0,
+                    mode: 0,
+                    amount: 0.55,
+                }),
+                MacroStep::ApplyEffect(EffectSpec::BitCrush {
+                    shift_r: 2,
+                    shift_g: 1,
+                    shift_b: 2,
+                    mask: 0xFC,
+                    xor_x: 0,
+                    xor_y: 0,
+                    amount: 0.55,
+                }),
+            ],
+        },
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -942,6 +1148,23 @@ mod tests {
                     && f.b.abs_diff(r.b) <= 1
                     && f.a == r.a
             );
+        }
+    }
+
+    #[test]
+    fn builtin_glitch_macros_execute_cleanly() {
+        let macros = builtin_glitch_macros();
+        assert_eq!(macros.len(), 8);
+        let mut src = Surface::transparent(32, 24);
+        for (i, px) in src.pixels_mut().iter_mut().enumerate() {
+            *px = Rgba8::new((i * 17) as u8, (i * 31) as u8, (i * 11) as u8, 255);
+        }
+        for m in &macros {
+            assert!(!m.name.is_empty());
+            assert!(!m.steps.is_empty());
+            let out = run_macro_on_surface(&src, &m.steps);
+            assert_eq!((out.width(), out.height()), (src.width(), src.height()), "{}", m.name);
+            assert_ne!(out.pixels(), src.pixels(), "{} should visibly modify image", m.name);
         }
     }
 }

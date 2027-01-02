@@ -4153,6 +4153,67 @@ pub enum EffectSpec {
         color: bool,
         amount: f32,
     },
+    /// Rutt-Etra scanline displacement with 3D projection and hidden-line occlusion.
+    RuttEtra {
+        line_spacing: u32,
+        depth: f32,
+        tilt_deg: f32,
+        yaw_deg: f32,
+        line_thickness: u32,
+        style: u8,
+        bg_fade: f32,
+    },
+    /// 1D audio DSP on pixel scanlines (Echo, Phaser, Reverb, Filter, BitCrush+RingMod).
+    Sonification {
+        dsp_mode: u8,
+        intensity: f32,
+        delay_ms: u32,
+        channel_mode: u8,
+        mix: f32,
+    },
+    /// Edge-biased Bowyer-Watson Delaunay triangulation with mean-color triangle fill.
+    LowPoly {
+        point_count: u32,
+        edge_bias: f32,
+        wireframe: f32,
+        seed: u32,
+    },
+    /// Gradient / edge-tangent / curl flow-field particle line art.
+    FlowFieldArt {
+        agent_count: u32,
+        steps: u32,
+        line_width: f32,
+        flow_mode: u8,
+        backdrop: u8,
+        seed: u32,
+    },
+    /// Iterative hill-climbing primitive shape reconstruction (triangles/ellipses/rects).
+    PrimitiveShapes {
+        shape_count: u32,
+        shape_kind: u8,
+        opacity: f32,
+        seed: u32,
+    },
+    /// Deterministic, bit-exact reversible keyed block/row+col/pixel+XOR encryption.
+    PixelEncrypt {
+        key: u32,
+        block_size: u32,
+        mode: u8,
+        decrypt: bool,
+    },
+    /// Hardware-authentic C64 Hi-Res/Multicolor & ZX Spectrum 8×8 attribute-cell dithering.
+    C64Dither {
+        mode: u8,
+        dither: u8,
+        dither_strength: f32,
+    },
+    /// Packed RGB24 raw stride and pixel-format misinterpretation.
+    RawFormatBend {
+        format_mode: u8,
+        byte_offset: i32,
+        stride_skew: i32,
+        mix: f32,
+    },
 }
 
 impl Default for EffectSpec {
@@ -4169,7 +4230,7 @@ impl Default for EffectSpec {
 impl EffectSpec {
     /// All variants with neutral parameters. Handy for GPU/CPU parity tests and
     /// UI menus that iterate the available effects.
-    pub const ALL: [Self; 130] = [
+    pub const ALL: [Self; 138] = [
         Self::Invert,
         Self::Grayscale,
         Self::BrightnessContrast {
@@ -4802,6 +4863,59 @@ impl EffectSpec {
             color: crate::glitch_art_effects::ERROR_DIFFUSE_DEFAULT_COLOR,
             amount: crate::glitch_art_effects::ERROR_DIFFUSE_DEFAULT_AMOUNT,
         },
+        Self::RuttEtra {
+            line_spacing: crate::generative_glitch_effects::RUTT_ETRA_DEFAULT_SPACING,
+            depth: crate::generative_glitch_effects::RUTT_ETRA_DEFAULT_DEPTH,
+            tilt_deg: crate::generative_glitch_effects::RUTT_ETRA_DEFAULT_TILT,
+            yaw_deg: crate::generative_glitch_effects::RUTT_ETRA_DEFAULT_YAW,
+            line_thickness: crate::generative_glitch_effects::RUTT_ETRA_DEFAULT_THICKNESS,
+            style: crate::generative_glitch_effects::RUTT_ETRA_DEFAULT_STYLE,
+            bg_fade: crate::generative_glitch_effects::RUTT_ETRA_DEFAULT_BG_FADE,
+        },
+        Self::Sonification {
+            dsp_mode: crate::generative_glitch_effects::SONIFICATION_DEFAULT_DSP_MODE,
+            intensity: crate::generative_glitch_effects::SONIFICATION_DEFAULT_INTENSITY,
+            delay_ms: crate::generative_glitch_effects::SONIFICATION_DEFAULT_DELAY_MS,
+            channel_mode: crate::generative_glitch_effects::SONIFICATION_DEFAULT_CHANNEL_MODE,
+            mix: crate::generative_glitch_effects::SONIFICATION_DEFAULT_MIX,
+        },
+        Self::LowPoly {
+            point_count: crate::generative_glitch_effects::LOW_POLY_DEFAULT_POINTS,
+            edge_bias: crate::generative_glitch_effects::LOW_POLY_DEFAULT_EDGE_BIAS,
+            wireframe: crate::generative_glitch_effects::LOW_POLY_DEFAULT_WIREFRAME,
+            seed: crate::generative_glitch_effects::LOW_POLY_DEFAULT_SEED,
+        },
+        Self::FlowFieldArt {
+            agent_count: crate::generative_glitch_effects::FLOW_FIELD_DEFAULT_AGENTS,
+            steps: crate::generative_glitch_effects::FLOW_FIELD_DEFAULT_STEPS,
+            line_width: crate::generative_glitch_effects::FLOW_FIELD_DEFAULT_WIDTH,
+            flow_mode: crate::generative_glitch_effects::FLOW_FIELD_DEFAULT_MODE,
+            backdrop: crate::generative_glitch_effects::FLOW_FIELD_DEFAULT_BACKDROP,
+            seed: crate::generative_glitch_effects::FLOW_FIELD_DEFAULT_SEED,
+        },
+        Self::PrimitiveShapes {
+            shape_count: crate::generative_glitch_effects::PRIMITIVE_DEFAULT_SHAPES,
+            shape_kind: crate::generative_glitch_effects::PRIMITIVE_DEFAULT_KIND,
+            opacity: crate::generative_glitch_effects::PRIMITIVE_DEFAULT_OPACITY,
+            seed: crate::generative_glitch_effects::PRIMITIVE_DEFAULT_SEED,
+        },
+        Self::PixelEncrypt {
+            key: crate::generative_glitch_effects::PIXEL_ENCRYPT_DEFAULT_KEY,
+            block_size: crate::generative_glitch_effects::PIXEL_ENCRYPT_DEFAULT_BLOCK,
+            mode: crate::generative_glitch_effects::PIXEL_ENCRYPT_DEFAULT_MODE,
+            decrypt: crate::generative_glitch_effects::PIXEL_ENCRYPT_DEFAULT_DECRYPT,
+        },
+        Self::C64Dither {
+            mode: crate::generative_glitch_effects::C64_DEFAULT_MODE,
+            dither: crate::generative_glitch_effects::C64_DEFAULT_DITHER,
+            dither_strength: crate::generative_glitch_effects::C64_DEFAULT_STRENGTH,
+        },
+        Self::RawFormatBend {
+            format_mode: crate::generative_glitch_effects::RAW_FORMAT_DEFAULT_MODE,
+            byte_offset: crate::generative_glitch_effects::RAW_FORMAT_DEFAULT_OFFSET,
+            stride_skew: crate::generative_glitch_effects::RAW_FORMAT_DEFAULT_SKEW,
+            mix: crate::generative_glitch_effects::RAW_FORMAT_DEFAULT_MIX,
+        },
     ];
 
     pub const COUNT: usize = Self::ALL.len();
@@ -4837,7 +4951,9 @@ impl EffectSpec {
     /// 117 CrtPhosphor, 118 InterlaceTear, 119 NtscPhase, 120 DomainWarp,
     /// 121 ShatterGlass, 122 PixelMelt, 123 Droste, 124 RollingShutter,
     /// 125 RiemersmaDither, 126 ClusteredDot, 127 LineModDither,
-    /// 128 GlitchDither, 129 ErrorDiffuseDither.
+    /// 128 GlitchDither, 129 ErrorDiffuseDither,
+    /// 130 RuttEtra, 131 Sonification, 132 LowPoly, 133 FlowFieldArt,
+    /// 134 PrimitiveShapes, 135 PixelEncrypt, 136 C64Dither, 137 RawFormatBend.
     pub const fn mode_id(&self) -> u32 {
         match self {
             Self::Invert => 0,
@@ -4970,6 +5086,14 @@ impl EffectSpec {
             Self::LineModDither { .. } => 127,
             Self::GlitchDither { .. } => 128,
             Self::ErrorDiffuseDither { .. } => 129,
+            Self::RuttEtra { .. } => 130,
+            Self::Sonification { .. } => 131,
+            Self::LowPoly { .. } => 132,
+            Self::FlowFieldArt { .. } => 133,
+            Self::PrimitiveShapes { .. } => 134,
+            Self::PixelEncrypt { .. } => 135,
+            Self::C64Dither { .. } => 136,
+            Self::RawFormatBend { .. } => 137,
         }
     }
 
@@ -5015,6 +5139,14 @@ impl EffectSpec {
                 | Self::LineModDither { .. }
                 | Self::GlitchDither { .. }
                 | Self::ErrorDiffuseDither { .. }
+                | Self::RuttEtra { .. }
+                | Self::Sonification { .. }
+                | Self::LowPoly { .. }
+                | Self::FlowFieldArt { .. }
+                | Self::PrimitiveShapes { .. }
+                | Self::PixelEncrypt { .. }
+                | Self::C64Dither { .. }
+                | Self::RawFormatBend { .. }
         )
     }
 
@@ -5653,6 +5785,59 @@ impl EffectSpec {
                 color: crate::glitch_art_effects::ERROR_DIFFUSE_DEFAULT_COLOR,
                 amount: crate::glitch_art_effects::ERROR_DIFFUSE_DEFAULT_AMOUNT,
             }),
+            130 => Some(Self::RuttEtra {
+                line_spacing: crate::generative_glitch_effects::RUTT_ETRA_DEFAULT_SPACING,
+                depth: crate::generative_glitch_effects::RUTT_ETRA_DEFAULT_DEPTH,
+                tilt_deg: crate::generative_glitch_effects::RUTT_ETRA_DEFAULT_TILT,
+                yaw_deg: crate::generative_glitch_effects::RUTT_ETRA_DEFAULT_YAW,
+                line_thickness: crate::generative_glitch_effects::RUTT_ETRA_DEFAULT_THICKNESS,
+                style: crate::generative_glitch_effects::RUTT_ETRA_DEFAULT_STYLE,
+                bg_fade: crate::generative_glitch_effects::RUTT_ETRA_DEFAULT_BG_FADE,
+            }),
+            131 => Some(Self::Sonification {
+                dsp_mode: crate::generative_glitch_effects::SONIFICATION_DEFAULT_DSP_MODE,
+                intensity: crate::generative_glitch_effects::SONIFICATION_DEFAULT_INTENSITY,
+                delay_ms: crate::generative_glitch_effects::SONIFICATION_DEFAULT_DELAY_MS,
+                channel_mode: crate::generative_glitch_effects::SONIFICATION_DEFAULT_CHANNEL_MODE,
+                mix: crate::generative_glitch_effects::SONIFICATION_DEFAULT_MIX,
+            }),
+            132 => Some(Self::LowPoly {
+                point_count: crate::generative_glitch_effects::LOW_POLY_DEFAULT_POINTS,
+                edge_bias: crate::generative_glitch_effects::LOW_POLY_DEFAULT_EDGE_BIAS,
+                wireframe: crate::generative_glitch_effects::LOW_POLY_DEFAULT_WIREFRAME,
+                seed: crate::generative_glitch_effects::LOW_POLY_DEFAULT_SEED,
+            }),
+            133 => Some(Self::FlowFieldArt {
+                agent_count: crate::generative_glitch_effects::FLOW_FIELD_DEFAULT_AGENTS,
+                steps: crate::generative_glitch_effects::FLOW_FIELD_DEFAULT_STEPS,
+                line_width: crate::generative_glitch_effects::FLOW_FIELD_DEFAULT_WIDTH,
+                flow_mode: crate::generative_glitch_effects::FLOW_FIELD_DEFAULT_MODE,
+                backdrop: crate::generative_glitch_effects::FLOW_FIELD_DEFAULT_BACKDROP,
+                seed: crate::generative_glitch_effects::FLOW_FIELD_DEFAULT_SEED,
+            }),
+            134 => Some(Self::PrimitiveShapes {
+                shape_count: crate::generative_glitch_effects::PRIMITIVE_DEFAULT_SHAPES,
+                shape_kind: crate::generative_glitch_effects::PRIMITIVE_DEFAULT_KIND,
+                opacity: crate::generative_glitch_effects::PRIMITIVE_DEFAULT_OPACITY,
+                seed: crate::generative_glitch_effects::PRIMITIVE_DEFAULT_SEED,
+            }),
+            135 => Some(Self::PixelEncrypt {
+                key: crate::generative_glitch_effects::PIXEL_ENCRYPT_DEFAULT_KEY,
+                block_size: crate::generative_glitch_effects::PIXEL_ENCRYPT_DEFAULT_BLOCK,
+                mode: crate::generative_glitch_effects::PIXEL_ENCRYPT_DEFAULT_MODE,
+                decrypt: crate::generative_glitch_effects::PIXEL_ENCRYPT_DEFAULT_DECRYPT,
+            }),
+            136 => Some(Self::C64Dither {
+                mode: crate::generative_glitch_effects::C64_DEFAULT_MODE,
+                dither: crate::generative_glitch_effects::C64_DEFAULT_DITHER,
+                dither_strength: crate::generative_glitch_effects::C64_DEFAULT_STRENGTH,
+            }),
+            137 => Some(Self::RawFormatBend {
+                format_mode: crate::generative_glitch_effects::RAW_FORMAT_DEFAULT_MODE,
+                byte_offset: crate::generative_glitch_effects::RAW_FORMAT_DEFAULT_OFFSET,
+                stride_skew: crate::generative_glitch_effects::RAW_FORMAT_DEFAULT_SKEW,
+                mix: crate::generative_glitch_effects::RAW_FORMAT_DEFAULT_MIX,
+            }),
             _ => None,
         }
     }
@@ -5695,6 +5880,14 @@ impl EffectSpec {
             Self::LineModDither { .. } => "Line Modulation Dither",
             Self::GlitchDither { .. } => "Glitch Dither",
             Self::ErrorDiffuseDither { .. } => "Error Diffusion (JJN/Stucki)",
+            Self::RuttEtra { .. } => "Rutt-Etra Scanlines",
+            Self::Sonification { .. } => "Sonification (Audio DSP)",
+            Self::LowPoly { .. } => "Delaunay Low-Poly",
+            Self::FlowFieldArt { .. } => "Flow-Field Line Art",
+            Self::PrimitiveShapes { .. } => "Primitive Shape Reconstruct",
+            Self::PixelEncrypt { .. } => "Keyed Pixel Encrypt",
+            Self::C64Dither { .. } => "C64 Attribute-Cell Dither",
+            Self::RawFormatBend { .. } => "Raw Stride / Format Bend",
             Self::Grayscale => "Grayscale",
             Self::BrightnessContrast { .. } => "Brightness/Contrast",
             Self::Sepia => "Sepia",
@@ -7041,6 +7234,175 @@ impl EffectSpec {
                     amount,
                 }
             },
+            Self::RuttEtra {
+                line_spacing,
+                depth,
+                tilt_deg,
+                yaw_deg,
+                line_thickness,
+                style,
+                bg_fade,
+            } => {
+                let (line_spacing, depth, tilt_deg, yaw_deg, line_thickness, style, bg_fade) =
+                    crate::generative_glitch_effects::sanitize_rutt_etra(
+                        line_spacing,
+                        depth,
+                        tilt_deg,
+                        yaw_deg,
+                        line_thickness,
+                        style,
+                        bg_fade,
+                    );
+                Self::RuttEtra {
+                    line_spacing,
+                    depth,
+                    tilt_deg,
+                    yaw_deg,
+                    line_thickness,
+                    style,
+                    bg_fade,
+                }
+            }
+            Self::Sonification {
+                dsp_mode,
+                intensity,
+                delay_ms,
+                channel_mode,
+                mix,
+            } => {
+                let (dsp_mode, intensity, delay_ms, channel_mode, mix) =
+                    crate::generative_glitch_effects::sanitize_sonification(
+                        dsp_mode,
+                        intensity,
+                        delay_ms,
+                        channel_mode,
+                        mix,
+                    );
+                Self::Sonification {
+                    dsp_mode,
+                    intensity,
+                    delay_ms,
+                    channel_mode,
+                    mix,
+                }
+            }
+            Self::LowPoly {
+                point_count,
+                edge_bias,
+                wireframe,
+                seed,
+            } => {
+                let (point_count, edge_bias, wireframe) =
+                    crate::generative_glitch_effects::sanitize_low_poly(
+                        point_count,
+                        edge_bias,
+                        wireframe,
+                    );
+                Self::LowPoly {
+                    point_count,
+                    edge_bias,
+                    wireframe,
+                    seed,
+                }
+            }
+            Self::FlowFieldArt {
+                agent_count,
+                steps,
+                line_width,
+                flow_mode,
+                backdrop,
+                seed,
+            } => {
+                let (agent_count, steps, line_width, flow_mode, backdrop) =
+                    crate::generative_glitch_effects::sanitize_flow_field(
+                        agent_count,
+                        steps,
+                        line_width,
+                        flow_mode,
+                        backdrop,
+                    );
+                Self::FlowFieldArt {
+                    agent_count,
+                    steps,
+                    line_width,
+                    flow_mode,
+                    backdrop,
+                    seed,
+                }
+            }
+            Self::PrimitiveShapes {
+                shape_count,
+                shape_kind,
+                opacity,
+                seed,
+            } => {
+                let (shape_count, shape_kind, opacity) =
+                    crate::generative_glitch_effects::sanitize_primitive_shapes(
+                        shape_count,
+                        shape_kind,
+                        opacity,
+                    );
+                Self::PrimitiveShapes {
+                    shape_count,
+                    shape_kind,
+                    opacity,
+                    seed,
+                }
+            }
+            Self::PixelEncrypt {
+                key,
+                block_size,
+                mode,
+                decrypt,
+            } => {
+                let (key, block_size, mode) =
+                    crate::generative_glitch_effects::sanitize_pixel_encrypt(
+                        key, block_size, mode,
+                    );
+                Self::PixelEncrypt {
+                    key,
+                    block_size,
+                    mode,
+                    decrypt,
+                }
+            }
+            Self::C64Dither {
+                mode,
+                dither,
+                dither_strength,
+            } => {
+                let (mode, dither, dither_strength) =
+                    crate::generative_glitch_effects::sanitize_c64_dither(
+                        mode,
+                        dither,
+                        dither_strength,
+                    );
+                Self::C64Dither {
+                    mode,
+                    dither,
+                    dither_strength,
+                }
+            }
+            Self::RawFormatBend {
+                format_mode,
+                byte_offset,
+                stride_skew,
+                mix,
+            } => {
+                let (format_mode, byte_offset, stride_skew, mix) =
+                    crate::generative_glitch_effects::sanitize_raw_format_bend(
+                        format_mode,
+                        byte_offset,
+                        stride_skew,
+                        mix,
+                    );
+                Self::RawFormatBend {
+                    format_mode,
+                    byte_offset,
+                    stride_skew,
+                    mix,
+                }
+            }
             Self::Levels {
                 black,
                 white,
@@ -7277,6 +7639,8 @@ impl EffectSpec {
             Self::LineModDither { amount, .. } => amount <= 0.001,
             Self::GlitchDither { amount, .. } => amount <= 0.001,
             Self::ErrorDiffuseDither { amount, .. } => amount <= 0.001,
+            Self::Sonification { intensity, mix, .. } => intensity <= 0.001 || mix <= 0.001,
+            Self::RawFormatBend { mix, .. } => mix <= 0.001,
             _ => false,
         }
     }
@@ -7645,7 +8009,15 @@ fn apply_effect_pixel_sanitized(pixel: Rgba8, spec: &EffectSpec) -> Rgba8 {
         | EffectSpec::ClusteredDot { .. }
         | EffectSpec::LineModDither { .. }
         | EffectSpec::GlitchDither { .. }
-        | EffectSpec::ErrorDiffuseDither { .. } => (r, g, b),
+        | EffectSpec::ErrorDiffuseDither { .. }
+        | EffectSpec::RuttEtra { .. }
+        | EffectSpec::Sonification { .. }
+        | EffectSpec::LowPoly { .. }
+        | EffectSpec::FlowFieldArt { .. }
+        | EffectSpec::PrimitiveShapes { .. }
+        | EffectSpec::PixelEncrypt { .. }
+        | EffectSpec::C64Dither { .. }
+        | EffectSpec::RawFormatBend { .. } => (r, g, b),
         EffectSpec::ColorBalance {
             cyan_red,
             magenta_green,
@@ -9721,6 +10093,124 @@ pub fn apply_effect(input: &Surface, spec: &EffectSpec) -> Surface {
                 amount,
             );
         }
+        EffectSpec::RuttEtra {
+            line_spacing,
+            depth,
+            tilt_deg,
+            yaw_deg,
+            line_thickness,
+            style,
+            bg_fade,
+        } => {
+            return crate::generative_glitch_effects::rutt_etra(
+                input,
+                line_spacing,
+                depth,
+                tilt_deg,
+                yaw_deg,
+                line_thickness,
+                style,
+                bg_fade,
+            );
+        }
+        EffectSpec::Sonification {
+            dsp_mode,
+            intensity,
+            delay_ms,
+            channel_mode,
+            mix,
+        } => {
+            return crate::generative_glitch_effects::sonification(
+                input,
+                dsp_mode,
+                intensity,
+                delay_ms,
+                channel_mode,
+                mix,
+            );
+        }
+        EffectSpec::LowPoly {
+            point_count,
+            edge_bias,
+            wireframe,
+            seed,
+        } => {
+            return crate::generative_glitch_effects::low_poly(
+                input,
+                point_count,
+                edge_bias,
+                wireframe,
+                seed,
+            );
+        }
+        EffectSpec::FlowFieldArt {
+            agent_count,
+            steps,
+            line_width,
+            flow_mode,
+            backdrop,
+            seed,
+        } => {
+            return crate::generative_glitch_effects::flow_field_art(
+                input,
+                agent_count,
+                steps,
+                line_width,
+                flow_mode,
+                backdrop,
+                seed,
+            );
+        }
+        EffectSpec::PrimitiveShapes {
+            shape_count,
+            shape_kind,
+            opacity,
+            seed,
+        } => {
+            return crate::generative_glitch_effects::primitive_shapes(
+                input,
+                shape_count,
+                shape_kind,
+                opacity,
+                seed,
+            );
+        }
+        EffectSpec::PixelEncrypt {
+            key,
+            block_size,
+            mode,
+            decrypt,
+        } => {
+            return crate::generative_glitch_effects::pixel_encrypt(
+                input, key, block_size, mode, decrypt,
+            );
+        }
+        EffectSpec::C64Dither {
+            mode,
+            dither,
+            dither_strength,
+        } => {
+            return crate::generative_glitch_effects::c64_dither(
+                input,
+                mode,
+                dither,
+                dither_strength,
+            );
+        }
+        EffectSpec::RawFormatBend {
+            format_mode,
+            byte_offset,
+            stride_skew,
+            mix,
+        } => {
+            return crate::generative_glitch_effects::raw_format_bend(
+                input,
+                format_mode,
+                byte_offset,
+                stride_skew,
+                mix,
+            );
+        }
         EffectSpec::Bayer { levels, amount } => return bayer(input, levels, amount),
         EffectSpec::BlockShift { cell, amount, seed } => {
             return block_shift(input, cell, amount, seed);
@@ -10138,7 +10628,7 @@ mod tests {
             assert_eq!(spec.mode_id(), index as u32);
             assert_eq!(EffectSpec::from_mode_id(index as u32), Some(spec));
         }
-        assert_eq!(EffectSpec::from_mode_id(130), None);
+        assert_eq!(EffectSpec::from_mode_id(138), None);
         // A BrightnessContrast spec keeps its id regardless of parameters.
         let bc = EffectSpec::BrightnessContrast {
             brightness: 0.4,
@@ -12202,12 +12692,12 @@ mod tests {
         assert_eq!(CURVE_KNOTS, [0, 64, 128, 192, 255]);
         assert_eq!(curves_spec(CURVES_IDENTITY).label(), "Curves");
         assert_eq!(curves_spec(CURVES_IDENTITY).mode_id(), 13);
-        assert_eq!(EffectSpec::COUNT, 130);
+        assert_eq!(EffectSpec::COUNT, 138);
         assert_eq!(
             EffectSpec::from_mode_id(13),
             Some(curves_spec(CURVES_IDENTITY))
         );
-        assert_eq!(EffectSpec::from_mode_id(130), None);
+        assert_eq!(EffectSpec::from_mode_id(138), None);
         assert!(curves_spec(CURVES_IDENTITY).is_identity());
         assert!(!curves_spec([0, 32, 128, 224, 255]).is_identity());
         // `sanitized` is a no-op: five u8 control points are always valid.
@@ -12374,7 +12864,7 @@ mod tests {
 
     #[test]
     fn glow_metadata_sanitizing_and_serde() {
-        assert_eq!(EffectSpec::COUNT, 130);
+        assert_eq!(EffectSpec::COUNT, 138);
         assert_eq!(
             EffectSpec::Glow {
                 radius: 4.0,
@@ -12398,7 +12888,7 @@ mod tests {
                 intensity: GLOW_INTENSITY_DEFAULT
             })
         );
-        assert_eq!(EffectSpec::from_mode_id(130), None);
+        assert_eq!(EffectSpec::from_mode_id(138), None);
 
         // Sanitizing: radius [0,64] NaN->0, intensity [0,4] NaN->1.
         assert_eq!(
@@ -12853,12 +13343,12 @@ mod tests {
         );
         assert_eq!(EffectSpec::ZoomBlur { amount: 0.1 }.label(), "Zoom Blur");
         assert_eq!(EffectSpec::OilPaint { brush_size: 3 }.mode_id(), 15);
-        assert_eq!(EffectSpec::COUNT, 130);
+        assert_eq!(EffectSpec::COUNT, 138);
         assert_eq!(
             EffectSpec::from_mode_id(15),
             Some(EffectSpec::OilPaint { brush_size: 3 })
         );
-        assert_eq!(EffectSpec::from_mode_id(130), None);
+        assert_eq!(EffectSpec::from_mode_id(138), None);
         assert_eq!(OIL_PAINT_MIN_BRUSH_SIZE, 1);
         assert_eq!(OIL_PAINT_MAX_BRUSH_SIZE, 8);
         assert_eq!(OIL_PAINT_DEFAULT_BRUSH_SIZE, 3);
@@ -13108,7 +13598,7 @@ mod tests {
         );
         assert_eq!(EffectSpec::ZoomBlur { amount: 0.1 }.label(), "Zoom Blur");
         assert_eq!(EffectSpec::PencilSketch { strength: 1.0 }.mode_id(), 17);
-        assert_eq!(EffectSpec::COUNT, 130);
+        assert_eq!(EffectSpec::COUNT, 138);
         assert_eq!(
             EffectSpec::from_mode_id(16),
             Some(EffectSpec::MotionBlur {
@@ -13122,7 +13612,7 @@ mod tests {
                 strength: PENCIL_SKETCH_DEFAULT_STRENGTH
             })
         );
-        assert_eq!(EffectSpec::from_mode_id(130), None);
+        assert_eq!(EffectSpec::from_mode_id(138), None);
 
         // Sanitizing: distance [0,64] NaN->0, angle finite as-is NaN/Inf->0,
         // strength [0,4] NaN->1.
@@ -13528,12 +14018,12 @@ mod tests {
     fn hue_saturation_metadata_mode_and_serde() {
         assert_eq!(hue_sat_spec(0.0, 0.0, 0.0).label(), "Hue/Saturation");
         assert_eq!(hue_sat_spec(0.0, 0.0, 0.0).mode_id(), 18);
-        assert_eq!(EffectSpec::COUNT, 130);
+        assert_eq!(EffectSpec::COUNT, 138);
         assert_eq!(
             EffectSpec::from_mode_id(18),
             Some(hue_sat_spec(0.0, 0.0, 0.0))
         );
-        assert_eq!(EffectSpec::from_mode_id(130), None);
+        assert_eq!(EffectSpec::from_mode_id(138), None);
         assert_eq!(HUE_SATURATION_HUE_LIMIT, 180.0);
 
         // Sanitizing: hue [-180,180] NaN->0; saturation/lightness [-1,1] NaN->0.
@@ -13846,7 +14336,7 @@ mod tests {
             "Radial Blur"
         );
         assert_eq!(EffectSpec::ZoomBlur { amount: 0.1 }.label(), "Zoom Blur");
-        assert_eq!(EffectSpec::COUNT, 130);
+        assert_eq!(EffectSpec::COUNT, 138);
         assert_eq!(EXPOSURE_AMOUNT_MAX, 5.0);
         assert_eq!(TEMPERATURE_TINT_MAX, 1.0);
 
@@ -13865,7 +14355,7 @@ mod tests {
             assert_eq!(spec.mode_id(), id);
             assert_eq!(EffectSpec::from_mode_id(id), Some(spec));
         }
-        assert_eq!(EffectSpec::from_mode_id(130), None);
+        assert_eq!(EffectSpec::from_mode_id(138), None);
 
         // Sanitizing / clamping.
         assert_eq!(sanitize_exposure_amount(f32::NAN), 0.0);
@@ -14263,9 +14753,9 @@ mod tests {
         );
         assert_eq!(EffectSpec::ZoomBlur { amount: 0.1 }.label(), "Zoom Blur");
         assert_eq!(EffectSpec::AutoLevel.mode_id(), 23);
-        assert_eq!(EffectSpec::COUNT, 130);
+        assert_eq!(EffectSpec::COUNT, 138);
         assert_eq!(EffectSpec::from_mode_id(23), Some(EffectSpec::AutoLevel));
-        assert_eq!(EffectSpec::from_mode_id(130), None);
+        assert_eq!(EffectSpec::from_mode_id(138), None);
         assert!(!EffectSpec::AutoLevel.is_identity());
         assert_eq!(EffectSpec::AutoLevel.sanitized(), EffectSpec::AutoLevel);
         assert_eq!(AUTO_LEVEL_MIN_SPAN, 1.0 / 255.0);
@@ -14447,7 +14937,7 @@ mod tests {
     fn vignette_metadata_mode_and_serde() {
         assert_eq!(vignette_spec(0.5, 0.5).label(), "Vignette");
         assert_eq!(vignette_spec(0.5, 0.5).mode_id(), 24);
-        assert_eq!(EffectSpec::COUNT, 130);
+        assert_eq!(EffectSpec::COUNT, 138);
         assert_eq!(
             EffectSpec::from_mode_id(24),
             Some(vignette_spec(
@@ -14455,7 +14945,7 @@ mod tests {
                 VIGNETTE_DEFAULT_RADIUS
             ))
         );
-        assert_eq!(EffectSpec::from_mode_id(130), None);
+        assert_eq!(EffectSpec::from_mode_id(138), None);
         assert_eq!(VIGNETTE_DEFAULT_AMOUNT, 0.5);
         assert_eq!(VIGNETTE_DEFAULT_RADIUS, 0.5);
 
@@ -14642,12 +15132,12 @@ mod tests {
     fn ink_sketch_metadata_mode_and_serde() {
         assert_eq!(ink_sketch_spec(1.0).label(), "Ink Sketch");
         assert_eq!(ink_sketch_spec(1.0).mode_id(), 25);
-        assert_eq!(EffectSpec::COUNT, 130);
+        assert_eq!(EffectSpec::COUNT, 138);
         assert_eq!(
             EffectSpec::from_mode_id(25),
             Some(ink_sketch_spec(INK_SKETCH_DEFAULT_STRENGTH))
         );
-        assert_eq!(EffectSpec::from_mode_id(130), None);
+        assert_eq!(EffectSpec::from_mode_id(138), None);
         assert_eq!(INK_SKETCH_DEFAULT_STRENGTH, 1.0);
         // Sanitizing: [0,4], NaN -> 1.
         assert_eq!(sanitize_ink_sketch_strength(f32::NAN), 1.0);
@@ -14739,7 +15229,7 @@ mod tests {
     fn clouds_metadata_scale_clamping_and_serde() {
         assert_eq!(clouds_spec(64.0, 0).label(), "Clouds");
         assert_eq!(clouds_spec(64.0, 0).mode_id(), 26);
-        assert_eq!(EffectSpec::COUNT, 130);
+        assert_eq!(EffectSpec::COUNT, 138);
         assert_eq!(
             EffectSpec::from_mode_id(26),
             Some(clouds_spec(CLOUDS_DEFAULT_SCALE, 0))
@@ -14859,7 +15349,7 @@ mod tests {
             "Drop Shadow"
         );
         assert_eq!(drop_shadow_spec(0, 0, 0.0, 0.0, Rgba8::BLACK).mode_id(), 27);
-        assert_eq!(EffectSpec::COUNT, 130);
+        assert_eq!(EffectSpec::COUNT, 138);
         let defaults = EffectSpec::DropShadow {
             offset_x: DROP_SHADOW_DEFAULT_OFFSET,
             offset_y: DROP_SHADOW_DEFAULT_OFFSET,
@@ -14868,7 +15358,7 @@ mod tests {
             color: Rgba8::BLACK,
         };
         assert_eq!(EffectSpec::from_mode_id(27), Some(defaults));
-        assert_eq!(EffectSpec::from_mode_id(130), None);
+        assert_eq!(EffectSpec::from_mode_id(138), None);
         assert_eq!(DROP_SHADOW_MAX_OFFSET, 4096);
 
         // Sanitizing: offsets [-4096,4096]; radius [0,64] NaN->0;
@@ -15095,12 +15585,12 @@ mod tests {
     fn outline_metadata_mode_and_serde() {
         assert_eq!(outline_spec(3, Rgba8::BLACK).label(), "Outline");
         assert_eq!(outline_spec(3, Rgba8::BLACK).mode_id(), 28);
-        assert_eq!(EffectSpec::COUNT, 130);
+        assert_eq!(EffectSpec::COUNT, 138);
         assert_eq!(
             EffectSpec::from_mode_id(28),
             Some(outline_spec(OUTLINE_DEFAULT_WIDTH, Rgba8::BLACK))
         );
-        assert_eq!(EffectSpec::from_mode_id(130), None);
+        assert_eq!(EffectSpec::from_mode_id(138), None);
         assert_eq!(OUTLINE_MIN_WIDTH, 1);
         assert_eq!(OUTLINE_MAX_WIDTH, 64);
         assert_eq!(OUTLINE_DEFAULT_WIDTH, 3);
@@ -15278,12 +15768,12 @@ mod tests {
     fn laplacian_sharpen_metadata_mode_and_serde() {
         assert_eq!(laplacian_spec(1.0).label(), "Sharpen (Laplacian)");
         assert_eq!(laplacian_spec(1.0).mode_id(), 29);
-        assert_eq!(EffectSpec::COUNT, 130);
+        assert_eq!(EffectSpec::COUNT, 138);
         assert_eq!(
             EffectSpec::from_mode_id(29),
             Some(laplacian_spec(LAPLACIAN_SHARPEN_DEFAULT_AMOUNT))
         );
-        assert_eq!(EffectSpec::from_mode_id(130), None);
+        assert_eq!(EffectSpec::from_mode_id(138), None);
         assert_eq!(LAPLACIAN_SHARPEN_AMOUNT_MAX, 10.0);
         // Sanitizing: [0,10], NaN -> 0.
         assert_eq!(sanitize_laplacian_sharpen_amount(f32::NAN), 0.0);
@@ -15387,7 +15877,7 @@ mod tests {
     fn directional_emboss_metadata_mode_and_serde() {
         assert_eq!(directional_spec(45.0, 1.0).label(), "Emboss (Directional)");
         assert_eq!(directional_spec(45.0, 1.0).mode_id(), 30);
-        assert_eq!(EffectSpec::COUNT, 130);
+        assert_eq!(EffectSpec::COUNT, 138);
         assert_eq!(
             EffectSpec::from_mode_id(30),
             Some(directional_spec(
@@ -15395,7 +15885,7 @@ mod tests {
                 DIRECTIONAL_EMBOSS_DEFAULT_STRENGTH
             ))
         );
-        assert_eq!(EffectSpec::from_mode_id(130), None);
+        assert_eq!(EffectSpec::from_mode_id(138), None);
         assert_eq!(DIRECTIONAL_EMBOSS_ANGLE_MAX, 360.0);
         assert_eq!(DIRECTIONAL_EMBOSS_STRENGTH_MAX, 10.0);
         // Sanitizing: angle [0,360] NaN->45; strength [0,10] NaN->1.
@@ -15579,7 +16069,7 @@ mod tests {
         assert_eq!(radial_spec(15.0).mode_id(), 31);
         assert_eq!(zoom_spec(0.1).label(), "Zoom Blur");
         assert_eq!(zoom_spec(0.1).mode_id(), 32);
-        assert_eq!(EffectSpec::COUNT, 130);
+        assert_eq!(EffectSpec::COUNT, 138);
         assert_eq!(
             EffectSpec::from_mode_id(31),
             Some(radial_spec(RADIAL_BLUR_DEFAULT_ANGLE))
@@ -15588,7 +16078,7 @@ mod tests {
             EffectSpec::from_mode_id(32),
             Some(zoom_spec(ZOOM_BLUR_DEFAULT_AMOUNT))
         );
-        assert_eq!(EffectSpec::from_mode_id(130), None);
+        assert_eq!(EffectSpec::from_mode_id(138), None);
         assert_eq!(BLUR_SAMPLE_COUNT, 16);
         assert_eq!(RADIAL_BLUR_ANGLE_MAX, 360.0);
         assert_eq!(ZOOM_BLUR_AMOUNT_MAX, 1.0);
@@ -15834,7 +16324,7 @@ mod tests {
         assert_eq!(bulge_spec(0.5).mode_id(), 33);
         assert_eq!(twist_spec(30.0).label(), "Twist");
         assert_eq!(twist_spec(30.0).mode_id(), 34);
-        assert_eq!(EffectSpec::COUNT, 130);
+        assert_eq!(EffectSpec::COUNT, 138);
         assert_eq!(
             EffectSpec::from_mode_id(33),
             Some(bulge_spec(BULGE_DEFAULT_AMOUNT))
@@ -15843,7 +16333,7 @@ mod tests {
             EffectSpec::from_mode_id(34),
             Some(twist_spec(TWIST_DEFAULT_ANGLE))
         );
-        assert_eq!(EffectSpec::from_mode_id(130), None);
+        assert_eq!(EffectSpec::from_mode_id(138), None);
         assert_eq!(BULGE_AMOUNT_MAX, 1.0);
         assert_eq!(TWIST_ANGLE_MAX, 360.0);
         // Sanitizing.
@@ -16102,7 +16592,7 @@ mod tests {
         assert_eq!(median_spec(2).label(), "Median Blur");
         assert_eq!(bw_spec(1.0, 1.0, 1.0).mode_id(), 35);
         assert_eq!(median_spec(1).mode_id(), 36);
-        assert_eq!(EffectSpec::COUNT, 130);
+        assert_eq!(EffectSpec::COUNT, 138);
         assert_eq!(
             EffectSpec::from_mode_id(35),
             Some(bw_spec(
@@ -16115,7 +16605,7 @@ mod tests {
             EffectSpec::from_mode_id(36),
             Some(median_spec(MEDIAN_BLUR_DEFAULT_RADIUS))
         );
-        assert_eq!(EffectSpec::from_mode_id(130), None);
+        assert_eq!(EffectSpec::from_mode_id(138), None);
         assert_eq!(BLACK_AND_WHITE_WEIGHT_MAX, 2.0);
         assert_eq!(MEDIAN_BLUR_MIN_RADIUS, 1);
         assert_eq!(MEDIAN_BLUR_MAX_RADIUS, 5);
@@ -16408,7 +16898,7 @@ mod tests {
         assert_eq!(surface_spec(2, 32).mode_id(), 37);
         assert_eq!(red_eye_spec(1.0).label(), "Red Eye Removal");
         assert_eq!(red_eye_spec(1.0).mode_id(), 38);
-        assert_eq!(EffectSpec::COUNT, 130);
+        assert_eq!(EffectSpec::COUNT, 138);
         assert_eq!(
             EffectSpec::from_mode_id(37),
             Some(surface_spec(
@@ -16420,7 +16910,7 @@ mod tests {
             EffectSpec::from_mode_id(38),
             Some(red_eye_spec(RED_EYE_DEFAULT_AMOUNT))
         );
-        assert_eq!(EffectSpec::from_mode_id(130), None);
+        assert_eq!(EffectSpec::from_mode_id(138), None);
         assert_eq!(SURFACE_BLUR_MIN_RADIUS, 1);
         assert_eq!(SURFACE_BLUR_MAX_RADIUS, 5);
         assert_eq!(SURFACE_BLUR_DEFAULT_RADIUS, 2);
@@ -16761,7 +17251,7 @@ mod tests {
         assert_eq!(fragment_spec(8, 8.0, 0.0).mode_id(), 39);
         assert_eq!(tile_spec(40, 8.0, 30.0).label(), "Tile");
         assert_eq!(tile_spec(40, 8.0, 30.0).mode_id(), 40);
-        assert_eq!(EffectSpec::COUNT, 130);
+        assert_eq!(EffectSpec::COUNT, 138);
         assert_eq!(
             EffectSpec::from_mode_id(39),
             Some(fragment_spec(
@@ -16778,7 +17268,7 @@ mod tests {
                 TILE_DEFAULT_ROTATION
             ))
         );
-        assert_eq!(EffectSpec::from_mode_id(130), None);
+        assert_eq!(EffectSpec::from_mode_id(138), None);
         // Sanitizing.
         assert_eq!(sanitize_fragment_blur_count(0), 2);
         assert_eq!(sanitize_fragment_blur_count(1), 2);
@@ -17058,7 +17548,7 @@ mod tests {
         assert_eq!(balance_spec(0.1, 0.2, -0.3).mode_id(), 41);
         assert_eq!(highlights_spec(0.1, -0.2).label(), "Highlights & Shadows");
         assert_eq!(highlights_spec(0.1, -0.2).mode_id(), 42);
-        assert_eq!(EffectSpec::COUNT, 130);
+        assert_eq!(EffectSpec::COUNT, 138);
         assert_eq!(
             EffectSpec::from_mode_id(41),
             Some(balance_spec(0.0, 0.0, 0.0))
@@ -17067,7 +17557,7 @@ mod tests {
             EffectSpec::from_mode_id(42),
             Some(highlights_spec(0.0, 0.0))
         );
-        assert_eq!(EffectSpec::from_mode_id(130), None);
+        assert_eq!(EffectSpec::from_mode_id(138), None);
         // Sanitizing: [-1, 1], NaN -> 0 (both effects).
         assert_eq!(
             balance_spec(f32::NAN, 5.0, -5.0).sanitized(),
@@ -17318,7 +17808,7 @@ mod tests {
         assert_eq!(julia_spec(1.0, 45.0, 64).mode_id(), 43);
         assert_eq!(mandelbrot_spec(1.0, -0.5, 0.0).label(), "Mandelbrot");
         assert_eq!(mandelbrot_spec(1.0, -0.5, 0.0).mode_id(), 44);
-        assert_eq!(EffectSpec::COUNT, 130);
+        assert_eq!(EffectSpec::COUNT, 138);
         assert_eq!(
             EffectSpec::from_mode_id(43),
             Some(julia_spec(
@@ -17335,7 +17825,7 @@ mod tests {
                 MANDELBROT_DEFAULT_CENTER_Y
             ))
         );
-        assert_eq!(EffectSpec::from_mode_id(130), None);
+        assert_eq!(EffectSpec::from_mode_id(138), None);
         // Sanitizing.
         assert_eq!(sanitize_fractal_zoom(f32::NAN), 1.0);
         assert_eq!(sanitize_fractal_zoom(0.0), 0.1);
@@ -17621,7 +18111,7 @@ mod tests {
         assert_eq!(lens_spec(0.5).mode_id(), 45);
         assert_eq!(dents_spec(32.0, 4.0).label(), "Dents");
         assert_eq!(dents_spec(32.0, 4.0).mode_id(), 46);
-        assert_eq!(EffectSpec::COUNT, 130);
+        assert_eq!(EffectSpec::COUNT, 138);
         assert_eq!(
             EffectSpec::from_mode_id(45),
             Some(EffectSpec::Lens { amount: 0.0 })
@@ -17630,7 +18120,7 @@ mod tests {
             EffectSpec::from_mode_id(46),
             Some(dents_spec(DENTS_DEFAULT_SCALE, DENTS_DEFAULT_DEPTH))
         );
-        assert_eq!(EffectSpec::from_mode_id(130), None);
+        assert_eq!(EffectSpec::from_mode_id(138), None);
         // Sanitizing.
         assert_eq!(sanitize_lens_amount(f32::NAN), 0.0);
         assert_eq!(sanitize_lens_amount(-100.0), -1.0);
@@ -17865,12 +18355,12 @@ mod tests {
     fn bevel_metadata_modes_and_serde() {
         assert_eq!(bevel_spec(45.0, 0.5).label(), "Bevel");
         assert_eq!(bevel_spec(45.0, 0.5).mode_id(), 47);
-        assert_eq!(EffectSpec::COUNT, 130);
+        assert_eq!(EffectSpec::COUNT, 138);
         assert_eq!(
             EffectSpec::from_mode_id(47),
             Some(bevel_spec(BEVEL_DEFAULT_ANGLE, BEVEL_DEFAULT_STRENGTH))
         );
-        assert_eq!(EffectSpec::from_mode_id(130), None);
+        assert_eq!(EffectSpec::from_mode_id(138), None);
         // Sanitizing.
         assert_eq!(sanitize_bevel_angle(f32::NAN), 45.0);
         assert_eq!(sanitize_bevel_angle(-10.0), 0.0);
@@ -18181,10 +18671,10 @@ mod tests {
         assert_eq!(polar_spec(1.0).mode_id(), 48);
         assert_eq!(soften_spec(0.5).label(), "Soften");
         assert_eq!(soften_spec(0.5).mode_id(), 49);
-        assert_eq!(EffectSpec::COUNT, 130);
+        assert_eq!(EffectSpec::COUNT, 138);
         assert_eq!(EffectSpec::from_mode_id(48), Some(polar_spec(0.0)));
         assert_eq!(EffectSpec::from_mode_id(49), Some(soften_spec(0.0)));
-        assert_eq!(EffectSpec::from_mode_id(130), None);
+        assert_eq!(EffectSpec::from_mode_id(138), None);
         // Sanitizing.
         assert_eq!(sanitize_polar_inversion_amount(f32::NAN), 0.0);
         assert_eq!(sanitize_polar_inversion_amount(-100.0), -4.0);
@@ -18493,7 +18983,7 @@ mod tests {
     fn reduce_noise_metadata_modes_and_serde() {
         assert_eq!(reduce_spec(2, 0.5).label(), "Reduce Noise");
         assert_eq!(reduce_spec(2, 0.5).mode_id(), 50);
-        assert_eq!(EffectSpec::COUNT, 130);
+        assert_eq!(EffectSpec::COUNT, 138);
         assert_eq!(
             EffectSpec::from_mode_id(50),
             Some(reduce_spec(
@@ -18501,7 +18991,7 @@ mod tests {
                 REDUCE_NOISE_DEFAULT_STRENGTH
             ))
         );
-        assert_eq!(EffectSpec::from_mode_id(130), None);
+        assert_eq!(EffectSpec::from_mode_id(138), None);
         // Sanitizing.
         assert_eq!(sanitize_reduce_noise_radius(0), 1);
         assert_eq!(sanitize_reduce_noise_radius(100), 5);
@@ -18709,7 +19199,7 @@ mod tests {
             .mode_id(),
             57
         );
-        assert_eq!(EffectSpec::from_mode_id(130), None);
+        assert_eq!(EffectSpec::from_mode_id(138), None);
     }
 
     #[test]
@@ -18819,8 +19309,8 @@ mod tests {
             assert!(spec.is_identity(), "{spec:?}");
             assert_eq!(apply_effect(&ramp, spec), ramp);
         }
-        assert_eq!(EffectSpec::COUNT, 130);
-        assert_eq!(EffectSpec::from_mode_id(130), None);
+        assert_eq!(EffectSpec::COUNT, 138);
+        assert_eq!(EffectSpec::from_mode_id(138), None);
         assert_eq!(EffectSpec::from_mode_id(63).unwrap().mode_id(), 63);
 
         let mirrored = mirror(&ramp, 0, 1.0);
@@ -19045,7 +19535,7 @@ mod tests {
                 serde_json::from_str::<EffectSpec>(&serde_json::to_string(&spec).unwrap()).unwrap(),
                 spec
             );
-            assert!(EffectSpec::from_mode_id(130).is_none());
+            assert!(EffectSpec::from_mode_id(138).is_none());
         }
     }
 
