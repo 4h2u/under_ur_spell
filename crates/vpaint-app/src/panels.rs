@@ -2382,8 +2382,10 @@ impl super::app::EditorApp {
         });
         if fully_open {
             let measured = shown.response.rect.width();
-            if (260.0..=1200.0).contains(&measured) {
+            if (260.0..=1200.0).contains(&measured) && (self.side_open_width - measured).abs() > 0.5
+            {
                 self.side_open_width = measured;
+                self.settings_dirty = true;
             }
         }
     }
@@ -3760,6 +3762,7 @@ impl super::app::EditorApp {
             let title = egui::RichText::new(title)
                 .heading()
                 .color(self.accent_color());
+            let mut any_edge_drag = false;
             if compact_tools {
                 let edge_id = egui::Id::new(egui::LayerId::new(
                     egui::Order::Middle,
@@ -3784,6 +3787,7 @@ impl super::app::EditorApp {
                             response.dragged() || response.is_pointer_button_down_on()
                         });
                     if active {
+                        any_edge_drag = true;
                         if edge.contains("left") || edge.contains("right") {
                             self.floating_tools_manual_size[0] = true;
                         }
@@ -3895,6 +3899,22 @@ impl super::app::EditorApp {
             });
             if let Some(response) = response {
                 let rect = response.response.rect;
+                if compact_tools
+                    && !any_edge_drag
+                    && ctx.input(|input| input.pointer.primary_down())
+                {
+                    let prev = self.panel_rect(panel);
+                    let prev_manual = self.floating_tools_manual_size;
+                    if (rect.width() - prev.width).abs() > 1.5 {
+                        self.floating_tools_manual_size[0] = true;
+                    }
+                    if (rect.height() - prev.height).abs() > 1.5 {
+                        self.floating_tools_manual_size[1] = true;
+                    }
+                    if self.floating_tools_manual_size != prev_manual {
+                        self.settings_dirty = true;
+                    }
+                }
                 self.set_panel_rect(
                     panel,
                     crate::settings::PanelWindowRect::new(
@@ -14282,5 +14302,91 @@ mod tests {
                 "Settings height grew across restart: saved={saved_settings:?}, restored={restored_settings:?}"
             );
         }
+    }
+
+    #[test]
+    fn floating_and_docked_sizes_survive_mode_switches_and_restart() {
+        use crate::settings::WindowDesign;
+
+        let ctx = egui::Context::default();
+        let mut app = crate::app::EditorApp::test_new(vpaint_core::Document::new(8, 8));
+        app.window_design = WindowDesign::Floating;
+        app.set_all_panels_visible(false);
+        app.show_tools_panel = true;
+        app.show_side_panel = true;
+        app.floating_tools_manual_size = [true, true];
+        let saved_tools = crate::settings::PanelWindowRect::new(40.0, 90.0, 390.0, 230.0);
+        let saved_settings = crate::settings::PanelWindowRect::new(500.0, 90.0, 360.0, 310.0);
+        app.set_panel_rect(crate::app::PanelKind::Tools, saved_tools);
+        app.set_panel_rect(crate::app::PanelKind::Settings, saved_settings);
+
+        let run_frame = |ctx: &egui::Context, app: &mut crate::app::EditorApp| {
+            let input = floating_tool_input();
+            for _ in 0..4 {
+                app.apply_theme(ctx);
+                let _ = ctx.run(input.clone(), |ctx| {
+                    app.toolbar(ctx);
+                    app.side_panel(ctx);
+                    app.floating_panels(ctx);
+                });
+            }
+        };
+
+        run_frame(&ctx, &mut app);
+        let tools_before = app.panel_rect(crate::app::PanelKind::Tools);
+        let settings_before = app.panel_rect(crate::app::PanelKind::Settings);
+
+        // Switch Floating -> Docked, resize Docked sidebar, then switch back to Floating.
+        app.set_window_design(WindowDesign::Docked);
+        app.side_open_width = 410.0;
+        run_frame(&ctx, &mut app);
+        assert!(
+            (app.current_settings().side_open_width - 410.0).abs() <= 2.0,
+            "Docked side_open_width must persist in settings"
+        );
+
+        app.set_window_design(WindowDesign::Floating);
+        run_frame(&ctx, &mut app);
+        let tools_after = app.panel_rect(crate::app::PanelKind::Tools);
+        let settings_after = app.panel_rect(crate::app::PanelKind::Settings);
+        assert!(
+            (tools_after.width - tools_before.width).abs() <= 2.0
+                && (tools_after.height - tools_before.height).abs() <= 2.0,
+            "Floating Tools size changed across Floating -> Docked -> Floating: {tools_before:?} -> {tools_after:?}"
+        );
+        assert!(
+            (settings_after.width - settings_before.width).abs() <= 2.0
+                && (settings_after.height - settings_before.height).abs() <= 2.0,
+            "Floating Settings size changed across Floating -> Docked -> Floating: {settings_before:?} -> {settings_after:?}"
+        );
+
+        // Now switch to Docked, serialize Settings, simulate a full restart in Docked,
+        // then switch back to Floating on a fresh egui::Context.
+        app.set_window_design(WindowDesign::Docked);
+        let json = serde_json::to_string(&app.current_settings()).expect("serialize settings");
+        let loaded: crate::settings::PersistedSettings =
+            serde_json::from_str(&json).expect("load settings");
+        assert!((loaded.side_open_width - 410.0).abs() <= 2.0);
+        assert_eq!(loaded.floating_tools_manual_size, [true, true]);
+
+        let ctx2 = egui::Context::default();
+        let mut app2 = crate::app::EditorApp::test_new(vpaint_core::Document::new(8, 8));
+        app2.window_design = loaded.window_design;
+        app2.panel_geometry = loaded.panel_geometry;
+        app2.floating_tools_manual_size = loaded.floating_tools_manual_size;
+        app2.side_open_width = loaded.side_open_width;
+        app2.set_all_panels_visible(false);
+        app2.show_tools_panel = true;
+        app2.show_side_panel = true;
+        run_frame(&ctx2, &mut app2);
+        app2.set_window_design(WindowDesign::Floating);
+        run_frame(&ctx2, &mut app2);
+
+        let tools_restarted = app2.panel_rect(crate::app::PanelKind::Tools);
+        assert!(
+            (tools_restarted.width - tools_before.width).abs() <= 20.0
+                && tools_restarted.height <= 270.0,
+            "Floating Tools size lost after Docked restart: before={tools_before:?}, restarted={tools_restarted:?}"
+        );
     }
 }

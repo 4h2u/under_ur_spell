@@ -507,6 +507,10 @@ pub(crate) fn default_radial_radii() -> [f32; 5] {
     [DEFAULT_RADIAL_OUTER_RADIUS; 5]
 }
 
+pub(crate) const fn default_side_open_width() -> f32 {
+    300.0
+}
+
 pub(crate) fn default_panel_geometry() -> [PanelWindowRect; 5] {
     [
         // Tools (left edge), History (bottom-left), Layers (top-right),
@@ -821,6 +825,9 @@ pub(crate) struct PersistedSettings {
     /// `[width, height]`, so manual sizing survives restarts.
     #[serde(default)]
     pub(crate) floating_tools_manual_size: [bool; 2],
+    /// Docked right sidebar width (px), persisted across mode switches & restarts.
+    #[serde(default = "default_side_open_width")]
+    pub(crate) side_open_width: f32,
     pub(crate) radial_outer_radius: f32,
     /// Per panel (Tools/History/Layers/Colors/Settings) stored
     /// radial size, independent of the global slider.
@@ -1021,6 +1028,7 @@ impl Default for PersistedSettings {
             window_design: WindowDesign::Docked,
             panel_geometry: default_panel_geometry(),
             floating_tools_manual_size: [false, false],
+            side_open_width: default_side_open_width(),
             radial_outer_radius: DEFAULT_RADIAL_OUTER_RADIUS,
             radial_radii: default_radial_radii(),
             radial_click_button: RadialClickButton::Left,
@@ -1225,6 +1233,12 @@ impl PersistedSettings {
             let min_width = if index == 0 { 26.0 } else { 80.0 };
             *geometry = geometry.sanitized_with_min_width(geometry_defaults[index], min_width);
         }
+        self.side_open_width = clamp_or(
+            self.side_open_width,
+            260.0,
+            1200.0,
+            default_side_open_width(),
+        );
         self.radial_outer_radius = clamp_or(
             self.radial_outer_radius,
             MIN_RADIAL_OUTER_RADIUS,
