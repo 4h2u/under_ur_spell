@@ -862,6 +862,10 @@ pub(crate) fn decode_segment_masks(
         point_coords.push((y * sy).clamp(0.0, 1024.0));
         point_labels.push(label);
     }
+    let point_labels_i32: Vec<i32> = point_labels
+        .iter()
+        .map(|&value| value.round() as i32)
+        .collect();
     let zero_mask: Vec<f32>;
     let (mask_input, has_mask_val): (&[f32], f32) = match prev_low_res {
         Some(m) if m.len() == 256 * 256 => (m, 1.0),
@@ -898,12 +902,27 @@ pub(crate) fn decode_segment_masks(
                 bytes: bytemuck_f32(&point_coords),
             });
         } else if lower == "point_labels" {
-            dec_inputs.push(ort_backend::Input {
-                name: &item.name,
-                dtype: 1,
-                shape: &labels_shape,
-                bytes: bytemuck_f32(&point_labels),
-            });
+            if item.dtype == 6 {
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        point_labels_i32.as_ptr() as *const u8,
+                        std::mem::size_of_val(point_labels_i32.as_slice()),
+                    )
+                };
+                dec_inputs.push(ort_backend::Input {
+                    name: &item.name,
+                    dtype: 6,
+                    shape: &labels_shape,
+                    bytes,
+                });
+            } else {
+                dec_inputs.push(ort_backend::Input {
+                    name: &item.name,
+                    dtype: 1,
+                    shape: &labels_shape,
+                    bytes: bytemuck_f32(&point_labels),
+                });
+            }
         } else if lower == "mask_input" {
             dec_inputs.push(ort_backend::Input {
                 name: &item.name,

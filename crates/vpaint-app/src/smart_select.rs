@@ -116,7 +116,7 @@ impl SmartSelectPromptEngine {
 
     pub(crate) const fn size_hint(self) -> &'static str {
         match self {
-            Self::Sam2Small => "~178 MB",
+            Self::Sam2Small => "~154 MB",
             Self::MobileSam => "~45 MB",
             Self::MagicWand => "Built-in",
         }
@@ -1212,8 +1212,10 @@ mod tests {
     #[test]
     fn missing_mobilesam_falls_back_to_magic_wand() {
         let mut app = app_with_colored_rect();
+        app.ai_install_cache.root = app.ai_store_root.clone();
         app.ai_install_cache.loaded = true;
         app.ai_install_cache.sam_triple = None;
+        app.ai_install_cache.sam2_small_triple = None;
         app.smart_select_add_point(Point::new(8, 8), true, SelectionCombineMode::Replace);
         assert!(app.doc.selection().is_some(), "Magic Wand fallback should select rect");
         assert_eq!(

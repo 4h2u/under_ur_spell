@@ -7143,7 +7143,7 @@ impl super::app::EditorApp {
                         if sam2_installed {
                             "✓ SAM 2.1 Small (HQ · Ready)"
                         } else {
-                            "↓ SAM 2.1 Small (HQ · ~178 MB)"
+                            "↓ SAM 2.1 Small (HQ · ~154 MB)"
                         },
                     )
                     .on_hover_text(
@@ -12846,9 +12846,9 @@ mod tests {
         let initial_outer = ctx
             .memory(|memory| memory.area_rect(egui::Id::new("vpaint_panel_Tools_compact")))
             .expect("initial auto rect");
-        // 36 tools = 18 rows × 2 cols + title bar + zoom controls (~734 px at 1x scale).
+        // 37 tools = 19 rows × 2 cols + title bar + zoom controls (~850 px at 1x scale).
         assert!(
-            initial_outer.height() <= 750.0,
+            initial_outer.height() <= 900.0,
             "initial auto height must contain grid/zoom, not stored 520px feedback: {initial_outer:?}"
         );
         let edge_id = egui::Id::new(egui::LayerId::new(

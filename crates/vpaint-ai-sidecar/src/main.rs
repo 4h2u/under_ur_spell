@@ -31,7 +31,7 @@ fn main() -> ExitCode {
             "none".to_owned()
         };
         println!(
-            "vpaint-ai-sidecar 0.1.0\nruntime=onnxruntime-cpu+ncnn-vulkan\nort_linked={}\nncnn_linked={}\nncnn_gpu_count={}\nncnn_gpu_0={}",
+            "vpaint-ai-sidecar 0.8.0\nruntime=onnxruntime-cpu+ncnn-vulkan\nort_linked={}\nncnn_linked={}\nncnn_gpu_count={}\nncnn_gpu_0={}",
             ort_feature_linked(),
             ncnn_feature_linked(),
             gpu_count,

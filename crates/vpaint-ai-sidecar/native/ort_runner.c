@@ -421,8 +421,10 @@ int vp_ort_run(VpOrt* session, const VpTensorView* inputs, size_t n_in,
       type = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
     } else if (inputs[i].dtype == 2) {
       type = ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
+    } else if (inputs[i].dtype == 6) {
+      type = ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32;
     } else {
-      set_err(err, err_n, "input dtype must be float32 or uint8");
+      set_err(err, err_n, "input dtype must be float32, uint8 or int32");
       rc = 2;
       goto cleanup;
     }

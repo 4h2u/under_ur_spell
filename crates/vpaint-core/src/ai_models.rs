@@ -846,16 +846,16 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             id: "ai-sidecar",
             kind: PackKind::Runtime,
             task: None,
-            version: "0.7.0",
+            version: "0.8.0",
             platform: "linux",
             arch: "x86_64",
             license: PackLicense::Gpl2OrLater,
-            size: 36670096,
+            size: 36764216,
             sha256: Some(verified_sha256(
-                "7974dffaa0ee908736976267bb203bb0d5bcf5f7c337864df2c256c99c8a4192",
+                "93816cb6d9f2ec7058408b68e11642774acd9a5d6ffd2a0b996dab64e2f505dc",
             )),
             https_url: Some(
-                "https://github.com/4h2u/under_ur_spell/releases/download/models/vpaint-ai-sidecar-linux-x86_64-0.7.0"
+                "https://github.com/4h2u/under_ur_spell/releases/download/models/vpaint-ai-sidecar-linux-x86_64-0.8.0"
                     .to_owned(),
             ),
             runtime_id: None,
@@ -1019,8 +1019,10 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             platform: "any",
             arch: "any",
             license: PackLicense::Apache2,
-            size: 0,
-            sha256: None,
+            size: 137870369,
+            sha256: Some(verified_sha256(
+                "55d38fab16208d9dda8e33f4cb48f0484cad8a1aa2830d2127d3a4fb32693ae7",
+            )),
             https_url: Some(
                 "https://github.com/4h2u/under_ur_spell/releases/download/models/vpaint-ai-model-sam2.1-hiera-small-encoder.onnx"
                     .to_owned(),
@@ -1030,7 +1032,7 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             min_vram_mb: 0,
             entry: "model.bin",
             is_archive: false,
-            note: "SAM 2.1 Hiera-Small image encoder ONNX (Apache-2.0) for High-Quality Smart Select. Not stored in git.",
+            note: "SAM 2.1 Hiera-Small image encoder ONNX (Apache-2.0) for High-Quality Smart Select; MikanXR export of Meta SAM 2.1 small. Not stored in git.",
             test_only: false,
         },
         PackManifest {
@@ -1041,8 +1043,10 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             platform: "any",
             arch: "any",
             license: PackLicense::Apache2,
-            size: 0,
-            sha256: None,
+            size: 16541857,
+            sha256: Some(verified_sha256(
+                "d89c1c956b4952827533c020a8fcd0acb3d55b1096ffcd3161d5e93e5e908d33",
+            )),
             https_url: Some(
                 "https://github.com/4h2u/under_ur_spell/releases/download/models/vpaint-ai-model-sam2.1-hiera-small-decoder.onnx"
                     .to_owned(),
@@ -1052,7 +1056,7 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             min_vram_mb: 0,
             entry: "model.bin",
             is_archive: false,
-            note: "SAM 2.1 Hiera-Small mask decoder ONNX (Apache-2.0) for High-Quality Smart Select. Not stored in git.",
+            note: "SAM 2.1 Hiera-Small mask decoder ONNX (Apache-2.0) for High-Quality Smart Select; MikanXR export of Meta SAM 2.1 small. Not stored in git.",
             test_only: false,
         },
         PackManifest {
