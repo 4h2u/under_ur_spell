@@ -2309,6 +2309,7 @@ pub(crate) fn update_notice_from_check_output(stdout: &str) -> Option<String> {
     let mut source = None;
     let mut upstream = None;
     let mut installed = None;
+    let mut commits_behind: Option<u64> = None;
     for line in stdout.lines() {
         let line = line.trim();
         if let Some(value) = line.strip_prefix("status:") {
@@ -2321,6 +2322,8 @@ pub(crate) fn update_notice_from_check_output(stdout: &str) -> Option<String> {
             upstream = Some(value.trim());
         } else if let Some(value) = line.strip_prefix("installed_commit:") {
             installed = Some(value.trim());
+        } else if let Some(value) = line.strip_prefix("commits_behind:") {
+            commits_behind = value.trim().parse::<u64>().ok().filter(|&n| n > 0);
         }
     }
     if status != Some("update-available") {
@@ -2342,10 +2345,14 @@ pub(crate) fn update_notice_from_check_output(stdout: &str) -> Option<String> {
     let command = ".\\update.ps1";
     #[cfg(not(target_os = "windows"))]
     let command = "./update.sh";
+    let behind_detail = match commits_behind {
+        Some(1) => format!("1 commit behind, installed {}", short(installed)),
+        Some(n) => format!("{n} commits behind, installed {}", short(installed)),
+        None => format!("installed {}", short(installed)),
+    };
     Some(format!(
-        "Update available: {} (installed {}). Run {command} in your checkout to install it.",
+        "Update available: {} ({behind_detail}). Run {command} in your checkout to install it.",
         short(candidate),
-        short(installed)
     ))
 }
 
@@ -2562,7 +2569,14 @@ struct UpdateContext {
 fn installed_update_context() -> Option<UpdateContext> {
     let exe = std::env::current_exe().ok()?;
     let exe_dir = exe.parent()?;
-    let source = std::fs::read_to_string(exe_dir.join("source-checkout")).ok()?;
+    let source_file = exe_dir.join("source-checkout");
+    if !std::fs::symlink_metadata(&source_file)
+        .map(|meta| meta.file_type().is_file())
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let source = std::fs::read_to_string(&source_file).ok()?;
     let source = source.trim();
     if source.is_empty() || source.contains(['\n', '\r']) {
         return None;
@@ -2572,11 +2586,17 @@ fn installed_update_context() -> Option<UpdateContext> {
     #[cfg(not(target_os = "windows"))]
     let script_name = "update.sh";
     let script = exe_dir.join(script_name);
-    if !std::fs::symlink_metadata(&script)
-        .map(|meta| meta.file_type().is_file())
-        .unwrap_or(false)
-    {
+    let script_meta = std::fs::symlink_metadata(&script).ok()?;
+    if !script_meta.file_type().is_file() {
         return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Refuse to execute a world-writable updater script.
+        if script_meta.permissions().mode() & 0o002 != 0 {
+            return None;
+        }
     }
     #[cfg(target_os = "windows")]
     let prefix = Some(exe_dir.to_path_buf());
@@ -7785,6 +7805,17 @@ mod tests {
         let local_ahead = "status: update-available\nsource_state: ahead\nsource_commit: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nupstream_commit: 1234567890abcdef1234567890abcdef12345678\ninstalled_commit: fedcba0987654321fedcba0987654321fedcba09\n";
         let notice = update_notice_from_check_output(local_ahead).expect("local notice");
         assert!(notice.contains("Update available: aaaaaaaaaaaa"));
+
+        let behind_one = "status: update-available\nsource_state: behind\nupstream_commit: 1234567890abcdef1234567890abcdef12345678\ninstalled_commit: fedcba0987654321fedcba0987654321fedcba09\ncommits_behind: 1\n";
+        let notice = update_notice_from_check_output(behind_one).expect("1 commit behind");
+        assert!(notice.contains("1 commit behind"));
+        assert!(!notice.contains("1 commits behind"));
+
+        let behind_many = "status: update-available\nsource_state: behind\nupstream_commit: 1234567890abcdef1234567890abcdef12345678\ninstalled_commit: fedcba0987654321fedcba0987654321fedcba09\ncommits_behind: 14\n";
+        let notice = update_notice_from_check_output(behind_many).expect("14 commits behind");
+        assert!(notice.contains("14 commits behind"));
+        assert!(notice.contains("installed fedcba098765"));
+
         assert!(update_notice_from_check_output("status: up-to-date\n").is_none());
         assert!(update_notice_from_check_output("status: not-installed\n").is_none());
         assert!(update_notice_from_check_output("Error: fetch failed\n").is_none());

@@ -43,6 +43,92 @@ function Fail {
     exit $ExitCode
 }
 
+function Assert-NotAdministrator {
+    try {
+        $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+        $principal = New-Object System.Security.Principal.WindowsPrincipal($identity)
+        if ($principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            Fail 'Refusing to run as Administrator. 4nd3r_4r_sp3ll installs user-local.'
+        }
+    } catch {
+        # Non-Windows PowerShell hosts do not expose WindowsPrincipal; ignore there.
+    }
+}
+
+function Format-RedactedText {
+    param([string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) {
+        return ''
+    }
+    $redacted = [regex]::Replace($Text, '([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@\s]+@', '$1[redacted]@')
+    $redacted = [regex]::Replace($redacted, '(ghp_|github_pat_|gho_|ghu_|ghs_|ghr_|glpat-)[A-Za-z0-9_]+', '$1[redacted]')
+    return $redacted
+}
+
+function Assert-NoReparsePoint {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        Fail 'Refusing empty path.'
+    }
+    if (Test-Path -LiteralPath $Path) {
+        $attrs = [System.IO.File]::GetAttributes($Path)
+        if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            Fail "Refusing to follow symlink or junction: '$Path'."
+        }
+    }
+}
+
+function Assert-SafeBuildProfile {
+    param([string]$ProfileName)
+    if ($ProfileName -ne 'release' -and $ProfileName -ne 'release-fast') {
+        Fail "Refusing unsupported build profile '$ProfileName' (allowed: release, release-fast)." 2
+    }
+}
+
+function Get-FileSha256 {
+    param([string]$Path)
+    Assert-NoReparsePoint -Path $Path
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        return $null
+    }
+    $hash = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($hash -match '^[0-9a-f]{64}$') {
+        return $hash
+    }
+    return $null
+}
+
+$script:UpdateLockDir = $null
+function Acquire-UpdateLock {
+    param([string]$InstallDir)
+    Assert-NoReparsePoint -Path $InstallDir
+    if (-not (Test-Path -LiteralPath $InstallDir -PathType Container)) {
+        New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+    }
+    $lockDir = Join-Path $InstallDir '.update.lockdir'
+    Assert-NoReparsePoint -Path $lockDir
+    if (Test-Path -LiteralPath $lockDir -PathType Leaf) {
+        Fail "Lock path exists and is not a directory: '$lockDir'."
+    }
+    try {
+        New-Item -ItemType Directory -Path $lockDir -ErrorAction Stop | Out-Null
+    } catch {
+        Fail "Another update appears to be in progress. If no update is running, remove the empty directory '$lockDir' and retry."
+    }
+    $script:UpdateLockDir = $lockDir
+}
+
+function Release-UpdateLock {
+    if (-not [string]::IsNullOrWhiteSpace($script:UpdateLockDir) -and
+        (Test-Path -LiteralPath $script:UpdateLockDir -PathType Container)) {
+        $attrs = [System.IO.File]::GetAttributes($script:UpdateLockDir)
+        if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -eq 0) {
+            Remove-Item -LiteralPath $script:UpdateLockDir -Force -ErrorAction SilentlyContinue
+        }
+    }
+    $script:UpdateLockDir = $null
+}
+
 function Test-PathIsInside {
     param(
         [string]$Child,
@@ -82,6 +168,7 @@ function Resolve-SafePrefix {
         [string]::Equals($normalized, $normRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
         Fail "Refusing unsafe installation prefix (drive root): '$full'." 2
     }
+    Assert-NoReparsePoint -Path $normalized
     if (-not [string]::IsNullOrWhiteSpace($env:APPDATA)) {
         $settingsDir = [System.IO.Path]::GetFullPath((Join-Path $env:APPDATA 'vpaint')).TrimEnd('\', '/')
         if (Test-PathIsInside -Child $normalized -Parent $settingsDir) {
@@ -93,6 +180,7 @@ function Resolve-SafePrefix {
 
 function Read-TrimmedFile {
     param([string]$Path)
+    Assert-NoReparsePoint -Path $Path
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
         return $null
     }
@@ -109,6 +197,7 @@ function Write-Utf8NoBom {
         [string]$Path,
         [string]$Content
     )
+    Assert-NoReparsePoint -Path $Path
     $encoding = New-Object System.Text.UTF8Encoding $false
     [System.IO.File]::WriteAllText($Path, $Content, $encoding)
 }
@@ -119,12 +208,14 @@ function Write-StatusReport {
         [string]$SourceCommit,
         [string]$UpstreamCommit,
         [string]$SourceState,
-        [string]$Status
+        [string]$Status,
+        [string]$CommitsBehind = 'unknown'
     )
     Write-Output "installed_commit: $InstalledCommit"
     Write-Output "source_commit: $SourceCommit"
     Write-Output "upstream_commit: $UpstreamCommit"
     Write-Output "source_state: $SourceState"
+    Write-Output "commits_behind: $CommitsBehind"
     Write-Output "status: $Status"
 }
 
@@ -226,10 +317,52 @@ function Assert-SafeRemoteUrl {
     if ([string]::IsNullOrEmpty($url) -or
         ($url -match '[\r\n]') -or
         $url.StartsWith('-') -or
-        $url.StartsWith('ext::') -or
-        $url.StartsWith('ext+')) {
+        $url.StartsWith('ext::', [System.StringComparison]::OrdinalIgnoreCase) -or
+        $url.StartsWith('ext+', [System.StringComparison]::OrdinalIgnoreCase)) {
         Fail "Refusing unsafe remote URL for '$RemoteName'."
     }
+    if ($url.StartsWith('http://', [System.StringComparison]::OrdinalIgnoreCase) -or
+        $url.StartsWith('git://', [System.StringComparison]::OrdinalIgnoreCase)) {
+        Fail "Refusing unencrypted remote URL for '$RemoteName'. Use https:// or ssh://."
+    }
+}
+
+function Get-CommitsBehind {
+    param(
+        [string]$RepoDir,
+        [string]$InstalledCommit,
+        [psobject]$Comparison
+    )
+    $target = if ($Comparison.SourceState -eq 'behind' -and $Comparison.UpstreamCommit -ne 'none') {
+        $Comparison.UpstreamCommit
+    } else {
+        $Comparison.SourceCommit
+    }
+    $base = if ($InstalledCommit -ne 'none') {
+        $InstalledCommit
+    } elseif ($Comparison.SourceState -eq 'behind') {
+        $Comparison.SourceCommit
+    } else {
+        'none'
+    }
+    if ($base -eq 'none' -or $target -eq 'none') {
+        return 'unknown'
+    }
+    if ($base -eq $target) {
+        return '0'
+    }
+    $anc = Invoke-GitCapture -RepoDir $RepoDir -GitArgs @('merge-base', '--is-ancestor', $base, $target)
+    if ($anc.ExitCode -ne 0) {
+        return 'unknown'
+    }
+    $cnt = Invoke-GitCapture -RepoDir $RepoDir -GitArgs @('rev-list', '--count', "$base..$target")
+    if ($cnt.ExitCode -eq 0 -and $cnt.Lines.Count -gt 0) {
+        $raw = ([string]($cnt.Lines | Select-Object -First 1)).Trim()
+        if ($raw -match '^[0-9]+$') {
+            return $raw
+        }
+    }
+    return 'unknown'
 }
 
 function Get-BranchRemote {
@@ -300,7 +433,8 @@ function Get-GitComparison {
 function Invoke-GitWithEmptyHooks {
     param(
         [string]$RepoDir,
-        [string[]]$GitArgs
+        [string[]]$GitArgs,
+        [int]$TimeoutSeconds = 180
     )
     $hooksDir = [System.IO.Path]::Combine(
         [System.IO.Path]::GetTempPath(),
@@ -308,8 +442,39 @@ function Invoke-GitWithEmptyHooks {
     )
     New-Item -ItemType Directory -Force -Path $hooksDir | Out-Null
     try {
-        $fullArgs = @('-c', "core.hooksPath=$hooksDir") + $GitArgs
-        return Invoke-GitWithErr -RepoDir $RepoDir -GitArgs $fullArgs -NoPrompt
+        $fullArgs = @(
+            '-C', $RepoDir,
+            '-c', "core.hooksPath=$hooksDir",
+            '-c', 'core.fsmonitor=false',
+            '-c', 'protocol.ext.allow=never'
+        ) + $GitArgs
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = 'git'
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.CreateNoWindow = $true
+        $psi.EnvironmentVariables['GIT_TERMINAL_PROMPT'] = '0'
+        $escaped = foreach ($a in $fullArgs) {
+            if ($a -match '[\s"]') { '"' + ($a -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"' } else { $a }
+        }
+        $psi.Arguments = $escaped -join ' '
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+        $stderrTask = $proc.StandardError.ReadToEndAsync()
+        if (-not $proc.WaitForExit($TimeoutSeconds * 1000)) {
+            try { $proc.Kill() } catch {}
+            return [pscustomobject]@{
+                ExitCode = 124
+                Output   = "git timed out after $TimeoutSeconds seconds."
+            }
+        }
+        $proc.WaitForExit()
+        $combined = @($stdoutTask.Result, $stderrTask.Result) -join "`n"
+        return [pscustomobject]@{
+            ExitCode = $proc.ExitCode
+            Output   = (Format-RedactedText -Text $combined.Trim())
+        }
     } finally {
         Remove-Item -LiteralPath $hooksDir -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -329,6 +494,8 @@ function Move-AsideIfExists {
         [string]$Path,
         [string]$BackupPath
     )
+    Assert-NoReparsePoint -Path $Path
+    Assert-NoReparsePoint -Path $BackupPath
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
         return $false
     }
@@ -346,12 +513,17 @@ function Move-AsideIfExists {
 
 function Start-InstalledApp {
     param([string]$InstallDir)
+    Assert-NoReparsePoint -Path $InstallDir
     $exePath = Join-Path $InstallDir 'vpaint.exe'
+    Assert-NoReparsePoint -Path $exePath
     if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
         Fail "Cannot launch: '$exePath' was not found."
     }
     Start-Process -FilePath $exePath -WorkingDirectory $InstallDir | Out-Null
 }
+
+# Refuse running elevated as Administrator.
+Assert-NotAdministrator
 
 # Validate mutually exclusive options.
 if ($Rollback -and ($Check -or $NoPull -or $Force -or $FullRelease -or $PruneCache)) {
@@ -380,39 +552,67 @@ if ($PSBoundParameters.ContainsKey('Prefix')) {
 
 # Handle -Rollback without requiring git or the source checkout.
 if ($Rollback) {
-    $exePath = Join-Path $ResolvedPrefix 'vpaint.exe'
-    $prevExe = Join-Path $ResolvedPrefix 'vpaint.exe.prev'
-    $rollbackExe = Join-Path $ResolvedPrefix 'vpaint.exe.rollback'
-    $commitPath = Join-Path $ResolvedPrefix 'installed-commit'
-    $prevCommitPath = Join-Path $ResolvedPrefix 'installed-commit.prev'
-    $rollbackCommitPath = Join-Path $ResolvedPrefix 'installed-commit.rollback'
-
-    if (-not (Test-Path -LiteralPath $prevExe -PathType Leaf)) {
-        Fail "No previous binary backup found at '$prevExe'."
-    }
-
-    $movedCurrent = $false
+    Acquire-UpdateLock -InstallDir $ResolvedPrefix
     try {
-        $movedCurrent = Move-AsideIfExists -Path $exePath -BackupPath $rollbackExe
-        Move-Item -LiteralPath $prevExe -Destination $exePath -Force -ErrorAction Stop
-    } catch {
-        if ($movedCurrent -and
-            (Test-Path -LiteralPath $rollbackExe -PathType Leaf) -and
-            -not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
-            Move-Item -LiteralPath $rollbackExe -Destination $exePath -Force -ErrorAction SilentlyContinue
+        $exePath = Join-Path $ResolvedPrefix 'vpaint.exe'
+        $prevExe = Join-Path $ResolvedPrefix 'vpaint.exe.prev'
+        $rollbackExe = Join-Path $ResolvedPrefix 'vpaint.exe.rollback'
+        $commitPath = Join-Path $ResolvedPrefix 'installed-commit'
+        $prevCommitPath = Join-Path $ResolvedPrefix 'installed-commit.prev'
+        $rollbackCommitPath = Join-Path $ResolvedPrefix 'installed-commit.rollback'
+        $shaPath = Join-Path $ResolvedPrefix 'installed-binary.sha256'
+        $prevShaPath = Join-Path $ResolvedPrefix 'installed-binary.sha256.prev'
+
+        foreach ($p in @($exePath, $prevExe, $rollbackExe, $commitPath, $prevCommitPath, $shaPath, $prevShaPath)) {
+            Assert-NoReparsePoint -Path $p
         }
-        Fail "Rollback failed: $($_.Exception.Message)"
-    }
 
-    if (Test-Path -LiteralPath $prevCommitPath -PathType Leaf) {
-        [void](Move-AsideIfExists -Path $commitPath -BackupPath $rollbackCommitPath)
-        Move-Item -LiteralPath $prevCommitPath -Destination $commitPath -Force -ErrorAction Stop
-    } elseif (Test-Path -LiteralPath $commitPath -PathType Leaf) {
-        Remove-Item -LiteralPath $commitPath -Force -ErrorAction SilentlyContinue
-    }
+        if (-not (Test-Path -LiteralPath $prevExe -PathType Leaf)) {
+            Fail "No previous binary backup found at '$prevExe'."
+        }
 
-    $restoredCommit = Get-InstalledCommit -InstallDir $ResolvedPrefix
-    Write-StatusReport -InstalledCommit $restoredCommit -SourceCommit 'none' -UpstreamCommit 'none' -SourceState 'unknown' -Status 'rolled-back'
+        if (Test-Path -LiteralPath $prevShaPath -PathType Leaf) {
+            $expectedSha = Read-TrimmedFile -Path $prevShaPath
+            if ($null -eq $expectedSha -or -not ($expectedSha -match '^[0-9a-fA-F]{64}$')) {
+                Fail 'The previous binary checksum file is invalid; refusing to restore an unverified backup.'
+            }
+            $actualSha = Get-FileSha256 -Path $prevExe
+            if ($null -eq $actualSha -or -not [string]::Equals($actualSha, $expectedSha, [System.StringComparison]::OrdinalIgnoreCase)) {
+                Fail 'The previous binary does not match its recorded SHA-256 checksum; refusing rollback.'
+            }
+        }
+
+        $movedCurrent = $false
+        try {
+            $movedCurrent = Move-AsideIfExists -Path $exePath -BackupPath $rollbackExe
+            Move-Item -LiteralPath $prevExe -Destination $exePath -Force -ErrorAction Stop
+        } catch {
+            if ($movedCurrent -and
+                (Test-Path -LiteralPath $rollbackExe -PathType Leaf) -and
+                -not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+                Move-Item -LiteralPath $rollbackExe -Destination $exePath -Force -ErrorAction SilentlyContinue
+            }
+            Fail "Rollback failed: $($_.Exception.Message)"
+        }
+
+        if (Test-Path -LiteralPath $prevCommitPath -PathType Leaf) {
+            [void](Move-AsideIfExists -Path $commitPath -BackupPath $rollbackCommitPath)
+            Move-Item -LiteralPath $prevCommitPath -Destination $commitPath -Force -ErrorAction Stop
+        } elseif (Test-Path -LiteralPath $commitPath -PathType Leaf) {
+            Remove-Item -LiteralPath $commitPath -Force -ErrorAction SilentlyContinue
+        }
+
+        if (Test-Path -LiteralPath $prevShaPath -PathType Leaf) {
+            Move-Item -LiteralPath $prevShaPath -Destination $shaPath -Force -ErrorAction SilentlyContinue
+        } elseif (Test-Path -LiteralPath $shaPath -PathType Leaf) {
+            Remove-Item -LiteralPath $shaPath -Force -ErrorAction SilentlyContinue
+        }
+
+        $restoredCommit = Get-InstalledCommit -InstallDir $ResolvedPrefix
+        Write-StatusReport -InstalledCommit $restoredCommit -SourceCommit 'none' -UpstreamCommit 'none' -SourceState 'unknown' -Status 'rolled-back'
+    } finally {
+        Release-UpdateLock
+    }
 
     if ($Run) {
         Start-InstalledApp -InstallDir $ResolvedPrefix
@@ -464,6 +664,7 @@ if ($Check) {
         }
     }
     $cmp = Get-GitComparison -RepoDir $ResolvedSource
+    $behindCount = Get-CommitsBehind -RepoDir $ResolvedSource -InstalledCommit $InstalledCommit -Comparison $cmp
     $hasExe = Test-Path -LiteralPath $ExePath -PathType Leaf
     if (-not $hasExe -or
         $InstalledCommit -eq 'none' -or
@@ -473,7 +674,7 @@ if ($Check) {
     } else {
         $status = 'up-to-date'
     }
-    Write-StatusReport -InstalledCommit $InstalledCommit -SourceCommit $cmp.SourceCommit -UpstreamCommit $cmp.UpstreamCommit -SourceState $cmp.SourceState -Status $status
+    Write-StatusReport -InstalledCommit $InstalledCommit -SourceCommit $cmp.SourceCommit -UpstreamCommit $cmp.UpstreamCommit -SourceState $cmp.SourceState -Status $status -CommitsBehind $behindCount
     exit 0
 }
 
@@ -482,6 +683,8 @@ $dirtyCount = Test-DirtyWorktree -RepoDir $ResolvedSource
 if ($dirtyCount -gt 0) {
     Fail "Working tree has $dirtyCount non-ignored local change(s). Refusing to update so local changes are not discarded, stashed, or misrepresented. Commit or remove the changes and retry."
 }
+
+$runningUpdaterSha = Get-FileSha256 -Path $PSCommandPath
 
 if (-not $NoPull) {
     $remote = Get-BranchRemote -RepoDir $ResolvedSource
@@ -492,6 +695,31 @@ if (-not $NoPull) {
     $pullRes = Invoke-GitWithEmptyHooks -RepoDir $ResolvedSource -GitArgs @('pull', '--ff-only')
     if ($pullRes.ExitCode -ne 0) {
         Fail "git pull --ff-only failed (no reset, rebase, or stash was performed): $($pullRes.Output)"
+    }
+    # If git pull updated update.ps1, re-exec the fresh checkout copy so fixes apply immediately.
+    $checkoutUpdater = Join-Path $ResolvedSource 'update.ps1'
+    if (Test-Path -LiteralPath $checkoutUpdater -PathType Leaf) {
+        $newUpdaterSha = Get-FileSha256 -Path $checkoutUpdater
+        $reexecCount = 0
+        [void][int]::TryParse($env:VPAINT_UPDATE_REEXEC_COUNT, [ref]$reexecCount)
+        if ($null -ne $newUpdaterSha -and $newUpdaterSha -ne $runningUpdaterSha) {
+            if ($reexecCount -ge 2) {
+                Fail 'update.ps1 still differs after restarting the updater. Refusing to continue with a stale updater body.'
+            }
+            Write-Output '[update] Restarting with the checkout updater so the current update.ps1 runs.'
+            $env:VPAINT_UPDATE_REEXEC_COUNT = [string]($reexecCount + 1)
+            $reexecArgs = @{
+                NoPull = $true
+                Prefix = $ResolvedPrefix
+                Source = $ResolvedSource
+            }
+            if ($Force) { $reexecArgs['Force'] = $true }
+            if ($FullRelease) { $reexecArgs['FullRelease'] = $true }
+            if ($PruneCache) { $reexecArgs['PruneCache'] = $true }
+            if ($Run) { $reexecArgs['Run'] = $true }
+            & $checkoutUpdater @reexecArgs
+            exit $LASTEXITCODE
+        }
     }
 }
 
@@ -545,8 +773,12 @@ function Install-UpdatedFileSafe {
         [string]$Source,
         [string]$Destination
     )
+    Assert-NoReparsePoint -Path $Source
+    Assert-NoReparsePoint -Path $Destination
     $tmp = "$Destination.tmp"
     $prev = "$Destination.prev"
+    Assert-NoReparsePoint -Path $tmp
+    Assert-NoReparsePoint -Path $prev
     if (Test-Path -LiteralPath $tmp -PathType Leaf) {
         Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
     }
@@ -586,6 +818,7 @@ function Invoke-CleanupStaleInstallLeftovers {
         'update.ps1.tmp',
         'update.ps1.prev',
         'installed-commit.prev.tmp',
+        'installed-binary.sha256.prev.tmp',
         'vpaint.exe.rollback',
         'installed-commit.rollback'
     )
@@ -635,6 +868,7 @@ function Invoke-PruneBuildCache {
         [string]$ActiveProfile,
         [bool]$Explicit = $false
     )
+    Assert-SafeBuildProfile -ProfileName $ActiveProfile
     if (-not $Explicit -and -not [string]::IsNullOrWhiteSpace($env:VPAINT_KEEP_CACHE)) {
         return
     }
@@ -680,6 +914,7 @@ $BuildProfile = if ($FullRelease) {
 } else {
     'release-fast'
 }
+Assert-SafeBuildProfile -ProfileName $BuildProfile
 
 if (-not $Force -and
     $InstalledCommit -ne 'none' -and
@@ -687,7 +922,7 @@ if (-not $Force -and
     (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
     Invoke-CleanupStaleInstallLeftovers -InstallDir $ResolvedPrefix
     Invoke-PruneBuildCache -RepoDir $ResolvedSource -ActiveProfile $BuildProfile -Explicit $PruneCache.IsPresent
-    Write-StatusReport -InstalledCommit $InstalledCommit -SourceCommit $cmp.SourceCommit -UpstreamCommit $cmp.UpstreamCommit -SourceState $cmp.SourceState -Status 'up-to-date'
+    Write-StatusReport -InstalledCommit $InstalledCommit -SourceCommit $cmp.SourceCommit -UpstreamCommit $cmp.UpstreamCommit -SourceState $cmp.SourceState -Status 'up-to-date' -CommitsBehind '0'
     if ($Run) {
         Start-InstalledApp -InstallDir $ResolvedPrefix
     }
@@ -765,87 +1000,105 @@ if (-not (Test-Path -LiteralPath $BuiltExe -PathType Leaf)) {
     Fail "Build completed but '$BuiltExe' was not found."
 }
 
-if (-not (Test-Path -LiteralPath $ResolvedPrefix -PathType Container)) {
-    New-Item -ItemType Directory -Force -Path $ResolvedPrefix | Out-Null
-}
-
-$TmpExe = "$ExePath.tmp"
-$PrevExe = "$ExePath.prev"
-$CommitPath = Join-Path $ResolvedPrefix 'installed-commit'
-$PrevCommitPath = "$CommitPath.prev"
-
-if (Test-Path -LiteralPath $TmpExe -PathType Leaf) {
-    Remove-Item -LiteralPath $TmpExe -Force -ErrorAction SilentlyContinue
-}
-Copy-Item -LiteralPath $BuiltExe -Destination $TmpExe -Force
-
-$backedUpExe = $false
+Acquire-UpdateLock -InstallDir $ResolvedPrefix
 try {
-    $backedUpExe = Move-AsideIfExists -Path $ExePath -BackupPath $PrevExe
-    Move-Item -LiteralPath $TmpExe -Destination $ExePath -Force -ErrorAction Stop
-} catch {
+    $TmpExe = "$ExePath.tmp"
+    $PrevExe = "$ExePath.prev"
+    $CommitPath = Join-Path $ResolvedPrefix 'installed-commit'
+    $PrevCommitPath = "$CommitPath.prev"
+    $ShaPath = Join-Path $ResolvedPrefix 'installed-binary.sha256'
+    $PrevShaPath = "$ShaPath.prev"
+
+    foreach ($p in @($ExePath, $TmpExe, $PrevExe, $CommitPath, $PrevCommitPath, $ShaPath, $PrevShaPath)) {
+        Assert-NoReparsePoint -Path $p
+    }
+
     if (Test-Path -LiteralPath $TmpExe -PathType Leaf) {
         Remove-Item -LiteralPath $TmpExe -Force -ErrorAction SilentlyContinue
     }
-    if ($backedUpExe -and
-        (Test-Path -LiteralPath $PrevExe -PathType Leaf) -and
-        -not (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
-        Move-Item -LiteralPath $PrevExe -Destination $ExePath -Force -ErrorAction SilentlyContinue
+    Copy-Item -LiteralPath $BuiltExe -Destination $TmpExe -Force
+
+    $backedUpExe = $false
+    try {
+        $backedUpExe = Move-AsideIfExists -Path $ExePath -BackupPath $PrevExe
+        Move-Item -LiteralPath $TmpExe -Destination $ExePath -Force -ErrorAction Stop
+    } catch {
+        if (Test-Path -LiteralPath $TmpExe -PathType Leaf) {
+            Remove-Item -LiteralPath $TmpExe -Force -ErrorAction SilentlyContinue
+        }
+        if ($backedUpExe -and
+            (Test-Path -LiteralPath $PrevExe -PathType Leaf) -and
+            -not (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
+            Move-Item -LiteralPath $PrevExe -Destination $ExePath -Force -ErrorAction SilentlyContinue
+        }
+        Fail "Failed to install new binary: $($_.Exception.Message)"
     }
-    Fail "Failed to install new binary: $($_.Exception.Message)"
-}
 
-try {
-    Install-UpdatedFileSafe -Source $BuiltExe -Destination (Join-Path $ResolvedPrefix 'vspell.exe')
-} catch {
-    Write-Warning "Could not update 'vspell.exe' ($($_.Exception.Message)); vpaint.exe was updated."
-}
+    try {
+        Install-UpdatedFileSafe -Source $BuiltExe -Destination (Join-Path $ResolvedPrefix 'vspell.exe')
+    } catch {
+        Write-Warning "Could not update 'vspell.exe' ($($_.Exception.Message)); vpaint.exe was updated."
+    }
 
-# Sync updated MCP binaries and plugins safely via rename-aside so loaded DLLs or
-# running MCP processes never fail with Windows file-lock errors.
-foreach ($mcpExe in @('vpaint-mcp.exe', 'vpaint-mcp-live.exe')) {
-    $builtMcp = Join-Path $BuildOutDir $mcpExe
-    if (Test-Path -LiteralPath $builtMcp -PathType Leaf) {
-        try {
-            Install-UpdatedFileSafe -Source $builtMcp -Destination (Join-Path $ResolvedPrefix $mcpExe)
-        } catch {
-            Write-Warning "Could not update '$mcpExe' ($($_.Exception.Message)); vpaint.exe was updated."
+    # Sync updated MCP binaries and plugins safely via rename-aside so loaded DLLs or
+    # running MCP processes never fail with Windows file-lock errors.
+    foreach ($mcpExe in @('vpaint-mcp.exe', 'vpaint-mcp-live.exe')) {
+        $builtMcp = Join-Path $BuildOutDir $mcpExe
+        if (Test-Path -LiteralPath $builtMcp -PathType Leaf) {
+            try {
+                Install-UpdatedFileSafe -Source $builtMcp -Destination (Join-Path $ResolvedPrefix $mcpExe)
+            } catch {
+                Write-Warning "Could not update '$mcpExe' ($($_.Exception.Message)); vpaint.exe was updated."
+            }
         }
     }
-}
-if (Test-Path -LiteralPath $pluginsDest -PathType Container) {
-    $pluginDlls = @(Get-ChildItem -LiteralPath $BuildOutDir -Filter 'vpaint_plugin_*.dll' -File -ErrorAction SilentlyContinue)
-    foreach ($dll in $pluginDlls) {
-        try {
-            Install-UpdatedFileSafe -Source $dll.FullName -Destination (Join-Path $pluginsDest $dll.Name)
-        } catch {
-            Write-Warning "Could not update plugin '$($dll.Name)' ($($_.Exception.Message)); vpaint.exe was updated."
+    if (Test-Path -LiteralPath $pluginsDest -PathType Container) {
+        Assert-NoReparsePoint -Path $pluginsDest
+        $pluginDlls = @(Get-ChildItem -LiteralPath $BuildOutDir -Filter 'vpaint_plugin_*.dll' -File -ErrorAction SilentlyContinue)
+        foreach ($dll in $pluginDlls) {
+            try {
+                Install-UpdatedFileSafe -Source $dll.FullName -Destination (Join-Path $pluginsDest $dll.Name)
+            } catch {
+                Write-Warning "Could not update plugin '$($dll.Name)' ($($_.Exception.Message)); vpaint.exe was updated."
+            }
         }
     }
-}
 
-if (Test-Path -LiteralPath $CommitPath -PathType Leaf) {
-    $tmpCommitPrev = "$PrevCommitPath.tmp"
-    Copy-Item -LiteralPath $CommitPath -Destination $tmpCommitPrev -Force
-    Move-Item -LiteralPath $tmpCommitPrev -Destination $PrevCommitPath -Force
-}
-
-$SourceUpdater = Join-Path $ResolvedSource 'update.ps1'
-$DestUpdater = Join-Path $ResolvedPrefix 'update.ps1'
-if (Test-Path -LiteralPath $SourceUpdater -PathType Leaf) {
-    $normSourceUpdater = [System.IO.Path]::GetFullPath($SourceUpdater)
-    $normDestUpdater = [System.IO.Path]::GetFullPath($DestUpdater)
-    if (-not [string]::Equals($normSourceUpdater, $normDestUpdater, [System.StringComparison]::OrdinalIgnoreCase)) {
-        $tmpUpdater = "$DestUpdater.tmp"
-        Copy-Item -LiteralPath $SourceUpdater -Destination $tmpUpdater -Force
-        Move-Item -LiteralPath $tmpUpdater -Destination $DestUpdater -Force
+    if (Test-Path -LiteralPath $CommitPath -PathType Leaf) {
+        $tmpCommitPrev = "$PrevCommitPath.tmp"
+        Copy-Item -LiteralPath $CommitPath -Destination $tmpCommitPrev -Force
+        Move-Item -LiteralPath $tmpCommitPrev -Destination $PrevCommitPath -Force
     }
-}
+    if (Test-Path -LiteralPath $ShaPath -PathType Leaf) {
+        $tmpShaPrev = "$PrevShaPath.tmp"
+        Copy-Item -LiteralPath $ShaPath -Destination $tmpShaPrev -Force
+        Move-Item -LiteralPath $tmpShaPrev -Destination $PrevShaPath -Force
+    }
 
-Write-Utf8NoBom -Path $CommitPath -Content $cmp.SourceCommit
-Invoke-CleanupStaleInstallLeftovers -InstallDir $ResolvedPrefix
-Invoke-PruneBuildCache -RepoDir $ResolvedSource -ActiveProfile $BuildProfile -Explicit $PruneCache.IsPresent
-Write-StatusReport -InstalledCommit $cmp.SourceCommit -SourceCommit $cmp.SourceCommit -UpstreamCommit $cmp.UpstreamCommit -SourceState $cmp.SourceState -Status 'updated'
+    $SourceUpdater = Join-Path $ResolvedSource 'update.ps1'
+    $DestUpdater = Join-Path $ResolvedPrefix 'update.ps1'
+    if (Test-Path -LiteralPath $SourceUpdater -PathType Leaf) {
+        Assert-NoReparsePoint -Path $DestUpdater
+        $normSourceUpdater = [System.IO.Path]::GetFullPath($SourceUpdater)
+        $normDestUpdater = [System.IO.Path]::GetFullPath($DestUpdater)
+        if (-not [string]::Equals($normSourceUpdater, $normDestUpdater, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $tmpUpdater = "$DestUpdater.tmp"
+            Copy-Item -LiteralPath $SourceUpdater -Destination $tmpUpdater -Force
+            Move-Item -LiteralPath $tmpUpdater -Destination $DestUpdater -Force
+        }
+    }
+
+    $installedSha = Get-FileSha256 -Path $ExePath
+    if ($null -ne $installedSha) {
+        Write-Utf8NoBom -Path $ShaPath -Content $installedSha
+    }
+    Write-Utf8NoBom -Path $CommitPath -Content $cmp.SourceCommit
+    Invoke-CleanupStaleInstallLeftovers -InstallDir $ResolvedPrefix
+    Invoke-PruneBuildCache -RepoDir $ResolvedSource -ActiveProfile $BuildProfile -Explicit $PruneCache.IsPresent
+    Write-StatusReport -InstalledCommit $cmp.SourceCommit -SourceCommit $cmp.SourceCommit -UpstreamCommit $cmp.UpstreamCommit -SourceState $cmp.SourceState -Status 'updated' -CommitsBehind '0'
+} finally {
+    Release-UpdateLock
+}
 
 if ($Run) {
     Start-InstalledApp -InstallDir $ResolvedPrefix

@@ -344,6 +344,10 @@ BUILD_PROFILE=${VPAINT_BUILD_PROFILE:-release-fast}
 if [ "$FULL_RELEASE" -eq 1 ]; then
     BUILD_PROFILE=release
 fi
+case "$BUILD_PROFILE" in
+    release|release-fast) ;;
+    *) fail "Refusing unsupported build profile '$BUILD_PROFILE' (allowed: release, release-fast)." ;;
+esac
 
 if [ "$NO_BUILD" -eq 0 ]; then
     ensure_rust

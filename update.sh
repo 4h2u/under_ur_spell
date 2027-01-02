@@ -567,6 +567,9 @@ require_origin() {
         ""|*$'\n'*|*$'\r'*|-*|ext::*|ext+*)
             fail "Refusing to fetch: origin URL is empty, unsafe, or contains a newline."
             ;;
+        http://*|git://*)
+            fail "Refusing to fetch from an unencrypted origin URL. Use https:// or ssh://."
+            ;;
     esac
 }
 
@@ -580,13 +583,21 @@ fetch_origin() {
     echo "[update] Fetching origin (no hook execution, no working-tree changes)."
     if command -v timeout >/dev/null 2>&1; then
         if ! GIT_TERMINAL_PROMPT=0 timeout --foreground 180 \
-            git -C "$REPO_ROOT" -c core.hooksPath="$hooks" fetch --no-tags origin \
+            git -C "$REPO_ROOT" \
+                -c core.hooksPath="$hooks" \
+                -c core.fsmonitor=false \
+                -c protocol.ext.allow=never \
+                fetch --no-tags origin \
             >"$err" 2>&1; then
             redact_file "$err" >&2 || true
             fail "git fetch origin failed. The working tree was not modified."
         fi
     elif ! GIT_TERMINAL_PROMPT=0 \
-        git -C "$REPO_ROOT" -c core.hooksPath="$hooks" fetch --no-tags origin \
+        git -C "$REPO_ROOT" \
+            -c core.hooksPath="$hooks" \
+            -c core.fsmonitor=false \
+            -c protocol.ext.allow=never \
+            fetch --no-tags origin \
         >"$err" 2>&1; then
         redact_file "$err" >&2 || true
         fail "git fetch origin failed. The working tree was not modified."
@@ -617,7 +628,11 @@ fast_forward() {
     hooks=$(mktemp -d "${TMPDIR:-/tmp}/vpaint-update-hooks.XXXXXX")
     CLEANUP_DIRS+=("$hooks")
     echo "[update] Fast-forwarding $BRANCH to $UPSTREAM."
-    if ! git -C "$REPO_ROOT" -c core.hooksPath="$hooks" merge --ff-only --quiet "$UPSTREAM"; then
+    if ! git -C "$REPO_ROOT" \
+        -c core.hooksPath="$hooks" \
+        -c core.fsmonitor=false \
+        -c protocol.ext.allow=never \
+        merge --ff-only --quiet "$UPSTREAM"; then
         shallow=$(git -C "$REPO_ROOT" rev-parse --is-shallow-repository 2>/dev/null || printf 'false')
         if [ "$shallow" = "true" ]; then
             echo "Note: this checkout is shallow. The updater will not run git fetch --unshallow." >&2
@@ -745,6 +760,13 @@ restore_previous() {
     fi
 }
 
+validate_build_profile() {
+    case "$1" in
+        release|release-fast) ;;
+        *) fail "Refusing unsupported build profile '$1' (allowed: release, release-fast)." ;;
+    esac
+}
+
 run_installer() {
     local installer="$REPO_ROOT/install.sh"
     local resolved bin build_profile
@@ -752,6 +774,7 @@ run_installer() {
     if [ "$FULL_RELEASE" -eq 1 ]; then
         build_profile=release
     fi
+    validate_build_profile "$build_profile"
     [ -f "$installer" ] && [ ! -L "$installer" ] && [ -x "$installer" ] \
         || fail "install.sh is missing or is not a regular executable. Refusing to download an installer."
     resolved=$(realpath -e -- "$installer") || fail "Cannot resolve install.sh."
@@ -795,6 +818,7 @@ launch_installed() {
 report_check() {
     local bin="$PREFIX/lib/$APP_ID/$BIN_NAME"
     local head count sha status installed_commit installed_version
+    local upstream_commit="" target_commit="" base_commit="" commits_behind="unknown"
     head=$(git -C "$REPO_ROOT" rev-parse HEAD)
     count=$(worktree_change_count)
     load_marker "$PREFIX/lib/$APP_ID/$MARKER_NAME"
@@ -805,8 +829,9 @@ report_check() {
     echo "source_version: $SOURCE_VERSION"
     echo "source_commit: $head"
     if [ -n "$UPSTREAM" ]; then
+        upstream_commit=${UPSTREAM_COMMIT:-$(git -C "$REPO_ROOT" rev-parse "${UPSTREAM}^{commit}")}
         echo "upstream: $UPSTREAM"
-        echo "upstream_commit: ${UPSTREAM_COMMIT:-$(git -C "$REPO_ROOT" rev-parse "${UPSTREAM}^{commit}")}"
+        echo "upstream_commit: $upstream_commit"
     else
         echo "upstream: none"
         echo "upstream_commit: none"
@@ -821,6 +846,25 @@ report_check() {
     fi
     echo "installed_version: $installed_version"
     echo "installed_commit: $installed_commit"
+    if [ "$SOURCE_STATE" = "behind" ] && [ -n "$upstream_commit" ]; then
+        target_commit=$upstream_commit
+    else
+        target_commit=$head
+    fi
+    if [ "$MARKER_VALID" -eq 1 ] && [ "$installed_commit" != "none" ]; then
+        base_commit=$installed_commit
+    elif [ "$SOURCE_STATE" = "behind" ]; then
+        base_commit=$head
+    fi
+    if [ -n "$base_commit" ] && [ -n "$target_commit" ]; then
+        if [ "$base_commit" = "$target_commit" ]; then
+            commits_behind=0
+        elif git -C "$REPO_ROOT" merge-base --is-ancestor "$base_commit" "$target_commit" 2>/dev/null; then
+            commits_behind=$(git -C "$REPO_ROOT" rev-list --count "${base_commit}..${target_commit}" 2>/dev/null || printf 'unknown')
+            [[ "$commits_behind" =~ ^[0-9]+$ ]] || commits_behind=unknown
+        fi
+    fi
+    echo "commits_behind: $commits_behind"
     if [ "$count" = "0" ]; then
         echo "working_tree: clean"
     else
@@ -837,7 +881,7 @@ report_check() {
             status=update-available
         elif ! payload_is_complete; then
             status=update-available
-        elif [ -n "$UPSTREAM" ] && [ "$installed_commit" = "${UPSTREAM_COMMIT:-}" ] \
+        elif [ -n "$UPSTREAM" ] && [ "$installed_commit" = "$upstream_commit" ] \
             && [ "$SOURCE_STATE" != "ahead" ]; then
             status=up-to-date
         elif [ -z "$UPSTREAM" ] && [ "$installed_commit" = "$head" ]; then
@@ -920,6 +964,7 @@ prune_build_cache() {
     if [ "$FULL_RELEASE" -eq 1 ]; then
         active_profile=release
     fi
+    validate_build_profile "$active_profile"
     if [ "$active_profile" = "release" ]; then
         inactive_profile=release-fast
     else

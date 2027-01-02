@@ -106,8 +106,22 @@ jobs:
           $version = '1.4.341.1'
           $installer = Join-Path $env:RUNNER_TEMP "VulkanSDK-$version.exe"
           $url = "https://sdk.lunarg.com/sdk/download/$version/windows/vulkansdk-windows-X64-$version.exe"
+          $shaUrl = "https://sdk.lunarg.com/sdk/sha/$version/windows/vulkansdk-windows-X64-$version.exe.json"
           Write-Host "Downloading Vulkan SDK $version from $url"
           Invoke-WebRequest -Uri $url -OutFile $installer
+          $shaMeta = Invoke-RestMethod -Uri $shaUrl
+          $expectedSha = ([string]$shaMeta.sha).Trim().ToLowerInvariant()
+          if ($expectedSha -notmatch '^[0-9a-f]{64}$') {
+            throw "Invalid SHA-256 metadata from LunarG: '$expectedSha'"
+          }
+          $actualSha = (Get-FileHash -Path $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualSha -ne $expectedSha) {
+            throw "Vulkan SDK SHA-256 mismatch (expected $expectedSha, got $actualSha)"
+          }
+          $sig = Get-AuthenticodeSignature -FilePath $installer
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notlike '*LunarG*') {
+            throw "Vulkan SDK Authenticode signature check failed (status=$($sig.Status), signer=$($sig.SignerCertificate.Subject))"
+          }
           & $installer --accept-licenses --default-answer --confirm-command install
           if ($LASTEXITCODE -ne 0) { throw "Vulkan SDK installer exited with $LASTEXITCODE" }
           $sdk = "C:\VulkanSDK\$version"
