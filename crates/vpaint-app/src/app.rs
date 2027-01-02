@@ -7663,6 +7663,9 @@ impl eframe::App for EditorApp {
         self.finish_live_effect_preview();
         self.update_title(ctx);
         self.persist_settings_if_needed();
+        if self.gpu_dirty || self.thumbnails_dirty {
+            ctx.request_repaint();
+        }
     }
 
     fn on_exit(&mut self) {

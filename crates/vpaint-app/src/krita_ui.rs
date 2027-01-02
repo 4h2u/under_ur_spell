@@ -220,6 +220,7 @@ pub(crate) struct KritaSuiteState {
     pub(crate) macro_record_view_state: Option<(vpaint_core::SymmetryMode, bool, bool, bool)>,
     pub(crate) macro_hotkey_capture: Option<usize>,
     pub(crate) macro_hotkey_error: Option<String>,
+    pub(crate) macro_feedback: Option<(bool, String)>,
 }
 
 impl Default for KritaSuiteState {
@@ -269,6 +270,7 @@ impl Default for KritaSuiteState {
             macro_record_view_state: None,
             macro_hotkey_capture: None,
             macro_hotkey_error: None,
+            macro_feedback: None,
         }
     }
 }
@@ -2797,21 +2799,27 @@ impl EditorApp {
     /// hidden-layer / Alpha Lock enforcement.
     pub(crate) fn execute_macro_steps(&mut self, name: &str, steps: &[vpaint_core::MacroStep]) {
         if steps.is_empty() {
+            let msg = format!("Macro '{name}' has no steps.");
+            self.status = msg.clone();
+            self.krita_suite.macro_feedback = Some((true, msg));
             return;
         }
         if let Some(lock_label) = self.active_ai_lock_on_current_session() {
-            self.status =
-                format!("Macro '{name}' blocked: AI job running ({lock_label}).");
+            let msg = format!("Macro '{name}' blocked: AI job running ({lock_label}).");
+            self.status = msg.clone();
+            self.krita_suite.macro_feedback = Some((true, msg));
             return;
         }
         if self.any_non_text_dialog_open() || self.show_text_dialog {
-            self.status =
-                format!("Macro '{name}' blocked: close open dialogs first.");
+            let msg = format!("Macro '{name}' blocked: close open dialogs first.");
+            self.status = msg.clone();
+            self.krita_suite.macro_feedback = Some((true, msg));
             return;
         }
         if self.stroke.is_some() || self.drag.is_some() {
-            self.status =
-                format!("Macro '{name}' blocked: finish the active stroke/drag first.");
+            let msg = format!("Macro '{name}' blocked: finish the active stroke/drag first.");
+            self.status = msg.clone();
+            self.krita_suite.macro_feedback = Some((true, msg));
             return;
         }
         self.discard_live_effect_preview();
@@ -3088,7 +3096,8 @@ impl EditorApp {
         }
         self.krita_suite.macro_replaying = prev_replaying;
         let after_doc = self.doc.snapshot();
-        if !prev_replaying && after_doc != before_doc {
+        let changed = after_doc != before_doc;
+        if !prev_replaying && changed {
             self.history
                 .record_transition_labeled(before_doc, after_doc, format!("Macro: {name}"));
             self.dirty = true;
@@ -3098,14 +3107,30 @@ impl EditorApp {
         }
         self.sync_edit_layer_mask();
         self.refresh_macro_record_snapshot();
-        self.status = if skipped_bitmap > 0 {
-            format!(
-                "Macro '{name}' executed ({} steps, {skipped_bitmap} skipped on hidden/group layer)",
-                steps.len()
+        let (is_warn, msg) = if skipped_bitmap > 0 {
+            (
+                true,
+                format!(
+                    "Macro '{name}': {skipped_bitmap}/{} step(s) skipped (active layer is hidden or a group).",
+                    steps.len()
+                ),
+            )
+        } else if !changed {
+            (
+                true,
+                format!(
+                    "Macro '{name}' ran ({} steps) — no visible change on active layer (layer may be empty/uniform).",
+                    steps.len()
+                ),
             )
         } else {
-            format!("Macro '{name}' executed ({} steps)", steps.len())
+            (
+                false,
+                format!("Macro '{name}' executed ({} steps)", steps.len()),
+            )
         };
+        self.status = msg.clone();
+        self.krita_suite.macro_feedback = Some((is_warn, msg));
     }
 
     /// Check if a pressed key combination matches any saved macro's assigned hotkey.
@@ -3442,43 +3467,59 @@ impl EditorApp {
                             .id_salt("vpaint_glitch_chain_presets_scroll")
                             .max_height(150.0)
                             .show(ui, |ui| {
-                                for preset in vpaint_core::builtin_glitch_macros() {
-                                    ui.horizontal(|ui| {
-                                        if crate::theme::small_button(ui, "▶")
-                                            .on_hover_text("Run glitch chain on active layer")
-                                            .clicked()
-                                        {
-                                            run_glitch_preset = Some(preset.clone());
-                                        }
-                                        if crate::theme::small_button(ui, "✎")
-                                            .on_hover_text("Load steps into draft editor")
-                                            .clicked()
-                                        {
-                                            load_glitch_preset = Some(preset.clone());
-                                        }
-                                        if crate::theme::small_button(ui, "+")
-                                            .on_hover_text("Save to Saved Macros library")
-                                            .clicked()
-                                        {
-                                            save_glitch_preset = Some(preset.clone());
-                                        }
-                                        ui.label(format!(
-                                            "{} ({})",
-                                            preset.name,
-                                            preset.steps.len()
-                                        ));
+                                for (idx, preset) in
+                                    vpaint_core::builtin_glitch_macros().into_iter().enumerate()
+                                {
+                                    ui.push_id(("vpaint_glitch_preset", idx), |ui| {
+                                        ui.horizontal(|ui| {
+                                            if crate::theme::small_button(ui, "▶")
+                                                .on_hover_text("Run glitch chain on active layer")
+                                                .clicked()
+                                            {
+                                                run_glitch_preset = Some(preset.clone());
+                                            }
+                                            if crate::theme::small_button(ui, "✎")
+                                                .on_hover_text("Load steps into draft editor")
+                                                .clicked()
+                                            {
+                                                load_glitch_preset = Some(preset.clone());
+                                            }
+                                            if crate::theme::small_button(ui, "+")
+                                                .on_hover_text("Save to Saved Macros library")
+                                                .clicked()
+                                            {
+                                                save_glitch_preset = Some(preset.clone());
+                                            }
+                                            ui.label(format!(
+                                                "{} ({})",
+                                                preset.name,
+                                                preset.steps.len()
+                                            ));
+                                        });
                                     });
                                 }
                             });
                     });
+
+                if let Some((is_warn, msg)) = &self.krita_suite.macro_feedback {
+                    ui.separator();
+                    let color = if *is_warn {
+                        egui::Color32::from_rgb(245, 196, 86)
+                    } else {
+                        egui::Color32::from_rgb(120, 220, 150)
+                    };
+                    ui.colored_label(color, msg);
+                }
             });
 
         if let Some(preset) = run_glitch_preset {
             self.execute_macro_steps(&preset.name, &preset.steps);
+            ctx.request_repaint();
         }
         if let Some(preset) = load_glitch_preset {
             self.krita_suite.macro_draft_name = preset.name;
             self.krita_suite.macro_steps = preset.steps;
+            ctx.request_repaint();
         }
         if let Some(preset) = save_glitch_preset {
             let name = preset.name.clone();
@@ -3488,7 +3529,10 @@ impl EditorApp {
                 self.saved_macros.push(preset);
             }
             self.settings_dirty = true;
-            self.status = format!("Saved glitch chain '{name}' to library");
+            let msg = format!("Saved glitch chain '{name}' to library");
+            self.status = msg.clone();
+            self.krita_suite.macro_feedback = Some((false, msg));
+            ctx.request_repaint();
         }
         if save_to_library && !self.krita_suite.macro_steps.is_empty() {
             let name = if self.krita_suite.macro_draft_name.trim().is_empty() {
@@ -3527,6 +3571,7 @@ impl EditorApp {
             let name = self.krita_suite.macro_draft_name.clone();
             let steps = self.krita_suite.macro_steps.clone();
             self.execute_macro_steps(&name, &steps);
+            ctx.request_repaint();
         }
         if let Some(i) = run_saved
             && i < self.saved_macros.len()
@@ -3534,6 +3579,7 @@ impl EditorApp {
             let name = self.saved_macros[i].name.clone();
             let steps = self.saved_macros[i].steps.clone();
             self.execute_macro_steps(&name, &steps);
+            ctx.request_repaint();
         }
         if let Some(i) = load_saved
             && i < self.saved_macros.len()
@@ -3984,5 +4030,60 @@ mod tests {
         };
         assert!(check_macro_hotkey_conflict(&alt_s, 0, &[]).is_some());
         assert!(check_macro_hotkey_conflict(&shift_space, 0, &[]).is_some());
+    }
+
+    #[test]
+    fn glitch_chain_presets_execute_and_report_feedback() {
+        let presets = vpaint_core::builtin_glitch_macros();
+        assert!(!presets.is_empty());
+
+        for preset in &presets {
+            let mut app = EditorApp::test_new(vpaint_core::Document::new(32, 32));
+            // Draw a high-contrast patterned image so every glitch chain has signal to distort.
+            for y in 0..32i32 {
+                for x in 0..32i32 {
+                    let c = if (x + y) % 4 == 0 {
+                        Rgba8::new(240, 40, 180, 255)
+                    } else if x < 16 {
+                        Rgba8::new(20, 200, 255, 255)
+                    } else {
+                        Rgba8::new(30, 30, 60, 255)
+                    };
+                    let _ = app
+                        .doc
+                        .active_layer_mut()
+                        .surface
+                        .set(Point::new(x, y), c);
+                }
+            }
+            let before = app.doc.active_layer().surface.clone();
+            app.gpu_dirty = false;
+            app.execute_macro_steps(&preset.name, &preset.steps);
+            assert_ne!(
+                app.doc.active_layer().surface,
+                before,
+                "glitch preset '{}' must visibly mutate a patterned layer",
+                preset.name
+            );
+            assert!(
+                app.gpu_dirty,
+                "glitch preset '{}' must set gpu_dirty so the canvas uploads & repaints",
+                preset.name
+            );
+            assert!(
+                matches!(app.krita_suite.macro_feedback, Some((false, _))),
+                "glitch preset '{}' should record positive inline feedback",
+                preset.name
+            );
+        }
+
+        // On an empty transparent layer, VHS Tape Rot reports a warning instead of silent no-op.
+        let mut blank = EditorApp::test_new(vpaint_core::Document::new(16, 16));
+        blank.doc.active_layer_mut().surface.fill(Rgba8::TRANSPARENT);
+        blank.execute_macro_steps(&presets[0].name, &presets[0].steps);
+        assert!(
+            matches!(blank.krita_suite.macro_feedback, Some((true, _))),
+            "running a no-change glitch preset on an empty layer must surface inline warning feedback"
+        );
     }
 }
