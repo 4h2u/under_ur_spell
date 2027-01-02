@@ -3160,11 +3160,6 @@ impl super::app::EditorApp {
                 let accent = self.accent_color();
                 let base = crate::theme::toolbar_fill(self.theme);
                 let surface = crate::theme::surface_fill(self.theme);
-                let divider = if self.theme == crate::settings::Theme::EternalBlack {
-                    accent.gamma_multiply(0.35)
-                } else {
-                    surface
-                };
                 let text = ui.visuals().text_color();
                 painter.circle_filled(center, outer, base);
                 painter.circle_filled(center, content_outer, surface);
@@ -3212,7 +3207,7 @@ impl super::app::EditorApp {
                         painter.add(egui::Shape::convex_polygon(
                             points,
                             base,
-                            egui::Stroke::new(1.0_f32, divider),
+                            egui::Stroke::new(1.0_f32, surface),
                         ));
                     }
                     if progress > 0.0 {
@@ -3359,13 +3354,6 @@ impl super::app::EditorApp {
                     }
                 }
                 painter.circle_filled(center, content_wheel.inner_radius - 2.0, surface);
-                if self.theme == crate::settings::Theme::EternalBlack {
-                    painter.circle_stroke(
-                        center,
-                        (content_wheel.inner_radius - 1.5).max(1.0),
-                        egui::Stroke::new(1.0_f32, divider),
-                    );
-                }
                 let hovered_item = hovered.and_then(|(ring, ring_index)| {
                     model
                         .items
@@ -3461,7 +3449,7 @@ impl super::app::EditorApp {
                     (outer - 0.5).max(1.0),
                     egui::Stroke::new(1.0_f32, accent.gamma_multiply(0.75)),
                 );
-                painter.circle_stroke(center, content_outer, egui::Stroke::new(1.0_f32, divider));
+                painter.circle_stroke(center, content_outer, egui::Stroke::new(1.0_f32, surface));
                 let ring_pad = 6.0_f32;
                 let in_wheel = |point: egui::Pos2| (point - center).length() <= outer + ring_pad;
                 let edge_inner = if has_titles {
@@ -3594,59 +3582,45 @@ impl super::app::EditorApp {
                     self.draw_radial_panel(ctx, panel);
                 }
             }
-            let radial_popover_frame = if self.theme == crate::settings::Theme::EternalBlack {
-                Some(
-                    egui::Frame::window(&ctx.style())
-                        .stroke(egui::Stroke::new(1.0_f32, self.accent_color().gamma_multiply(0.45))),
-                )
-            } else {
-                None
-            };
             if self.show_radial_tool_options {
                 let mut open = true;
-                let mut win = egui::Window::new(format!("Tool Settings — {}", self.tool.label()))
+                egui::Window::new(format!("Tool Settings — {}", self.tool.label()))
                     .id(egui::Id::new("vpaint_radial_tool_options"))
                     .collapsible(false)
                     .movable(true)
                     .resizable(true)
                     .min_size(egui::vec2(240.0, 160.0))
                     .default_width(340.0)
-                    .open(&mut open);
-                if let Some(frame) = radial_popover_frame {
-                    win = win.frame(frame);
-                }
-                win.show(ctx, |ui| {
-                    crate::theme::use_toolbar_fill(ui, self.theme);
-                    crate::theme::enlarge_panel_text(ui);
-                    egui::ScrollArea::both()
-                        .id_salt("vpaint_radial_tool_options_scroll")
-                        .auto_shrink([false, true])
-                        .max_height((ctx.screen_rect().height() * 0.72).max(240.0))
-                        .show(ui, |ui| {
-                            self.settings_content(ui);
-                        });
-                });
+                    .open(&mut open)
+                    .show(ctx, |ui| {
+                        crate::theme::use_toolbar_fill(ui, self.theme);
+                        crate::theme::enlarge_panel_text(ui);
+                        egui::ScrollArea::both()
+                            .id_salt("vpaint_radial_tool_options_scroll")
+                            .auto_shrink([false, true])
+                            .max_height((ctx.screen_rect().height() * 0.72).max(240.0))
+                            .show(ui, |ui| {
+                                self.settings_content(ui);
+                            });
+                    });
                 if !open {
                     self.show_radial_tool_options = false;
                 }
             }
             if self.show_radial_color_editor {
                 let mut open = true;
-                let mut win = egui::Window::new("Color Editor")
+                egui::Window::new("Color Editor")
                     .id(egui::Id::new("vpaint_radial_color_editor"))
                     .collapsible(false)
                     .movable(true)
                     .resizable(true)
                     .auto_sized()
-                    .open(&mut open);
-                if let Some(frame) = radial_popover_frame {
-                    win = win.frame(frame);
-                }
-                win.show(ctx, |ui| {
-                    crate::theme::use_toolbar_fill(ui, self.theme);
-                    crate::theme::enlarge_panel_text(ui);
-                    self.color_section(ui);
-                });
+                    .open(&mut open)
+                    .show(ctx, |ui| {
+                        crate::theme::use_toolbar_fill(ui, self.theme);
+                        crate::theme::enlarge_panel_text(ui);
+                        self.color_section(ui);
+                    });
                 if !open {
                     self.show_radial_color_editor = false;
                 }
@@ -3852,12 +3826,6 @@ impl super::app::EditorApp {
             // egui size it to its actual content in floating mode.
             if panel == crate::app::PanelKind::Colors {
                 window = window.auto_sized();
-            }
-            if self.theme == crate::settings::Theme::EternalBlack {
-                window = window.frame(
-                    window_frame
-                        .stroke(egui::Stroke::new(1.0_f32, self.accent_color().gamma_multiply(0.45))),
-                );
             }
             let response = window.open(&mut open).show(ctx, |ui| {
                 // Auto-sized egui windows may report a screen-wide
