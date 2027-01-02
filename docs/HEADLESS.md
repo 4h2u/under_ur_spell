@@ -9,7 +9,7 @@ may be unset), no running editor, no single-instance socket. It uses the
 
 ```text
 vpaint --headless --input <image> --output <image>
-       (--recipe <file.json> | --effect <json> [--effect <json> ...])
+       (--recipe <file.json> | --workflow <id-or-name> | --effect <json> [--effect <json> ...])
        [--mask <mask.png>]
        [--device auto|gpu|cpu]
        [--ai-timeout <secs>]
@@ -24,6 +24,9 @@ vpaint --headless --input <image> --output <image>
 ```bash
 # One effect. Unit effects are JSON *strings*, so the quotes must reach vpaint:
 vpaint --headless --input in.png --output out.png --effect '"invert"'
+
+# Re-run a saved Workchain by id or name:
+vpaint --headless --input in.png --output out.png --workflow my-workchain
 
 # Several effects, applied left to right:
 vpaint --headless --input photo.jpg --output photo-soft.webp \
@@ -66,7 +69,8 @@ vpaint --headless --input in.png --output in.png --effect '"grayscale"' --overwr
 |---|---|
 | `--input <image>` | Required. Loaded with `vpaint_io::load_image` (the import formats of `vpaint-io`: PNG, JPEG, WebP, BMP, TGA, TIFF, QOI, DDS, AVIF, JXL via `djxl`). Must be a single-layer image; `.vpaint` projects and multi-layer files (e.g. Paint.NET `.pdn`, which `load_image` loads with all layers) are rejected. |
 | `--output <image>` | Required. Format from the extension, written with `vpaint_io::save_image` (PNG, JPEG, WebP, BMP, TGA, TIFF, QOI, DDS, AVIF via `avifenc`, JXL via `cjxl`). An existing file other than the input is replaced. |
-| `--recipe <file>` | JSON recipe (below). Mutually exclusive with `--effect`. |
+| `--recipe <file>` | JSON recipe (below). Mutually exclusive with `--workflow` and `--effect`. |
+| `--workflow <id-or-name>` | Run a saved Workchain from the shared workflows directory (below). |
 | `--effect <json>` | One `EffectSpec` or AI step (`{"ai": {...}}`) in JSON. Repeatable; order is argument order. |
 | `--mask <image>` | Optional soft selection mask (below). |
 | `--device auto\|gpu\|cpu` | Compute device, default `auto` (below). Passed through to AI sidecars as `--device`. |
@@ -79,6 +83,48 @@ vpaint --headless --input in.png --output in.png --effect '"grayscale"' --overwr
 (`vpaint --headless picture.png` is an error — use `--input`) or with the GUI
 options `--portable`, `--no-detach`, `--session-socket`, `--session-id`, or
 `--clip-id`. Every option may be given once, except `--effect`.
+
+## Workchains
+
+**Workchains** are reusable ordered effect chains shared by the editor, live
+MCP and headless runs. In the editor they are available from
+**Effects → Workchains** (a Favorites-style list with a bottom
+**Make new Workchain…** entry, quick-run button, and a builder with stacked,
+reorderable, duplicable steps, per-effect settings and live preview) as well as
+**MCP → Workchains…**. The same saved files are used by
+`vpaint --headless --workflow <id-or-name>` and the MCP
+`list_workflows` / `batch_apply` tools.
+
+The workflow directory is, in order:
+
+1. `$VPAINT_WORKFLOWS_DIR`
+2. `$XDG_CONFIG_HOME/vpaint/workflows`
+3. On Windows, `%APPDATA%\vpaint\workflows`
+4. `$HOME/.config/vpaint/workflows`
+5. `%USERPROFILE%\.config\vpaint\workflows` on Windows
+
+Each Workchain is an atomically saved JSON file named `<id>.json`:
+
+```json
+{
+  "version": 1,
+  "id": "my-workchain",
+  "name": "My Workchain",
+  "description": "Optional short description",
+  "effects": [
+    "invert",
+    {"gaussian_blur": {"radius": 2.0}}
+  ]
+}
+```
+
+IDs contain only `[a-z0-9_-]`; the `effects` array is the same ordered
+`EffectSpec` / AI-step JSON used by `--effect` and recipes. A Workchain must
+contain at least one step. The editor's **Live Preview** is non-destructive
+(no history entries while editing); **Run on Active Layer** commits one undo
+step. Workchains containing AI steps can be previewed/run through the
+headless/MCP path; the synchronous editor dialog disables AI steps with an
+explanation.
 
 ## Recipe schema
 
@@ -237,6 +283,8 @@ or `--effect` using the dedicated `{"ai": { ... }}` wrapper (distinct from
 | `reference_colorize` | `reference-colorize`, `dacon` | `dacon-v1.1` | **`reference`** (required path to colored reference image), `color_strength`, `original_blend`, `neutralize_cast` |
 | `upscale` | — | `realesrgan-x4v3`, `realesrgan-x2plus`, `realesrgan-x4-anime` | `scale` (optional `2` or `4`; inferred from model ID/path when omitted) |
 | `segment` | — | `mobilesam-encoder` + `mobilesam-decoder` | **`points`** (required non-empty array of `{"x": 10, "y": 20, "foreground": true}` / `[10, 20, true]` or string `"10,20,1;30,40,0"`), `decoder` (optional model ID or path) |
+
+`segment` in the headless CLI currently resolves the MobileSAM encoder/decoder pair. The editor's Smart Select additionally offers **SAM 2.1 Small (HQ)** and Magic Wand fallback; see [`SELECTION-TOOLS.md`](SELECTION-TOOLS.md).
 | `lineart` | `line-art` | `lineart-anime` | *(none)* |
 | `depth` | — | `depth-anything-v2` | `bokeh` (bool, default false), `depth_blur` (0..64, default 8.0 when bokeh), `focus` (0..1, default 0.5 when bokeh) |
 | `deblur` | — | `nafnet-deblur` | *(none)* |

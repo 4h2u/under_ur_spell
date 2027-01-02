@@ -1,5 +1,19 @@
 # GPU Performance: Layer Texture Cache (v1.19)
 
+## Current-development performance waves
+
+Recent post-v0.8.0 work (see commits `db7de83`, `8bd3903`, `d4de6bb`) adds:
+
+- **Wave 1:** O(1) preview checksum, macro-diff fast path, `pixels_mut` hoisting,
+  `Rgba8` align(4), reduced per-cell allocations, GPU limit/VRAM cleanup.
+- **Wave 2:** ThreadPool-backed core work, faster EDT/median9/oil/blur paths and
+  parallel CPU effects.
+- **Wave 3:** cached GPU bind groups, shader tiling, batching and VRAM effect
+  chains.
+
+These changes preserve the CPU references and existing GPU parity tests; the
+sections below document the earlier layer-cache and dirty-rect baselines.
+
 `GpuEngine::composite` caches layer textures per `LayerId` + content signature
 (FNV-1a over `Surface::as_bytes()`):
 

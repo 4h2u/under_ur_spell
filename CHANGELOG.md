@@ -1,5 +1,35 @@
 # Changelog
 
+## Unreleased — post-v0.8.0
+
+### Added
+
+- **Smart Select (`Alt+S`)**: prompt-based object selection with SAM 2.1 Small
+  (HQ) or MobileSAM, Magic Wand fallback, box prompts, include/exclude points,
+  candidate cycling, live mask preview, one-undo commit and cancel/restore.
+- **Object Scope**: `Auto` / `Detail` / `Whole` mask selection for SAM models.
+- **Refine Mask Brush** shared across selection tools, plus Select Subject,
+  Cutout → Layer, Layer Mask, Copy Subject and Remove BG actions.
+- **Guided-Filter Edge Snap** and **Alpha Clipping** for Smart Select masks.
+- **8 new effects** (total 138): Rutt-Etra Scanlines, Sonification (Audio DSP),
+  Delaunay Low-Poly, Flow-Field Line Art, Primitive Shape Reconstruct, Keyed
+  Pixel Encrypt, C64 Attribute-Cell Dither and Raw Stride / Format Bend.
+- **Glitch Parameter Sweep** animation and built-in **Glitch Chains**.
+- **Workchains UI**: Favorites-style **Effects → Workchains** list, quick-run,
+  and a builder with stacked/reorderable/duplicable steps, per-effect settings,
+  live preview, save/delete and one-undo apply.
+- **SAM 2.1 Small model packs** and sidecar runtime **0.8.0** in the central
+  `models` release, including int32 prompt-label support.
+
+### Fixed / Changed
+
+- Selection combine-mode causal chains across all selection tools.
+- AI model download progress is deduplicated into one top-bar indicator.
+- Performance waves for previews, CPU effect processing, GPU bind groups,
+  shader tiling, batching and VRAM effect chains.
+- Session/headless Workchain usage and tool/effect counters updated throughout
+  the documentation.
+
 ## 0.8.0 — 2027-01-01
 
 ### Added

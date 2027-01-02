@@ -1,6 +1,6 @@
-# Tools Reference (36 Tools)
+# Tools Reference (37 Tools)
 
-4nd3r_4r_sp3ll includes 36 tools organized into five groups in the Tools panel (`PAINT`, `SELECT`, `SHAPES`, `RETOUCH`, `NAVIGATE`). Most tool modes and sliders are saved automatically in `settings.json`.
+4nd3r_4r_sp3ll includes 37 tools organized into five groups in the Tools panel (`PAINT`, `SELECT`, `SHAPES`, `RETOUCH`, `NAVIGATE`). Most tool modes and sliders are saved automatically in `settings.json`.
 
 All tools respect active selection masks (and, when enabled, layer mask editing for `Brush` and `Eraser`). Hold **Space** at any time to pan the canvas temporarily.
 
@@ -29,6 +29,7 @@ All tools respect active selection masks (and, when enabled, layer mask editing 
 | **Ellipse Select** | `S` (group) | Same as Rectangle Select with anti-aliased ellipse preview and mask. |
 | **Lasso Select** | `S` (group) | **Freehand** or **Polygonal** (`Line: Straight / Smooth curve` + `Smoothness`, `Angle: Free / 45° / 90° (Ortho)`). Click vertex 0, double-click, or press `Enter` to close; `Backspace`/right-click undoes last point. |
 | **Magic Wand** | `S` (group) | `Tolerance 0–255`, `Contiguous`, `Sample all layers`, live post-click preview adjustment. |
+| **Smart Select** | `Alt+S` | **AI Prompt** (click = include, right-click = exclude, drag = box) or **Refine Brush** (paint soft mask additions/removals). Prompt engines: **SAM 2.1 Small (HQ, ~154 MB)**, **MobileSAM (Fast, ~45 MB)**, or built-in **Magic Wand**. Includes object **Scope** (`Auto` / `Detail` / `Whole`), **Edge snap**, **Clip transparent**, **Undo Pt**, **Tab** mask-candidate cycling, **Enter** apply, **Esc** cancel, **Select Subject** via installed matte models, and **Cutout → Layer / Layer Mask / Copy Subject / Remove BG** quick actions. Falls back to Magic Wand with a notice when the chosen AI model/runtime is missing. |
 | **Move Selection** | `M` (group) | Translates the active selection mask without modifying pixels. See [`MOVE-SELECTION.md`](MOVE-SELECTION.md). |
 | **AI Work Zone** | — | Independent Live-MCP sandbox mask (`Rect`, `Ellipse`, `Lasso` with **Freehand** or **Polygonal** mode), 5 combine modes, `From Selection`, `Invert`, `Clear`, clickable canvas `×` badge, and `Lock AI to Active Layer`. |
 
@@ -81,4 +82,4 @@ All drag shapes support `Filled`, `Outline`, and `Filled + Outline` (primary fil
 
 ---
 
-Looking for filters and AI tools? See [`EFFECTS.md`](EFFECTS.md) (112 classical effects + **Favorites** & AI effects) and [`HEADLESS.md`](HEADLESS.md) (CLI/Workchain effect schemas).
+Looking for filters and AI tools? See [`EFFECTS.md`](EFFECTS.md) (138 classical effects + **Favorites**, **Glitch Chains** & AI effects), [`SELECTION-TOOLS.md`](SELECTION-TOOLS.md) (Smart Select, masks, refinement and MCP parity), and [`HEADLESS.md`](HEADLESS.md) (CLI/Workchain effect schemas).

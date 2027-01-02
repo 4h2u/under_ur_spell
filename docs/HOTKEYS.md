@@ -16,6 +16,7 @@
 | Z | Zoom (left in, right out) |
 | H | Pan |
 | S (repeated) | Rectangle → Lasso → Ellipse → Magic Wand |
+| Alt+S | Smart Select (AI Prompt / Refine Brush) |
 | O (repeated) | Line → Rectangle → Ellipse → Freeform |
 | M (repeated) | Move → Move Selection |
 

@@ -1,4 +1,26 @@
-# Effects (v0.2)
+# Effects
+
+## Current effect set (post-v0.8.0)
+
+The current editor/CLI build exposes **138 classical effects**, organized into
+Color, Tone, Blur, Photo, Stylize, Glitch (including Glitch Art), Dither, Line
+Art, Distort and Render, plus the persistent **Favorites** category and built-in
+**Glitch Chains**. A **Glitch Parameter Sweep** can animate an effect parameter
+over timeline frames.
+
+The most recent additions are:
+
+- **Generative / audio / retro / encryption:** Rutt-Etra Scanlines,
+  Sonification (Audio DSP), Delaunay Low-Poly, Flow-Field Line Art, Primitive
+  Shape Reconstruct, Keyed Pixel Encrypt, C64 Attribute-Cell Dither and Raw
+  Stride / Format Bend.
+- **Glitch workflow:** Glitch Parameter Sweep animation and built-in Glitch
+  Chains (for example pixel-sort/chromatic/dither starting points).
+
+Exact JSON parameter shapes for the headless/recipe API are in
+[`HEADLESS.md`](HEADLESS.md#effect-reference). The sections below are the
+historical design notes for earlier effect batches; the current live catalog
+and typed parameter dialogs are the source of truth in the app.
 
 ## Supported Effects
 

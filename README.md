@@ -25,12 +25,12 @@
 
 ## What's inside
 
-- **36 Paint, Select, Shape & Retouch tools** — Brush Engine v2 (tip shapes, textures, scatter, wet edges, dynamics), stroke stabilizer, Symmetry, drawing assistants, Magic Eraser, Spot Healing, Liquify, Sponge, Polygonal Lasso, interactive Crop, Path / Text on path, shapes with arrowheads, and **AI Work Zone**. → [`docs/TOOLS.md`](docs/TOOLS.md)
-- **130 Classical Effects + Favorites** — Color, Tone, Blur, Photo, Stylize, Glitch, Dither, Line Art, Distort & Render with live previews, selection masking, GPU-accelerated photo effects, and a persistent **Favorites** category. → [`docs/EFFECTS.md`](docs/EFFECTS.md)
-- **Local AI Effects (on demand)** — GPU shader tools (AI Upscale, Denoise, Sharpen) plus one-click sidecars for Object Eraser, Background Removal, Colorize, Real-ESRGAN, MobileSAM, Depth/Bokeh, Deblur, Face Restore & RIFE frame interpolation via **Effects → AI Effects → Model Installer…**. → [`docs/SCRIBBLE-AND-AI-COLORIZE.md`](docs/SCRIBBLE-AND-AI-COLORIZE.md)
+- **37 Paint, Select, Shape & Retouch tools** — Brush Engine v2 (tip shapes, textures, scatter, wet edges, dynamics), stroke stabilizer, Symmetry, drawing assistants, Magic Eraser, Spot Healing, Liquify, Sponge, Polygonal Lasso, interactive Crop, Path / Text on path, shapes with arrowheads, **Smart Select** (`Alt+S`), and **AI Work Zone**. → [`docs/TOOLS.md`](docs/TOOLS.md) · [`docs/SELECTION-TOOLS.md`](docs/SELECTION-TOOLS.md)
+- **138 Classical Effects + Favorites & Glitch Chains** — Color, Tone, Blur, Photo, Stylize, Glitch, Dither, Line Art, Distort & Render with live previews, selection masking, GPU-accelerated photo effects, a persistent **Favorites** category, and built-in **Glitch Chains**. → [`docs/EFFECTS.md`](docs/EFFECTS.md)
+- **Local AI Effects (on demand)** — GPU shader tools (AI Upscale, Denoise, Sharpen) plus one-click sidecars for Object Eraser, Background Removal, Colorize, Real-ESRGAN, **SAM 2.1 Small (HQ) / MobileSAM Smart Select**, Select Subject matting, Depth/Bokeh, Deblur, Face Restore & RIFE frame interpolation via **Effects → AI Effects → Model Installer…**. → [`docs/SELECTION-TOOLS.md`](docs/SELECTION-TOOLS.md) · [`docs/SCRIBBLE-AND-AI-COLORIZE.md`](docs/SCRIBBLE-AND-AI-COLORIZE.md)
 - **Layers, Vector & Transform** — Layer groups, **32 blend modes**, layer styles (stroke, shadow, glow, overlay), alpha-lock, editable vector layers with SVG export, adjustment layers, perspective/warp/cage transforms, live transform preview, masks, and reference-image dockers. → [`docs/BLEND-MODES.md`](docs/BLEND-MODES.md) · [`docs/LAYER-GROUPS.md`](docs/LAYER-GROUPS.md)
 - **Animation Timeline** — Multi-frame timeline with tinted GPU onion skin (wrap), frame tweening, multi-select batch edits, tags, easing, cel support, per-frame undo/redo, sprite-sheet import/export, APNG, GIF and PNG-sequence export. → [`docs/TABS.md`](docs/TABS.md)
-- **Headless CLI, Workchains & MCP** — Apply effect chains from the terminal (`--headless`), build reusable **Workchains** in the UI, or connect AI agents over stdio via `vspell --mcp` / `vpaint --mcp` (headless) and `vspell --mcp-live` / `vpaint --mcp-live` (live editor). → [`docs/HEADLESS.md`](docs/HEADLESS.md) · [`docs/MCP.md`](docs/MCP.md)
+- **Headless CLI, Workchains & MCP** — Apply effect chains from the terminal (`--headless`), build reusable **Workchains** with live preview in **Effects → Workchains** (Favorites-style list, `Make new Workchain…`, stack/reorder/edit effects) or **MCP → Workchains…**, or connect AI agents over stdio via `vspell --mcp` / `vpaint --mcp` (headless) and `vspell --mcp-live` / `vpaint --mcp-live` (live editor). → [`docs/HEADLESS.md`](docs/HEADLESS.md) · [`docs/MCP.md`](docs/MCP.md)
 - **Flexible UI & Extras** — Sakura / Dark / Light themes, Docked / Floating / Radial window layouts, fullscreen Reference viewer, clean View dockers and real file pickers, Action Macro Recorder with custom hotkeys, pop-up color palette, view rotation/mirror/wrap-around, gamut/HDR tools, audio-reactive visualizer, ICC color management, and `.so`/`.dll` plugins. → [`docs/PLUGINS.md`](docs/PLUGINS.md) · [`docs/COLOR-MANAGEMENT.md`](docs/COLOR-MANAGEMENT.md)
 
 ---
@@ -80,6 +80,7 @@ Update anytime with `./update.sh` (settings stay untouched in `~/.config/vpaint`
 | **Ctrl+Z / Ctrl+Shift+Z** | Undo / Redo |
 | **Ctrl+S / Ctrl+O / Ctrl+N** | Save / Open / New |
 | **Ctrl+C / Ctrl+X / Ctrl+V** | Copy / Cut / Paste |
+| **Alt+S** | Smart Select (AI Prompt or Refine Brush) |
 | **Ctrl+wheel**, middle-drag / **Space+drag** | Zoom at cursor, pan |
 | **F5–F9** | Toggle Tools / History / Layers / Colors / Settings |
 | **Esc** | Cancel active paths, selections, crops, dialogs, or strokes |
@@ -113,7 +114,7 @@ cargo test --manifest-path tests/qa/Cargo.toml
 cargo check -p vpaint-app --target x86_64-pc-windows-gnu
 ```
 
-Architecture overview: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). All docs: [Tools](docs/TOOLS.md) · [Effects](docs/EFFECTS.md) · [Formats](docs/FORMATS.md) · [Blend modes](docs/BLEND-MODES.md) · [Hotkeys](docs/HOTKEYS.md) · [Headless CLI](docs/HEADLESS.md) · [MCP Server](docs/MCP.md) · [Packaging](docs/PACKAGING.md) · [Plugins](docs/PLUGINS.md) · [Color management](docs/COLOR-MANAGEMENT.md) · [Audio visualizer](docs/AUDIO-VISUALIZER.md).
+Architecture overview: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). All docs: [Tools](docs/TOOLS.md) · [Selection tools](docs/SELECTION-TOOLS.md) · [Effects](docs/EFFECTS.md) · [Formats](docs/FORMATS.md) · [Blend modes](docs/BLEND-MODES.md) · [Hotkeys](docs/HOTKEYS.md) · [Headless CLI](docs/HEADLESS.md) · [MCP Server](docs/MCP.md) · [Packaging](docs/PACKAGING.md) · [Plugins](docs/PLUGINS.md) · [Color management](docs/COLOR-MANAGEMENT.md) · [Audio visualizer](docs/AUDIO-VISUALIZER.md).
 
 ---
 
