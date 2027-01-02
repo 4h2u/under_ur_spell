@@ -6818,6 +6818,11 @@ impl super::app::EditorApp {
             }
             ui.separator();
         }
+        if self.tool == Tool::SmartSelect {
+            self.smart_select_primary_ui(ui);
+            ui.separator();
+        }
+
         ui.label("Selection mode:");
         let mut mode = self.selection_mode;
         ui.horizontal_wrapped(|ui| {
@@ -6858,7 +6863,10 @@ impl super::app::EditorApp {
                 crate::selection_ui::combine_label(mode)
             );
         }
-        ui.label("Shift = add · Alt = subtract · Shift+Alt = intersect · Ctrl = XOR");
+        ui.label(
+            egui::RichText::new("Shift = add · Alt = subtract · Shift+Alt = intersect · Ctrl = XOR")
+                .small(),
+        );
 
         match self.doc.selection().and_then(|sel| sel.bounds()) {
             Some(bounds) => ui.label(format!(
@@ -6867,73 +6875,6 @@ impl super::app::EditorApp {
             )),
             None => ui.label("No selection"),
         };
-        let has_selection = self
-            .doc
-            .selection()
-            .and_then(|selection| selection.bounds())
-            .is_some();
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(
-                    has_selection,
-                    crate::theme::CornerButton::new("Cut selection    Ctrl+X"),
-                )
-                .clicked()
-            {
-                self.cut_active_layer_to_clipboard();
-            }
-            if ui
-                .add_enabled(
-                    has_selection,
-                    crate::theme::CornerButton::new("Delete selection    Del"),
-                )
-                .clicked()
-            {
-                self.delete_selection();
-            }
-        });
-        if ui
-            .add_enabled(
-                self.doc.selection().is_some(),
-                crate::theme::CornerButton::new("Deselect (Esc)"),
-            )
-            .clicked()
-        {
-            self.deselect();
-        }
-        if ui
-            .add_enabled(
-                self.doc.selection().is_some(),
-                crate::theme::CornerButton::new("Blur…"),
-            )
-            .clicked()
-        {
-            self.open_feather_dialog();
-        }
-
-        ui.separator();
-        ui.label("Content-aware fill");
-        crate::theme::note_slider(ui.ctx());
-        ui.add(
-            egui::Slider::new(&mut self.content_fill_options.sample_radius, 1..=256)
-                .text("Sample radius"),
-        );
-        crate::theme::note_slider(ui.ctx());
-        ui.add(
-            egui::Slider::new(&mut self.content_fill_options.patch_size, 1..=32).text("Patch size"),
-        );
-        ui.add(egui::DragValue::new(&mut self.content_fill_options.seed).prefix("Seed "));
-        crate::theme::note_slider(ui.ctx());
-        ui.add(egui::Slider::new(&mut self.content_fill_options.blend, 0.0..=1.0).text("Blend"));
-        if ui
-            .add_enabled(
-                self.doc.selection().is_some(),
-                crate::theme::CornerButton::new("Fill from surroundings"),
-            )
-            .clicked()
-        {
-            self.apply_content_aware_fill();
-        }
 
         if self.tool == Tool::MagicWand {
             ui.separator();
@@ -6959,275 +6900,546 @@ impl super::app::EditorApp {
             }
         }
 
-        if self.tool == Tool::SmartSelect {
+        if self.tool != Tool::SmartSelect {
             ui.separator();
-            let mut desired_sub_mode = self.smart_select_settings.sub_mode;
+            let refine_on = self.refine_brush_is_active();
             ui.horizontal(|ui| {
-                crate::theme::selectable_value(
-                    ui,
-                    &mut desired_sub_mode,
-                    crate::smart_select::SmartSelectSubMode::Prompt,
-                    "AI Prompt",
-                );
-                crate::theme::selectable_value(
-                    ui,
-                    &mut desired_sub_mode,
-                    crate::smart_select::SmartSelectSubMode::RefineBrush,
-                    "Refine Brush",
-                );
-            });
-            if desired_sub_mode != self.smart_select_settings.sub_mode {
-                self.set_smart_select_sub_mode(desired_sub_mode);
-            }
-
-            // 1-click Select Subject (auto-matte -> selection).
-            if let Some((model_id, _, _)) = self.resolve_select_subject_model() {
-                if ui
-                    .add_enabled(
-                        !self.active_is_group(),
-                        crate::theme::CornerButton::new(format!("Select Subject ({model_id})")),
-                    )
+                let btn = crate::theme::selectable(ui, refine_on, "Refine Mask Brush")
                     .on_hover_text(
-                        "Automatically select the main subject using the installed Matte model (GPU preferred).",
-                    )
-                    .clicked()
-                {
-                    self.start_select_subject();
-                }
-            } else if crate::theme::button(ui, "Install Select Subject (U²-Net GPU)").clicked() {
-                self.install_select_subject_model();
-            }
-
-            // MobileSAM installation status / framed amber fallback warning / live install progress.
-            let sam_installed = self.resolve_smart_select_models().is_some();
-            if self.ai_install_job.is_some() {
-                self.ai_install_progress_ui(ui);
-            } else if !sam_installed {
-                let warn_amber = egui::Color32::from_rgb(245, 180, 70);
-                let used_fallback = self.smart_select_settings.fallback_notice.is_some();
-                egui::Frame::new()
-                    .fill(egui::Color32::from_rgba_unmultiplied(245, 180, 70, 22))
-                    .stroke(egui::Stroke::new(1.0_f32, warn_amber))
-                    .corner_radius(5.0)
-                    .inner_margin(egui::Margin::symmetric(8, 6))
-                    .show(ui, |ui| {
-                        ui.colored_label(
-                            warn_amber,
-                            if used_fallback {
-                                "⚠ Fallback active: Magic Wand"
-                            } else {
-                                "⚠ MobileSAM (~45 MB) not installed"
-                            },
-                        );
-                        ui.label(
-                            egui::RichText::new(
-                                "Smart Select clicks currently use Magic Wand fallback (color-based).",
-                            )
-                            .small(),
-                        );
-                        ui.horizontal_wrapped(|ui| {
-                            if crate::theme::button(ui, "Install MobileSAM (~45 MB)").clicked() {
-                                self.install_smart_select_models();
-                            }
-                            if crate::theme::button(ui, "AI Models…").clicked() {
-                                self.open_ai_models_dialog_for(Some(
-                                    vpaint_core::ai_models::AiTask::Segment,
-                                ));
-                            }
-                        });
-                    });
-                ui.add_space(4.0);
-                crate::theme::note_slider(ui.ctx());
-                if ui
-                    .add(
-                        egui::Slider::new(&mut self.magic_wand_tolerance, 0..=255)
-                            .text("Fallback Tolerance"),
-                    )
-                    .changed()
-                {
-                    self.refresh_magic_wand_preview();
-                }
-                if ui
-                    .checkbox(&mut self.magic_wand_contiguous, "Contiguous")
-                    .changed()
-                {
-                    self.refresh_magic_wand_preview();
-                }
-            } else if let Some(crate::smart_select::SmartSelectFallbackNotice::SidecarError(err)) =
-                self.smart_select_settings.fallback_notice.clone()
-            {
-                let warn_amber = egui::Color32::from_rgb(245, 180, 70);
-                egui::Frame::new()
-                    .fill(egui::Color32::from_rgba_unmultiplied(245, 180, 70, 22))
-                    .stroke(egui::Stroke::new(1.0_f32, warn_amber))
-                    .corner_radius(5.0)
-                    .inner_margin(egui::Margin::symmetric(8, 6))
-                    .show(ui, |ui| {
-                        ui.colored_label(warn_amber, "⚠ Fallback active: MobileSAM failed");
-                        ui.label(egui::RichText::new(err).small());
-                        ui.horizontal(|ui| {
-                            if crate::theme::button(ui, "AI Models…").clicked() {
-                                self.open_ai_models_dialog_for(Some(
-                                    vpaint_core::ai_models::AiTask::Segment,
-                                ));
-                            }
-                            if crate::theme::button(ui, "Dismiss").clicked() {
-                                self.smart_select_settings.fallback_notice = None;
-                            }
-                        });
-                    });
-            } else if let Some(s) = self.smart_select_session.as_ref() {
-                let state = if s.in_flight {
-                    "Analyzing…".to_owned()
-                } else {
-                    let mode = if s.last_used_worker {
-                        "worker cache"
+                        "Paint soft additions (+) or removals (−) directly onto the selection mask edge.",
+                    );
+                if btn.clicked() {
+                    let next = if refine_on {
+                        crate::smart_select::SmartSelectSubMode::Prompt
                     } else {
-                        "one-shot"
+                        crate::smart_select::SmartSelectSubMode::RefineBrush
                     };
-                    match s.last_ms {
-                        Some(ms) => format!("Ready ({mode}, {ms} ms)"),
-                        None => format!("Ready ({mode})"),
-                    }
-                };
-                ui.label(egui::RichText::new(state).small());
-            } else {
-                ui.label(egui::RichText::new("MobileSAM ready (Alt+S)").small());
-            }
-
-            match self.smart_select_settings.sub_mode {
-                crate::smart_select::SmartSelectSubMode::Prompt => {
-                    ui.horizontal(|ui| {
-                        crate::theme::selectable_value(
-                            ui,
-                            &mut self.smart_select_settings.prompt_negative,
-                            false,
-                            "+ Include",
-                        );
-                        crate::theme::selectable_value(
-                            ui,
-                            &mut self.smart_select_settings.prompt_negative,
-                            true,
-                            "− Exclude",
-                        );
-                    });
-                    if let Some((has_pts, mask_count, mask_index, has_raw)) =
-                        self.smart_select_session.as_ref().map(|s| {
-                            (!s.points.is_empty(), s.mask_count, s.mask_index, s.raw_mask.is_some())
-                        })
-                    {
-                        ui.horizontal_wrapped(|ui| {
-                            if ui
-                                .add_enabled(has_pts, crate::theme::CornerButton::new("Undo Pt"))
-                                .clicked()
-                            {
-                                self.smart_select_undo_point();
-                            }
-                            if ui
-                                .add_enabled(has_pts, crate::theme::CornerButton::new("Clear (Esc)"))
-                                .clicked()
-                            {
-                                self.smart_select_clear_points();
-                            }
-                            if ui
-                                .add_enabled(has_raw, crate::theme::CornerButton::new("Apply (Enter)"))
-                                .clicked()
-                            {
-                                self.commit_smart_select_session();
-                            }
-                            if mask_count > 1
-                                && crate::theme::button(
-                                    ui,
-                                    format!("Mask {}/{mask_count} (Tab)", mask_index + 1),
-                                )
-                                .clicked()
-                            {
-                                self.smart_select_cycle_mask();
-                            }
-                        });
-                    }
-                    ui.label(
-                        egui::RichText::new(
-                            "Click = +, Right-click = −, Drag = Box, Tab = Mask, Enter = Apply, Esc = Cancel",
-                        )
-                        .small(),
-                    );
+                    self.set_smart_select_sub_mode(next);
                 }
-                crate::smart_select::SmartSelectSubMode::RefineBrush => {
-                    ui.horizontal(|ui| {
-                        crate::theme::selectable_value(
-                            ui,
-                            &mut self.smart_select_settings.refine_add,
-                            true,
-                            "Add (+)",
-                        );
-                        crate::theme::selectable_value(
-                            ui,
-                            &mut self.smart_select_settings.refine_add,
-                            false,
-                            "Subtract (−)",
-                        );
-                    });
-                    crate::theme::note_slider(ui.ctx());
-                    ui.add(
-                        egui::Slider::new(&mut self.smart_select_settings.refine_radius, 2.0..=128.0)
-                            .text("Size")
-                            .suffix(" px"),
-                    );
-                    crate::theme::note_slider(ui.ctx());
-                    ui.add(
-                        egui::Slider::new(&mut self.smart_select_settings.refine_hardness, 0.0..=1.0)
-                            .text("Hardness"),
-                    );
-                    ui.label(
-                        egui::RichText::new("Drag to paint mask edge; Right-drag subtracts.").small(),
-                    );
-                }
+            });
+            if self.refine_brush_is_active() {
+                self.refine_brush_controls_ui(ui);
             }
+        }
 
-            ui.separator();
-            ui.label("Quick Actions");
-            let has_any = self.doc.selection().is_some()
-                || self
-                    .smart_select_session
-                    .as_ref()
-                    .is_some_and(|s| s.raw_mask.is_some());
+        let draw_selection_edits_and_fill = |app: &mut Self, ui: &mut egui::Ui| {
+            let has_selection = app
+                .doc
+                .selection()
+                .and_then(|selection| selection.bounds())
+                .is_some();
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(
-                        has_any && !self.active_is_group(),
-                        crate::theme::CornerButton::new("Cutout → Layer"),
+                        has_selection,
+                        crate::theme::CornerButton::new("Cut    Ctrl+X"),
                     )
                     .clicked()
                 {
-                    self.smart_select_cutout_to_new_layer();
+                    app.cut_active_layer_to_clipboard();
                 }
                 if ui
                     .add_enabled(
-                        has_any && !self.active_is_group(),
-                        crate::theme::CornerButton::new("Layer Mask"),
+                        has_selection,
+                        crate::theme::CornerButton::new("Delete    Del"),
                     )
                     .clicked()
                 {
-                    self.smart_select_layer_mask();
-                }
-                if ui
-                    .add_enabled(has_any, crate::theme::CornerButton::new("Copy Subject"))
-                    .clicked()
-                {
-                    self.smart_select_copy_subject();
+                    app.delete_selection();
                 }
                 if ui
                     .add_enabled(
-                        has_any && !self.active_is_group(),
-                        crate::theme::CornerButton::new("Remove BG"),
+                        app.doc.selection().is_some(),
+                        crate::theme::CornerButton::new("Deselect (Esc)"),
                     )
                     .clicked()
                 {
-                    self.smart_select_remove_background();
+                    app.deselect();
+                }
+                if ui
+                    .add_enabled(
+                        app.doc.selection().is_some(),
+                        crate::theme::CornerButton::new("Blur…"),
+                    )
+                    .clicked()
+                {
+                    app.open_feather_dialog();
                 }
             });
+
+            ui.separator();
+            ui.label("Content-aware fill");
+            crate::theme::note_slider(ui.ctx());
+            ui.add(
+                egui::Slider::new(&mut app.content_fill_options.sample_radius, 1..=256)
+                    .text("Sample radius"),
+            );
+            crate::theme::note_slider(ui.ctx());
+            ui.add(
+                egui::Slider::new(&mut app.content_fill_options.patch_size, 1..=32)
+                    .text("Patch size"),
+            );
+            ui.add(egui::DragValue::new(&mut app.content_fill_options.seed).prefix("Seed "));
+            crate::theme::note_slider(ui.ctx());
+            ui.add(egui::Slider::new(&mut app.content_fill_options.blend, 0.0..=1.0).text("Blend"));
+            if ui
+                .add_enabled(
+                    app.doc.selection().is_some(),
+                    crate::theme::CornerButton::new("Fill from surroundings"),
+                )
+                .clicked()
+            {
+                app.apply_content_aware_fill();
+            }
+        };
+
+        if self.tool == Tool::SmartSelect {
+            ui.separator();
+            egui::CollapsingHeader::new("Selection Edits & Content-Aware Fill")
+                .default_open(false)
+                .show(ui, |ui| {
+                    draw_selection_edits_and_fill(self, ui);
+                });
+        } else {
+            ui.separator();
+            draw_selection_edits_and_fill(self, ui);
         }
+    }
+
+    fn refine_brush_controls_ui(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            egui::RichText::new("Paints soft edges directly onto the selection mask.")
+                .small(),
+        );
+        ui.horizontal(|ui| {
+            crate::theme::selectable_value(
+                ui,
+                &mut self.smart_select_settings.refine_add,
+                true,
+                "+ Add",
+            );
+            crate::theme::selectable_value(
+                ui,
+                &mut self.smart_select_settings.refine_add,
+                false,
+                "− Subtract",
+            );
+        });
+        crate::theme::note_slider(ui.ctx());
+        ui.add(
+            egui::Slider::new(&mut self.smart_select_settings.refine_radius, 2.0..=128.0)
+                .text("Size")
+                .suffix(" px"),
+        );
+        crate::theme::note_slider(ui.ctx());
+        ui.add(
+            egui::Slider::new(&mut self.smart_select_settings.refine_hardness, 0.0..=1.0)
+                .text("Hardness"),
+        );
+        let has_sel = self.doc.selection().is_some();
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(has_sel, crate::theme::CornerButton::new("Grow +2"))
+                .clicked()
+            {
+                self.grow_selection(2);
+            }
+            if ui
+                .add_enabled(has_sel, crate::theme::CornerButton::new("Shrink −2"))
+                .clicked()
+            {
+                self.shrink_selection(2);
+            }
+            if ui
+                .add_enabled(has_sel, crate::theme::CornerButton::new("Smooth"))
+                .clicked()
+            {
+                self.smooth_selection(2);
+            }
+            if ui
+                .add_enabled(has_sel, crate::theme::CornerButton::new("Feather…"))
+                .clicked()
+            {
+                self.open_feather_dialog();
+            }
+        });
+        ui.label(
+            egui::RichText::new(
+                "Left-drag = Add/Sub · Right-drag or Alt = Subtract · Shift = Add · [ / ] = Size",
+            )
+            .small(),
+        );
+    }
+
+    fn smart_select_primary_ui(&mut self, ui: &mut egui::Ui) {
+        let mut desired_sub_mode = self.smart_select_settings.sub_mode;
+        ui.horizontal(|ui| {
+            crate::theme::selectable_value(
+                ui,
+                &mut desired_sub_mode,
+                crate::smart_select::SmartSelectSubMode::Prompt,
+                "AI Prompt",
+            )
+            .on_hover_text("Click (+), right-click (−), or drag a box to segment an object.");
+            crate::theme::selectable_value(
+                ui,
+                &mut desired_sub_mode,
+                crate::smart_select::SmartSelectSubMode::RefineBrush,
+                "Refine Brush",
+            )
+            .on_hover_text(
+                "Paint soft additions (+) or removals (−) directly onto the selection mask edge.",
+            );
+        });
+        if desired_sub_mode != self.smart_select_settings.sub_mode {
+            self.set_smart_select_sub_mode(desired_sub_mode);
+        }
+
+        ui.add_space(4.0);
+
+        // --- Prompt Engine Dropdown (MobileSAM AI vs Magic Wand Color) ---
+        let sam_installed = self.resolve_smart_select_models().is_some();
+        let prompt_label = match self.smart_select_settings.prompt_engine {
+            crate::smart_select::SmartSelectPromptEngine::MobileSam => {
+                if sam_installed {
+                    "MobileSAM (AI · Ready)"
+                } else {
+                    "MobileSAM (AI · Not installed)"
+                }
+            }
+            crate::smart_select::SmartSelectPromptEngine::MagicWand => {
+                "Magic Wand (Color · Built-in)"
+            }
+        };
+        ui.horizontal(|ui| {
+            ui.label("Prompt:");
+            egui::ComboBox::from_id_salt("smart_select_prompt_model")
+                .selected_text(prompt_label)
+                .width(175.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut self.smart_select_settings.prompt_engine,
+                        crate::smart_select::SmartSelectPromptEngine::MobileSam,
+                        if sam_installed {
+                            "✓ MobileSAM (AI · Ready)"
+                        } else {
+                            "↓ MobileSAM (AI · ~45 MB)"
+                        },
+                    );
+                    ui.selectable_value(
+                        &mut self.smart_select_settings.prompt_engine,
+                        crate::smart_select::SmartSelectPromptEngine::MagicWand,
+                        "✓ Magic Wand (Color · Built-in)",
+                    );
+                });
+            if crate::theme::button(ui, "Models…")
+                .on_hover_text("Open AI Models Manager")
+                .clicked()
+            {
+                self.open_ai_models_dialog_for(Some(vpaint_core::ai_models::AiTask::Segment));
+            }
+        });
+
+        // --- Subject Model Dropdown + 1-click Select Subject ---
+        let installed_matte = self.cached_installed_models_for_task(vpaint_core::ai_models::AiTask::Matte);
+        let registry = crate::ai_effects_ui::load_ai_registry();
+        let matte_packs: Vec<vpaint_core::ai_models::PackManifest> = registry
+            .into_iter()
+            .filter(|p| {
+                p.kind == vpaint_core::ai_models::PackKind::Model
+                    && p.task == Some(vpaint_core::ai_models::AiTask::Matte)
+            })
+            .collect();
+        let active_subject_id: String = self
+            .smart_select_settings
+            .subject_model_id
+            .clone()
+            .or_else(|| installed_matte.first().map(|(id, _, _)| id.clone()))
+            .or_else(|| matte_packs.first().map(|p| p.id.to_owned()))
+            .unwrap_or_else(|| "u2net-ncnn".to_owned());
+        let active_subject_installed = installed_matte.iter().any(|(id, _, _)| id == &active_subject_id);
+        let active_subject_label = matte_packs
+            .iter()
+            .find(|p| p.id == active_subject_id)
+            .map(|p| {
+                if active_subject_installed {
+                    format!("✓ {}", p.display_name())
+                } else {
+                    format!("↓ {}", p.display_name())
+                }
+            })
+            .unwrap_or_else(|| active_subject_id.clone());
+
+        ui.horizontal(|ui| {
+            ui.label("Subject:");
+            egui::ComboBox::from_id_salt("smart_select_subject_model")
+                .selected_text(active_subject_label)
+                .width(175.0)
+                .show_ui(ui, |ui| {
+                    for pack in &matte_packs {
+                        let is_inst = installed_matte.iter().any(|(id, _, _)| id == pack.id);
+                        let tag = if is_inst { "✓" } else { "↓" };
+                        let text = format!("{tag} {}", pack.display_name());
+                        let selected = active_subject_id == pack.id;
+                        if ui
+                            .selectable_label(selected, text)
+                            .on_hover_text(pack.short_summary())
+                            .clicked()
+                        {
+                            self.smart_select_settings.subject_model_id = Some(pack.id.to_owned());
+                        }
+                    }
+                });
+        });
+
+        if active_subject_installed {
+            if ui
+                .add_enabled(
+                    !self.active_is_group(),
+                    crate::theme::CornerButton::new("Select Subject"),
+                )
+                .on_hover_text(
+                    "One-click automatic foreground selection using the chosen Subject model.",
+                )
+                .clicked()
+            {
+                self.start_select_subject();
+            }
+        } else if crate::theme::button(ui, format!("Install {active_subject_id}")).clicked() {
+            self.install_matte_model(&active_subject_id);
+        }
+
+        // --- Model Status / Install Progress / Fallback Warning ---
+        let wants_sam = self.smart_select_settings.prompt_engine
+            == crate::smart_select::SmartSelectPromptEngine::MobileSam;
+        if self.ai_install_job.is_some() {
+            self.ai_install_progress_ui(ui);
+        } else if !wants_sam {
+            ui.add_space(2.0);
+            let old_tol = self.magic_wand_tolerance;
+            let old_contig = self.magic_wand_contiguous;
+            let old_all = self.magic_wand_sample_all_layers;
+            crate::theme::note_slider(ui.ctx());
+            ui.add(
+                egui::Slider::new(&mut self.magic_wand_tolerance, 0..=255)
+                    .text("Tolerance")
+                    .integer(),
+            );
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.magic_wand_contiguous, "Contiguous");
+                ui.checkbox(&mut self.magic_wand_sample_all_layers, "All layers");
+            });
+            if self.magic_wand_tolerance != old_tol
+                || self.magic_wand_contiguous != old_contig
+                || self.magic_wand_sample_all_layers != old_all
+            {
+                self.refresh_magic_wand_preview();
+            }
+        } else if !sam_installed {
+            let warn_amber = egui::Color32::from_rgb(245, 180, 70);
+            let used_fallback = self.smart_select_settings.fallback_notice.is_some();
+            egui::Frame::new()
+                .fill(egui::Color32::from_rgba_unmultiplied(245, 180, 70, 22))
+                .stroke(egui::Stroke::new(1.0_f32, warn_amber))
+                .corner_radius(5.0)
+                .inner_margin(egui::Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    ui.colored_label(
+                        warn_amber,
+                        if used_fallback {
+                            "⚠ Fallback active: Magic Wand"
+                        } else {
+                            "⚠ MobileSAM (~45 MB) not installed"
+                        },
+                    );
+                    ui.label(
+                        egui::RichText::new(
+                            "Smart Select clicks currently use Magic Wand fallback (color-based).",
+                        )
+                        .small(),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        if crate::theme::button(ui, "Install MobileSAM (~45 MB)").clicked() {
+                            self.install_smart_select_models();
+                        }
+                        if crate::theme::button(ui, "Use Magic Wand").clicked() {
+                            self.smart_select_settings.prompt_engine =
+                                crate::smart_select::SmartSelectPromptEngine::MagicWand;
+                            self.smart_select_settings.fallback_notice = None;
+                        }
+                    });
+                });
+            ui.add_space(4.0);
+            crate::theme::note_slider(ui.ctx());
+            if ui
+                .add(
+                    egui::Slider::new(&mut self.magic_wand_tolerance, 0..=255)
+                        .text("Fallback Tolerance"),
+                )
+                .changed()
+            {
+                self.refresh_magic_wand_preview();
+            }
+            if ui
+                .checkbox(&mut self.magic_wand_contiguous, "Contiguous")
+                .changed()
+            {
+                self.refresh_magic_wand_preview();
+            }
+        } else if let Some(crate::smart_select::SmartSelectFallbackNotice::SidecarError(err)) =
+            self.smart_select_settings.fallback_notice.clone()
+        {
+            let warn_amber = egui::Color32::from_rgb(245, 180, 70);
+            egui::Frame::new()
+                .fill(egui::Color32::from_rgba_unmultiplied(245, 180, 70, 22))
+                .stroke(egui::Stroke::new(1.0_f32, warn_amber))
+                .corner_radius(5.0)
+                .inner_margin(egui::Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    ui.colored_label(warn_amber, "⚠ Fallback active: MobileSAM failed");
+                    ui.label(egui::RichText::new(err).small());
+                    ui.horizontal(|ui| {
+                        if crate::theme::button(ui, "AI Models…").clicked() {
+                            self.open_ai_models_dialog_for(Some(
+                                vpaint_core::ai_models::AiTask::Segment,
+                            ));
+                        }
+                        if crate::theme::button(ui, "Dismiss").clicked() {
+                            self.smart_select_settings.fallback_notice = None;
+                        }
+                    });
+                });
+        } else if let Some(s) = self.smart_select_session.as_ref() {
+            let state = if s.in_flight {
+                "Analyzing…".to_owned()
+            } else {
+                let mode = if s.last_used_worker {
+                    "worker cache"
+                } else {
+                    "one-shot"
+                };
+                match s.last_ms {
+                    Some(ms) => format!("MobileSAM ready ({mode}, {ms} ms)"),
+                    None => format!("MobileSAM ready ({mode})"),
+                }
+            };
+            ui.label(egui::RichText::new(state).small());
+        }
+
+        ui.separator();
+
+        // --- Sub-mode Controls (AI Prompt vs Refine Mask Brush) ---
+        match self.smart_select_settings.sub_mode {
+            crate::smart_select::SmartSelectSubMode::Prompt => {
+                ui.horizontal(|ui| {
+                    crate::theme::selectable_value(
+                        ui,
+                        &mut self.smart_select_settings.prompt_negative,
+                        false,
+                        "+ Include",
+                    );
+                    crate::theme::selectable_value(
+                        ui,
+                        &mut self.smart_select_settings.prompt_negative,
+                        true,
+                        "− Exclude",
+                    );
+                });
+                if let Some((has_pts, mask_count, mask_index, has_raw)) =
+                    self.smart_select_session.as_ref().map(|s| {
+                        (!s.points.is_empty(), s.mask_count, s.mask_index, s.raw_mask.is_some())
+                    })
+                {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(has_pts, crate::theme::CornerButton::new("Undo Pt"))
+                            .clicked()
+                        {
+                            self.smart_select_undo_point();
+                        }
+                        if ui
+                            .add_enabled(has_pts, crate::theme::CornerButton::new("Clear (Esc)"))
+                            .clicked()
+                        {
+                            self.smart_select_clear_points();
+                        }
+                        if ui
+                            .add_enabled(has_raw, crate::theme::CornerButton::new("Apply (Enter)"))
+                            .clicked()
+                        {
+                            self.commit_smart_select_session();
+                        }
+                        if mask_count > 1
+                            && crate::theme::button(
+                                ui,
+                                format!("Mask {}/{mask_count} (Tab)", mask_index + 1),
+                            )
+                            .clicked()
+                        {
+                            self.smart_select_cycle_mask();
+                        }
+                    });
+                }
+                ui.label(
+                    egui::RichText::new(
+                        "Click = +, Right-click = −, Drag = Box, Tab = Mask, Enter = Apply, Esc = Cancel",
+                    )
+                    .small(),
+                );
+            }
+            crate::smart_select::SmartSelectSubMode::RefineBrush => {
+                self.refine_brush_controls_ui(ui);
+            }
+        }
+
+        ui.separator();
+        ui.label("Quick Actions");
+        let has_any = self.doc.selection().is_some()
+            || self
+                .smart_select_session
+                .as_ref()
+                .is_some_and(|s| s.raw_mask.is_some());
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(
+                    has_any && !self.active_is_group(),
+                    crate::theme::CornerButton::new("Cutout → Layer"),
+                )
+                .clicked()
+            {
+                self.smart_select_cutout_to_new_layer();
+            }
+            if ui
+                .add_enabled(
+                    has_any && !self.active_is_group(),
+                    crate::theme::CornerButton::new("Layer Mask"),
+                )
+                .clicked()
+            {
+                self.smart_select_layer_mask();
+            }
+            if ui
+                .add_enabled(has_any, crate::theme::CornerButton::new("Copy Subject"))
+                .clicked()
+            {
+                self.smart_select_copy_subject();
+            }
+            if ui
+                .add_enabled(
+                    has_any && !self.active_is_group(),
+                    crate::theme::CornerButton::new("Remove BG"),
+                )
+                .clicked()
+            {
+                self.smart_select_remove_background();
+            }
+            if ui
+                .add_enabled(has_any, crate::theme::CornerButton::new("Invert (Ctrl+I)"))
+                .clicked()
+            {
+                self.invert_selection();
+            }
+        });
     }
 
     // ----------------------------------------------------------- Statusbar

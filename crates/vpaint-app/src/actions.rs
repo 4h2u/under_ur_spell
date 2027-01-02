@@ -5719,6 +5719,9 @@ impl EditorApp {
         if tool != Tool::SmartSelect && self.smart_select_session.is_some() {
             self.commit_smart_select_session();
         }
+        if !tool.is_selection() {
+            self.smart_select_settings.sub_mode = crate::smart_select::SmartSelectSubMode::Prompt;
+        }
         if tool != Tool::MagicWand {
             self.magic_wand_live = None;
         }
@@ -5781,6 +5784,12 @@ impl EditorApp {
     /// Changes the brush radius by `factor` (Paint.NET: [ and ]).
     pub(crate) fn adjust_brush_radius(&mut self, factor: f32) {
         if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        if self.refine_brush_is_active() {
+            let radius = (self.smart_select_settings.refine_radius * factor).clamp(2.0, 128.0);
+            self.smart_select_settings.refine_radius = radius;
+            self.status = format!("Refine Brush size: {radius:.0} px");
             return;
         }
         if self.tool == Tool::Pencil {

@@ -90,6 +90,15 @@ impl SmartSelectWorkerState {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SmartSelectPromptEngine {
+    /// MobileSAM AI when installed (falls back to Magic Wand with warning if missing).
+    #[default]
+    MobileSam,
+    /// Color-based Magic Wand explicitly chosen by the user (no fallback warning).
+    MagicWand,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SmartSelectFallbackNotice {
     /// MobileSAM packs are not installed; clicks use Magic Wand fallback.
@@ -100,6 +109,9 @@ pub(crate) enum SmartSelectFallbackNotice {
 
 pub(crate) struct SmartSelectSettings {
     pub(crate) sub_mode: SmartSelectSubMode,
+    pub(crate) prompt_engine: SmartSelectPromptEngine,
+    /// Preferred `AiTask::Matte` model ID for Select Subject (`None` = auto/best installed).
+    pub(crate) subject_model_id: Option<String>,
     pub(crate) prompt_negative: bool,
     pub(crate) refine_add: bool,
     pub(crate) refine_radius: f32,
@@ -118,6 +130,8 @@ impl Default for SmartSelectSettings {
     fn default() -> Self {
         Self {
             sub_mode: SmartSelectSubMode::Prompt,
+            prompt_engine: SmartSelectPromptEngine::MobileSam,
+            subject_model_id: None,
             prompt_negative: false,
             refine_add: true,
             refine_radius: 18.0,
@@ -133,17 +147,45 @@ impl Default for SmartSelectSettings {
 }
 
 impl EditorApp {
+    /// Returns `true` when the Refine Mask Brush sub-mode is active on any selection tool.
+    pub(crate) fn refine_brush_is_active(&self) -> bool {
+        self.tool.is_selection()
+            && self.smart_select_settings.sub_mode == SmartSelectSubMode::RefineBrush
+    }
+
+    /// Resolves whether a Refine Mask Brush stroke adds (`true`) or subtracts (`false`),
+    /// honoring right-drag (`secondary` -> subtract), live modifiers (`Shift`/`Alt`),
+    /// and the active `SelectionCombineMode` (`Add`/`Subtract`), falling back to `refine_add`.
+    pub(crate) fn resolve_refine_brush_add(
+        &self,
+        selection_mode: SelectionCombineMode,
+        secondary: bool,
+    ) -> bool {
+        if secondary {
+            return false;
+        }
+        match selection_mode {
+            SelectionCombineMode::Add => true,
+            SelectionCombineMode::Subtract => false,
+            _ => self.smart_select_settings.refine_add,
+        }
+    }
+
     /// Returns `(sidecar_program, encoder_path, decoder_path)` for MobileSAM if installed.
     pub(crate) fn resolve_smart_select_models(&mut self) -> Option<(PathBuf, PathBuf, PathBuf)> {
         self.cached_sam_triple()
     }
 
     /// Returns `(model_id, sidecar_program, model_path)` for automatic Select Subject,
-    /// preferring `u2net-ncnn` (Vulkan GPU) when installed.
+    /// honoring the user's selected `subject_model_id` first, then preferring `u2net-ncnn` (GPU).
     pub(crate) fn resolve_select_subject_model(&mut self) -> Option<(String, PathBuf, PathBuf)> {
-        self.cached_installed_models_for_task(AiTask::Matte)
-            .into_iter()
-            .next()
+        let installed = self.cached_installed_models_for_task(AiTask::Matte);
+        if let Some(preferred) = self.smart_select_settings.subject_model_id.as_deref()
+            && let Some(found) = installed.iter().find(|(id, _, _)| id == preferred)
+        {
+            return Some(found.clone());
+        }
+        installed.into_iter().next()
     }
 
     /// Starts a one-click install of the missing MobileSAM packs (sidecar + encoder + decoder).
@@ -176,34 +218,53 @@ impl EditorApp {
         self.start_ai_install("MobileSAM (Smart Select)".to_owned(), missing);
     }
 
-    /// Starts a one-click install of the recommended Select Subject model (`u2net-ncnn` GPU).
-    pub(crate) fn install_select_subject_model(&mut self) {
+    /// Starts a one-click install of a specific `AiTask::Matte` model + its required runtime.
+    pub(crate) fn install_matte_model(&mut self, model_id: &str) {
         let registry = crate::ai_effects_ui::load_ai_registry();
         let installed = list_installed(&self.ai_store_root).unwrap_or_default();
-        let bundled_ok = vpaint_core::ai_models::bundled_sidecar_satisfies("gpu-sidecar")
-            && vpaint_core::ai_models::bundled_sidecar_path().is_some();
-        let ids = ["gpu-sidecar", "u2net-ncnn"];
-        let missing: Vec<_> = ids
+        let Some(model_pack) = registry
             .iter()
-            .filter(|id| {
-                if **id == "gpu-sidecar" && bundled_ok {
-                    return false;
-                }
-                !installed.iter().any(|p| p.id == **id)
-            })
-            .filter_map(|id| {
-                registry
-                    .iter()
-                    .find(|pack| pack.id == *id && pack.https_url.is_some())
-                    .cloned()
-            })
-            .collect();
+            .find(|pack| pack.id == model_id && pack.https_url.is_some())
+            .cloned()
+        else {
+            self.open_ai_models_dialog_for(Some(AiTask::Matte));
+            return;
+        };
+        let runtime_id = model_pack.runtime_id.unwrap_or("ai-sidecar");
+        let bundled_ok = vpaint_core::ai_models::bundled_sidecar_satisfies(runtime_id)
+            && vpaint_core::ai_models::bundled_sidecar_path().is_some();
+        let mut missing = Vec::new();
+        if !bundled_ok
+            && !installed.iter().any(|p| p.id == runtime_id)
+            && let Some(rt_pack) = registry
+                .iter()
+                .find(|pack| pack.id == runtime_id && pack.https_url.is_some())
+                .cloned()
+        {
+            missing.push(rt_pack);
+        }
+        if !installed.iter().any(|p| p.id == model_id) {
+            missing.push(model_pack.clone());
+        }
         if missing.is_empty() {
             self.open_ai_models_dialog_for(Some(AiTask::Matte));
             return;
         }
         self.ai_license_accepted = true;
-        self.start_ai_install("Select Subject (U²-Net GPU)".to_owned(), missing);
+        self.start_ai_install(
+            format!("Select Subject ({})", model_pack.display_name()),
+            missing,
+        );
+    }
+
+    /// Starts a one-click install of the recommended Select Subject model (`u2net-ncnn` GPU).
+    pub(crate) fn install_select_subject_model(&mut self) {
+        let target = self
+            .smart_select_settings
+            .subject_model_id
+            .clone()
+            .unwrap_or_else(|| "u2net-ncnn".to_owned());
+        self.install_matte_model(&target);
     }
 
     fn ensure_smart_select_session(
@@ -274,6 +335,16 @@ impl EditorApp {
             self.status = "Smart Select requires an active bitmap layer, not a group.".to_owned();
             return;
         }
+        if self.smart_select_settings.prompt_engine == SmartSelectPromptEngine::MagicWand {
+            let wand_mode = if !fg {
+                SelectionCombineMode::Subtract
+            } else {
+                mode
+            };
+            self.smart_select_settings.fallback_notice = None;
+            self.apply_magic_wand(point, wand_mode);
+            return;
+        }
         let Some((program, encoder, decoder)) = self.resolve_smart_select_models() else {
             let fallback_mode = if !fg {
                 SelectionCombineMode::Subtract
@@ -325,6 +396,12 @@ impl EditorApp {
         let y1 = a.y.max(b.y);
         if (x1 - x0).abs() < 2 && (y1 - y0).abs() < 2 {
             self.smart_select_add_point(a, !self.smart_select_settings.prompt_negative, mode);
+            return;
+        }
+        if self.smart_select_settings.prompt_engine == SmartSelectPromptEngine::MagicWand {
+            let center = Point::new((x0 + x1) / 2, (y0 + y1) / 2);
+            self.smart_select_settings.fallback_notice = None;
+            self.apply_magic_wand(center, mode);
             return;
         }
         let Some((program, encoder, decoder)) = self.resolve_smart_select_models() else {
@@ -1102,5 +1179,54 @@ mod tests {
             0
         );
         assert_eq!(app.history.undo_len(), h0 + 3);
+    }
+
+    #[test]
+    fn refine_brush_shared_across_selection_tools_and_respects_combine_modes() {
+        let mut app = app_with_colored_rect();
+        app.set_smart_select_sub_mode(SmartSelectSubMode::RefineBrush);
+
+        // Active on all 5 selection tools.
+        for tool in [
+            Tool::RectSelect,
+            Tool::EllipseSelect,
+            Tool::LassoSelect,
+            Tool::MagicWand,
+            Tool::SmartSelect,
+        ] {
+            app.select_tool(tool);
+            assert!(app.refine_brush_is_active(), "expected Refine Brush active on {tool:?}");
+        }
+
+        // Bracket keys resize refine_radius on MagicWand in RefineBrush mode.
+        app.select_tool(Tool::MagicWand);
+        let r0 = app.smart_select_settings.refine_radius;
+        app.adjust_brush_radius(1.25);
+        assert!(app.smart_select_settings.refine_radius > r0);
+
+        // SelectionCombineMode & right-click resolution.
+        app.smart_select_settings.refine_add = true;
+        assert!(app.resolve_refine_brush_add(SelectionCombineMode::Replace, false));
+        assert!(app.resolve_refine_brush_add(SelectionCombineMode::Add, false));
+        assert!(!app.resolve_refine_brush_add(SelectionCombineMode::Subtract, false));
+        assert!(!app.resolve_refine_brush_add(SelectionCombineMode::Add, true));
+        app.smart_select_settings.refine_add = false;
+        assert!(!app.resolve_refine_brush_add(SelectionCombineMode::Replace, false));
+        assert!(app.resolve_refine_brush_add(SelectionCombineMode::Add, false));
+
+        // Switching to a non-selection tool resets RefineBrush mode.
+        app.select_tool(Tool::Brush);
+        assert!(!app.refine_brush_is_active());
+        app.select_tool(Tool::MagicWand);
+        assert!(!app.refine_brush_is_active());
+
+        // Explicit MagicWand prompt engine skips fallback warning banner.
+        app.select_tool(Tool::SmartSelect);
+        app.ai_install_cache.loaded = true;
+        app.ai_install_cache.sam_triple = None;
+        app.smart_select_settings.prompt_engine = SmartSelectPromptEngine::MagicWand;
+        app.smart_select_add_point(Point::new(8, 8), true, SelectionCombineMode::Replace);
+        assert!(app.doc.selection().is_some());
+        assert_eq!(app.smart_select_settings.fallback_notice, None);
     }
 }

@@ -3636,10 +3636,7 @@ impl EditorApp {
         self.draw_path(painter);
         self.draw_paste_transform(painter);
         self.draw_rulers(painter, rect, image_rect);
-        let smart_refine_radius = if self.tool == Tool::SmartSelect
-            && self.smart_select_settings.sub_mode
-                == crate::smart_select::SmartSelectSubMode::RefineBrush
-        {
+        let smart_refine_radius = if self.refine_brush_is_active() {
             brush_cursor_screen_radius(self.smart_select_settings.refine_radius, self.zoom)
         } else {
             None
@@ -3658,7 +3655,17 @@ impl EditorApp {
                 rect.contains(*p) && !self.fav_popout_rect.is_some_and(|r| r.contains(*p))
             })
         {
-            let stroke = egui::Stroke::new(1.5_f32, self.accent_color());
+            let stroke = if smart_refine_radius.is_some() {
+                let is_add = self.resolve_refine_brush_add(self.current_selection_mode(ctx), false);
+                let c = if is_add {
+                    egui::Color32::from_rgb(52, 211, 153)
+                } else {
+                    egui::Color32::from_rgb(248, 113, 113)
+                };
+                egui::Stroke::new(1.8_f32, c)
+            } else {
+                egui::Stroke::new(1.5_f32, self.accent_color())
+            };
             let uses_v2 = matches!(self.tool, Tool::Brush)
                 || (self.tool == Tool::Eraser
                     && self.eraser_mode == crate::settings::EraserMode::Brush);
@@ -3722,6 +3729,61 @@ impl EditorApp {
             }
         }
 
+        if self.tool != Tool::SmartSelect && self.refine_brush_is_active() {
+            let accent = self.accent_color();
+            let top_offset = if self.ai_install_notice.is_some() || self.ai_install_job.is_some() {
+                62.0
+            } else {
+                12.0
+            };
+            let top_anchor = egui::pos2(rect.center().x, rect.top() + top_offset);
+            let is_add = self.resolve_refine_brush_add(self.current_selection_mode(ctx), false);
+            let mut do_done = false;
+            let mut do_flip = false;
+            egui::Area::new(egui::Id::new("selection_refine_brush_banner"))
+                .order(egui::Order::Foreground)
+                .pivot(egui::Align2::CENTER_TOP)
+                .fixed_pos(top_anchor)
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style())
+                        .stroke(egui::Stroke::new(1.0_f32, accent))
+                        .corner_radius(6.0)
+                        .inner_margin(egui::Margin::symmetric(10, 5))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Refine Mask Brush ({}, {:.0} px)",
+                                        if is_add { "+ Add" } else { "− Subtract" },
+                                        self.smart_select_settings.refine_radius
+                                    ))
+                                    .strong(),
+                                );
+                                if crate::theme::button(
+                                    ui,
+                                    if self.smart_select_settings.refine_add {
+                                        "Switch to −"
+                                    } else {
+                                        "Switch to +"
+                                    },
+                                )
+                                .clicked()
+                                {
+                                    do_flip = true;
+                                }
+                                if crate::theme::button(ui, "Done").clicked() {
+                                    do_done = true;
+                                }
+                            });
+                        });
+                });
+            if do_flip {
+                self.smart_select_settings.refine_add = !self.smart_select_settings.refine_add;
+            } else if do_done {
+                self.set_smart_select_sub_mode(crate::smart_select::SmartSelectSubMode::Prompt);
+            }
+        }
+
         if self.tool == Tool::SmartSelect {
             let sam_installed = self.resolve_smart_select_models().is_some();
             if sam_installed
@@ -3746,9 +3808,13 @@ impl EditorApp {
                 (text, snap.fraction())
             });
             let fallback_notice = self.smart_select_settings.fallback_notice.clone();
+            let wants_sam = self.smart_select_settings.prompt_engine
+                == crate::smart_select::SmartSelectPromptEngine::MobileSam;
             let show_banner = install_banner.is_some()
                 || fallback_notice.is_some()
-                || (!sam_installed && !self.smart_select_settings.missing_model_banner_dismissed);
+                || (wants_sam
+                    && !sam_installed
+                    && !self.smart_select_settings.missing_model_banner_dismissed);
 
             if show_banner {
                 let warn_amber = egui::Color32::from_rgb(245, 180, 70);
@@ -5230,6 +5296,27 @@ impl EditorApp {
         }
 
         match self.tool {
+            _ if self.refine_brush_is_active() => {
+                let is_secondary = response.dragged_by(secondary)
+                    || response.drag_started_by(secondary)
+                    || response.clicked_by(secondary);
+                let add = self.resolve_refine_brush_add(selection_mode, is_secondary);
+                if point_inside
+                    && (response.drag_started_by(primary) || response.drag_started_by(secondary))
+                {
+                    self.begin_refine_selection_brush(doc_point, add);
+                } else if response.dragged_by(primary) || response.dragged_by(secondary) {
+                    self.drag_refine_selection_brush(doc_point, add);
+                } else if point_inside
+                    && (response.clicked_by(primary) || response.clicked_by(secondary))
+                {
+                    self.begin_refine_selection_brush(doc_point, add);
+                    self.end_refine_selection_brush();
+                }
+                if response.drag_stopped_by(primary) || response.drag_stopped_by(secondary) {
+                    self.end_refine_selection_brush();
+                }
+            }
             Tool::RectSelect | Tool::EllipseSelect => {
                 let ellipse = self.tool == Tool::EllipseSelect;
                 if response.drag_started_by(primary) {
