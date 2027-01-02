@@ -91,8 +91,16 @@ pub(crate) fn load_avif_pure(path: &Path) -> anyhow::Result<Document> {
         )),
     };
     let decoder = Decoder::from_avif(&bytes).map_err(decode_err)?;
-    let info = decoder.image_info();
-    validate_dimensions(info.width, info.height)?;
+    let parse_err = |error: avif_parse::Error| IoError::DecodeImage {
+        path: path.to_path_buf(),
+        source: image::ImageError::Decoding(image::error::DecodingError::new(
+            image::error::ImageFormatHint::Exact(image::ImageFormat::Avif),
+            error,
+        )),
+    };
+    let data = avif_parse::read_avif(&mut &bytes[..]).map_err(parse_err)?;
+    let info = data.primary_item_metadata().map_err(parse_err)?;
+    validate_dimensions(info.max_frame_width.get(), info.max_frame_height.get())?;
     let image = decoder.to_image().map_err(decode_err)?;
 
     let (width, height) = match &image {

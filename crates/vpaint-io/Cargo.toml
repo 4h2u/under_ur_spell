@@ -11,11 +11,12 @@ rust-version.workspace = true
 # `avif-pure` enables pure-Rust AVIF decoding (`avif-decode`) and encoding (`image/avif`).
 default = ["avif"]
 avif = ["image/avif-native"]
-avif-pure = ["dep:avif-decode", "image/avif"]
+avif-pure = ["dep:avif-decode", "dep:avif-parse", "image/avif"]
 
 [dependencies]
 anyhow = { workspace = true }
 avif-decode = { version = "3.0.0", default-features = false, optional = true }
+avif-parse = { version = "2.1.0", default-features = false, optional = true }
 base64 = { workspace = true }
 flate2 = { workspace = true }
 jflib-img-pdn = { workspace = true }

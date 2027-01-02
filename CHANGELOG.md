@@ -49,6 +49,8 @@
 - Fixed release workflow publishing by verifying the tag against Cargo.toml in
   both Linux and Windows jobs.
 - Workchain Delete button styling and Glitch preset/macro playback repaint lag.
+- Windows pure-Rust AVIF build now validates dimensions through `avif-parse`
+  (the Windows release job also fails immediately on Cargo errors).
 
 ## 0.8.0 — 2027-01-01
 
