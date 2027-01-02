@@ -1533,6 +1533,11 @@ impl super::app::EditorApp {
                             }
                             ui.close_menu();
                         }
+                        if crate::theme::button(ui, "+ New Macro").clicked() {
+                            self.start_new_macro_draft();
+                            self.krita_suite.show_macro_recorder = true;
+                            ui.close_menu();
+                        }
                         if !self.krita_suite.macro_steps.is_empty()
                             && crate::theme::button(
                                 ui,
@@ -1546,9 +1551,21 @@ impl super::app::EditorApp {
                         }
                         if !self.saved_macros.is_empty() {
                             ui.separator();
-                            let saved: Vec<(String, Option<String>, Vec<vpaint_core::MacroStep>)> =
-                                self.saved_macros
+                            let folders = self.all_macro_folders();
+                            let mut to_run: Option<(String, Vec<vpaint_core::MacroStep>)> = None;
+                            for folder in &folders {
+                                let in_folder: Vec<(
+                                    String,
+                                    Option<String>,
+                                    Vec<vpaint_core::MacroStep>,
+                                )> = self
+                                    .saved_macros
                                     .iter()
+                                    .filter(|m| {
+                                        m.folder
+                                            .as_deref()
+                                            .is_some_and(|f| f.eq_ignore_ascii_case(folder))
+                                    })
                                     .map(|m| {
                                         (
                                             m.name.clone(),
@@ -1557,15 +1574,55 @@ impl super::app::EditorApp {
                                         )
                                     })
                                     .collect();
-                            for (name, hotkey, steps) in saved {
+                                if in_folder.is_empty() {
+                                    continue;
+                                }
+                                ui.menu_button(
+                                    format!("📁 {folder} ({})", in_folder.len()),
+                                    |ui| {
+                                        for (name, hotkey, steps) in in_folder {
+                                            let label = match hotkey {
+                                                Some(hk) if !hk.is_empty() => {
+                                                    format!("▶ {name}   [{hk}]")
+                                                }
+                                                _ => format!("▶ {name}"),
+                                            };
+                                            if crate::theme::button(ui, label).clicked() {
+                                                to_run = Some((name, steps));
+                                                ui.close_menu();
+                                            }
+                                        }
+                                    },
+                                );
+                            }
+                            let unfiled: Vec<(
+                                String,
+                                Option<String>,
+                                Vec<vpaint_core::MacroStep>,
+                            )> = self
+                                .saved_macros
+                                .iter()
+                                .filter(|m| m.folder.is_none())
+                                .map(|m| {
+                                    (
+                                        m.name.clone(),
+                                        m.hotkey.as_ref().map(|h| h.format_label()),
+                                        m.steps.clone(),
+                                    )
+                                })
+                                .collect();
+                            for (name, hotkey, steps) in unfiled {
                                 let label = match hotkey {
                                     Some(hk) if !hk.is_empty() => format!("▶ {name}   [{hk}]"),
                                     _ => format!("▶ {name}"),
                                 };
                                 if crate::theme::button(ui, label).clicked() {
-                                    self.execute_macro_steps(&name, &steps);
+                                    to_run = Some((name, steps));
                                     ui.close_menu();
                                 }
+                            }
+                            if let Some((name, steps)) = to_run {
+                                self.execute_macro_steps(&name, &steps);
                             }
                         }
                     });

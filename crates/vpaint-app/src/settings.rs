@@ -889,6 +889,9 @@ pub(crate) struct PersistedSettings {
     /// Saved Action Macros with optional assigned custom hotkeys.
     #[serde(default)]
     pub(crate) saved_macros: Vec<vpaint_core::ActionMacro>,
+    /// User-created folders for organizing saved macros.
+    #[serde(default)]
+    pub(crate) macro_folders: Vec<String>,
 }
 
 /// How "Auto-select drawn pixels" combines newly drawn pixels with an existing selection.
@@ -1054,6 +1057,7 @@ impl Default for PersistedSettings {
             last_path: None,
             visualizer: crate::visualizer::VisualizerSettings::default(),
             saved_macros: Vec::new(),
+            macro_folders: Vec::new(),
         }
     }
 }

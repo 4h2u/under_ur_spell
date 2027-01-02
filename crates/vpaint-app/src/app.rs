@@ -2686,6 +2686,7 @@ pub(crate) struct EditorApp {
     pub(crate) show_visualizer_dialog: bool,
     pub(crate) visualizer: crate::visualizer::VisualizerSettings,
     pub(crate) saved_macros: Vec<vpaint_core::ActionMacro>,
+    pub(crate) macro_folders: Vec<String>,
     pub(crate) visualizer_status: String,
     pub(crate) visualizer_bands: Vec<f32>,
     pub(crate) audio: crate::visualizer::AudioSession,
@@ -3565,6 +3566,7 @@ impl EditorApp {
             show_visualizer_dialog: false,
             visualizer: settings.visualizer.clone(),
             saved_macros: settings.saved_macros.clone(),
+            macro_folders: settings.macro_folders.clone(),
             visualizer_status: "Off".to_owned(),
             visualizer_bands: Vec::new(),
             audio: crate::visualizer::AudioSession::idle(),
@@ -4590,6 +4592,7 @@ impl EditorApp {
             last_path: self.path.clone(),
             visualizer: self.visualizer.clone(),
             saved_macros: self.saved_macros.clone(),
+            macro_folders: self.macro_folders.clone(),
         }
         .sanitized()
     }

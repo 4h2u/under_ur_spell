@@ -742,6 +742,8 @@ pub fn apply_paint_patch(
 pub struct ActionMacro {
     pub name: String,
     #[serde(default)]
+    pub folder: Option<String>,
+    #[serde(default)]
     pub hotkey: Option<MacroHotkey>,
     pub steps: Vec<MacroStep>,
 }
@@ -835,6 +837,7 @@ pub fn builtin_glitch_macros() -> Vec<ActionMacro> {
     vec![
         ActionMacro {
             name: "VHS Tape Rot".to_owned(),
+            folder: Some("Glitch Chains".to_owned()),
             hotkey: None,
             steps: vec![
                 MacroStep::ApplyEffect(EffectSpec::ChromaBleed {
@@ -862,6 +865,7 @@ pub fn builtin_glitch_macros() -> Vec<ActionMacro> {
         },
         ActionMacro {
             name: "Corrupted Broadcast".to_owned(),
+            folder: Some("Glitch Chains".to_owned()),
             hotkey: None,
             steps: vec![
                 MacroStep::ApplyEffect(EffectSpec::RawFormatBend {
@@ -890,6 +894,7 @@ pub fn builtin_glitch_macros() -> Vec<ActionMacro> {
         },
         ActionMacro {
             name: "Cyberpunk CRT".to_owned(),
+            folder: Some("Glitch Chains".to_owned()),
             hotkey: None,
             steps: vec![
                 MacroStep::ApplyEffect(EffectSpec::RgbSplit {
@@ -922,6 +927,7 @@ pub fn builtin_glitch_macros() -> Vec<ActionMacro> {
         },
         ActionMacro {
             name: "8-Bit C64 Glitch".to_owned(),
+            folder: Some("Glitch Chains".to_owned()),
             hotkey: None,
             steps: vec![
                 MacroStep::ApplyEffect(EffectSpec::RawFormatBend {
@@ -947,6 +953,7 @@ pub fn builtin_glitch_macros() -> Vec<ActionMacro> {
         },
         ActionMacro {
             name: "Audio-Bent Datamosh".to_owned(),
+            folder: Some("Glitch Chains".to_owned()),
             hotkey: None,
             steps: vec![
                 MacroStep::ApplyEffect(EffectSpec::Sonification {
@@ -968,6 +975,7 @@ pub fn builtin_glitch_macros() -> Vec<ActionMacro> {
         },
         ActionMacro {
             name: "Low-Poly Neon".to_owned(),
+            folder: Some("Glitch Chains".to_owned()),
             hotkey: None,
             steps: vec![
                 MacroStep::ApplyEffect(EffectSpec::LowPoly {
@@ -988,6 +996,7 @@ pub fn builtin_glitch_macros() -> Vec<ActionMacro> {
         },
         ActionMacro {
             name: "Chromata Ink Flow".to_owned(),
+            folder: Some("Glitch Chains".to_owned()),
             hotkey: None,
             steps: vec![
                 MacroStep::ApplyEffect(EffectSpec::FlowFieldArt {
@@ -1006,6 +1015,7 @@ pub fn builtin_glitch_macros() -> Vec<ActionMacro> {
         },
         ActionMacro {
             name: "Encrypted Signal Leak".to_owned(),
+            folder: Some("Glitch Chains".to_owned()),
             hotkey: None,
             steps: vec![
                 MacroStep::ApplyEffect(EffectSpec::PixelEncrypt {
@@ -1056,6 +1066,7 @@ mod tests {
         let s = Surface::new(8, 8, Rgba8::new(180, 120, 60, 255));
         let macro_rec = ActionMacro {
             name: "Warm HDR".into(),
+            folder: None,
             hotkey: Some(MacroHotkey::new(false, true, false, "1")),
             steps: vec![
                 MacroStep::HdrTonemap { exposure_ev: 0.5 },

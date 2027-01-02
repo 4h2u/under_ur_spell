@@ -221,6 +221,22 @@ pub(crate) struct KritaSuiteState {
     pub(crate) macro_hotkey_capture: Option<usize>,
     pub(crate) macro_hotkey_error: Option<String>,
     pub(crate) macro_feedback: Option<(bool, String)>,
+    pub(crate) macro_editing_idx: Option<usize>,
+    pub(crate) macro_draft_folder: Option<String>,
+    pub(crate) macro_folder_filter: MacroFolderFilter,
+    pub(crate) macro_search_query: String,
+    pub(crate) macro_new_folder_open: bool,
+    pub(crate) macro_new_folder_name: String,
+    pub(crate) macro_rename_folder_target: Option<String>,
+    pub(crate) macro_rename_folder_input: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum MacroFolderFilter {
+    #[default]
+    All,
+    Unfiled,
+    Folder(String),
 }
 
 impl Default for KritaSuiteState {
@@ -263,7 +279,7 @@ impl Default for KritaSuiteState {
             show_macro_recorder: false,
             macro_recording: false,
             macro_replaying: false,
-            macro_draft_name: "Custom Macro".to_owned(),
+            macro_draft_name: "Macro 1".to_owned(),
             macro_steps: Vec::new(),
             macro_active_stroke: None,
             macro_record_snapshot: None,
@@ -271,6 +287,14 @@ impl Default for KritaSuiteState {
             macro_hotkey_capture: None,
             macro_hotkey_error: None,
             macro_feedback: None,
+            macro_editing_idx: None,
+            macro_draft_folder: None,
+            macro_folder_filter: MacroFolderFilter::All,
+            macro_search_query: String::new(),
+            macro_new_folder_open: false,
+            macro_new_folder_name: String::new(),
+            macro_rename_folder_target: None,
+            macro_rename_folder_input: String::new(),
         }
     }
 }
@@ -3154,6 +3178,240 @@ impl EditorApp {
         false
     }
 
+    /// Generates a unique macro name that does not collide with any existing saved macro.
+    pub(crate) fn next_unique_macro_name(&self, base: &str) -> String {
+        let trimmed = base.trim();
+        let stem = if trimmed.is_empty() { "Macro" } else { trimmed };
+        if !self.saved_macros.iter().any(|m| m.name == stem) {
+            return stem.to_owned();
+        }
+        let mut n = 2usize;
+        loop {
+            let candidate = format!("{stem} {n}");
+            if !self.saved_macros.iter().any(|m| m.name == candidate) {
+                return candidate;
+            }
+            n += 1;
+        }
+    }
+
+    /// Starts a fresh, unsaved macro draft (deselecting any currently edited macro)
+    /// and inherits the currently active folder filter as its default folder.
+    pub(crate) fn start_new_macro_draft(&mut self) {
+        self.krita_suite.macro_editing_idx = None;
+        self.krita_suite.macro_steps.clear();
+        self.krita_suite.macro_draft_name = self.next_unique_macro_name("Macro");
+        self.krita_suite.macro_draft_folder = match &self.krita_suite.macro_folder_filter {
+            MacroFolderFilter::Folder(f) => Some(f.clone()),
+            MacroFolderFilter::All | MacroFolderFilter::Unfiled => None,
+        };
+        self.krita_suite.macro_hotkey_capture = None;
+        self.krita_suite.macro_hotkey_error = None;
+        self.krita_suite.macro_feedback =
+            Some((false, "Started new empty macro draft.".to_owned()));
+    }
+
+    /// Returns all known macro folder names (explicit user folders + folders referenced
+    /// by saved macros), sorted case-insensitively and deduplicated.
+    pub(crate) fn all_macro_folders(&self) -> Vec<String> {
+        let mut folders: Vec<String> = Vec::new();
+        let mut push_unique = |raw: &str| {
+            let t = raw.trim();
+            if t.is_empty() {
+                return;
+            }
+            if !folders.iter().any(|f| f.eq_ignore_ascii_case(t)) {
+                folders.push(t.to_owned());
+            }
+        };
+        for f in &self.macro_folders {
+            push_unique(f);
+        }
+        for m in &self.saved_macros {
+            if let Some(f) = m.folder.as_deref() {
+                push_unique(f);
+            }
+        }
+        folders.sort_by_key(|a| a.to_ascii_lowercase());
+        folders
+    }
+
+    /// Ensures a macro folder exists in `self.macro_folders`, returning its canonical name.
+    pub(crate) fn ensure_macro_folder(&mut self, name: &str) -> Option<String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(existing) = self
+            .macro_folders
+            .iter()
+            .find(|f| f.eq_ignore_ascii_case(trimmed))
+        {
+            return Some(existing.clone());
+        }
+        let owned = trimmed.to_owned();
+        self.macro_folders.push(owned.clone());
+        self.macro_folders.sort_by_key(|a| a.to_ascii_lowercase());
+        self.settings_dirty = true;
+        Some(owned)
+    }
+
+    /// Renames a macro folder and updates every saved macro, filter, and draft referencing it.
+    pub(crate) fn rename_macro_folder(&mut self, old: &str, new_raw: &str) -> bool {
+        let new_name = new_raw.trim();
+        if new_name.is_empty() || new_name == old {
+            return false;
+        }
+        if self
+            .all_macro_folders()
+            .iter()
+            .any(|f| !f.eq_ignore_ascii_case(old) && f.eq_ignore_ascii_case(new_name))
+        {
+            self.krita_suite.macro_feedback = Some((
+                true,
+                format!("Folder '{new_name}' already exists."),
+            ));
+            return false;
+        }
+        for f in &mut self.macro_folders {
+            if f.eq_ignore_ascii_case(old) {
+                *f = new_name.to_owned();
+            }
+        }
+        if !self
+            .macro_folders
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case(new_name))
+        {
+            self.macro_folders.push(new_name.to_owned());
+        }
+        self.macro_folders.sort_by_key(|a| a.to_ascii_lowercase());
+        for m in &mut self.saved_macros {
+            if m.folder
+                .as_deref()
+                .is_some_and(|f| f.eq_ignore_ascii_case(old))
+            {
+                m.folder = Some(new_name.to_owned());
+            }
+        }
+        if self
+            .krita_suite
+            .macro_draft_folder
+            .as_deref()
+            .is_some_and(|f| f.eq_ignore_ascii_case(old))
+        {
+            self.krita_suite.macro_draft_folder = Some(new_name.to_owned());
+        }
+        if let MacroFolderFilter::Folder(f) = &self.krita_suite.macro_folder_filter
+            && f.eq_ignore_ascii_case(old)
+        {
+            self.krita_suite.macro_folder_filter = MacroFolderFilter::Folder(new_name.to_owned());
+        }
+        self.settings_dirty = true;
+        let msg = format!("Renamed folder '{old}' → '{new_name}'");
+        self.status = msg.clone();
+        self.krita_suite.macro_feedback = Some((false, msg));
+        true
+    }
+
+    /// Deletes a macro folder and safely moves all its macros to Unfiled (never deletes macros).
+    pub(crate) fn delete_macro_folder(&mut self, folder: &str) {
+        self.macro_folders.retain(|f| !f.eq_ignore_ascii_case(folder));
+        let mut moved = 0usize;
+        for m in &mut self.saved_macros {
+            if m.folder
+                .as_deref()
+                .is_some_and(|f| f.eq_ignore_ascii_case(folder))
+            {
+                m.folder = None;
+                moved += 1;
+            }
+        }
+        if self
+            .krita_suite
+            .macro_draft_folder
+            .as_deref()
+            .is_some_and(|f| f.eq_ignore_ascii_case(folder))
+        {
+            self.krita_suite.macro_draft_folder = None;
+        }
+        if let MacroFolderFilter::Folder(f) = &self.krita_suite.macro_folder_filter
+            && f.eq_ignore_ascii_case(folder)
+        {
+            self.krita_suite.macro_folder_filter = MacroFolderFilter::All;
+        }
+        self.settings_dirty = true;
+        let msg = if moved > 0 {
+            format!("Deleted folder '{folder}' ({moved} macro(s) moved to Unfiled)")
+        } else {
+            format!("Deleted empty folder '{folder}'")
+        };
+        self.status = msg.clone();
+        self.krita_suite.macro_feedback = Some((false, msg));
+    }
+
+    /// Duplicates saved macro `idx` right after itself with a unique name and cleared hotkey.
+    pub(crate) fn duplicate_saved_macro(&mut self, idx: usize) -> Option<usize> {
+        let src = self.saved_macros.get(idx)?.clone();
+        let copy_name = self.next_unique_macro_name(&format!("{} Copy", src.name));
+        let insert_at = idx + 1;
+        self.saved_macros.insert(
+            insert_at,
+            vpaint_core::ActionMacro {
+                name: copy_name.clone(),
+                folder: src.folder.clone(),
+                hotkey: None,
+                steps: src.steps,
+            },
+        );
+        if let Some(ed) = self.krita_suite.macro_editing_idx
+            && ed >= insert_at
+        {
+            self.krita_suite.macro_editing_idx = Some(ed + 1);
+        }
+        if let Some(cap) = self.krita_suite.macro_hotkey_capture
+            && cap >= insert_at
+        {
+            self.krita_suite.macro_hotkey_capture = Some(cap + 1);
+        }
+        self.settings_dirty = true;
+        let msg = format!("Duplicated macro as '{copy_name}'");
+        self.status = msg.clone();
+        self.krita_suite.macro_feedback = Some((false, msg));
+        Some(insert_at)
+    }
+
+    /// Deletes saved macro `idx` and keeps `macro_editing_idx` & `macro_hotkey_capture` valid.
+    pub(crate) fn delete_saved_macro(&mut self, idx: usize) {
+        if idx >= self.saved_macros.len() {
+            return;
+        }
+        let removed = self.saved_macros.remove(idx);
+        match self.krita_suite.macro_editing_idx {
+            Some(ed) if ed == idx => {
+                self.krita_suite.macro_editing_idx = None;
+            }
+            Some(ed) if ed > idx => {
+                self.krita_suite.macro_editing_idx = Some(ed - 1);
+            }
+            _ => {}
+        }
+        match self.krita_suite.macro_hotkey_capture {
+            Some(cap) if cap == idx => {
+                self.krita_suite.macro_hotkey_capture = None;
+            }
+            Some(cap) if cap > idx => {
+                self.krita_suite.macro_hotkey_capture = Some(cap - 1);
+            }
+            _ => {}
+        }
+        self.settings_dirty = true;
+        let msg = format!("Deleted macro '{}'", removed.name);
+        self.status = msg.clone();
+        self.krita_suite.macro_feedback = Some((false, msg));
+    }
+
+
     fn show_macro_recorder_docker(&mut self, ctx: &egui::Context) {
         if !self.krita_suite.show_macro_recorder {
             self.krita_suite.macro_hotkey_capture = None;
@@ -3210,28 +3468,45 @@ impl EditorApp {
         }
 
         let mut open = true;
+        let mut start_new_draft = false;
+        let mut deselect_editing = false;
         let mut run_draft = false;
         let mut save_to_library = false;
+        let mut save_as_copy = false;
         let mut open_save = false;
         let mut open_load = false;
         let mut run_saved: Option<usize> = None;
-        let mut load_saved: Option<usize> = None;
+        let mut toggle_select_saved: Option<usize> = None;
+        let mut duplicate_saved: Option<usize> = None;
         let mut delete_saved: Option<usize> = None;
+        let mut move_saved_folder: Option<(usize, Option<String>)> = None;
+        let mut create_folder_name: Option<String> = None;
+        let mut commit_rename_folder: Option<(String, String)> = None;
+        let mut delete_folder_name: Option<String> = None;
         let mut run_glitch_preset: Option<vpaint_core::ActionMacro> = None;
         let mut load_glitch_preset: Option<vpaint_core::ActionMacro> = None;
         let mut save_glitch_preset: Option<vpaint_core::ActionMacro> = None;
+
+        if self
+            .krita_suite
+            .macro_editing_idx
+            .is_some_and(|i| i >= self.saved_macros.len())
+        {
+            self.krita_suite.macro_editing_idx = None;
+        }
+        let folders = self.all_macro_folders();
         let accent = self.accent_color();
         egui::Window::new("Action Macro Recorder & Hotkeys")
             .id(egui::Id::new("vpaint_macro_recorder_docker"))
             .open(&mut open)
-            .default_width(370.0)
+            .default_width(420.0)
             .frame(
                 egui::Frame::window(&ctx.style())
                     .stroke(egui::Stroke::new(1.5_f32, accent)),
             )
             .show(ctx, |ui| {
-                // Live Recording controls
-                ui.horizontal(|ui| {
+                // Top bar: Live Recording + New Macro button
+                ui.horizontal_wrapped(|ui| {
                     if self.krita_suite.macro_recording {
                         let stop_btn = egui::Button::new(
                             egui::RichText::new("■ Stop Recording")
@@ -3249,26 +3524,70 @@ impl EditorApp {
                         if crate::theme::button(ui, "● Record Actions").clicked() {
                             self.start_macro_recording();
                         }
-                        ui.weak("Records effects, strokes, shapes, layers & view");
+                    }
+                    if crate::theme::button(ui, "+ New")
+                        .on_hover_text(
+                            "Deselect current macro and start a fresh empty draft",
+                        )
+                        .clicked()
+                    {
+                        start_new_draft = true;
                     }
                 });
                 ui.separator();
+
+                // Editor context indicator: Editing saved macro vs New Draft
+                ui.horizontal(|ui| {
+                    if let Some(ed_idx) = self.krita_suite.macro_editing_idx
+                        && let Some(m) = self.saved_macros.get(ed_idx)
+                    {
+                        ui.colored_label(accent, format!("Editing: {}", m.name));
+                        if crate::theme::small_button(ui, "Deselect")
+                            .on_hover_text(
+                                "Detach from saved macro (keeps steps as an unsaved draft)",
+                            )
+                            .clicked()
+                        {
+                            deselect_editing = true;
+                        }
+                    } else {
+                        ui.weak("New Draft (unsaved)");
+                    }
+                });
+
+                // Name + Folder row
                 ui.horizontal(|ui| {
                     ui.label("Name:");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.krita_suite.macro_draft_name)
-                            .desired_width(170.0),
+                            .desired_width(155.0)
+                            .hint_text("Macro name…"),
                     );
-                    if ui
-                        .add_enabled(
-                            !self.krita_suite.macro_steps.is_empty(),
-                            crate::theme::CornerButton::new("Save to Library"),
-                        )
-                        .clicked()
-                    {
-                        save_to_library = true;
-                    }
+                    ui.label("Folder:");
+                    let current_folder_label = self
+                        .krita_suite
+                        .macro_draft_folder
+                        .as_deref()
+                        .unwrap_or("Unfiled");
+                    egui::ComboBox::from_id_salt("vpaint_macro_draft_folder_combo")
+                        .selected_text(current_folder_label)
+                        .width(105.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.krita_suite.macro_draft_folder,
+                                None,
+                                "Unfiled",
+                            );
+                            for folder in &folders {
+                                ui.selectable_value(
+                                    &mut self.krita_suite.macro_draft_folder,
+                                    Some(folder.clone()),
+                                    format!("📁 {folder}"),
+                                );
+                            }
+                        });
                 });
+
                 ui.collapsing("Quick-Add Steps", |ui| {
                     ui.horizontal_wrapped(|ui| {
                         if crate::theme::small_button(ui, "+ Flip H").clicked() {
@@ -3316,29 +3635,31 @@ impl EditorApp {
                         }
                     });
                 });
-                ui.separator();
+
                 let mut remove_idx = None;
                 let mut swap_pair = None;
                 let len = self.krita_suite.macro_steps.len();
                 egui::ScrollArea::vertical()
                     .id_salt("vpaint_macro_steps_scroll")
-                    .max_height(150.0)
+                    .max_height(135.0)
                     .show(ui, |ui| {
                         if len == 0 {
-                            ui.weak("No steps yet. Press ● Record Actions and perform any edits.");
+                            ui.weak("No steps yet. Press ● Record Actions or Quick-Add Steps.");
                         }
                         for (i, step) in self.krita_suite.macro_steps.iter().enumerate() {
-                            ui.horizontal(|ui| {
-                                ui.label(format!("{}. {}", i + 1, step.label()));
-                                if i > 0 && crate::theme::small_button(ui, "↑").clicked() {
-                                    swap_pair = Some((i, i - 1));
-                                }
-                                if i + 1 < len && crate::theme::small_button(ui, "↓").clicked() {
-                                    swap_pair = Some((i, i + 1));
-                                }
-                                if crate::theme::small_button(ui, "✕").clicked() {
-                                    remove_idx = Some(i);
-                                }
+                            ui.push_id(("macro_draft_step", i), |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(format!("{}. {}", i + 1, step.label()));
+                                    if i > 0 && crate::theme::small_button(ui, "↑").clicked() {
+                                        swap_pair = Some((i, i - 1));
+                                    }
+                                    if i + 1 < len && crate::theme::small_button(ui, "↓").clicked() {
+                                        swap_pair = Some((i, i + 1));
+                                    }
+                                    if crate::theme::small_button(ui, "✕").clicked() {
+                                        remove_idx = Some(i);
+                                    }
+                                });
                             });
                         }
                     });
@@ -3348,26 +3669,47 @@ impl EditorApp {
                 if let Some(i) = remove_idx {
                     self.krita_suite.macro_steps.remove(i);
                 }
+
+                // Draft action bar: Run, Save/Update, Save as Copy, Clear, Export, Import
+                let has_steps = !self.krita_suite.macro_steps.is_empty();
+                let is_editing = self.krita_suite.macro_editing_idx.is_some();
                 ui.horizontal_wrapped(|ui| {
                     if ui
-                        .add_enabled(
-                            !self.krita_suite.macro_steps.is_empty(),
-                            crate::theme::CornerButton::new("▶ Run Draft"),
-                        )
+                        .add_enabled(has_steps, crate::theme::CornerButton::new("▶ Run Draft"))
                         .clicked()
                     {
                         run_draft = true;
                     }
-                    if !self.krita_suite.macro_steps.is_empty()
-                        && crate::theme::small_button(ui, "Clear").clicked()
+                    let primary_save_label = if is_editing {
+                        "Update Macro"
+                    } else {
+                        "Save to Library"
+                    };
+                    if ui
+                        .add_enabled(
+                            has_steps,
+                            crate::theme::CornerButton::new(primary_save_label),
+                        )
+                        .clicked()
                     {
+                        save_to_library = true;
+                    }
+                    if is_editing
+                        && ui
+                            .add_enabled(
+                                has_steps,
+                                crate::theme::CornerButton::new("Save as Copy").small(),
+                            )
+                            .on_hover_text("Save as a new macro without overwriting the selected one")
+                            .clicked()
+                    {
+                        save_as_copy = true;
+                    }
+                    if has_steps && crate::theme::small_button(ui, "Clear").clicked() {
                         self.krita_suite.macro_steps.clear();
                     }
                     if ui
-                        .add_enabled(
-                            !self.krita_suite.macro_steps.is_empty(),
-                            crate::theme::CornerButton::new("Export…"),
-                        )
+                        .add_enabled(has_steps, crate::theme::CornerButton::new("Export…").small())
                         .clicked()
                     {
                         open_save = true;
@@ -3378,7 +3720,155 @@ impl EditorApp {
                 });
 
                 ui.separator();
-                ui.strong("Saved Macros & Custom Hotkeys");
+
+                // Library header: Title + Search + "+ Folder"
+                ui.horizontal(|ui| {
+                    ui.strong("Macro Library & Hotkeys");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if crate::theme::small_button(ui, "+ Folder")
+                            .on_hover_text("Create a new folder to organize macro chains")
+                            .clicked()
+                        {
+                            self.krita_suite.macro_new_folder_open =
+                                !self.krita_suite.macro_new_folder_open;
+                            self.krita_suite.macro_new_folder_name.clear();
+                        }
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.krita_suite.macro_search_query)
+                                .desired_width(110.0)
+                                .hint_text("Filter…"),
+                        );
+                    });
+                });
+
+                // Inline Create Folder bar
+                if self.krita_suite.macro_new_folder_open {
+                    ui.horizontal(|ui| {
+                        ui.label("New folder:");
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.krita_suite.macro_new_folder_name)
+                                .desired_width(150.0)
+                                .hint_text("e.g. Glitch, Export…"),
+                        );
+                        let enter =
+                            resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if (crate::theme::small_button(ui, "Create").clicked() || enter)
+                            && !self.krita_suite.macro_new_folder_name.trim().is_empty()
+                        {
+                            create_folder_name =
+                                Some(self.krita_suite.macro_new_folder_name.trim().to_owned());
+                            self.krita_suite.macro_new_folder_open = false;
+                            self.krita_suite.macro_new_folder_name.clear();
+                        }
+                        if crate::theme::small_button(ui, "Cancel").clicked() {
+                            self.krita_suite.macro_new_folder_open = false;
+                            self.krita_suite.macro_new_folder_name.clear();
+                        }
+                    });
+                }
+
+                // Folder filter chips
+                let total_count = self.saved_macros.len();
+                let unfiled_count = self
+                    .saved_macros
+                    .iter()
+                    .filter(|m| m.folder.is_none())
+                    .count();
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .selectable_label(
+                            self.krita_suite.macro_folder_filter == MacroFolderFilter::All,
+                            format!("All ({total_count})"),
+                        )
+                        .clicked()
+                    {
+                        self.krita_suite.macro_folder_filter = MacroFolderFilter::All;
+                        self.krita_suite.macro_rename_folder_target = None;
+                    }
+                    if !folders.is_empty()
+                        && ui
+                            .selectable_label(
+                                self.krita_suite.macro_folder_filter == MacroFolderFilter::Unfiled,
+                                format!("Unfiled ({unfiled_count})"),
+                            )
+                            .clicked()
+                        {
+                            self.krita_suite.macro_folder_filter = MacroFolderFilter::Unfiled;
+                            self.krita_suite.macro_rename_folder_target = None;
+                        }
+                    for folder in &folders {
+                        let count = self
+                            .saved_macros
+                            .iter()
+                            .filter(|m| {
+                                m.folder
+                                    .as_deref()
+                                    .is_some_and(|f| f.eq_ignore_ascii_case(folder))
+                            })
+                            .count();
+                        let selected = matches!(
+                            &self.krita_suite.macro_folder_filter,
+                            MacroFolderFilter::Folder(f) if f.eq_ignore_ascii_case(folder)
+                        );
+                        if ui
+                            .selectable_label(selected, format!("📁 {folder} ({count})"))
+                            .clicked()
+                        {
+                            self.krita_suite.macro_folder_filter =
+                                MacroFolderFilter::Folder(folder.clone());
+                            self.krita_suite.macro_rename_folder_target = None;
+                        }
+                    }
+                });
+
+                // Active folder management bar (Rename / Delete Folder)
+                if let MacroFolderFilter::Folder(active_folder) =
+                    self.krita_suite.macro_folder_filter.clone()
+                {
+                    ui.horizontal(|ui| {
+                        let renaming = self
+                            .krita_suite
+                            .macro_rename_folder_target
+                            .as_deref()
+                            .is_some_and(|t| t.eq_ignore_ascii_case(&active_folder));
+                        if renaming {
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(
+                                    &mut self.krita_suite.macro_rename_folder_input,
+                                )
+                                .desired_width(140.0),
+                            );
+                            let enter =
+                                resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if crate::theme::small_button(ui, "Apply").clicked() || enter {
+                                commit_rename_folder = Some((
+                                    active_folder.clone(),
+                                    self.krita_suite.macro_rename_folder_input.clone(),
+                                ));
+                                self.krita_suite.macro_rename_folder_target = None;
+                            }
+                            if crate::theme::small_button(ui, "Cancel").clicked() {
+                                self.krita_suite.macro_rename_folder_target = None;
+                            }
+                        } else {
+                            ui.weak(format!("Folder '{active_folder}':"));
+                            if crate::theme::small_button(ui, "Rename").clicked() {
+                                self.krita_suite.macro_rename_folder_target =
+                                    Some(active_folder.clone());
+                                self.krita_suite.macro_rename_folder_input = active_folder.clone();
+                            }
+                            if crate::theme::small_button(ui, "Delete Folder")
+                                .on_hover_text(
+                                    "Deletes this folder and moves its macros safely to Unfiled",
+                                )
+                                .clicked()
+                            {
+                                delete_folder_name = Some(active_folder);
+                            }
+                        }
+                    });
+                }
+
                 if let Some(err) = &self.krita_suite.macro_hotkey_error {
                     ui.colored_label(egui::Color32::from_rgb(255, 100, 100), err);
                 }
@@ -3388,15 +3878,46 @@ impl EditorApp {
                         "Press desired key combo… (Esc = cancel, Backspace = clear)",
                     );
                 }
+
+                let query = self.krita_suite.macro_search_query.trim().to_ascii_lowercase();
+                let visible_indices: Vec<usize> = (0..self.saved_macros.len())
+                    .filter(|&i| {
+                        let m = &self.saved_macros[i];
+                        let folder_ok = match &self.krita_suite.macro_folder_filter {
+                            MacroFolderFilter::All => true,
+                            MacroFolderFilter::Unfiled => m.folder.is_none(),
+                            MacroFolderFilter::Folder(f) => m
+                                .folder
+                                .as_deref()
+                                .is_some_and(|mf| mf.eq_ignore_ascii_case(f)),
+                        };
+                        if !folder_ok {
+                            return false;
+                        }
+                        if query.is_empty() {
+                            return true;
+                        }
+                        m.name.to_ascii_lowercase().contains(&query)
+                            || m.folder
+                                .as_deref()
+                                .is_some_and(|f| f.to_ascii_lowercase().contains(&query))
+                    })
+                    .collect();
+
                 egui::ScrollArea::vertical()
                     .id_salt("vpaint_saved_macros_scroll")
-                    .max_height(180.0)
+                    .max_height(185.0)
                     .show(ui, |ui| {
-                        if self.saved_macros.is_empty() {
-                            ui.weak("Save a macro above to assign a custom hotkey.");
+                        if visible_indices.is_empty() {
+                            if self.saved_macros.is_empty() {
+                                ui.weak("Save a macro above to organize it or assign a custom hotkey.");
+                            } else {
+                                ui.weak("No macros match this folder / filter.");
+                            }
                         }
-                        for i in 0..self.saved_macros.len() {
+                        for i in visible_indices {
                             let name = self.saved_macros[i].name.clone();
+                            let folder = self.saved_macros[i].folder.clone();
                             let step_count = self.saved_macros[i].steps.len();
                             let hk_label = self.saved_macros[i]
                                 .hotkey
@@ -3404,56 +3925,106 @@ impl EditorApp {
                                 .map(|h| h.format_label())
                                 .unwrap_or_else(|| "Set Hotkey…".to_owned());
                             let capturing = self.krita_suite.macro_hotkey_capture == Some(i);
-                            ui.horizontal(|ui| {
-                                if crate::theme::small_button(ui, "▶")
-                                    .on_hover_text("Run macro")
-                                    .clicked()
-                                {
-                                    run_saved = Some(i);
-                                }
-                                ui.label(format!("{name} ({step_count})"));
-                                let btn_text = if capturing {
-                                    egui::RichText::new("Press key…").strong().color(accent)
-                                } else {
-                                    egui::RichText::new(hk_label).monospace()
-                                };
-                                if ui
-                                    .small_button(btn_text)
-                                    .on_hover_text("Click to assign or clear a custom hotkey")
-                                    .clicked()
-                                {
-                                    if capturing {
-                                        self.krita_suite.macro_hotkey_capture = None;
-                                    } else {
-                                        self.krita_suite.macro_hotkey_capture = Some(i);
-                                        self.krita_suite.macro_hotkey_error = None;
-                                    }
-                                }
-                                if self.saved_macros[i].hotkey.is_some()
-                                    && ui
-                                        .small_button("⌫")
-                                        .on_hover_text("Clear assigned hotkey")
+                            let is_selected = self.krita_suite.macro_editing_idx == Some(i);
+                            ui.push_id(("vpaint_saved_macro_row", i), |ui| {
+                                ui.horizontal(|ui| {
+                                    if crate::theme::small_button(ui, "▶")
+                                        .on_hover_text("Run macro")
                                         .clicked()
-                                {
-                                    self.saved_macros[i].hotkey = None;
-                                    if self.krita_suite.macro_hotkey_capture == Some(i) {
-                                        self.krita_suite.macro_hotkey_capture = None;
+                                    {
+                                        run_saved = Some(i);
                                     }
-                                    self.krita_suite.macro_hotkey_error = None;
-                                    self.settings_dirty = true;
-                                }
-                                if crate::theme::small_button(ui, "✎")
-                                    .on_hover_text("Load steps into draft editor")
-                                    .clicked()
-                                {
-                                    load_saved = Some(i);
-                                }
-                                if crate::theme::small_button(ui, "✕")
-                                    .on_hover_text("Delete saved macro")
-                                    .clicked()
-                                {
-                                    delete_saved = Some(i);
-                                }
+                                    let display_name = if self.krita_suite.macro_folder_filter
+                                        == MacroFolderFilter::All
+                                        && let Some(f) = folder.as_deref()
+                                    {
+                                        format!("{name} ({step_count}) [{f}]")
+                                    } else {
+                                        format!("{name} ({step_count})")
+                                    };
+                                    let name_text = if is_selected {
+                                        egui::RichText::new(display_name).strong().color(accent)
+                                    } else {
+                                        egui::RichText::new(display_name)
+                                    };
+                                    if ui
+                                        .selectable_label(is_selected, name_text)
+                                        .on_hover_text(if is_selected {
+                                            "Currently editing — click again to deselect"
+                                        } else {
+                                            "Click to load into editor"
+                                        })
+                                        .clicked()
+                                    {
+                                        toggle_select_saved = Some(i);
+                                    }
+                                    let btn_text = if capturing {
+                                        egui::RichText::new("Press key…").strong().color(accent)
+                                    } else {
+                                        egui::RichText::new(hk_label).monospace()
+                                    };
+                                    if ui
+                                        .small_button(btn_text)
+                                        .on_hover_text("Click to assign or clear a custom hotkey")
+                                        .clicked()
+                                    {
+                                        if capturing {
+                                            self.krita_suite.macro_hotkey_capture = None;
+                                        } else {
+                                            self.krita_suite.macro_hotkey_capture = Some(i);
+                                            self.krita_suite.macro_hotkey_error = None;
+                                        }
+                                    }
+                                    if self.saved_macros[i].hotkey.is_some()
+                                        && ui
+                                            .small_button("⌫")
+                                            .on_hover_text("Clear assigned hotkey")
+                                            .clicked()
+                                    {
+                                        self.saved_macros[i].hotkey = None;
+                                        if self.krita_suite.macro_hotkey_capture == Some(i) {
+                                            self.krita_suite.macro_hotkey_capture = None;
+                                        }
+                                        self.krita_suite.macro_hotkey_error = None;
+                                        self.settings_dirty = true;
+                                    }
+                                    if crate::theme::small_button(ui, "⧉")
+                                        .on_hover_text("Duplicate macro")
+                                        .clicked()
+                                    {
+                                        duplicate_saved = Some(i);
+                                    }
+                                    ui.menu_button("📁", |ui| {
+                                        ui.weak("Move to folder:");
+                                        if ui
+                                            .selectable_label(folder.is_none(), "Unfiled")
+                                            .clicked()
+                                        {
+                                            move_saved_folder = Some((i, None));
+                                            ui.close_menu();
+                                        }
+                                        for f in &folders {
+                                            let in_folder = folder
+                                                .as_deref()
+                                                .is_some_and(|cur| cur.eq_ignore_ascii_case(f));
+                                            if ui
+                                                .selectable_label(in_folder, format!("📁 {f}"))
+                                                .clicked()
+                                            {
+                                                move_saved_folder = Some((i, Some(f.clone())));
+                                                ui.close_menu();
+                                            }
+                                        }
+                                    })
+                                    .response
+                                    .on_hover_text("Move macro to folder");
+                                    if crate::theme::small_button(ui, "✕")
+                                        .on_hover_text("Delete saved macro")
+                                        .clicked()
+                                    {
+                                        delete_saved = Some(i);
+                                    }
+                                });
                             });
                         }
                     });
@@ -3462,7 +4033,7 @@ impl EditorApp {
                 egui::CollapsingHeader::new("Glitch Chains (Presets)")
                     .default_open(false)
                     .show(ui, |ui| {
-                        ui.weak("Run in one click, edit in draft, or save to bind a hotkey.");
+                        ui.weak("Run in one click, edit in draft, or save to library.");
                         egui::ScrollArea::vertical()
                             .id_salt("vpaint_glitch_chain_presets_scroll")
                             .max_height(150.0)
@@ -3479,13 +4050,13 @@ impl EditorApp {
                                                 run_glitch_preset = Some(preset.clone());
                                             }
                                             if crate::theme::small_button(ui, "✎")
-                                                .on_hover_text("Load steps into draft editor")
+                                                .on_hover_text("Load steps into a new draft")
                                                 .clicked()
                                             {
                                                 load_glitch_preset = Some(preset.clone());
                                             }
                                             if crate::theme::small_button(ui, "+")
-                                                .on_hover_text("Save to Saved Macros library")
+                                                .on_hover_text("Save to 'Glitch Chains' folder in library")
                                                 .clicked()
                                             {
                                                 save_glitch_preset = Some(preset.clone());
@@ -3512,19 +4083,84 @@ impl EditorApp {
                 }
             });
 
+        if start_new_draft {
+            self.start_new_macro_draft();
+            ctx.request_repaint();
+        }
+        if deselect_editing {
+            self.krita_suite.macro_editing_idx = None;
+            self.krita_suite.macro_draft_name =
+                self.next_unique_macro_name(&self.krita_suite.macro_draft_name);
+            self.krita_suite.macro_feedback = Some((
+                false,
+                "Detached from saved macro — working on an unsaved draft.".to_owned(),
+            ));
+            ctx.request_repaint();
+        }
+        if let Some(folder_name) = create_folder_name
+            && let Some(created) = self.ensure_macro_folder(&folder_name)
+        {
+            self.krita_suite.macro_folder_filter = MacroFolderFilter::Folder(created.clone());
+            let msg = format!("Created folder '{created}'");
+            self.status = msg.clone();
+            self.krita_suite.macro_feedback = Some((false, msg));
+            ctx.request_repaint();
+        }
+        if let Some((old, new_name)) = commit_rename_folder {
+            self.rename_macro_folder(&old, &new_name);
+            ctx.request_repaint();
+        }
+        if let Some(folder_name) = delete_folder_name {
+            self.delete_macro_folder(&folder_name);
+            ctx.request_repaint();
+        }
+        if let Some((idx, target_folder)) = move_saved_folder
+            && idx < self.saved_macros.len()
+        {
+            let resolved = target_folder
+                .as_deref()
+                .and_then(|f| self.ensure_macro_folder(f));
+            self.saved_macros[idx].folder = resolved.clone();
+            if self.krita_suite.macro_editing_idx == Some(idx) {
+                self.krita_suite.macro_draft_folder = resolved.clone();
+            }
+            self.settings_dirty = true;
+            let dest = resolved.as_deref().unwrap_or("Unfiled");
+            let msg = format!("Moved '{}' to {dest}", self.saved_macros[idx].name);
+            self.status = msg.clone();
+            self.krita_suite.macro_feedback = Some((false, msg));
+            ctx.request_repaint();
+        }
         if let Some(preset) = run_glitch_preset {
             self.execute_macro_steps(&preset.name, &preset.steps);
             ctx.request_repaint();
         }
         if let Some(preset) = load_glitch_preset {
+            self.krita_suite.macro_editing_idx = None;
             self.krita_suite.macro_draft_name = preset.name;
+            self.krita_suite.macro_draft_folder = preset.folder.clone();
+            if let Some(f) = preset.folder.as_deref() {
+                self.ensure_macro_folder(f);
+            }
             self.krita_suite.macro_steps = preset.steps;
+            self.krita_suite.macro_feedback = Some((
+                false,
+                "Loaded preset into a new draft — edit and save or click + New.".to_owned(),
+            ));
             ctx.request_repaint();
         }
-        if let Some(preset) = save_glitch_preset {
+        if let Some(mut preset) = save_glitch_preset {
             let name = preset.name.clone();
+            let folder = preset
+                .folder
+                .as_deref()
+                .and_then(|f| self.ensure_macro_folder(f));
+            preset.folder = folder;
             if let Some(existing) = self.saved_macros.iter_mut().find(|m| m.name == name) {
                 existing.steps = preset.steps;
+                if existing.folder.is_none() {
+                    existing.folder = preset.folder;
+                }
             } else {
                 self.saved_macros.push(preset);
             }
@@ -3534,38 +4170,57 @@ impl EditorApp {
             self.krita_suite.macro_feedback = Some((false, msg));
             ctx.request_repaint();
         }
-        if save_to_library && !self.krita_suite.macro_steps.is_empty() {
-            let name = if self.krita_suite.macro_draft_name.trim().is_empty() {
-                let mut n = 1usize;
-                loop {
-                    let candidate = format!("Macro {n}");
-                    if !self.saved_macros.iter().any(|m| m.name == candidate) {
-                        break candidate;
-                    }
-                    n += 1;
-                }
-            } else {
-                self.krita_suite.macro_draft_name.trim().to_owned()
-            };
-            let updated = if let Some(existing) =
-                self.saved_macros.iter_mut().find(|m| m.name == name)
+        if (save_to_library || save_as_copy) && !self.krita_suite.macro_steps.is_empty() {
+            let draft_folder = self
+                .krita_suite
+                .macro_draft_folder
+                .clone()
+                .and_then(|f| self.ensure_macro_folder(&f));
+            if save_to_library
+                && let Some(ed_idx) = self.krita_suite.macro_editing_idx
+                && ed_idx < self.saved_macros.len()
             {
-                existing.steps = self.krita_suite.macro_steps.clone();
-                true
+                let name = if self.krita_suite.macro_draft_name.trim().is_empty() {
+                    self.saved_macros[ed_idx].name.clone()
+                } else {
+                    self.krita_suite.macro_draft_name.trim().to_owned()
+                };
+                self.saved_macros[ed_idx].name = name.clone();
+                self.saved_macros[ed_idx].folder = draft_folder;
+                self.saved_macros[ed_idx].steps = self.krita_suite.macro_steps.clone();
+                self.settings_dirty = true;
+                let msg = format!("Updated macro '{name}'");
+                self.status = msg.clone();
+                self.krita_suite.macro_feedback = Some((false, msg));
             } else {
+                let raw_name = self.krita_suite.macro_draft_name.trim();
+                let name = if save_as_copy {
+                    let base = if raw_name.is_empty() {
+                        "Macro Copy".to_owned()
+                    } else {
+                        format!("{raw_name} Copy")
+                    };
+                    self.next_unique_macro_name(&base)
+                } else if raw_name.is_empty() {
+                    self.next_unique_macro_name("Macro")
+                } else {
+                    self.next_unique_macro_name(raw_name)
+                };
                 self.saved_macros.push(vpaint_core::ActionMacro {
                     name: name.clone(),
+                    folder: draft_folder,
                     hotkey: None,
                     steps: self.krita_suite.macro_steps.clone(),
                 });
-                false
-            };
-            self.settings_dirty = true;
-            self.status = if updated {
-                format!("Updated existing macro '{name}' in library")
-            } else {
-                format!("Saved macro '{name}' to library")
-            };
+                let new_idx = self.saved_macros.len() - 1;
+                self.krita_suite.macro_editing_idx = Some(new_idx);
+                self.krita_suite.macro_draft_name = name.clone();
+                self.settings_dirty = true;
+                let msg = format!("Saved new macro '{name}' to library");
+                self.status = msg.clone();
+                self.krita_suite.macro_feedback = Some((false, msg));
+            }
+            ctx.request_repaint();
         }
         if run_draft && !self.krita_suite.macro_steps.is_empty() {
             let name = self.krita_suite.macro_draft_name.clone();
@@ -3581,18 +4236,30 @@ impl EditorApp {
             self.execute_macro_steps(&name, &steps);
             ctx.request_repaint();
         }
-        if let Some(i) = load_saved
+        if let Some(i) = toggle_select_saved
             && i < self.saved_macros.len()
         {
-            self.krita_suite.macro_draft_name = self.saved_macros[i].name.clone();
-            self.krita_suite.macro_steps = self.saved_macros[i].steps.clone();
+            if self.krita_suite.macro_editing_idx == Some(i) {
+                self.start_new_macro_draft();
+            } else {
+                self.krita_suite.macro_editing_idx = Some(i);
+                self.krita_suite.macro_draft_name = self.saved_macros[i].name.clone();
+                self.krita_suite.macro_draft_folder = self.saved_macros[i].folder.clone();
+                self.krita_suite.macro_steps = self.saved_macros[i].steps.clone();
+                self.krita_suite.macro_feedback = Some((
+                    false,
+                    format!("Editing '{}' — click + New or click again to deselect.", self.saved_macros[i].name),
+                ));
+            }
+            ctx.request_repaint();
         }
-        if let Some(i) = delete_saved
-            && i < self.saved_macros.len()
-        {
-            self.saved_macros.remove(i);
-            self.krita_suite.macro_hotkey_capture = None;
-            self.settings_dirty = true;
+        if let Some(i) = duplicate_saved {
+            self.duplicate_saved_macro(i);
+            ctx.request_repaint();
+        }
+        if let Some(i) = delete_saved {
+            self.delete_saved_macro(i);
+            ctx.request_repaint();
         }
         if open_save {
             self.open_dialog(FileDialog::SaveMacro);
@@ -3869,11 +4536,13 @@ mod tests {
         let saved = vec![
             ActionMacro {
                 name: "First".into(),
+                folder: None,
                 hotkey: Some(MacroHotkey::new(false, true, false, "1")),
                 steps: vec![MacroStep::FlipHorizontal],
             },
             ActionMacro {
                 name: "Second".into(),
+                folder: None,
                 hotkey: None,
                 steps: vec![MacroStep::FlipVertical],
             },
@@ -4085,5 +4754,68 @@ mod tests {
             matches!(blank.krita_suite.macro_feedback, Some((true, _))),
             "running a no-change glitch preset on an empty layer must surface inline warning feedback"
         );
+    }
+
+    #[test]
+    fn macro_folders_new_draft_duplicate_rename_and_safe_delete() {
+        use vpaint_core::{ActionMacro, MacroHotkey, MacroStep};
+
+        let mut app = EditorApp::test_new(Document::new(8, 8));
+
+        // 1. Create folder and verify deduplication & filter inheritance on + New.
+        assert_eq!(app.ensure_macro_folder("  Glitch  ").as_deref(), Some("Glitch"));
+        assert_eq!(app.ensure_macro_folder("glitch").as_deref(), Some("Glitch"));
+        assert_eq!(app.all_macro_folders(), vec!["Glitch".to_owned()]);
+
+        app.krita_suite.macro_folder_filter = MacroFolderFilter::Folder("Glitch".to_owned());
+        app.saved_macros.push(ActionMacro {
+            name: "Tape".to_owned(),
+            folder: Some("Glitch".to_owned()),
+            hotkey: Some(MacroHotkey::new(false, true, false, "1")),
+            steps: vec![MacroStep::FlipHorizontal],
+        });
+        app.krita_suite.macro_editing_idx = Some(0);
+        app.krita_suite.macro_draft_name = "Tape".to_owned();
+        app.krita_suite.macro_steps = vec![MacroStep::FlipHorizontal];
+
+        // + New deselects editing macro, clears steps, picks unique name & active folder.
+        app.start_new_macro_draft();
+        assert_eq!(app.krita_suite.macro_editing_idx, None);
+        assert!(app.krita_suite.macro_steps.is_empty());
+        assert_eq!(app.krita_suite.macro_draft_folder.as_deref(), Some("Glitch"));
+
+        // 2. Duplicate clears hotkey, preserves folder, and shifts editing index safely.
+        app.krita_suite.macro_editing_idx = Some(0);
+        let copy_idx = app.duplicate_saved_macro(0).expect("duplicate must succeed");
+        assert_eq!(copy_idx, 1);
+        assert_eq!(app.saved_macros.len(), 2);
+        assert_eq!(app.saved_macros[1].name, "Tape Copy");
+        assert_eq!(app.saved_macros[1].folder.as_deref(), Some("Glitch"));
+        assert_eq!(app.saved_macros[1].hotkey, None);
+        assert_eq!(app.krita_suite.macro_editing_idx, Some(0));
+
+        // 3. Rename folder updates all macros, draft folder, and active filter.
+        assert!(app.rename_macro_folder("Glitch", "VHS"));
+        assert_eq!(app.all_macro_folders(), vec!["VHS".to_owned()]);
+        assert!(app.saved_macros.iter().all(|m| m.folder.as_deref() == Some("VHS")));
+        assert_eq!(
+            app.krita_suite.macro_folder_filter,
+            MacroFolderFilter::Folder("VHS".to_owned())
+        );
+
+        // 4. Deleting a folder moves macros safely to Unfiled (never deletes macros).
+        app.delete_macro_folder("VHS");
+        assert!(app.all_macro_folders().is_empty());
+        assert_eq!(app.saved_macros.len(), 2);
+        assert!(app.saved_macros.iter().all(|m| m.folder.is_none()));
+        assert_eq!(app.krita_suite.macro_folder_filter, MacroFolderFilter::All);
+
+        // 5. Deleting macro 0 while editing macro 1 decrements editing_idx to 0.
+        app.krita_suite.macro_editing_idx = Some(1);
+        app.delete_saved_macro(0);
+        assert_eq!(app.saved_macros.len(), 1);
+        assert_eq!(app.krita_suite.macro_editing_idx, Some(0));
+        app.delete_saved_macro(0);
+        assert_eq!(app.krita_suite.macro_editing_idx, None);
     }
 }

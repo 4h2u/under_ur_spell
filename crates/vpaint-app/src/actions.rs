@@ -8034,6 +8034,7 @@ impl EditorApp {
                     .and_then(|m| m.hotkey.clone());
                 let macro_doc = vpaint_core::ActionMacro {
                     name,
+                    folder: self.krita_suite.macro_draft_folder.clone(),
                     hotkey: existing_hotkey,
                     steps: self.krita_suite.macro_steps.clone(),
                 };
@@ -8059,11 +8060,16 @@ impl EditorApp {
                             .map_err(|e| e.to_string())
                     }) {
                     Ok(m) => {
+                        self.krita_suite.macro_editing_idx = None;
                         self.krita_suite.macro_draft_name = if m.name.trim().is_empty() {
                             "Loaded Macro".to_owned()
                         } else {
                             m.name.clone()
                         };
+                        self.krita_suite.macro_draft_folder = m.folder.clone();
+                        if let Some(folder) = m.folder.as_deref() {
+                            self.ensure_macro_folder(folder);
+                        }
                         self.krita_suite.macro_steps = m.steps;
                         self.error = None;
                         self.status = format!(
