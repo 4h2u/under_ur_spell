@@ -3731,7 +3731,7 @@ impl EditorApp {
 
         if self.tool != Tool::SmartSelect && self.refine_brush_is_active() {
             let accent = self.accent_color();
-            let top_offset = if self.ai_install_notice.is_some() || self.ai_install_job.is_some() {
+            let top_offset = if self.ai_install_notice.is_some() {
                 62.0
             } else {
                 12.0
@@ -3794,32 +3794,21 @@ impl EditorApp {
             {
                 self.smart_select_settings.fallback_notice = None;
             }
-            let install_banner = self.ai_install_job.as_ref().map(|job| {
-                let snap = job.progress.lock().map(|g| g.clone()).unwrap_or_default();
-                let text = if snap.verifying {
-                    format!("Verifying {}…", job.label)
-                } else {
-                    format!(
-                        "Downloading {} · {}",
-                        job.label,
-                        snap.format_bytes_progress()
-                    )
-                };
-                (text, snap.fraction())
-            });
             let fallback_notice = self.smart_select_settings.fallback_notice.clone();
             let wants_ai = self.smart_select_settings.prompt_engine.is_ai();
             let active_engine_name = self.smart_select_settings.prompt_engine.display_name();
             let active_engine_size = self.smart_select_settings.prompt_engine.size_hint();
-            let show_banner = install_banner.is_some()
-                || fallback_notice.is_some()
-                || (wants_ai
-                    && !active_ai_installed
-                    && !self.smart_select_settings.missing_model_banner_dismissed);
+            // Active downloads are shown once in the top menu bar — avoid stacking
+            // a duplicate progress banner over the canvas.
+            let show_banner = self.ai_install_job.is_none()
+                && (fallback_notice.is_some()
+                    || (wants_ai
+                        && !active_ai_installed
+                        && !self.smart_select_settings.missing_model_banner_dismissed));
 
             if show_banner {
                 let warn_amber = egui::Color32::from_rgb(245, 180, 70);
-                let top_offset = if self.ai_install_notice.is_some() || self.ai_install_job.is_some() {
+                let top_offset = if self.ai_install_notice.is_some() {
                     62.0
                 } else {
                     12.0
@@ -3828,7 +3817,6 @@ impl EditorApp {
                 let mut do_install_sam = false;
                 let mut do_open_models = false;
                 let mut do_dismiss = false;
-                let mut do_cancel_install = false;
 
                 egui::Area::new(egui::Id::new("smart_select_warning_banner"))
                     .order(egui::Order::Foreground)
@@ -3841,90 +3829,73 @@ impl EditorApp {
                             .corner_radius(6.0)
                             .inner_margin(egui::Margin::symmetric(10, 6))
                             .show(ui, |ui| {
-                                if let Some((text, frac)) = &install_banner {
-                                    ui.vertical(|ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.colored_label(warn_amber, text);
-                                            if crate::theme::button(ui, "Cancel").clicked() {
-                                                do_cancel_install = true;
-                                            }
-                                        });
-                                        crate::theme::thin_progress_bar(ui, *frac, 260.0, 4.0);
-                                    });
-                                } else {
-                                    ui.horizontal(|ui| {
-                                        match &fallback_notice {
-                                            Some(crate::smart_select::SmartSelectFallbackNotice::MissingModel) => {
-                                                ui.colored_label(
-                                                    warn_amber,
-                                                    format!(
-                                                        "⚠ Fallback active: Magic Wand used ({active_engine_name} {active_engine_size} not installed)"
-                                                    ),
-                                                );
-                                                if crate::theme::button(
-                                                    ui,
-                                                    format!("Install {active_engine_name}"),
-                                                )
-                                                .clicked()
-                                                {
-                                                    do_install_sam = true;
-                                                }
-                                                if crate::theme::button(ui, "AI Models…").clicked() {
-                                                    do_open_models = true;
-                                                }
-                                            }
-                                            Some(crate::smart_select::SmartSelectFallbackNotice::SidecarError(err)) => {
-                                                let short_err = err
-                                                    .lines()
-                                                    .next()
-                                                    .unwrap_or("sidecar error");
-                                                let clipped: String = short_err.chars().take(72).collect();
-                                                ui.colored_label(
-                                                    warn_amber,
-                                                    format!("⚠ Fallback active: Magic Wand used ({clipped})"),
-                                                );
-                                                if crate::theme::button(ui, "AI Models…").clicked() {
-                                                    do_open_models = true;
-                                                }
-                                            }
-                                            None => {
-                                                ui.colored_label(
-                                                    warn_amber,
-                                                    format!(
-                                                        "⚠ {active_engine_name} ({active_engine_size}) not installed — Smart Select clicks use Magic Wand fallback"
-                                                    ),
-                                                );
-                                                if crate::theme::button(
-                                                    ui,
-                                                    format!("Install {active_engine_name}"),
-                                                )
-                                                .clicked()
-                                                {
-                                                    do_install_sam = true;
-                                                }
-                                                if crate::theme::button(ui, "AI Models…").clicked() {
-                                                    do_open_models = true;
-                                                }
-                                            }
-                                        }
-                                        if ui
-                                            .small_button("✕")
-                                            .on_hover_text("Dismiss notice")
+                                ui.horizontal(|ui| {
+                                    match &fallback_notice {
+                                        Some(crate::smart_select::SmartSelectFallbackNotice::MissingModel) => {
+                                            ui.colored_label(
+                                                warn_amber,
+                                                format!(
+                                                    "⚠ Fallback active: Magic Wand used ({active_engine_name} {active_engine_size} not installed)"
+                                                ),
+                                            );
+                                            if crate::theme::button(
+                                                ui,
+                                                format!("Install {active_engine_name}"),
+                                            )
                                             .clicked()
-                                        {
-                                            do_dismiss = true;
+                                            {
+                                                do_install_sam = true;
+                                            }
+                                            if crate::theme::button(ui, "AI Models…").clicked() {
+                                                do_open_models = true;
+                                            }
                                         }
-                                    });
-                                }
+                                        Some(crate::smart_select::SmartSelectFallbackNotice::SidecarError(err)) => {
+                                            let short_err = err
+                                                .lines()
+                                                .next()
+                                                .unwrap_or("sidecar error");
+                                            let clipped: String = short_err.chars().take(72).collect();
+                                            ui.colored_label(
+                                                warn_amber,
+                                                format!("⚠ Fallback active: Magic Wand used ({clipped})"),
+                                            );
+                                            if crate::theme::button(ui, "AI Models…").clicked() {
+                                                do_open_models = true;
+                                            }
+                                        }
+                                        None => {
+                                            ui.colored_label(
+                                                warn_amber,
+                                                format!(
+                                                    "⚠ {active_engine_name} ({active_engine_size}) not installed — Smart Select clicks use Magic Wand fallback"
+                                                ),
+                                            );
+                                            if crate::theme::button(
+                                                ui,
+                                                format!("Install {active_engine_name}"),
+                                            )
+                                            .clicked()
+                                            {
+                                                do_install_sam = true;
+                                            }
+                                            if crate::theme::button(ui, "AI Models…").clicked() {
+                                                do_open_models = true;
+                                            }
+                                        }
+                                    }
+                                    if ui
+                                        .small_button("✕")
+                                        .on_hover_text("Dismiss notice")
+                                        .clicked()
+                                    {
+                                        do_dismiss = true;
+                                    }
+                                });
                             });
                     });
 
-                if do_cancel_install {
-                    if let Some(job) = &self.ai_install_job {
-                        job.cancel
-                            .store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
-                } else if do_install_sam {
+                if do_install_sam {
                     self.install_active_prompt_models();
                 } else if do_open_models {
                     self.open_ai_models_dialog_for(Some(vpaint_core::ai_models::AiTask::Segment));

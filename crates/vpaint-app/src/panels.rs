@@ -7247,7 +7247,11 @@ impl super::app::EditorApp {
         let active_engine_name = self.smart_select_settings.prompt_engine.display_name();
         let active_engine_size = self.smart_select_settings.prompt_engine.size_hint();
         if self.ai_install_job.is_some() {
-            self.ai_install_progress_ui(ui);
+            ui.label(
+                egui::RichText::new("Installing model in background (see top bar)…")
+                    .small()
+                    .weak(),
+            );
         } else if !wants_ai {
             ui.add_space(2.0);
             let old_tol = self.magic_wand_tolerance;
@@ -9450,20 +9454,13 @@ impl super::app::EditorApp {
         self.visualizer = self.visualizer.sanitized();
     }
 
-    /// Background AI model download/install status and completion notice.
+    /// Completion / error notice toast after a background AI model install finishes.
+    /// Active download progress is shown once in the top menu bar to avoid stacking banners.
     pub(crate) fn ai_install_notice_banner(&mut self, ctx: &egui::Context) {
-        let running = self.ai_install_job.as_ref().map(|job| job.label.clone());
-        if running.is_none() && self.ai_install_notice.is_none() {
+        let Some(message) = self.ai_install_notice.clone() else {
             return;
-        }
-        let message = match &running {
-            Some(label) => format!(
-                "Model Installer: downloading {label} in the background. You can close this window; you will be notified when it is finished."
-            ),
-            None => self.ai_install_notice.clone().unwrap_or_default(),
         };
         let mut dismiss = false;
-        let mut cancel = false;
         let y = if self.update_notice.is_some() {
             124.0
         } else {
@@ -9477,22 +9474,12 @@ impl super::app::EditorApp {
                     ui.set_max_width(760.0);
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(message).strong());
-                        if running.is_some() {
-                            if crate::theme::small_button(ui, "Cancel download").clicked() {
-                                cancel = true;
-                            }
-                        } else if crate::theme::small_button(ui, "Dismiss").clicked() {
+                        if crate::theme::small_button(ui, "Dismiss").clicked() {
                             dismiss = true;
                         }
                     });
                 });
             });
-        if cancel {
-            if let Some(job) = &self.ai_install_job {
-                job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-            self.status = "Cancelling Model Installer download…".to_owned();
-        }
         if dismiss {
             self.ai_install_notice = None;
         }
