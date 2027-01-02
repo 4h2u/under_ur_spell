@@ -616,10 +616,37 @@ pub fn save_project_with_animation(
     };
 
     let json = if contains_groups || has_custom_dpi || has_animation {
-        let mut entries = Vec::with_capacity(doc.layers().len());
-        for (index, layer) in doc.layers().iter().enumerate() {
-            entries.push(encode_entry(layer, index, path)?);
-        }
+        let encode_entries = |layers: &[Layer]| -> anyhow::Result<Vec<EntryOut>> {
+            let max_threads = std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .clamp(1, 8)
+                .min(layers.len().max(1));
+            if max_threads <= 1 || layers.len() <= 1 {
+                let mut out = Vec::with_capacity(layers.len());
+                for (index, layer) in layers.iter().enumerate() {
+                    out.push(encode_entry(layer, index, path)?);
+                }
+                return Ok(out);
+            }
+            let mut results: Vec<Option<anyhow::Result<EntryOut>>> =
+                (0..layers.len()).map(|_| None).collect();
+            let chunk = layers.len().div_ceil(max_threads);
+            std::thread::scope(|scope| {
+                for (ci, slot_slice) in results.chunks_mut(chunk).enumerate() {
+                    let start = ci * chunk;
+                    let end = (start + slot_slice.len()).min(layers.len());
+                    let lslice = &layers[start..end];
+                    scope.spawn(move || {
+                        for (offset, (slot, layer)) in slot_slice.iter_mut().zip(lslice).enumerate()
+                        {
+                            *slot = Some(encode_entry(layer, start + offset, path));
+                        }
+                    });
+                }
+            });
+            results.into_iter().map(|r| r.expect("layer encoded")).collect()
+        };
+        let entries = encode_entries(doc.layers())?;
         let animation_out = if let Some(anim) = animation.filter(|a| animation_has_metadata(a)) {
             let mut total_surfaces = top_surfaces;
             for frame in &anim.frames {
@@ -635,10 +662,7 @@ pub fn save_project_with_animation(
             }
             let mut frames_out = Vec::with_capacity(anim.frames.len());
             for frame in &anim.frames {
-                let mut frame_entries = Vec::with_capacity(frame.document.layers().len());
-                for (index, layer) in frame.document.layers().iter().enumerate() {
-                    frame_entries.push(encode_entry(layer, index, path)?);
-                }
+                let frame_entries = encode_entries(frame.document.layers())?;
                 frames_out.push(AnimationFrameOut {
                     delay_ms: frame.delay_ms.clamp(10, 10_000),
                     layers: frame_entries,

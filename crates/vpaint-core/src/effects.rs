@@ -307,10 +307,11 @@ use serde::{Deserialize, Serialize};
 use crate::{
     blend::{BlendMode, blend_over_f32},
     color::Rgba8,
-    geom::Point,
     selection::Selection,
     surface::Surface,
 };
+#[cfg(test)]
+use crate::geom::Point;
 
 /// Rec. 601 luma coefficients used by [`EffectSpec::Grayscale`].
 pub const LUMA_RED: f32 = 0.299;
@@ -862,7 +863,6 @@ pub fn pixelate(input: &Surface, size: u32) -> Surface {
         return out;
     }
     let width = input.width() as usize;
-    let height = input.height() as usize;
     let block = size as usize;
     let src = input.pixels();
     crate::parallel::par_chunks_mut(out.pixels_mut(), block * width, |band_idx, band_out| {
@@ -1292,8 +1292,6 @@ pub fn outline(input: &Surface, width: u32, color: Rgba8) -> Surface {
     }
     let w = input.width() as usize;
     let h = input.height() as usize;
-    let surface_width = w as i64;
-    let surface_height = h as i64;
     let radius = i64::from(width);
     let src = input.pixels();
     let color_alpha = f32::from(color.a) * (1.0 / 255.0);
@@ -1332,34 +1330,19 @@ pub fn outline(input: &Surface, width: u32, color: Rgba8) -> Surface {
         return out;
     }
 
-    let mut disk = Vec::new();
-    for dy in -radius..=radius {
-        let remaining = radius * radius - dy * dy;
-        let limit = (remaining as f64).sqrt() as i64;
-        for dx in -limit..=limit {
-            disk.push((dx, dy));
-        }
-    }
+    let alpha_plane: Vec<u8> = src.iter().map(|p| p.a).collect();
+    let dilated = crate::selection::circular_morph_soft(&alpha_plane, w, h, radius as i32, true);
     let destination = out.pixels_mut();
     crate::parallel::par_rows_mut(destination, w, h, |y, row_out| {
-        let yi = y as i64;
         let row = y * w;
         for (x, slot) in row_out.iter_mut().enumerate() {
-            let xi = x as i64;
-            let mut dilated = 0u8;
-            for &(dx, dy) in &disk {
-                let sx = (xi + dx).clamp(0, surface_width - 1) as usize;
-                let sy = (yi + dy).clamp(0, surface_height - 1) as usize;
-                let value = src[sy * w + sx].a;
-                if value > dilated {
-                    dilated = value;
-                    if dilated == 255 {
-                        break;
-                    }
-                }
-            }
-            let outline_alpha = (f32::from(dilated) * (1.0 / 255.0) * color_alpha).clamp(0.0, 1.0);
             let source = src[row + x];
+            if source.a == 255 {
+                *slot = source;
+                continue;
+            }
+            let d = dilated[row + x];
+            let outline_alpha = (f32::from(d) * (1.0 / 255.0) * color_alpha).clamp(0.0, 1.0);
             if outline_alpha <= 0.0 {
                 *slot = source;
                 continue;
@@ -2802,17 +2785,86 @@ pub fn drop_shadow(
     let height = input.height() as i64;
     let w = width as usize;
     let h = height as usize;
-    // Blur the alpha mask: RGB = alpha, so the existing blur filters it.
-    let mut mask = input.clone();
-    crate::parallel::par_chunks_mut(mask.pixels_mut(), 4096, |_, slice| {
-        for pixel in slice {
-            let alpha = pixel.a;
-            *pixel = Rgba8::new(alpha, alpha, alpha, 255);
-        }
-    });
-    let blurred = gaussian_blur(&mask, radius);
-    let blurred_px = blurred.pixels();
     let src_px = input.pixels();
+    let r = gaussian_radius(radius);
+    let blurred_alpha: Vec<u8> = if r == 0 {
+        src_px.iter().map(|p| p.a).collect()
+    } else {
+        let kernel = gaussian_kernel(radius);
+        let k_len = kernel.len();
+        let k_ref = &kernel;
+        let inv_255 = 1.0 / 255.0;
+        let mut horiz = vec![0.0f32; w * h];
+        crate::parallel::par_rows_mut(&mut horiz, w, h, |y, row_out| {
+            let src_row = &src_px[y * w..(y + 1) * w];
+            let left_end = r.min(w);
+            let right_start = w.saturating_sub(r).max(left_end);
+            for x in 0..left_end {
+                let mut acc = f32::from(src_row[x].a) * inv_255 * k_ref[0];
+                for (k, &weight) in k_ref.iter().enumerate().skip(1) {
+                    let l = f32::from(src_row[edge_index(x as i64 - k as i64, w)].a) * inv_255;
+                    let ri = f32::from(src_row[edge_index(x as i64 + k as i64, w)].a) * inv_255;
+                    acc += (l + ri) * weight;
+                }
+                row_out[x] = acc;
+            }
+            if left_end < right_start {
+                let w0 = k_ref[0];
+                for x in left_end..right_start {
+                    let mut acc = f32::from(src_row[x].a) * inv_255 * w0;
+                    for k in 1..k_len {
+                        let l = f32::from(src_row[x - k].a) * inv_255;
+                        let ri = f32::from(src_row[x + k].a) * inv_255;
+                        acc += (l + ri) * k_ref[k];
+                    }
+                    row_out[x] = acc;
+                }
+            }
+            for x in right_start..w {
+                let mut acc = f32::from(src_row[x].a) * inv_255 * k_ref[0];
+                for (k, &weight) in k_ref.iter().enumerate().skip(1) {
+                    let l = f32::from(src_row[edge_index(x as i64 - k as i64, w)].a) * inv_255;
+                    let ri = f32::from(src_row[edge_index(x as i64 + k as i64, w)].a) * inv_255;
+                    acc += (l + ri) * weight;
+                }
+                row_out[x] = acc;
+            }
+        });
+        let mut blurred = vec![0u8; w * h];
+        let horiz_ref = &horiz;
+        let workers_v = crate::parallel::worker_count(w * h, h);
+        let rows_per_band = if workers_v <= 1 {
+            h
+        } else {
+            h.div_ceil((workers_v * 4).min(h))
+        };
+        let w0 = k_ref[0];
+        crate::parallel::par_chunks_mut(&mut blurred, rows_per_band * w, |band_idx, band_out| {
+            let y_start = band_idx * rows_per_band;
+            let mut acc_row = vec![0.0f32; w];
+            for (local_y, row_out) in band_out.chunks_exact_mut(w).enumerate() {
+                let y = y_start + local_y;
+                let center_row = &horiz_ref[y * w..(y + 1) * w];
+                for (acc, &c) in acc_row.iter_mut().zip(center_row) {
+                    *acc = c * w0;
+                }
+                for k in 1..k_len {
+                    let weight = k_ref[k];
+                    let top_off = edge_index(y as i64 - k as i64, h) * w;
+                    let bot_off = edge_index(y as i64 + k as i64, h) * w;
+                    let top_row = &horiz_ref[top_off..top_off + w];
+                    let bot_row = &horiz_ref[bot_off..bot_off + w];
+                    for ((acc, &t), &b) in acc_row.iter_mut().zip(top_row).zip(bot_row) {
+                        *acc += (t + b) * weight;
+                    }
+                }
+                for (dst, &v) in row_out.iter_mut().zip(&acc_row) {
+                    *dst = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+                }
+            }
+        });
+        blurred
+    };
     let color_alpha = f32::from(color.a) * (1.0 / 255.0);
     let shadow_rgb = [
         f32::from(color.r) * (1.0 / 255.0),
@@ -2824,7 +2876,7 @@ pub fn drop_shadow(
         let source_y = y as i64 - offset_y;
         let src_row = &src_px[y * w..(y + 1) * w];
         let blur_row = if source_y >= 0 && source_y < height {
-            Some(&blurred_px[source_y as usize * w..(source_y as usize + 1) * w])
+            Some(&blurred_alpha[source_y as usize * w..(source_y as usize + 1) * w])
         } else {
             None
         };
@@ -2832,8 +2884,8 @@ pub fn drop_shadow(
             let source_x = x as i64 - offset_x;
             let shadow_alpha = match blur_row {
                 Some(brow) if source_x >= 0 && source_x < width => {
-                    let blurred_alpha = f32::from(brow[source_x as usize].r) * (1.0 / 255.0);
-                    (blurred_alpha * shadow_scale).clamp(0.0, 1.0)
+                    let a = f32::from(brow[source_x as usize]) * (1.0 / 255.0);
+                    (a * shadow_scale).clamp(0.0, 1.0)
                 }
                 _ => 0.0,
             };
@@ -2929,14 +2981,48 @@ pub fn auto_level_channel_stats(input: &Surface) -> [(f32, f32); 3] {
     if input.is_empty() {
         return [(0.0, 1.0); 3];
     }
-    let mut minima = [255u8; 3];
-    let mut maxima = [0u8; 3];
-    for pixel in input.pixels() {
-        for (channel, value) in [pixel.r, pixel.g, pixel.b].into_iter().enumerate() {
-            minima[channel] = minima[channel].min(value);
-            maxima[channel] = maxima[channel].max(value);
+    let pixels = input.pixels();
+    let (minima, maxima) = if pixels.len() < 16_384 {
+        let mut mn = [255u8; 3];
+        let mut mx = [0u8; 3];
+        for p in pixels {
+            mn[0] = mn[0].min(p.r);
+            mx[0] = mx[0].max(p.r);
+            mn[1] = mn[1].min(p.g);
+            mx[1] = mx[1].max(p.g);
+            mn[2] = mn[2].min(p.b);
+            mx[2] = mx[2].max(p.b);
         }
-    }
+        (mn, mx)
+    } else {
+        const CHUNK: usize = 16_384;
+        let num_chunks = pixels.len().div_ceil(CHUNK);
+        let mut partials = vec![([255u8; 3], [0u8; 3]); num_chunks];
+        crate::parallel::par_chunks_mut(&mut partials, 1, |chunk_idx, slot| {
+            let start = chunk_idx * CHUNK;
+            let end = (start + CHUNK).min(pixels.len());
+            let mut mn = [255u8; 3];
+            let mut mx = [0u8; 3];
+            for p in &pixels[start..end] {
+                mn[0] = mn[0].min(p.r);
+                mx[0] = mx[0].max(p.r);
+                mn[1] = mn[1].min(p.g);
+                mx[1] = mx[1].max(p.g);
+                mn[2] = mn[2].min(p.b);
+                mx[2] = mx[2].max(p.b);
+            }
+            slot[0] = (mn, mx);
+        });
+        let mut mn = [255u8; 3];
+        let mut mx = [0u8; 3];
+        for (cmn, cmx) in partials {
+            for c in 0..3 {
+                mn[c] = mn[c].min(cmn[c]);
+                mx[c] = mx[c].max(cmx[c]);
+            }
+        }
+        (mn, mx)
+    };
     [
         (f32::from(minima[0]) / 255.0, f32::from(maxima[0]) / 255.0),
         (f32::from(minima[1]) / 255.0, f32::from(maxima[1]) / 255.0),
@@ -3363,25 +3449,30 @@ pub fn glow(input: &Surface, radius: f32, intensity: f32) -> Surface {
         return out;
     }
     let blurred = gaussian_blur(input, radius);
-    for (destination, (source, blur)) in out
-        .pixels_mut()
-        .iter_mut()
-        .zip(input.pixels().iter().zip(blurred.pixels()))
-    {
-        let [r, g, b, _] = source.to_f32();
-        let [br, bg, bb, _] = blur.to_f32();
-        let glow_channel = |channel: f32, blur_channel: f32| {
-            let screen_source = (blur_channel * intensity).clamp(0.0, 1.0);
-            (1.0 - (1.0 - channel) * (1.0 - screen_source)).clamp(0.0, 1.0)
-        };
-        *destination = Rgba8::from_f32([
-            glow_channel(r, br),
-            glow_channel(g, bg),
-            glow_channel(b, bb),
-            f32::from(source.a) / 255.0,
-        ])
-        .with_alpha(source.a);
-    }
+    let w = input.width() as usize;
+    let h = input.height() as usize;
+    let src_px = input.pixels();
+    let blur_px = blurred.pixels();
+    let inv_255 = 1.0 / 255.0;
+    crate::parallel::par_rows_mut(out.pixels_mut(), w, h, |y, dst_row| {
+        let row = y * w;
+        let src_row = &src_px[row..row + w];
+        let blur_row = &blur_px[row..row + w];
+        for ((destination, &source), &blur) in dst_row.iter_mut().zip(src_row).zip(blur_row) {
+            let [r, g, b, _] = source.to_f32();
+            let [br, bg, bb, _] = blur.to_f32();
+            let sr = (br * intensity).clamp(0.0, 1.0);
+            let sg = (bg * intensity).clamp(0.0, 1.0);
+            let sb = (bb * intensity).clamp(0.0, 1.0);
+            *destination = Rgba8::from_f32([
+                (1.0 - (1.0 - r) * (1.0 - sr)).clamp(0.0, 1.0),
+                (1.0 - (1.0 - g) * (1.0 - sg)).clamp(0.0, 1.0),
+                (1.0 - (1.0 - b) * (1.0 - sb)).clamp(0.0, 1.0),
+                f32::from(source.a) * inv_255,
+            ])
+            .with_alpha(source.a);
+        }
+    });
     out
 }
 
@@ -8063,13 +8154,10 @@ pub fn gaussian_blur(input: &Surface, radius: f32) -> Surface {
                     for k in 1..k_len {
                         let weight = k_ref[k];
                         let left = row_rgb[x - k];
-                        acc[0] += left[0] * weight;
-                        acc[1] += left[1] * weight;
-                        acc[2] += left[2] * weight;
                         let right = row_rgb[x + k];
-                        acc[0] += right[0] * weight;
-                        acc[1] += right[1] * weight;
-                        acc[2] += right[2] * weight;
+                        acc[0] += (left[0] + right[0]) * weight;
+                        acc[1] += (left[1] + right[1]) * weight;
+                        acc[2] += (left[2] + right[2]) * weight;
                     }
                     row_out[x] = acc;
                 }
@@ -8121,12 +8209,9 @@ pub fn gaussian_blur(input: &Surface, radius: f32) -> Surface {
                 let top_row = &temp_ref[top_off..top_off + width];
                 let bot_row = &temp_ref[bot_off..bot_off + width];
                 for ((acc, t), b) in acc_row.iter_mut().zip(top_row).zip(bot_row) {
-                    acc[0] += t[0] * weight;
-                    acc[1] += t[1] * weight;
-                    acc[2] += t[2] * weight;
-                    acc[0] += b[0] * weight;
-                    acc[1] += b[1] * weight;
-                    acc[2] += b[2] * weight;
+                    acc[0] += (t[0] + b[0]) * weight;
+                    acc[1] += (t[1] + b[1]) * weight;
+                    acc[2] += (t[2] + b[2]) * weight;
                 }
             }
             let src_row = &pixels[row..row + width];
@@ -8572,21 +8657,33 @@ fn clamp_coord(index: i32, len: u32) -> usize {
 
 /// Darken every `spacing`-th row. Alpha is copied byte-identically.
 pub fn scanlines(input: &Surface, spacing: u32, strength: f32) -> Surface {
-    let spacing = sanitize_scanline_spacing(spacing);
+    let spacing = sanitize_scanline_spacing(spacing) as usize;
     let strength = sanitize_scanline_strength(strength);
     let mut out = input.clone();
     if strength <= 0.0 || input.is_empty() {
         return out;
     }
     let width = input.width() as usize;
+    let height = input.height() as usize;
     let factor = 1.0 - strength;
-    let dark_row = spacing as usize - 1;
-    for (index, pixel) in out.pixels_mut().iter_mut().enumerate() {
-        if index / width % spacing as usize == dark_row {
-            let [r, g, b, a] = pixel.to_f32();
-            *pixel = Rgba8::from_f32([r * factor, g * factor, b * factor, a]).with_alpha(pixel.a);
-        }
+    let dark_row = spacing - 1;
+    let mut lut = [0u8; 256];
+    for (v, slot) in lut.iter_mut().enumerate() {
+        *slot = (color_channel((v as f32 * (1.0 / 255.0)) * factor) * 255.0).round() as u8;
     }
+    crate::parallel::par_rows_mut(out.pixels_mut(), width, height, |y, row| {
+        if y % spacing != dark_row {
+            return;
+        }
+        for pixel in row {
+            *pixel = Rgba8::new(
+                lut[pixel.r as usize],
+                lut[pixel.g as usize],
+                lut[pixel.b as usize],
+                pixel.a,
+            );
+        }
+    });
     out
 }
 
@@ -9233,29 +9330,33 @@ pub fn atkinson(input: &Surface, threshold: f32, amount: f32) -> Surface {
     } else {
         0.5
     };
-    let width = input.width() as usize;
-    let height = input.height() as usize;
+    let w = input.width() as usize;
+    let h = input.height() as usize;
     let src = input.pixels();
     let dst = out.pixels_mut();
-    let mut work: Vec<f32> = src
-        .iter()
-        .map(|p| (0.299 * p.r as f32 + 0.587 * p.g as f32 + 0.114 * p.b as f32) * (1.0 / 255.0))
-        .collect();
-    for y in 0..height {
-        for x in 0..width {
-            let index = y * width + x;
-            let old = work[index];
+    let stride = w + 4;
+    let mut e0 = vec![0.0f32; stride];
+    let mut e1 = vec![0.0f32; stride];
+    let mut e2 = vec![0.0f32; stride];
+    let inv_255 = 1.0 / 255.0;
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let index = row + x;
+            let pixel = src[index];
+            let bx = x + 2;
+            let base = (0.299 * pixel.r as f32 + 0.587 * pixel.g as f32 + 0.114 * pixel.b as f32)
+                * inv_255;
+            let old = base + e0[bx];
             let quantized = if old >= threshold { 1.0 } else { 0.0 };
             let share = (old - quantized) * (1.0 / 8.0);
-            for (dx, dy) in [(1isize, 0isize), (2, 0), (-1, 1), (0, 1), (1, 1), (0, 2)] {
-                let nx = x as isize + dx;
-                let ny = y as isize + dy;
-                if nx >= 0 && nx < width as isize && ny < height as isize {
-                    work[ny as usize * width + nx as usize] += share;
-                }
-            }
+            e0[bx + 1] += share;
+            e0[bx + 2] += share;
+            e1[bx - 1] += share;
+            e1[bx] += share;
+            e1[bx + 1] += share;
+            e2[bx] += share;
             let mono = (quantized * 255.0) as u8;
-            let pixel = src[index];
             dst[index] = Rgba8::new(
                 blend_byte(pixel.r, mono, amount_byte),
                 blend_byte(pixel.g, mono, amount_byte),
@@ -9263,6 +9364,9 @@ pub fn atkinson(input: &Surface, threshold: f32, amount: f32) -> Surface {
                 pixel.a,
             );
         }
+        std::mem::swap(&mut e0, &mut e1);
+        std::mem::swap(&mut e1, &mut e2);
+        e2.fill(0.0);
     }
     out
 }
@@ -9282,51 +9386,48 @@ fn diffuse_rgb(input: &Surface, threshold: f32, amount: f32, kernel: u32) -> Sur
     let h = input.height() as usize;
     let src = input.pixels();
     let dst = out.pixels_mut();
-    let mut work: Vec<[f32; 3]> = src
-        .iter()
-        .map(|p| {
-            [
-                p.r as f32 * (1.0 / 255.0),
-                p.g as f32 * (1.0 / 255.0),
-                p.b as f32 * (1.0 / 255.0),
-            ]
-        })
-        .collect();
-    const FS: [(isize, isize, f32); 4] = [
-        (1, 0, 7.0 / 16.0),
-        (-1, 1, 3.0 / 16.0),
-        (0, 1, 5.0 / 16.0),
-        (1, 1, 1.0 / 16.0),
-    ];
-    const AT: [(isize, isize, f32); 6] = [
-        (1, 0, 1.0 / 8.0),
-        (2, 0, 1.0 / 8.0),
-        (-1, 1, 1.0 / 8.0),
-        (0, 1, 1.0 / 8.0),
-        (1, 1, 1.0 / 8.0),
-        (0, 2, 1.0 / 8.0),
-    ];
-    let neighbors = if kernel == 0 { &FS[..] } else { &AT[..] };
+    let stride = w + 4;
+    let mut e0 = vec![[0.0f32; 3]; stride];
+    let mut e1 = vec![[0.0f32; 3]; stride];
+    let mut e2 = vec![[0.0f32; 3]; stride];
+    let inv_255 = 1.0 / 255.0;
     for y in 0..h {
+        let row = y * w;
         for x in 0..w {
-            let i = y * w + x;
-            let old = work[i];
-            let mut q = [0.0; 3];
-            let mut error = [0.0; 3];
-            for c in 0..3 {
-                q[c] = if old[c] >= threshold { 1.0 } else { 0.0 };
-                error[c] = old[c] - q[c];
-            }
-            for (dx, dy, weight) in neighbors {
-                let nx = x as isize + dx;
-                let ny = y as isize + dy;
-                if nx >= 0 && nx < w as isize && ny < h as isize {
-                    for c in 0..3 {
-                        work[ny as usize * w + nx as usize][c] += error[c] * weight;
-                    }
+            let i = row + x;
+            let p = src[i];
+            let bx = x + 2;
+            let cur_e = e0[bx];
+            let old = [
+                p.r as f32 * inv_255 + cur_e[0],
+                p.g as f32 * inv_255 + cur_e[1],
+                p.b as f32 * inv_255 + cur_e[2],
+            ];
+            let q = [
+                if old[0] >= threshold { 1.0 } else { 0.0 },
+                if old[1] >= threshold { 1.0 } else { 0.0 },
+                if old[2] >= threshold { 1.0 } else { 0.0 },
+            ];
+            let err = [old[0] - q[0], old[1] - q[1], old[2] - q[2]];
+            if kernel == 0 {
+                for c in 0..3 {
+                    let e = err[c];
+                    e0[bx + 1][c] += e * (7.0 / 16.0);
+                    e1[bx - 1][c] += e * (3.0 / 16.0);
+                    e1[bx][c] += e * (5.0 / 16.0);
+                    e1[bx + 1][c] += e * (1.0 / 16.0);
+                }
+            } else {
+                for c in 0..3 {
+                    let share = err[c] * (1.0 / 8.0);
+                    e0[bx + 1][c] += share;
+                    e0[bx + 2][c] += share;
+                    e1[bx - 1][c] += share;
+                    e1[bx][c] += share;
+                    e1[bx + 1][c] += share;
+                    e2[bx][c] += share;
                 }
             }
-            let p = src[i];
             dst[i] = Rgba8::new(
                 blend_byte(p.r, (q[0] * 255.0) as u8, amount_byte),
                 blend_byte(p.g, (q[1] * 255.0) as u8, amount_byte),
@@ -9334,6 +9435,9 @@ fn diffuse_rgb(input: &Surface, threshold: f32, amount: f32, kernel: u32) -> Sur
                 p.a,
             );
         }
+        std::mem::swap(&mut e0, &mut e1);
+        std::mem::swap(&mut e1, &mut e2);
+        e2.fill([0.0; 3]);
     }
     out
 }
@@ -9361,30 +9465,26 @@ pub fn floyd_steinberg(input: &Surface, threshold: f32, amount: f32) -> Surface 
     let h = input.height() as usize;
     let src = input.pixels();
     let dst = out.pixels_mut();
-    let mut work: Vec<f32> = src
-        .iter()
-        .map(|p| (0.299 * p.r as f32 + 0.587 * p.g as f32 + 0.114 * p.b as f32) * (1.0 / 255.0))
-        .collect();
+    let stride = w + 4;
+    let mut e0 = vec![0.0f32; stride];
+    let mut e1 = vec![0.0f32; stride];
+    let inv_255 = 1.0 / 255.0;
     for y in 0..h {
+        let row = y * w;
         for x in 0..w {
-            let i = y * w + x;
-            let old = work[i];
+            let i = row + x;
+            let p = src[i];
+            let bx = x + 2;
+            let base =
+                (0.299 * p.r as f32 + 0.587 * p.g as f32 + 0.114 * p.b as f32) * inv_255;
+            let old = base + e0[bx];
             let q = if old >= threshold { 1.0 } else { 0.0 };
             let error = old - q;
-            for (dx, dy, weight) in [
-                (1isize, 0isize, 7.0f32 / 16.0),
-                (-1, 1, 3.0 / 16.0),
-                (0, 1, 5.0 / 16.0),
-                (1, 1, 1.0 / 16.0),
-            ] {
-                let nx = x as isize + dx;
-                let ny = y as isize + dy;
-                if nx >= 0 && nx < w as isize && ny < h as isize {
-                    work[ny as usize * w + nx as usize] += error * weight;
-                }
-            }
+            e0[bx + 1] += error * (7.0 / 16.0);
+            e1[bx - 1] += error * (3.0 / 16.0);
+            e1[bx] += error * (5.0 / 16.0);
+            e1[bx + 1] += error * (1.0 / 16.0);
             let mono = (q * 255.0) as u8;
-            let p = src[i];
             dst[i] = Rgba8::new(
                 blend_byte(p.r, mono, amount_byte),
                 blend_byte(p.g, mono, amount_byte),
@@ -9392,6 +9492,8 @@ pub fn floyd_steinberg(input: &Surface, threshold: f32, amount: f32) -> Surface 
                 p.a,
             );
         }
+        std::mem::swap(&mut e0, &mut e1);
+        e1.fill(0.0);
     }
     out
 }
@@ -9454,45 +9556,29 @@ pub fn palette_dither_with_palette(
         .collect();
     let w = input.width() as usize;
     let h = input.height() as usize;
-    let n = w * h;
-    // SoA layout for cache-friendly streaming: three contiguous f32 planes
-    // instead of an AoS Vec<[f32;3]>. Error diffusion touches each plane
-    // sequentially, so this halves cache misses on the error-propagation writes.
-    let mut work_l = vec![0.0f32; n];
-    let mut work_a = vec![0.0f32; n];
-    let mut work_b = vec![0.0f32; n];
-    for (i, p) in input.pixels().iter().enumerate() {
-        let lab = crate::recolor_effects::rgba_to_oklab(*p);
-        work_l[i] = lab[0];
-        work_a[i] = lab[1];
-        work_b[i] = lab[2];
-    }
+    // Rolling 3-row SoA error buffers with 2-pixel padding (L1/L2 cache resident).
+    let stride = w + 4;
+    let mut l_rows = [vec![0.0f32; stride], vec![0.0f32; stride], vec![0.0f32; stride]];
+    let mut a_rows = [vec![0.0f32; stride], vec![0.0f32; stride], vec![0.0f32; stride]];
+    let mut b_rows = [vec![0.0f32; stride], vec![0.0f32; stride], vec![0.0f32; stride]];
     // Precompute reciprocal constants.
     let inv_neutral = 1.0 / 0.18;
     let inv_chroma_l = 1.0 / 0.30;
     let inv_chroma_ab = 1.0 / 0.02;
-    const FS: [(isize, isize, f32); 4] = [
-        (1, 0, 7.0 / 16.0),
-        (-1, 1, 3.0 / 16.0),
-        (0, 1, 5.0 / 16.0),
-        (1, 1, 1.0 / 16.0),
-    ];
-    const AT: [(isize, isize, f32); 6] = [
-        (1, 0, 1.0 / 8.0),
-        (2, 0, 1.0 / 8.0),
-        (-1, 1, 1.0 / 8.0),
-        (0, 1, 1.0 / 8.0),
-        (1, 1, 1.0 / 8.0),
-        (0, 2, 1.0 / 8.0),
-    ];
-    let neighbors: &[(isize, isize, f32)] = if kernel == 0 { &FS } else { &AT };
     let src = input.pixels();
     let dst = out.pixels_mut();
     for y in 0..h {
         let row = y * w;
         for x in 0..w {
             let i = row + x;
-            let lab = [work_l[i], work_a[i], work_b[i]];
+            let p = src[i];
+            let bx = x + 2;
+            let base = crate::recolor_effects::rgba_to_oklab(p);
+            let lab = [
+                base[0] + l_rows[0][bx],
+                base[1] + a_rows[0][bx],
+                base[2] + b_rows[0][bx],
+            ];
             let neutral = lab[1] * lab[1] + lab[2] * lab[2] <= 0.02 * 0.02;
             let mut best = 0;
             let mut best_dist = f32::INFINITY;
@@ -9513,18 +9599,45 @@ pub fn palette_dither_with_palette(
                 }
             }
             let mapped = palette[best];
-            let error = [lab[0] - mapped[0], lab[1] - mapped[1], lab[2] - mapped[2]];
-            for (dx, dy, weight) in neighbors {
-                let nx = x as isize + dx;
-                let ny = y as isize + dy;
-                if nx >= 0 && nx < w as isize && ny < h as isize {
-                    let ni = ny as usize * w + nx as usize;
-                    work_l[ni] += error[0] * weight;
-                    work_a[ni] += error[1] * weight;
-                    work_b[ni] += error[2] * weight;
-                }
+            let el = lab[0] - mapped[0];
+            let ea = lab[1] - mapped[1];
+            let eb = lab[2] - mapped[2];
+            if kernel == 0 {
+                l_rows[0][bx + 1] += el * (7.0 / 16.0);
+                l_rows[1][bx - 1] += el * (3.0 / 16.0);
+                l_rows[1][bx] += el * (5.0 / 16.0);
+                l_rows[1][bx + 1] += el * (1.0 / 16.0);
+                a_rows[0][bx + 1] += ea * (7.0 / 16.0);
+                a_rows[1][bx - 1] += ea * (3.0 / 16.0);
+                a_rows[1][bx] += ea * (5.0 / 16.0);
+                a_rows[1][bx + 1] += ea * (1.0 / 16.0);
+                b_rows[0][bx + 1] += eb * (7.0 / 16.0);
+                b_rows[1][bx - 1] += eb * (3.0 / 16.0);
+                b_rows[1][bx] += eb * (5.0 / 16.0);
+                b_rows[1][bx + 1] += eb * (1.0 / 16.0);
+            } else {
+                let sl = el * (1.0 / 8.0);
+                let sa = ea * (1.0 / 8.0);
+                let sb = eb * (1.0 / 8.0);
+                l_rows[0][bx + 1] += sl;
+                l_rows[0][bx + 2] += sl;
+                l_rows[1][bx - 1] += sl;
+                l_rows[1][bx] += sl;
+                l_rows[1][bx + 1] += sl;
+                l_rows[2][bx] += sl;
+                a_rows[0][bx + 1] += sa;
+                a_rows[0][bx + 2] += sa;
+                a_rows[1][bx - 1] += sa;
+                a_rows[1][bx] += sa;
+                a_rows[1][bx + 1] += sa;
+                a_rows[2][bx] += sa;
+                b_rows[0][bx + 1] += sb;
+                b_rows[0][bx + 2] += sb;
+                b_rows[1][bx - 1] += sb;
+                b_rows[1][bx] += sb;
+                b_rows[1][bx + 1] += sb;
+                b_rows[2][bx] += sb;
             }
-            let p = src[i];
             let mapped = colors[best];
             dst[i] = Rgba8::new(
                 blend_byte(p.r, mapped.r, amount_byte),
@@ -9533,6 +9646,12 @@ pub fn palette_dither_with_palette(
                 p.a,
             );
         }
+        l_rows.rotate_left(1);
+        l_rows[2].fill(0.0);
+        a_rows.rotate_left(1);
+        a_rows[2].fill(0.0);
+        b_rows.rotate_left(1);
+        b_rows[2].fill(0.0);
     }
     out
 }
@@ -9551,19 +9670,18 @@ pub fn blue_noise(input: &Surface, levels: u32, amount: f32) -> Surface {
     if amount_byte == 0 || input.is_empty() {
         return out;
     }
-    for (y, row) in out
-        .pixels_mut()
-        .chunks_exact_mut(input.width() as usize)
-        .enumerate()
-    {
+    let w = input.width() as usize;
+    let h = input.height() as usize;
+    let steps = levels.clamp(2, 4) - 1;
+    let step_mul = 2 * steps * 256;
+    crate::parallel::par_rows_mut(out.pixels_mut(), w, h, |y, row| {
+        let mask_row = &BLUE_NOISE_64[(y & 63) * 64..(y & 63) * 64 + 64];
         for (x, pixel) in row.iter_mut().enumerate() {
             let source = *pixel;
-            let mono = blue_noise_channel(
-                luma_byte(source.r, source.g, source.b),
-                x as u32,
-                y as u32,
-                levels,
-            );
+            let mask = u32::from(mask_row[x & 63]);
+            let luma = u32::from(luma_byte(source.r, source.g, source.b));
+            let quant = ((luma * step_mul + (2 * mask + 1) * 255) / 130560).min(steps);
+            let mono = (quant * 255 / steps) as u8;
             *pixel = Rgba8::new(
                 blend_byte(source.r, mono, amount_byte),
                 blend_byte(source.g, mono, amount_byte),
@@ -9571,7 +9689,7 @@ pub fn blue_noise(input: &Surface, levels: u32, amount: f32) -> Surface {
                 source.a,
             );
         }
-    }
+    });
     out
 }
 
@@ -9584,16 +9702,18 @@ pub fn blue_noise_with_color(input: &Surface, levels: u32, amount: f32, color: b
     if amount_byte == 0 || input.is_empty() {
         return out;
     }
-    for (y, row) in out
-        .pixels_mut()
-        .chunks_exact_mut(input.width() as usize)
-        .enumerate()
-    {
+    let w = input.width() as usize;
+    let h = input.height() as usize;
+    let steps = levels.clamp(2, 4) - 1;
+    let step_mul = 2 * steps * 256;
+    crate::parallel::par_rows_mut(out.pixels_mut(), w, h, |y, row| {
+        let mask_row = &BLUE_NOISE_64[(y & 63) * 64..(y & 63) * 64 + 64];
         for (x, pixel) in row.iter_mut().enumerate() {
             let p = *pixel;
-            let r = blue_noise_channel(p.r, x as u32, y as u32, levels);
-            let g = blue_noise_channel(p.g, x as u32, y as u32, levels);
-            let b = blue_noise_channel(p.b, x as u32, y as u32, levels);
+            let bias = (2 * u32::from(mask_row[x & 63]) + 1) * 255;
+            let r = (((u32::from(p.r) * step_mul + bias) / 130560).min(steps) * 255 / steps) as u8;
+            let g = (((u32::from(p.g) * step_mul + bias) / 130560).min(steps) * 255 / steps) as u8;
+            let b = (((u32::from(p.b) * step_mul + bias) / 130560).min(steps) * 255 / steps) as u8;
             *pixel = Rgba8::new(
                 blend_byte(p.r, r, amount_byte),
                 blend_byte(p.g, g, amount_byte),
@@ -9601,7 +9721,7 @@ pub fn blue_noise_with_color(input: &Surface, levels: u32, amount: f32, color: b
                 p.a,
             );
         }
-    }
+    });
     out
 }
 
@@ -9889,15 +10009,21 @@ pub fn thermal(input: &Surface, amount: f32) -> Surface {
     if amount_byte == 0 || input.is_empty() {
         return out;
     }
-    for pixel in out.pixels_mut() {
-        let mapped = thermal_rgb(luma_byte(pixel.r, pixel.g, pixel.b));
-        *pixel = Rgba8::new(
-            blend_byte(pixel.r, mapped[0], amount_byte),
-            blend_byte(pixel.g, mapped[1], amount_byte),
-            blend_byte(pixel.b, mapped[2], amount_byte),
-            pixel.a,
-        );
+    let mut lut = [[0u8; 3]; 256];
+    for (i, slot) in lut.iter_mut().enumerate() {
+        *slot = thermal_rgb(i as u8);
     }
+    crate::parallel::par_chunks_mut(out.pixels_mut(), 4096, |_, slice| {
+        for pixel in slice {
+            let mapped = lut[luma_byte(pixel.r, pixel.g, pixel.b) as usize];
+            *pixel = Rgba8::new(
+                blend_byte(pixel.r, mapped[0], amount_byte),
+                blend_byte(pixel.g, mapped[1], amount_byte),
+                blend_byte(pixel.b, mapped[2], amount_byte),
+                pixel.a,
+            );
+        }
+    });
     out
 }
 
@@ -10901,6 +11027,53 @@ fn apply_lut(input: &Surface, lut: &[u8; 256]) -> Surface {
 /// Applies `spec` to `input`, scoping spatially anchored effects (such as
 /// [`EffectSpec::Cyberpsychosis`]) to the active selection's bounding box when
 /// a selection is present.
+impl EffectSpec {
+    /// Returns the spatial read halo in pixels required by this effect, or
+    /// `None` if it depends on image-wide statistics, absolute coordinates,
+    /// or non-local geometry and cannot be safely ROI-cropped.
+    ///
+    /// A return value of `Some(0)` guarantees the effect is strictly pure
+    /// pointwise (each output pixel depends only on the input pixel at the
+    /// same coordinate).
+    pub fn roi_halo(&self) -> Option<u32> {
+        match self {
+            Self::Invert
+            | Self::Grayscale
+            | Self::BrightnessContrast { .. }
+            | Self::Sepia
+            | Self::Levels { .. }
+            | Self::Posterize { .. }
+            | Self::Threshold { .. }
+            | Self::Curves { .. }
+            | Self::HueSaturation { .. }
+            | Self::Exposure { .. }
+            | Self::TemperatureTint { .. }
+            | Self::Desaturate { .. }
+            | Self::InvertAlpha
+            | Self::BlackAndWhite { .. }
+            | Self::RedEyeRemoval { .. }
+            | Self::ColorBalance { .. }
+            | Self::HighlightsShadows { .. }
+            | Self::Solarize { .. }
+            | Self::Vibrance { .. }
+            | Self::Colorize { .. }
+            | Self::Duotone { .. }
+            | Self::Thermal { .. }
+            | Self::SplitTone { .. }
+            | Self::BleachBypass { .. }
+            | Self::Cyanotype { .. }
+            | Self::NightVision { .. }
+            | Self::GradientMap { .. }
+            | Self::OklchTint { .. }
+            | Self::PaletteMap { .. }
+            | Self::CubeLut { .. }
+            | Self::SelectiveChroma { .. }
+            | Self::ChannelMixer { .. } => Some(0),
+            _ => None,
+        }
+    }
+}
+
 pub fn apply_effect_with_selection(
     input: &Surface,
     spec: &EffectSpec,
@@ -10939,6 +11112,43 @@ pub fn apply_effect_with_selection(
             hue_jitter,
             seed,
         );
+    }
+    if spec.roi_halo() == Some(0)
+        && let Some(sel) = selection
+        && let Some(raw_bounds) = sel.bounds()
+    {
+        let surf_w = input.width();
+        let surf_h = input.height();
+        let x0 = raw_bounds.x.max(0).min(surf_w as i32) as u32;
+        let y0 = raw_bounds.y.max(0).min(surf_h as i32) as u32;
+        let x1 = (u64::from(x0) + u64::from(raw_bounds.width)).min(u64::from(surf_w)) as u32;
+        let y1 = (u64::from(y0) + u64::from(raw_bounds.height)).min(u64::from(surf_h)) as u32;
+        let roi_w = x1.saturating_sub(x0);
+        let roi_h = y1.saturating_sub(y0);
+        if roi_w == 0 || roi_h == 0 {
+            return input.clone();
+        }
+        let total_px = u64::from(surf_w) * u64::from(surf_h);
+        let roi_px = u64::from(roi_w) * u64::from(roi_h);
+        if roi_px * 2 < total_px
+            && let Some(cropped) =
+                input.cropped(crate::geom::Rect::new(x0 as i32, y0 as i32, roi_w, roi_h))
+        {
+            let effected_roi = apply_effect(&cropped, spec);
+            let mut out = input.clone();
+            let full_w = surf_w as usize;
+            let rw = roi_w as usize;
+            let ox = x0 as usize;
+            let oy = y0 as usize;
+            let src_roi = effected_roi.pixels();
+            let dst_full = out.pixels_mut();
+            for row in 0..roi_h as usize {
+                let dst_off = (oy + row) * full_w + ox;
+                let src_off = row * rw;
+                dst_full[dst_off..dst_off + rw].copy_from_slice(&src_roi[src_off..src_off + rw]);
+            }
+            return out;
+        }
     }
     apply_effect(input, spec)
 }

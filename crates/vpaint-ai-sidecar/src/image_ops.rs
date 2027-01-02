@@ -84,7 +84,7 @@ pub fn read_png(path: &Path) -> Result<RgbaImage, SidecarError> {
     let decoded = reader
         .decode()
         .map_err(|err| SidecarError::Usage(format!("{}: {err}", path.display())))?;
-    Ok(decoded.to_rgba8())
+    Ok(decoded.into_rgba8())
 }
 
 pub fn write_png(path: &Path, image: &RgbaImage) -> Result<(), SidecarError> {

@@ -290,34 +290,69 @@ impl RenderingIntent {
     }
 }
 
-/// Convert straight-alpha RGBA8 between two ICC profiles using lcms2.
-pub fn convert_between_profiles(
+struct OwnedTransform {
+    ptr: CmsTransform,
+    delete: DeleteTransform,
+}
+
+// SAFETY: Every OwnedTransform is wrapped in a Mutex so cmsDoTransform and
+// cmsDeleteTransform are strictly serialized and never run concurrently on the
+// same cmsHTRANSFORM handle.
+unsafe impl Send for OwnedTransform {}
+
+impl Drop for OwnedTransform {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                (self.delete)(self.ptr);
+            }
+        }
+    }
+}
+
+struct CachedTransform {
+    input: Vec<u8>,
+    output: Vec<u8>,
+    intent: u32,
+    transform: std::sync::Arc<std::sync::Mutex<OwnedTransform>>,
+}
+
+const TRANSFORM_CACHE_CAPACITY: usize = 8;
+static TRANSFORM_CACHE: OnceLock<std::sync::Mutex<Vec<CachedTransform>>> = OnceLock::new();
+static SRGB_PROFILE_BYTES: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+
+fn get_or_create_transform(
     input: &[u8],
     output: &[u8],
     intent: RenderingIntent,
-    rgba: &mut [u8],
-) -> Result<(), ColorError> {
-    if !rgba.len().is_multiple_of(4) {
-        return Err(ColorError::Size { len: rgba.len() });
+) -> Result<(DoTransform, std::sync::Arc<std::sync::Mutex<OwnedTransform>>), ColorError> {
+    let lcms = lcms()?;
+    let intent_code = intent.code();
+    let cache = TRANSFORM_CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    if let Ok(mut entries) = cache.lock()
+        && let Some(pos) = entries
+            .iter()
+            .position(|e| e.intent == intent_code && e.input == input && e.output == output)
+    {
+        if pos > 0 {
+            let entry = entries.remove(pos);
+            let arc = std::sync::Arc::clone(&entry.transform);
+            entries.insert(0, entry);
+            return Ok((lcms.do_transform, arc));
+        }
+        return Ok((
+            lcms.do_transform,
+            std::sync::Arc::clone(&entries[0].transform),
+        ));
     }
-    if rgba.is_empty() {
-        return Ok(());
-    }
-    if input.is_empty() || output.is_empty() {
-        return Err(ColorError::Profile {
-            detail: "empty ICC profile".to_owned(),
-        });
-    }
+
     let input_size = u32::try_from(input.len()).map_err(|_| ColorError::Profile {
         detail: "input ICC too large".to_owned(),
     })?;
     let output_size = u32::try_from(output.len()).map_err(|_| ColorError::Profile {
         detail: "output ICC too large".to_owned(),
     })?;
-    let pixel_count =
-        u32::try_from(rgba.len() / 4).map_err(|_| ColorError::Size { len: rgba.len() })?;
-    let lcms = lcms()?;
-    unsafe {
+    let transform = unsafe {
         let input_profile = (lcms.open_profile_from_mem)(input.as_ptr().cast(), input_size);
         let output_profile = (lcms.open_profile_from_mem)(output.as_ptr().cast(), output_size);
         if input_profile.is_null() || output_profile.is_null() {
@@ -336,47 +371,92 @@ pub fn convert_between_profiles(
             TYPE_RGBA_8,
             output_profile,
             TYPE_RGBA_8,
-            intent.code(),
+            intent_code,
             0,
         );
+        (lcms.close_profile)(input_profile);
+        (lcms.close_profile)(output_profile);
         if transform.is_null() {
-            (lcms.close_profile)(input_profile);
-            (lcms.close_profile)(output_profile);
             return Err(ColorError::Transform {
                 detail: "lcms2 could not create transform".to_owned(),
             });
         }
-        let source = rgba.to_vec();
-        (lcms.do_transform)(
-            transform,
-            source.as_ptr().cast(),
-            rgba.as_mut_ptr().cast(),
-            pixel_count,
+        transform
+    };
+    let arc = std::sync::Arc::new(std::sync::Mutex::new(OwnedTransform {
+        ptr: transform,
+        delete: lcms.delete_transform,
+    }));
+    if let Ok(mut entries) = cache.lock() {
+        if entries.len() >= TRANSFORM_CACHE_CAPACITY {
+            entries.pop();
+        }
+        entries.insert(
+            0,
+            CachedTransform {
+                input: input.to_vec(),
+                output: output.to_vec(),
+                intent: intent_code,
+                transform: std::sync::Arc::clone(&arc),
+            },
         );
-        (lcms.delete_transform)(transform);
-        (lcms.close_profile)(input_profile);
-        (lcms.close_profile)(output_profile);
+    }
+    Ok((lcms.do_transform, arc))
+}
+
+/// Convert straight-alpha RGBA8 between two ICC profiles using lcms2.
+pub fn convert_between_profiles(
+    input: &[u8],
+    output: &[u8],
+    intent: RenderingIntent,
+    rgba: &mut [u8],
+) -> Result<(), ColorError> {
+    if !rgba.len().is_multiple_of(4) {
+        return Err(ColorError::Size { len: rgba.len() });
+    }
+    if rgba.is_empty() {
+        return Ok(());
+    }
+    if input.is_empty() || output.is_empty() {
+        return Err(ColorError::Profile {
+            detail: "empty ICC profile".to_owned(),
+        });
+    }
+    let pixel_count =
+        u32::try_from(rgba.len() / 4).map_err(|_| ColorError::Size { len: rgba.len() })?;
+    let (do_transform, transform) = get_or_create_transform(input, output, intent)?;
+    let guard = transform.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: lcms2 supports in-place cmsDoTransform when input and output
+    // pixel formats have identical size (both TYPE_RGBA_8). Per-transform
+    // Mutex serializes access to lcms2's internal 1-pixel cache.
+    unsafe {
+        let ptr = rgba.as_mut_ptr();
+        do_transform(guard.ptr, ptr.cast_const().cast(), ptr.cast(), pixel_count);
     }
     Ok(())
 }
 
-/// Serialize lcms2's built-in sRGB profile to ICC bytes.
+/// Serialize lcms2's built-in sRGB profile to ICC bytes (cached).
 ///
 /// Returns `None` if liblcms2 is missing or cannot serialize the profile. Useful
 /// for tests and for embedding an sRGB profile in export formats.
 pub fn srgb_profile_bytes() -> Option<Vec<u8>> {
-    let lcms = lcms().ok()?;
-    // SAFETY: profile handle is created and closed here; the buffer is allocated
-    // with exactly the size lcms2 reported.
-    unsafe {
-        let profile = (lcms.create_srgb_profile)();
-        if profile.is_null() {
-            return None;
-        }
-        let result = save_profile(lcms, profile);
-        (lcms.close_profile)(profile);
-        result
-    }
+    SRGB_PROFILE_BYTES
+        .get_or_init(|| {
+            let lcms = lcms().ok()?;
+            // SAFETY: profile handle is created and closed here; the buffer is allocated
+            // with exactly the size lcms2 reported.
+            unsafe {
+                let profile = (lcms.create_srgb_profile)();
+                if profile.is_null() {
+                    return None;
+                }
+                let result = save_profile(lcms, profile);
+                (lcms.close_profile)(profile);
+                result
+            }
+        })
+        .clone()
 }
 
 /// # Safety

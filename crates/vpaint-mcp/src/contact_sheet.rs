@@ -216,8 +216,8 @@ pub fn prepare_preview_surface_with_grid_origin(
     origin_y: u32,
 ) -> Surface {
     let max_dim = max_dim.clamp(64, 1536);
-    let composited = composite_checkerboard(surface, checkerboard);
-    let mut preview = fit_within(&composited, max_dim, max_dim);
+    let fitted = fit_within(surface, max_dim, max_dim);
+    let mut preview = composite_checkerboard(&fitted, checkerboard);
     if grid_overlay {
         draw_coordinate_grid_with_origin(
             &mut preview,

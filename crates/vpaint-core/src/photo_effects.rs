@@ -576,10 +576,15 @@ pub fn dehaze(input: &Surface, amount: f32, radius: u32) -> Surface {
     let pixels = input.pixels();
 
     // 1. Dark channel on RGB in [0, 1].
-    let min_rgb: Vec<f32> = pixels
-        .iter()
-        .map(|p| f32::from(p.r.min(p.g).min(p.b)) / 255.0)
-        .collect();
+    let inv_255 = 1.0 / 255.0;
+    let mut min_rgb = vec![0.0f32; n];
+    crate::parallel::par_chunks_mut(&mut min_rgb, 4096, |chunk_idx, dst| {
+        let start = chunk_idx * 4096;
+        let len = dst.len();
+        for (slot, p) in dst.iter_mut().zip(&pixels[start..start + len]) {
+            *slot = f32::from(p.r.min(p.g).min(p.b)) * inv_255;
+        }
+    });
     let r = (radius as usize).min(w.max(h));
     let dark = min_filter_2d(&min_rgb, w, h, r);
 
@@ -595,43 +600,50 @@ pub fn dehaze(input: &Surface, amount: f32, radius: u32) -> Surface {
         if l > best_luma {
             best_luma = l;
             atmo = [
-                (f32::from(p.r) / 255.0).max(0.55),
-                (f32::from(p.g) / 255.0).max(0.55),
-                (f32::from(p.b) / 255.0).max(0.55),
+                (f32::from(p.r) * inv_255).max(0.55),
+                (f32::from(p.g) * inv_255).max(0.55),
+                (f32::from(p.b) * inv_255).max(0.55),
             ];
         }
     }
 
     // 3. Normalized dark channel -> smooth transmission map t(x).
-    let norm_min: Vec<f32> = pixels
-        .iter()
-        .map(|p| {
-            let nr = (f32::from(p.r) / 255.0) / atmo[0];
-            let ng = (f32::from(p.g) / 255.0) / atmo[1];
-            let nb = (f32::from(p.b) / 255.0) / atmo[2];
-            nr.min(ng).min(nb).clamp(0.0, 1.0)
-        })
-        .collect();
+    let inv_atmo = [
+        inv_255 / atmo[0],
+        inv_255 / atmo[1],
+        inv_255 / atmo[2],
+    ];
+    let mut norm_min = vec![0.0f32; n];
+    crate::parallel::par_chunks_mut(&mut norm_min, 4096, |chunk_idx, dst| {
+        let start = chunk_idx * 4096;
+        let len = dst.len();
+        for (slot, p) in dst.iter_mut().zip(&pixels[start..start + len]) {
+            let nr = f32::from(p.r) * inv_atmo[0];
+            let ng = f32::from(p.g) * inv_atmo[1];
+            let nb = f32::from(p.b) * inv_atmo[2];
+            *slot = nr.min(ng).min(nb).clamp(0.0, 1.0);
+        }
+    });
     let dark_norm = min_filter_2d(&norm_min, w, h, r);
     let smooth_dark = box_blur_2d(&dark_norm, w, h, r.max(2));
     let omega = amount * 0.90;
 
     let mut out = input.clone();
-    for (i, dst) in out.pixels_mut().iter_mut().enumerate() {
-        let p = pixels[i];
-        let t = (1.0 - omega * smooth_dark[i]).clamp(0.18, 1.0);
-        let recover = |ch: u8, a: f32| -> u8 {
-            let v = f32::from(ch) / 255.0;
-            let rec = ((v - a) / t + a).clamp(0.0, 1.0);
-            round_u8(rec * 255.0)
-        };
-        *dst = Rgba8::new(
-            recover(p.r, atmo[0]),
-            recover(p.g, atmo[1]),
-            recover(p.b, atmo[2]),
-            p.a,
-        );
-    }
+    crate::parallel::par_chunks_mut(out.pixels_mut(), 4096, |chunk_idx, dst_slice| {
+        let start = chunk_idx * 4096;
+        let len = dst_slice.len();
+        for ((dst, &p), &sd) in dst_slice
+            .iter_mut()
+            .zip(&pixels[start..start + len])
+            .zip(&smooth_dark[start..start + len])
+        {
+            let inv_t = 1.0 / (1.0 - omega * sd).clamp(0.18, 1.0);
+            let nr = (((f32::from(p.r) * inv_255 - atmo[0]) * inv_t + atmo[0]).clamp(0.0, 1.0)) * 255.0;
+            let ng = (((f32::from(p.g) * inv_255 - atmo[1]) * inv_t + atmo[1]).clamp(0.0, 1.0)) * 255.0;
+            let nb = (((f32::from(p.b) * inv_255 - atmo[2]) * inv_t + atmo[2]).clamp(0.0, 1.0)) * 255.0;
+            *dst = Rgba8::new(round_u8(nr), round_u8(ng), round_u8(nb), p.a);
+        }
+    });
     out
 }
 
@@ -957,20 +969,28 @@ pub fn channel_mixer(
         return input.clone();
     }
     let mut out = input.clone();
-    for dst in out.pixels_mut() {
-        let r = f32::from(dst.r);
-        let g = f32::from(dst.g);
-        let b = f32::from(dst.b);
+    crate::parallel::par_chunks_mut(out.pixels_mut(), 4096, |_, slice| {
         if monochrome {
-            let v = round_u8(r * red[0] + g * red[1] + b * red[2]);
-            *dst = Rgba8::new(v, v, v, dst.a);
+            for dst in slice {
+                let v = round_u8(
+                    f32::from(dst.r) * red[0]
+                        + f32::from(dst.g) * red[1]
+                        + f32::from(dst.b) * red[2],
+                );
+                *dst = Rgba8::new(v, v, v, dst.a);
+            }
         } else {
-            let nr = round_u8(r * red[0] + g * red[1] + b * red[2]);
-            let ng = round_u8(r * green[0] + g * green[1] + b * green[2]);
-            let nb = round_u8(r * blue[0] + g * blue[1] + b * blue[2]);
-            *dst = Rgba8::new(nr, ng, nb, dst.a);
+            for dst in slice {
+                let r = f32::from(dst.r);
+                let g = f32::from(dst.g);
+                let b = f32::from(dst.b);
+                let nr = round_u8(r * red[0] + g * red[1] + b * red[2]);
+                let ng = round_u8(r * green[0] + g * green[1] + b * green[2]);
+                let nb = round_u8(r * blue[0] + g * blue[1] + b * blue[2]);
+                *dst = Rgba8::new(nr, ng, nb, dst.a);
+            }
         }
-    }
+    });
     out
 }
 

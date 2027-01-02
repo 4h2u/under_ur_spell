@@ -16909,7 +16909,9 @@ mod tests {
         app.undo();
         assert_eq!(app.doc.active_layer().surface, orig1);
 
-        // Playback wrap back to frame 0: frame 0 undo still intact
+        // Undo intentionally pauses playback (commit 848f25a); resume to test wrap back to frame 0.
+        assert!(!app.animation_playing);
+        app.animation_playing = true;
         app.animation_last_tick = Instant::now() - Duration::from_secs(1);
         app.tick_animation();
         assert_eq!(app.animation_index, 0);

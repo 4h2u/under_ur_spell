@@ -224,7 +224,7 @@ impl ClipboardImage {
         if !Self::dimensions_within_budget(image.width() as usize, image.height() as usize) {
             return None;
         }
-        let rgba = image.to_rgba8();
+        let rgba = image.into_rgba8();
         Self::new(
             rgba.width() as usize,
             rgba.height() as usize,

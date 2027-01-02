@@ -1485,7 +1485,7 @@ impl EditorApp {
                 egui::Frame::group(ui.style())
                     .fill(ui.visuals().faint_bg_color)
                     .stroke(egui::Stroke::new(
-                        1.5,
+                        1.5_f32,
                         if self.ai_license_accepted {
                             egui::Color32::from_rgb(90, 160, 110)
                         } else {

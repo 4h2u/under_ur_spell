@@ -5057,7 +5057,7 @@ impl EditorApp {
             if now.duration_since(self.last_settings_save) < Duration::from_secs(1) {
                 return;
             }
-        } else if now.duration_since(self.last_settings_check) < Duration::from_millis(500) {
+        } else if now.duration_since(self.last_settings_check) < Duration::from_secs(1) {
             return;
         } else {
             self.last_settings_check = now;

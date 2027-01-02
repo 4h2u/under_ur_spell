@@ -228,12 +228,17 @@ fn layer_rgba(sf: &GfxSurface, width: u32, height: u32, index: usize) -> Result<
         })?;
     let _ = needed;
 
-    let mut rgba = Vec::with_capacity(row_bytes * height as usize);
-    for row_index in 0..height as usize {
+    let mut rgba = vec![0u8; row_bytes * height as usize];
+    for (row_index, dst_row) in rgba.chunks_exact_mut(row_bytes).enumerate() {
         let start = row_index * stride;
-        let row = &sf.px[start..start + row_bytes];
-        for pixel in row.as_chunks::<4>().0 {
-            rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+        let src_row = &sf.px[start..start + row_bytes];
+        for (dst, src) in dst_row
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(src_row.as_chunks::<4>().0)
+        {
+            *dst = [src[2], src[1], src[0], src[3]];
         }
     }
     Ok(rgba)

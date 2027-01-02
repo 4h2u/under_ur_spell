@@ -7825,7 +7825,7 @@ impl super::app::EditorApp {
             }
         }
 
-        const MAX_BUILDS_PER_PASS: usize = 24;
+        const MAX_BUILDS_PER_PASS: usize = 4;
         let mut built = 0usize;
         let mut remaining_dirty = false;
 
@@ -9093,8 +9093,8 @@ impl super::app::EditorApp {
         self.audio.sync(self.visualizer.enabled, bars);
         if self.audio.is_running() {
             let raw = self.audio.raw_bands();
-            self.visualizer_bands = crate::visualizer::smooth_bands(
-                &self.visualizer_bands,
+            crate::visualizer::smooth_bands_in_place(
+                &mut self.visualizer_bands,
                 &raw,
                 self.visualizer.smoothing,
             );

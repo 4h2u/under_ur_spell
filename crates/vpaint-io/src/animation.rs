@@ -258,10 +258,35 @@ pub fn save_webp_animation(
             command.creation_flags(0x0800_0000);
         }
         command.arg("-loop").arg(if looped { "0" } else { "1" });
-        for (index, (surface, delay)) in frames.iter().zip(delays_ms).enumerate() {
+        let png_bytes: Vec<Result<Vec<u8>, image::ImageError>> = {
+            let max_threads = std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .clamp(1, 8)
+                .min(frames.len().max(1));
+            if max_threads <= 1 || frames.len() <= 1 {
+                frames.iter().map(crate::image_io::encode_png).collect()
+            } else {
+                let mut results: Vec<Option<Result<Vec<u8>, image::ImageError>>> =
+                    (0..frames.len()).map(|_| None).collect();
+                let chunk = frames.len().div_ceil(max_threads);
+                std::thread::scope(|scope| {
+                    for (ci, slot_slice) in results.chunks_mut(chunk).enumerate() {
+                        let start = ci * chunk;
+                        let end = (start + slot_slice.len()).min(frames.len());
+                        let fslice = &frames[start..end];
+                        scope.spawn(move || {
+                            for (slot, surface) in slot_slice.iter_mut().zip(fslice) {
+                                *slot = Some(crate::image_io::encode_png(surface));
+                            }
+                        });
+                    }
+                });
+                results.into_iter().map(|r| r.expect("frame encoded")).collect()
+            }
+        };
+        for (index, (encoded, delay)) in png_bytes.into_iter().zip(delays_ms).enumerate() {
             let png = dir.join(format!("frame-{index:04}.png"));
-            let doc = vpaint_core::Document::from_surface(surface.clone(), "frame");
-            crate::save_image(&doc, &png)?;
+            std::fs::write(&png, encoded?)?;
             command.arg("-d").arg((*delay).max(10).to_string()).arg(png);
         }
         let status = command.arg("-o").arg(output_temp.path()).status()?;
@@ -269,8 +294,12 @@ pub fn save_webp_animation(
             return Err(anyhow::anyhow!("img2webp exited with {status}"));
         }
         crate::external::require_tool_output("img2webp", output_temp.path())?;
-        let bytes = std::fs::read(output_temp.path())?;
-        crate::atomic::write_atomic(path, &bytes)?;
+        if let Ok(meta) = std::fs::symlink_metadata(path)
+            && meta.file_type().is_file()
+        {
+            let _ = std::fs::set_permissions(output_temp.path(), meta.permissions());
+        }
+        std::fs::rename(output_temp.path(), path)?;
         Ok(())
     })();
     let _ = std::fs::remove_dir_all(&dir);
@@ -400,7 +429,34 @@ pub fn save_apng_animation(
     let mut out = Vec::new();
     out.extend_from_slice(&PNG_SIGNATURE);
 
-    let png0 = crate::image_io::encode_png(&frames[0])?;
+    let encoded_frames: Vec<Result<Vec<u8>, image::ImageError>> = {
+        let max_threads = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .clamp(1, 8)
+            .min(frames.len().max(1));
+        if max_threads <= 1 || frames.len() <= 1 {
+            frames.iter().map(crate::image_io::encode_png).collect()
+        } else {
+            let mut results: Vec<Option<Result<Vec<u8>, image::ImageError>>> =
+                (0..frames.len()).map(|_| None).collect();
+            let chunk = frames.len().div_ceil(max_threads);
+            std::thread::scope(|scope| {
+                for (ci, slot_slice) in results.chunks_mut(chunk).enumerate() {
+                    let start = ci * chunk;
+                    let end = (start + slot_slice.len()).min(frames.len());
+                    let fslice = &frames[start..end];
+                    scope.spawn(move || {
+                        for (slot, surface) in slot_slice.iter_mut().zip(fslice) {
+                            *slot = Some(crate::image_io::encode_png(surface));
+                        }
+                    });
+                }
+            });
+            results.into_iter().map(|r| r.expect("frame encoded")).collect()
+        }
+    };
+    let mut encoded_iter = encoded_frames.into_iter();
+    let png0 = encoded_iter.next().expect("at least one frame")?;
     let (ihdr0, idats0) = extract_png_ihdr_and_idats(&png0)?;
     write_png_chunk(&mut out, b"IHDR", &ihdr0)?;
 
@@ -417,7 +473,8 @@ pub fn save_apng_animation(
     }
 
     // Subsequent frames: fcTL (seq = 2*i - 1) + fdAT (seq = 2*i || IDAT bytes)
-    for (i, (surface, &delay_ms)) in frames.iter().zip(delays_ms).enumerate().skip(1) {
+    for (i, (png_i, &delay_ms)) in encoded_iter.zip(delays_ms.iter().skip(1)).enumerate() {
+        let i = i + 1;
         let fctl_seq = u32::try_from(2 * i - 1)
             .map_err(|_| anyhow::anyhow!("APNG: sequence number overflow"))?;
         let fdat_seq = u32::try_from(2 * i)
@@ -426,7 +483,7 @@ pub fn save_apng_animation(
         let fctl = encode_fctl_payload(fctl_seq, width, height, delay_ms);
         write_png_chunk(&mut out, b"fcTL", &fctl)?;
 
-        let png_i = crate::image_io::encode_png(surface)?;
+        let png_i = png_i?;
         let (_ihdr_i, idats_i) = extract_png_ihdr_and_idats(&png_i)?;
         let idat_total: usize = idats_i.iter().map(Vec::len).sum();
         let mut fdat = Vec::with_capacity(4 + idat_total);

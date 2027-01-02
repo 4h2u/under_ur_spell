@@ -434,50 +434,60 @@ pub fn pixel_sort(
     let width = input.width();
     let height = input.height();
     let src = input.pixels();
-    let mut run = Vec::new();
-    let mut destinations = Vec::new();
     if direction == 0 {
-        for y in 0..height {
-            let row = y as usize * width as usize;
-            let mut x = 0u32;
-            while x < width {
-                let index = row + x as usize;
-                if !in_sort_window(
-                    luma_byte(src[index].r, src[index].g, src[index].b),
-                    lo,
-                    hi,
-                    mode,
-                ) {
-                    x += 1;
-                    continue;
-                }
-                let start = x;
-                while x < width {
-                    let cursor = row + x as usize;
-                    if !in_sort_window(
-                        luma_byte(src[cursor].r, src[cursor].g, src[cursor].b),
-                        lo,
-                        hi,
-                        mode,
-                    ) {
-                        break;
+        let w = width as usize;
+        let h = height as usize;
+        let workers = crate::parallel::worker_count(w * h, h);
+        let rows_per_band = if workers <= 1 {
+            h
+        } else {
+            h.div_ceil((workers * 4).min(h))
+        };
+        crate::parallel::par_chunks_mut(out.pixels_mut(), rows_per_band * w, |band_idx, band_out| {
+            let y_start = band_idx * rows_per_band;
+            let mut run: Vec<(u8, u8, u8, u8, usize)> = Vec::new();
+            for (local_y, row_out) in band_out.chunks_exact_mut(w).enumerate() {
+                let y = y_start + local_y;
+                let src_row = &src[y * w..(y + 1) * w];
+                let mut x = 0usize;
+                while x < w {
+                    let p = src_row[x];
+                    let l = luma_byte(p.r, p.g, p.b);
+                    if !in_sort_window(l, lo, hi, mode) {
+                        x += 1;
+                        continue;
                     }
-                    x += 1;
+                    let start = x;
+                    run.clear();
+                    while x < w {
+                        let q = src_row[x];
+                        let ql = luma_byte(q.r, q.g, q.b);
+                        if !in_sort_window(ql, lo, hi, mode) {
+                            break;
+                        }
+                        run.push((ql, q.r, q.g, q.b, x));
+                        x += 1;
+                    }
+                    if x - start < 2 {
+                        continue;
+                    }
+                    run.sort_unstable();
+                    for (offset, &(_, sr, sg, sb, _)) in run.iter().enumerate() {
+                        let dst_x = start + offset;
+                        let dest = src_row[dst_x];
+                        row_out[dst_x] = Rgba8::new(
+                            blend_byte(dest.r, sr, amount),
+                            blend_byte(dest.g, sg, amount),
+                            blend_byte(dest.b, sb, amount),
+                            dest.a,
+                        );
+                    }
                 }
-                if x - start < 2 {
-                    continue;
-                }
-                run.clear();
-                destinations.clear();
-                for slot in start..x {
-                    run.push(row + slot as usize);
-                    destinations.push(row + slot as usize);
-                }
-                run.sort_by(|&a, &b| sort_less(src, a, b));
-                write_sorted_run(src, out.pixels_mut(), &run, &destinations, amount);
             }
-        }
+        });
     } else {
+        let mut run = Vec::new();
+        let mut destinations = Vec::new();
         for x in 0..width {
             let mut y = 0u32;
             while y < height {
@@ -643,41 +653,51 @@ pub fn chroma_bleed(input: &Surface, radius: u32, subsample: u8) -> Surface {
     let span = radius as i32;
     let blocky = subsample != 0;
 
-    crate::parallel::par_rows_mut(out.pixels_mut(), w, h, |y, row_out| {
-        let src_row = &src[y * w..(y + 1) * w];
+    let workers = crate::parallel::worker_count(w * h, h);
+    let rows_per_band = if workers <= 1 {
+        h
+    } else {
+        h.div_ceil((workers * 4).min(h))
+    };
+    crate::parallel::par_chunks_mut(out.pixels_mut(), rows_per_band * w, |band_idx, band_out| {
+        let y_start = band_idx * rows_per_band;
         let mut pref_r = vec![0u32; w + 1];
         let mut pref_g = vec![0u32; w + 1];
         let mut pref_b = vec![0u32; w + 1];
-        for (x, p) in src_row.iter().enumerate() {
-            pref_r[x + 1] = pref_r[x] + u32::from(p.r);
-            pref_g[x + 1] = pref_g[x] + u32::from(p.g);
-            pref_b[x + 1] = pref_b[x] + u32::from(p.b);
-        }
-        let first = src_row[0];
-        let last = src_row[w - 1];
-        let (r0, g0, b0) = (u32::from(first.r), u32::from(first.g), u32::from(first.b));
-        let (r1, g1, b1) = (u32::from(last.r), u32::from(last.g), u32::from(last.b));
+        for (local_y, row_out) in band_out.chunks_exact_mut(w).enumerate() {
+            let y = y_start + local_y;
+            let src_row = &src[y * w..(y + 1) * w];
+            for (x, p) in src_row.iter().enumerate() {
+                pref_r[x + 1] = pref_r[x] + u32::from(p.r);
+                pref_g[x + 1] = pref_g[x] + u32::from(p.g);
+                pref_b[x + 1] = pref_b[x] + u32::from(p.b);
+            }
+            let first = src_row[0];
+            let last = src_row[w - 1];
+            let (r0, g0, b0) = (u32::from(first.r), u32::from(first.g), u32::from(first.b));
+            let (r1, g1, b1) = (u32::from(last.r), u32::from(last.g), u32::from(last.b));
 
-        for (x, dst) in row_out.iter_mut().enumerate() {
-            let xi = x as i32;
-            let (lo, hi) = if blocky {
-                let block = span.max(2);
-                let x0 = (xi / block) * block;
-                let x1 = (x0 + block - 1).min(max_x);
-                (x0, x1)
-            } else {
-                (xi - span, xi + span)
-            };
-            let pad_l = (-lo).max(0) as u32;
-            let pad_r = (hi - max_x).max(0) as u32;
-            let clo = lo.clamp(0, max_x) as usize;
-            let chi = hi.clamp(0, max_x) as usize;
-            let count = (hi - lo + 1) as u32;
-            let sr = (pref_r[chi + 1] - pref_r[clo]) + pad_l * r0 + pad_r * r1;
-            let sg = (pref_g[chi + 1] - pref_g[clo]) + pad_l * g0 + pad_r * g1;
-            let sb = (pref_b[chi + 1] - pref_b[clo]) + pad_l * b0 + pad_r * b1;
-            let blurred = [(sr / count) as u8, (sg / count) as u8, (sb / count) as u8];
-            put_rgb(dst, restore_luma(src_row[x], blurred));
+            for (x, dst) in row_out.iter_mut().enumerate() {
+                let xi = x as i32;
+                let (lo, hi) = if blocky {
+                    let block = span.max(2);
+                    let x0 = (xi / block) * block;
+                    let x1 = (x0 + block - 1).min(max_x);
+                    (x0, x1)
+                } else {
+                    (xi - span, xi + span)
+                };
+                let pad_l = (-lo).max(0) as u32;
+                let pad_r = (hi - max_x).max(0) as u32;
+                let clo = lo.clamp(0, max_x) as usize;
+                let chi = hi.clamp(0, max_x) as usize;
+                let count = (hi - lo + 1) as u32;
+                let sr = (pref_r[chi + 1] - pref_r[clo]) + pad_l * r0 + pad_r * r1;
+                let sg = (pref_g[chi + 1] - pref_g[clo]) + pad_l * g0 + pad_r * g1;
+                let sb = (pref_b[chi + 1] - pref_b[clo]) + pad_l * b0 + pad_r * b1;
+                let blurred = [(sr / count) as u8, (sg / count) as u8, (sb / count) as u8];
+                put_rgb(dst, restore_luma(src_row[x], blurred));
+            }
         }
     });
     out
@@ -866,6 +886,7 @@ pub fn bit_crush(
         return out;
     }
     let width = input.width() as usize;
+    let height = input.height() as usize;
     let shift_r = u32::from(sanitize_bit_shift(shift_r));
     let shift_g = u32::from(sanitize_bit_shift(shift_g));
     let shift_b = u32::from(sanitize_bit_shift(shift_b));
@@ -873,49 +894,36 @@ pub fn bit_crush(
     let mask_r = shift_mask(shift_r);
     let mask_g = shift_mask(shift_g);
     let mask_b = shift_mask(shift_b);
-    let x_terms: Vec<u32> = (0..input.width())
-        .map(|x| x.wrapping_mul(u32::from(xor_x)))
-        .collect();
+    let xor_x_u32 = u32::from(xor_x);
+    let xor_y_u32 = u32::from(xor_y);
+    let mask_u32 = u32::from(mask);
     let source = input.pixels();
-    let destination = out.pixels_mut();
-    let threads = if source.len() >= 262_144 {
-        std::thread::available_parallelism()
-            .map_or(1, usize::from)
-            .min(4)
-    } else {
-        1
-    };
-    let rows_per_chunk = input.height() as usize / threads.max(1) + 1;
-    std::thread::scope(|scope| {
-        for (chunk, destination) in destination.chunks_mut(rows_per_chunk * width).enumerate() {
-            let base_y = chunk * rows_per_chunk;
-            let source = &source;
-            let x_terms = &x_terms;
-            scope.spawn(move || {
-                for (local_y, row) in destination.chunks_mut(width).enumerate() {
-                    let y = (base_y + local_y) as u32;
-                    let y_term = y.wrapping_mul(u32::from(xor_y));
-                    for (x, output) in row.iter_mut().enumerate() {
-                        let pixel = source[y as usize * width + x];
-                        let pattern = (x_terms[x].wrapping_add(y_term) & u32::from(mask)) as u8;
-                        let bent = [
-                            pixel.r & mask_r ^ pattern,
-                            pixel.g & mask_g ^ pattern,
-                            pixel.b & mask_b ^ pattern,
-                        ];
-                        *output = if amount == 255 {
-                            Rgba8::new(bent[0], bent[1], bent[2], pixel.a)
-                        } else {
-                            Rgba8::new(
-                                blend_byte(pixel.r, bent[0], amount),
-                                blend_byte(pixel.g, bent[1], amount),
-                                blend_byte(pixel.b, bent[2], amount),
-                                pixel.a,
-                            )
-                        };
-                    }
-                }
-            });
+    crate::parallel::par_rows_mut(out.pixels_mut(), width, height, |y, row| {
+        let y_term = (y as u32).wrapping_mul(xor_y_u32);
+        let src_row = &source[y * width..(y + 1) * width];
+        if amount == 255 {
+            for (x, (output, &pixel)) in row.iter_mut().zip(src_row).enumerate() {
+                let pattern = ((x as u32).wrapping_mul(xor_x_u32).wrapping_add(y_term) & mask_u32) as u8;
+                *output = Rgba8::new(
+                    pixel.r & mask_r ^ pattern,
+                    pixel.g & mask_g ^ pattern,
+                    pixel.b & mask_b ^ pattern,
+                    pixel.a,
+                );
+            }
+        } else {
+            for (x, (output, &pixel)) in row.iter_mut().zip(src_row).enumerate() {
+                let pattern = ((x as u32).wrapping_mul(xor_x_u32).wrapping_add(y_term) & mask_u32) as u8;
+                let br = pixel.r & mask_r ^ pattern;
+                let bg = pixel.g & mask_g ^ pattern;
+                let bb = pixel.b & mask_b ^ pattern;
+                *output = Rgba8::new(
+                    blend_byte(pixel.r, br, amount),
+                    blend_byte(pixel.g, bg, amount),
+                    blend_byte(pixel.b, bb, amount),
+                    pixel.a,
+                );
+            }
         }
     });
     out

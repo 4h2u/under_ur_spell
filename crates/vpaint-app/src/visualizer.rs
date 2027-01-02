@@ -359,6 +359,28 @@ pub(crate) fn smooth_bands(previous: &[f32], input: &[f32], smoothing: f32) -> V
         .collect()
 }
 
+/// Zero-allocation in-place variant of [`smooth_bands`] for per-frame updates.
+pub(crate) fn smooth_bands_in_place(bands: &mut Vec<f32>, input: &[f32], smoothing: f32) {
+    let decay = if smoothing.is_finite() {
+        smoothing.clamp(0.0, 0.95)
+    } else {
+        0.72
+    };
+    let len = input.len().max(bands.len());
+    if bands.len() < len {
+        bands.resize(len, 0.0);
+    }
+    let inv_decay = 1.0 - decay;
+    for (index, prev) in bands.iter_mut().enumerate() {
+        let next = input.get(index).copied().unwrap_or(0.0);
+        if next >= *prev {
+            *prev = next;
+        } else {
+            *prev = decay * *prev + inv_decay * next;
+        }
+    }
+}
+
 pub(crate) fn scaled_level(band: f32, sensitivity: f32) -> f32 {
     if !band.is_finite() || band <= 0.0 {
         return 0.0;

@@ -27,8 +27,8 @@ fn u32_be(data: &[u8], offset: usize) -> anyhow::Result<u32> {
     ))
 }
 
-fn packbits(data: &[u8], expected: usize) -> anyhow::Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(expected);
+fn packbits_into(data: &[u8], expected: usize, out: &mut Vec<u8>) -> anyhow::Result<()> {
+    out.clear();
     let mut cursor = 0;
     while cursor < data.len() && out.len() < expected {
         let header = data[cursor] as i8;
@@ -39,6 +39,9 @@ fn packbits(data: &[u8], expected: usize) -> anyhow::Result<Vec<u8>> {
                 let end = cursor
                     .checked_add(count)
                     .ok_or_else(|| anyhow::anyhow!("PSD RLE overflow"))?;
+                if out.len() + count > expected {
+                    return Err(anyhow::anyhow!("PSD: RLE size mismatch"));
+                }
                 out.extend_from_slice(
                     data.get(cursor..end)
                         .ok_or_else(|| anyhow::anyhow!("PSD: truncated RLE literal"))?,
@@ -51,6 +54,9 @@ fn packbits(data: &[u8], expected: usize) -> anyhow::Result<Vec<u8>> {
                     .get(cursor)
                     .ok_or_else(|| anyhow::anyhow!("PSD: truncated RLE repeat"))?;
                 cursor += 1;
+                if out.len() + count > expected {
+                    return Err(anyhow::anyhow!("PSD: RLE size mismatch"));
+                }
                 out.resize(out.len() + count, value);
             }
             -128 => {}
@@ -59,7 +65,7 @@ fn packbits(data: &[u8], expected: usize) -> anyhow::Result<Vec<u8>> {
     if out.len() != expected {
         return Err(anyhow::anyhow!("PSD: RLE size mismatch"));
     }
-    Ok(out)
+    Ok(())
 }
 
 fn load_psd_bytes(data: &[u8]) -> anyhow::Result<Document> {
@@ -96,11 +102,11 @@ fn load_psd_bytes(data: &[u8]) -> anyhow::Result<Document> {
     let total = plane
         .checked_mul(channels)
         .ok_or_else(|| anyhow::anyhow!("PSD: size overflow"))?;
-    let planar = match compression {
-        0 => data
-            .get(offset..offset + total)
-            .ok_or_else(|| anyhow::anyhow!("PSD: truncated raw composite"))?
-            .to_vec(),
+    let planar: std::borrow::Cow<'_, [u8]> = match compression {
+        0 => std::borrow::Cow::Borrowed(
+            data.get(offset..offset + total)
+                .ok_or_else(|| anyhow::anyhow!("PSD: truncated raw composite"))?,
+        ),
         1 => {
             let counts = channels
                 .checked_mul(height as usize)
@@ -118,6 +124,7 @@ fn load_psd_bytes(data: &[u8]) -> anyhow::Result<Document> {
                 return Err(anyhow::anyhow!("PSD: truncated RLE payload"));
             }
             let mut output = Vec::with_capacity(total.min(256 * 1024));
+            let mut row_buf = Vec::with_capacity(width as usize);
             for row in 0..counts {
                 let length = u16::from_be_bytes([table[row * 2], table[row * 2 + 1]]) as usize;
                 let end = offset
@@ -126,10 +133,11 @@ fn load_psd_bytes(data: &[u8]) -> anyhow::Result<Document> {
                 let encoded = data
                     .get(offset..end)
                     .ok_or_else(|| anyhow::anyhow!("PSD: truncated RLE row"))?;
-                output.extend_from_slice(&packbits(encoded, width as usize)?);
+                packbits_into(encoded, width as usize, &mut row_buf)?;
+                output.extend_from_slice(&row_buf);
                 offset = end;
             }
-            output
+            std::borrow::Cow::Owned(output)
         }
         _ => {
             return Err(anyhow::anyhow!(
@@ -138,17 +146,28 @@ fn load_psd_bytes(data: &[u8]) -> anyhow::Result<Document> {
         }
     };
     let mut pixels = Vec::with_capacity(plane);
-    for index in 0..plane {
-        pixels.push(Rgba8::new(
-            planar[index],
-            planar[plane + index],
-            planar[plane * 2 + index],
-            if channels == 4 {
-                planar[plane * 3 + index]
-            } else {
-                255
-            },
-        ));
+    let r_plane = &planar[..plane];
+    let g_plane = &planar[plane..plane * 2];
+    let b_plane = &planar[plane * 2..plane * 3];
+    if channels == 4 {
+        let a_plane = &planar[plane * 3..plane * 4];
+        for index in 0..plane {
+            pixels.push(Rgba8::new(
+                r_plane[index],
+                g_plane[index],
+                b_plane[index],
+                a_plane[index],
+            ));
+        }
+    } else {
+        for index in 0..plane {
+            pixels.push(Rgba8::new(
+                r_plane[index],
+                g_plane[index],
+                b_plane[index],
+                255,
+            ));
+        }
     }
     let surface = Surface::from_pixels(width, height, pixels)
         .ok_or_else(|| anyhow::anyhow!("PSD: invalid pixels"))?;

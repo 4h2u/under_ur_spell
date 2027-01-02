@@ -738,73 +738,100 @@ pub fn sonification(
     let delay_samples = ((delay_ms as f32 / 200.0) * (w as f32 * 0.35)).round() as usize;
     let delay_samples = delay_samples.max(2);
 
-    par_rows_mut(out.pixels_mut(), w, h, |y, row_out| {
-        let row_in = &src[y * w..(y + 1) * w];
-        match channel_mode {
-            // 0: Planar RGB
-            0 => {
-                let mut ch = vec![0.0_f32; w];
-                for c in 0..3 {
-                    for (x, p) in row_in.iter().enumerate() {
-                        let byte = match c {
-                            0 => p.r,
-                            1 => p.g,
-                            _ => p.b,
-                        };
-                        ch[x] = (f32::from(byte) / 127.5) - 1.0;
-                    }
-                    // Slight per-channel phase/delay spread for analog tape color fringing
-                    let ch_delay = delay_samples + c * (delay_samples / 7).max(1);
-                    apply_audio_dsp_1d(&mut ch, dsp_mode, intensity, ch_delay);
-                    for (x, dst) in row_out.iter_mut().enumerate() {
-                        let processed = to_u8((ch[x] + 1.0) * 127.5);
-                        match c {
-                            0 => dst.r = lerp_u8(row_in[x].r, processed, mix),
-                            1 => dst.g = lerp_u8(row_in[x].g, processed, mix),
-                            _ => dst.b = lerp_u8(row_in[x].b, processed, mix),
+    let workers = crate::parallel::worker_count(w * h, h);
+    let rows_per_band = if workers <= 1 {
+        h
+    } else {
+        h.div_ceil((workers * 4).min(h))
+    };
+    let inv_127_5 = 1.0 / 127.5;
+    par_chunks_mut(out.pixels_mut(), rows_per_band * w, |band_idx, band_out| {
+        let y_start = band_idx * rows_per_band;
+        let mut ch = if channel_mode == 0 {
+            vec![0.0_f32; w]
+        } else {
+            Vec::new()
+        };
+        let mut stream = if channel_mode == 1 {
+            vec![0.0_f32; w * 3]
+        } else {
+            Vec::new()
+        };
+        let mut lum = if channel_mode != 0 && channel_mode != 1 {
+            vec![0.0_f32; w]
+        } else {
+            Vec::new()
+        };
+        let mut orig_lum = if channel_mode != 0 && channel_mode != 1 {
+            vec![0.0_f32; w]
+        } else {
+            Vec::new()
+        };
+        for (local_y, row_out) in band_out.chunks_exact_mut(w).enumerate() {
+            let y = y_start + local_y;
+            let row_in = &src[y * w..(y + 1) * w];
+            match channel_mode {
+                // 0: Planar RGB
+                0 => {
+                    for c in 0..3 {
+                        for (x, p) in row_in.iter().enumerate() {
+                            let byte = match c {
+                                0 => p.r,
+                                1 => p.g,
+                                _ => p.b,
+                            };
+                            ch[x] = (f32::from(byte) * inv_127_5) - 1.0;
                         }
+                        // Slight per-channel phase/delay spread for analog tape color fringing
+                        let ch_delay = delay_samples + c * (delay_samples / 7).max(1);
+                        apply_audio_dsp_1d(&mut ch, dsp_mode, intensity, ch_delay);
+                        for (x, dst) in row_out.iter_mut().enumerate() {
+                            let processed = to_u8((ch[x] + 1.0) * 127.5);
+                            match c {
+                                0 => dst.r = lerp_u8(row_in[x].r, processed, mix),
+                                1 => dst.g = lerp_u8(row_in[x].g, processed, mix),
+                                _ => dst.b = lerp_u8(row_in[x].b, processed, mix),
+                            }
+                            dst.a = row_in[x].a;
+                        }
+                    }
+                }
+                // 1: Interleaved RGB (causes authentic cross-channel audio bleeding!)
+                1 => {
+                    for (x, p) in row_in.iter().enumerate() {
+                        stream[x * 3] = (f32::from(p.r) * inv_127_5) - 1.0;
+                        stream[x * 3 + 1] = (f32::from(p.g) * inv_127_5) - 1.0;
+                        stream[x * 3 + 2] = (f32::from(p.b) * inv_127_5) - 1.0;
+                    }
+                    apply_audio_dsp_1d(&mut stream, dsp_mode, intensity, delay_samples * 3);
+                    for (x, dst) in row_out.iter_mut().enumerate() {
+                        let r = to_u8((stream[x * 3] + 1.0) * 127.5);
+                        let g = to_u8((stream[x * 3 + 1] + 1.0) * 127.5);
+                        let b = to_u8((stream[x * 3 + 2] + 1.0) * 127.5);
+                        dst.r = lerp_u8(row_in[x].r, r, mix);
+                        dst.g = lerp_u8(row_in[x].g, g, mix);
+                        dst.b = lerp_u8(row_in[x].b, b, mix);
                         dst.a = row_in[x].a;
                     }
                 }
-            }
-            // 1: Interleaved RGB (causes authentic cross-channel audio bleeding!)
-            1 => {
-                let mut stream = vec![0.0_f32; w * 3];
-                for (x, p) in row_in.iter().enumerate() {
-                    stream[x * 3] = (f32::from(p.r) / 127.5) - 1.0;
-                    stream[x * 3 + 1] = (f32::from(p.g) / 127.5) - 1.0;
-                    stream[x * 3 + 2] = (f32::from(p.b) / 127.5) - 1.0;
-                }
-                apply_audio_dsp_1d(&mut stream, dsp_mode, intensity, delay_samples * 3);
-                for (x, dst) in row_out.iter_mut().enumerate() {
-                    let r = to_u8((stream[x * 3] + 1.0) * 127.5);
-                    let g = to_u8((stream[x * 3 + 1] + 1.0) * 127.5);
-                    let b = to_u8((stream[x * 3 + 2] + 1.0) * 127.5);
-                    dst.r = lerp_u8(row_in[x].r, r, mix);
-                    dst.g = lerp_u8(row_in[x].g, g, mix);
-                    dst.b = lerp_u8(row_in[x].b, b, mix);
-                    dst.a = row_in[x].a;
-                }
-            }
-            // 2: Luma Only (applies DSP delta onto brightness, preserving hue feel)
-            _ => {
-                let mut lum = vec![0.0_f32; w];
-                let mut orig_lum = vec![0.0_f32; w];
-                for (x, p) in row_in.iter().enumerate() {
-                    let l = luma01(*p) * 2.0 - 1.0;
-                    lum[x] = l;
-                    orig_lum[x] = l;
-                }
-                apply_audio_dsp_1d(&mut lum, dsp_mode, intensity, delay_samples);
-                for (x, dst) in row_out.iter_mut().enumerate() {
-                    let delta = (lum[x] - orig_lum[x]) * 127.5;
-                    let r = to_u8(f32::from(row_in[x].r) + delta);
-                    let g = to_u8(f32::from(row_in[x].g) + delta);
-                    let b = to_u8(f32::from(row_in[x].b) + delta);
-                    dst.r = lerp_u8(row_in[x].r, r, mix);
-                    dst.g = lerp_u8(row_in[x].g, g, mix);
-                    dst.b = lerp_u8(row_in[x].b, b, mix);
-                    dst.a = row_in[x].a;
+                // 2: Luma Only (applies DSP delta onto brightness, preserving hue feel)
+                _ => {
+                    for (x, p) in row_in.iter().enumerate() {
+                        let l = luma01(*p) * 2.0 - 1.0;
+                        lum[x] = l;
+                        orig_lum[x] = l;
+                    }
+                    apply_audio_dsp_1d(&mut lum, dsp_mode, intensity, delay_samples);
+                    for (x, dst) in row_out.iter_mut().enumerate() {
+                        let delta = (lum[x] - orig_lum[x]) * 127.5;
+                        let r = to_u8(f32::from(row_in[x].r) + delta);
+                        let g = to_u8(f32::from(row_in[x].g) + delta);
+                        let b = to_u8(f32::from(row_in[x].b) + delta);
+                        dst.r = lerp_u8(row_in[x].r, r, mix);
+                        dst.g = lerp_u8(row_in[x].g, g, mix);
+                        dst.b = lerp_u8(row_in[x].b, b, mix);
+                        dst.a = row_in[x].a;
+                    }
                 }
             }
         }

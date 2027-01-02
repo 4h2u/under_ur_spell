@@ -1335,7 +1335,7 @@ impl Selection {
 /// `W × H` scratch buffer (`2 * W * H` total memory including `out`).
 /// For `dilate == true`, out-of-bounds pixels are ignored; for `dilate == false`,
 /// out-of-bounds pixels are treated as `0`.
-fn circular_morph_soft(src: &[u8], w: usize, h: usize, r: i32, dilate: bool) -> Vec<u8> {
+pub(crate) fn circular_morph_soft(src: &[u8], w: usize, h: usize, r: i32, dilate: bool) -> Vec<u8> {
     let r2 = r * r;
     // Group dy offsets (in -r..=r) by their chord half-width `hw` (at most 2 dys per hw: -dy, +dy).
     let mut groups: std::collections::BTreeMap<usize, Vec<i32>> = std::collections::BTreeMap::new();
