@@ -90,6 +90,14 @@ impl SmartSelectWorkerState {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SmartSelectFallbackNotice {
+    /// MobileSAM packs are not installed; clicks use Magic Wand fallback.
+    MissingModel,
+    /// MobileSAM sidecar failed at runtime; fell back to Magic Wand.
+    SidecarError(String),
+}
+
 pub(crate) struct SmartSelectSettings {
     pub(crate) sub_mode: SmartSelectSubMode,
     pub(crate) prompt_negative: bool,
@@ -100,6 +108,10 @@ pub(crate) struct SmartSelectSettings {
     pub(crate) refine_last_point: Option<Point>,
     pub(crate) refine_changed: bool,
     pub(crate) pending_box_drag: Option<(Point, Point)>,
+    /// Set whenever a Smart Select click/drag actually fell back to Magic Wand.
+    pub(crate) fallback_notice: Option<SmartSelectFallbackNotice>,
+    /// User dismissed the pre-click missing-model banner for this session.
+    pub(crate) missing_model_banner_dismissed: bool,
 }
 
 impl Default for SmartSelectSettings {
@@ -114,6 +126,8 @@ impl Default for SmartSelectSettings {
             refine_last_point: None,
             refine_changed: false,
             pending_box_drag: None,
+            fallback_notice: None,
+            missing_model_banner_dismissed: false,
         }
     }
 }
@@ -224,6 +238,16 @@ impl EditorApp {
         self.smart_select_session.as_mut()
     }
 
+    pub(crate) fn set_smart_select_sub_mode(&mut self, next: SmartSelectSubMode) {
+        if self.smart_select_settings.sub_mode == next {
+            return;
+        }
+        if next == SmartSelectSubMode::RefineBrush && self.smart_select_session.is_some() {
+            self.commit_smart_select_session();
+        }
+        self.smart_select_settings.sub_mode = next;
+    }
+
     pub(crate) fn smart_select_add_point(
         &mut self,
         point: Point,
@@ -235,10 +259,23 @@ impl EditorApp {
             return;
         }
         let Some((program, encoder, decoder)) = self.resolve_smart_select_models() else {
-            self.apply_magic_wand(point, mode);
-            self.status = "MobileSAM not installed — used Magic Wand fallback. Click 'Install MobileSAM' in the Smart Select panel.".to_owned();
+            let fallback_mode = if !fg {
+                SelectionCombineMode::Subtract
+            } else {
+                mode
+            };
+            self.smart_select_settings.fallback_notice =
+                Some(SmartSelectFallbackNotice::MissingModel);
+            self.apply_magic_wand(point, fallback_mode);
+            self.status = "MobileSAM not installed — used Magic Wand fallback. Click 'Install MobileSAM' to enable AI Smart Select.".to_owned();
             return;
         };
+        if matches!(
+            self.smart_select_settings.fallback_notice,
+            Some(SmartSelectFallbackNotice::MissingModel)
+        ) {
+            self.smart_select_settings.fallback_notice = None;
+        }
         let prompt = if fg {
             SamPromptPoint::fg(point.x, point.y)
         } else {
@@ -276,10 +313,18 @@ impl EditorApp {
         }
         let Some((program, encoder, decoder)) = self.resolve_smart_select_models() else {
             let center = Point::new((x0 + x1) / 2, (y0 + y1) / 2);
+            self.smart_select_settings.fallback_notice =
+                Some(SmartSelectFallbackNotice::MissingModel);
             self.apply_magic_wand(center, mode);
             self.status = "MobileSAM not installed — used Magic Wand fallback at box center.".to_owned();
             return;
         };
+        if matches!(
+            self.smart_select_settings.fallback_notice,
+            Some(SmartSelectFallbackNotice::MissingModel)
+        ) {
+            self.smart_select_settings.fallback_notice = None;
+        }
         let Some(session) = self.ensure_smart_select_session(mode) else {
             return;
         };
@@ -313,13 +358,20 @@ impl EditorApp {
     }
 
     pub(crate) fn smart_select_undo_point(&mut self) {
-        let Some((has_points, base_sel)) = self.smart_select_session.as_mut().map(|s| {
-            s.points.pop();
+        let Some((is_empty, base_sel)) = self.smart_select_session.as_mut().map(|s| {
+            if let Some(popped) = s.points.pop()
+                && popped.label == SamPromptPoint::LABEL_BOX_BR
+                && s.points
+                    .last()
+                    .is_some_and(|p| p.label == SamPromptPoint::LABEL_BOX_TL)
+            {
+                s.points.pop();
+            }
             (s.points.is_empty(), s.base_selection.clone())
         }) else {
             return;
         };
-        if has_points {
+        if is_empty {
             self.smart_select_worker.cancel_in_flight();
             self.doc.set_selection(base_sel);
             self.gpu_dirty = true;
@@ -496,6 +548,7 @@ impl EditorApp {
                     combine_selection(base_sel.as_ref(), &resp.selection, combine_mode);
                 self.doc.set_selection(preview);
                 self.gpu_dirty = true;
+                self.smart_select_settings.fallback_notice = None;
                 self.smart_select_worker.last_activity = Some(Instant::now());
                 let mode_tag = if resp.used_worker { "cached" } else { "one-shot" };
                 let cand = if resp.mask_count > 1 {
@@ -514,22 +567,38 @@ impl EditorApp {
                 }
             }
             Err(err) => {
-                let (fallback_pt, mode) = {
-                    let s = self.smart_select_session.as_mut().expect("session checked");
-                    s.in_flight = false;
-                    let msg = err.to_string();
-                    s.last_error = Some(msg.clone());
-                    let pt = s
-                        .points
-                        .iter()
-                        .find(|p| p.label == SamPromptPoint::LABEL_FG)
-                        .map(|p| Point::new(p.x, p.y));
-                    (pt, s.combine_mode)
-                };
+                let session = self.smart_select_session.take().expect("session checked");
+                let msg = err.to_string();
+                let fallback_pt = session
+                    .points
+                    .iter()
+                    .rev()
+                    .find(|p| p.label == SamPromptPoint::LABEL_FG)
+                    .map(|p| Point::new(p.x, p.y))
+                    .or_else(|| {
+                        let tl = session
+                            .points
+                            .iter()
+                            .find(|p| p.label == SamPromptPoint::LABEL_BOX_TL)?;
+                        let br = session
+                            .points
+                            .iter()
+                            .find(|p| p.label == SamPromptPoint::LABEL_BOX_BR)?;
+                        Some(Point::new((tl.x + br.x) / 2, (tl.y + br.y) / 2))
+                    });
+                // Restore base_selection before Magic Wand records its own single Undo step,
+                // so no open preview session collides with Magic Wand history.
+                self.doc.set_selection(session.base_selection);
+                self.smart_select_settings.fallback_notice =
+                    Some(SmartSelectFallbackNotice::SidecarError(msg));
                 if let Some(pt) = fallback_pt {
-                    self.apply_magic_wand(pt, mode);
+                    self.apply_magic_wand(pt, session.combine_mode);
+                    self.status =
+                        format!("Smart Select failed ({err}) — Magic Wand fallback used.");
+                } else {
+                    self.gpu_dirty = true;
+                    self.status = format!("Smart Select failed ({err}).");
                 }
-                self.status = format!("Smart Select failed ({err}) — Magic Wand fallback used.");
             }
         }
     }
@@ -639,6 +708,9 @@ impl EditorApp {
         if self.active_is_group() {
             self.error = Some("Select Subject needs a bitmap layer, not a group.".into());
             return;
+        }
+        if self.smart_select_session.is_some() {
+            self.cancel_smart_select_session();
         }
         let Some((model_id, runtime_path, model_path)) = self.resolve_select_subject_model() else {
             self.install_select_subject_model();
@@ -883,7 +955,104 @@ mod tests {
         app.ai_install_cache.sam_triple = None;
         app.smart_select_add_point(Point::new(8, 8), true, SelectionCombineMode::Replace);
         assert!(app.doc.selection().is_some(), "Magic Wand fallback should select rect");
+        assert_eq!(
+            app.smart_select_settings.fallback_notice,
+            Some(SmartSelectFallbackNotice::MissingModel)
+        );
         assert!(app.status.contains("Magic Wand fallback"));
+
+        // Right-click (fg=false) in fallback mode subtracts instead of replacing.
+        let full = Selection::rectangle(
+            app.doc.width(),
+            app.doc.height(),
+            vpaint_core::Rect::new(0, 0, 16, 16),
+        );
+        app.doc.set_selection(Some(full));
+        app.smart_select_add_point(Point::new(8, 8), false, SelectionCombineMode::Replace);
+        let after = app.doc.selection().expect("remaining selection after subtract");
+        assert_eq!(after.coverage(Point::new(8, 8)), 0, "colored rect should be subtracted");
+        assert_eq!(after.coverage(Point::new(1, 1)), 255, "outer area should remain selected");
+    }
+
+    #[test]
+    fn box_prompt_undo_pops_pair_and_sidecar_error_falls_back_cleanly() {
+        let mut app = app_with_colored_rect();
+        let s = app
+            .ensure_smart_select_session(SelectionCombineMode::Replace)
+            .unwrap();
+        s.points.push(SamPromptPoint::box_tl(4, 4));
+        s.points.push(SamPromptPoint::box_br(12, 12));
+        app.smart_select_undo_point();
+        assert!(
+            app.smart_select_session
+                .as_ref()
+                .unwrap()
+                .points
+                .is_empty(),
+            "undoing a box prompt must pop both box_br and box_tl"
+        );
+
+        // Box-only session encountering sidecar error falls back to Magic Wand at box center
+        // and closes the preview session cleanly (no dangling markers or duplicate undo).
+        let h0 = app.history.undo_len();
+        let s2 = app
+            .ensure_smart_select_session(SelectionCombineMode::Replace)
+            .unwrap();
+        s2.points.push(SamPromptPoint::box_tl(4, 4));
+        s2.points.push(SamPromptPoint::box_br(12, 12));
+        s2.session_gen = 7;
+        let (sid, lid, rev, sz) = (
+            s2.target_session_id,
+            s2.target_layer_id,
+            s2.target_layer_rev,
+            s2.doc_size,
+        );
+        app.apply_smart_select_reply(SmartSelectWorkerReply {
+            session_gen: 7,
+            target_session_id: sid,
+            target_layer_id: lid,
+            target_layer_rev: rev,
+            doc_size: sz,
+            outcome: Err(InvokeError::ExitFailed {
+                effect: "segment".to_owned(),
+                exit_code: Some(1),
+                status: "exit status: 1".to_owned(),
+                stderr: "onnx runtime error".to_owned(),
+            }),
+        });
+        assert!(app.smart_select_session.is_none(), "session must close on error fallback");
+        assert!(app.doc.selection().is_some(), "box-center Magic Wand fallback must select rect");
+        assert_eq!(app.history.undo_len(), h0 + 1);
+        assert!(matches!(
+            app.smart_select_settings.fallback_notice,
+            Some(SmartSelectFallbackNotice::SidecarError(_))
+        ));
+    }
+
+    #[test]
+    fn causal_chain_cleanup_on_sub_mode_deselect_undo_and_layer_switch() {
+        let mut app = app_with_colored_rect();
+        // 1. Switching to RefineBrush commits/closes open session.
+        let _ = app.ensure_smart_select_session(SelectionCombineMode::Replace);
+        app.set_smart_select_sub_mode(SmartSelectSubMode::RefineBrush);
+        assert!(app.smart_select_session.is_none());
+        app.set_smart_select_sub_mode(SmartSelectSubMode::Prompt);
+
+        // 2. Deselect cancels open session.
+        let _ = app.ensure_smart_select_session(SelectionCombineMode::Replace);
+        app.deselect();
+        assert!(app.smart_select_session.is_none());
+
+        // 3. Undo cancels open session.
+        let _ = app.ensure_smart_select_session(SelectionCombineMode::Replace);
+        app.undo();
+        assert!(app.smart_select_session.is_none());
+
+        // 4. Layer switch closes open session.
+        app.add_layer();
+        let _ = app.ensure_smart_select_session(SelectionCombineMode::Replace);
+        app.set_active_path(&[0]);
+        assert!(app.smart_select_session.is_none());
     }
 
     #[test]

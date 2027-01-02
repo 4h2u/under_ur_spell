@@ -6961,20 +6961,24 @@ impl super::app::EditorApp {
 
         if self.tool == Tool::SmartSelect {
             ui.separator();
+            let mut desired_sub_mode = self.smart_select_settings.sub_mode;
             ui.horizontal(|ui| {
                 crate::theme::selectable_value(
                     ui,
-                    &mut self.smart_select_settings.sub_mode,
+                    &mut desired_sub_mode,
                     crate::smart_select::SmartSelectSubMode::Prompt,
                     "AI Prompt",
                 );
                 crate::theme::selectable_value(
                     ui,
-                    &mut self.smart_select_settings.sub_mode,
+                    &mut desired_sub_mode,
                     crate::smart_select::SmartSelectSubMode::RefineBrush,
                     "Refine Brush",
                 );
             });
+            if desired_sub_mode != self.smart_select_settings.sub_mode {
+                self.set_smart_select_sub_mode(desired_sub_mode);
+            }
 
             // 1-click Select Subject (auto-matte -> selection).
             if let Some((model_id, _, _)) = self.resolve_select_subject_model() {
@@ -6994,16 +6998,84 @@ impl super::app::EditorApp {
                 self.install_select_subject_model();
             }
 
-            // MobileSAM installation status / 1-click CTA.
+            // MobileSAM installation status / framed amber fallback warning / live install progress.
             let sam_installed = self.resolve_smart_select_models().is_some();
-            if !sam_installed {
-                ui.colored_label(
-                    egui::Color32::from_rgb(245, 196, 105),
-                    "MobileSAM (~45 MB) not installed — clicks use Magic Wand fallback.",
-                );
-                if crate::theme::button(ui, "Install MobileSAM (~45 MB)").clicked() {
-                    self.install_smart_select_models();
+            if self.ai_install_job.is_some() {
+                self.ai_install_progress_ui(ui);
+            } else if !sam_installed {
+                let warn_amber = egui::Color32::from_rgb(245, 180, 70);
+                let used_fallback = self.smart_select_settings.fallback_notice.is_some();
+                egui::Frame::new()
+                    .fill(egui::Color32::from_rgba_unmultiplied(245, 180, 70, 22))
+                    .stroke(egui::Stroke::new(1.0_f32, warn_amber))
+                    .corner_radius(5.0)
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.colored_label(
+                            warn_amber,
+                            if used_fallback {
+                                "⚠ Fallback active: Magic Wand"
+                            } else {
+                                "⚠ MobileSAM (~45 MB) not installed"
+                            },
+                        );
+                        ui.label(
+                            egui::RichText::new(
+                                "Smart Select clicks currently use Magic Wand fallback (color-based).",
+                            )
+                            .small(),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            if crate::theme::button(ui, "Install MobileSAM (~45 MB)").clicked() {
+                                self.install_smart_select_models();
+                            }
+                            if crate::theme::button(ui, "AI Models…").clicked() {
+                                self.open_ai_models_dialog_for(Some(
+                                    vpaint_core::ai_models::AiTask::Segment,
+                                ));
+                            }
+                        });
+                    });
+                ui.add_space(4.0);
+                crate::theme::note_slider(ui.ctx());
+                if ui
+                    .add(
+                        egui::Slider::new(&mut self.magic_wand_tolerance, 0..=255)
+                            .text("Fallback Tolerance"),
+                    )
+                    .changed()
+                {
+                    self.refresh_magic_wand_preview();
                 }
+                if ui
+                    .checkbox(&mut self.magic_wand_contiguous, "Contiguous")
+                    .changed()
+                {
+                    self.refresh_magic_wand_preview();
+                }
+            } else if let Some(crate::smart_select::SmartSelectFallbackNotice::SidecarError(err)) =
+                self.smart_select_settings.fallback_notice.clone()
+            {
+                let warn_amber = egui::Color32::from_rgb(245, 180, 70);
+                egui::Frame::new()
+                    .fill(egui::Color32::from_rgba_unmultiplied(245, 180, 70, 22))
+                    .stroke(egui::Stroke::new(1.0_f32, warn_amber))
+                    .corner_radius(5.0)
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.colored_label(warn_amber, "⚠ Fallback active: MobileSAM failed");
+                        ui.label(egui::RichText::new(err).small());
+                        ui.horizontal(|ui| {
+                            if crate::theme::button(ui, "AI Models…").clicked() {
+                                self.open_ai_models_dialog_for(Some(
+                                    vpaint_core::ai_models::AiTask::Segment,
+                                ));
+                            }
+                            if crate::theme::button(ui, "Dismiss").clicked() {
+                                self.smart_select_settings.fallback_notice = None;
+                            }
+                        });
+                    });
             } else if let Some(s) = self.smart_select_session.as_ref() {
                 let state = if s.in_flight {
                     "Analyzing…".to_owned()

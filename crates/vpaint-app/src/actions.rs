@@ -728,6 +728,7 @@ impl EditorApp {
         }
         self.discard_live_effect_preview();
         self.cancel_selection_preview();
+        self.cancel_smart_select_session();
         self.recolor_live = None;
         self.fill_live = None;
         self.magic_wand_live = None;
@@ -779,6 +780,7 @@ impl EditorApp {
         }
         self.discard_live_effect_preview();
         self.cancel_selection_preview();
+        self.cancel_smart_select_session();
         self.recolor_live = None;
         self.fill_live = None;
         self.magic_wand_live = None;
@@ -4431,6 +4433,7 @@ impl EditorApp {
     }
 
     pub(crate) fn deselect(&mut self) {
+        self.cancel_smart_select_session();
         self.magic_wand_live = None;
         if self.doc.selection().is_some() {
             // The paste snapshot already contains the layer and the old selection.
@@ -4448,6 +4451,7 @@ impl EditorApp {
 
     /// Select all (Ctrl+A); history only when something changes.
     pub(crate) fn select_all_selection(&mut self) {
+        self.cancel_smart_select_session();
         self.magic_wand_live = None;
         self.paste_transform = None;
         self.paste_drag = None;
@@ -4473,6 +4477,7 @@ impl EditorApp {
 
     /// Invert the selection (Ctrl+I); without a selection everything is selected.
     pub(crate) fn invert_selection(&mut self) {
+        self.commit_smart_select_session();
         self.magic_wand_live = None;
         self.paste_transform = None;
         self.paste_drag = None;
@@ -4735,6 +4740,7 @@ impl EditorApp {
 
     pub(crate) fn set_active_path(&mut self, path: &[usize]) {
         self.discard_live_effect_preview();
+        self.commit_smart_select_session();
         self.recolor_live = None;
         self.fill_live = None;
         self.magic_wand_live = None;

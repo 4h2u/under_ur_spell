@@ -3722,6 +3722,137 @@ impl EditorApp {
             }
         }
 
+        if self.tool == Tool::SmartSelect {
+            let sam_installed = self.resolve_smart_select_models().is_some();
+            if sam_installed
+                && matches!(
+                    self.smart_select_settings.fallback_notice,
+                    Some(crate::smart_select::SmartSelectFallbackNotice::MissingModel)
+                )
+            {
+                self.smart_select_settings.fallback_notice = None;
+            }
+            let install_banner = self.ai_install_job.as_ref().map(|job| {
+                let snap = job.progress.lock().map(|g| g.clone()).unwrap_or_default();
+                let text = if snap.verifying {
+                    format!("Verifying {}…", job.label)
+                } else {
+                    format!(
+                        "Downloading {} · {}",
+                        job.label,
+                        snap.format_bytes_progress()
+                    )
+                };
+                (text, snap.fraction())
+            });
+            let fallback_notice = self.smart_select_settings.fallback_notice.clone();
+            let show_banner = install_banner.is_some()
+                || fallback_notice.is_some()
+                || (!sam_installed && !self.smart_select_settings.missing_model_banner_dismissed);
+
+            if show_banner {
+                let warn_amber = egui::Color32::from_rgb(245, 180, 70);
+                let top_anchor = egui::pos2(rect.center().x, rect.top() + 12.0);
+                let mut do_install_sam = false;
+                let mut do_open_models = false;
+                let mut do_dismiss = false;
+                let mut do_cancel_install = false;
+
+                egui::Area::new(egui::Id::new("smart_select_warning_banner"))
+                    .order(egui::Order::Foreground)
+                    .pivot(egui::Align2::CENTER_TOP)
+                    .fixed_pos(top_anchor)
+                    .show(ctx, |ui| {
+                        egui::Frame::popup(ui.style())
+                            .fill(egui::Color32::from_rgba_unmultiplied(24, 20, 16, 236))
+                            .stroke(egui::Stroke::new(1.2_f32, warn_amber))
+                            .corner_radius(6.0)
+                            .inner_margin(egui::Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                if let Some((text, frac)) = &install_banner {
+                                    ui.vertical(|ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.colored_label(warn_amber, text);
+                                            if crate::theme::button(ui, "Cancel").clicked() {
+                                                do_cancel_install = true;
+                                            }
+                                        });
+                                        crate::theme::thin_progress_bar(ui, *frac, 260.0, 4.0);
+                                    });
+                                } else {
+                                    ui.horizontal(|ui| {
+                                        match &fallback_notice {
+                                            Some(crate::smart_select::SmartSelectFallbackNotice::MissingModel) => {
+                                                ui.colored_label(
+                                                    warn_amber,
+                                                    "⚠ Fallback active: Magic Wand used (MobileSAM ~45 MB not installed)",
+                                                );
+                                                if crate::theme::button(ui, "Install MobileSAM").clicked() {
+                                                    do_install_sam = true;
+                                                }
+                                                if crate::theme::button(ui, "AI Models…").clicked() {
+                                                    do_open_models = true;
+                                                }
+                                            }
+                                            Some(crate::smart_select::SmartSelectFallbackNotice::SidecarError(err)) => {
+                                                let short_err = err
+                                                    .lines()
+                                                    .next()
+                                                    .unwrap_or("sidecar error");
+                                                let clipped: String = short_err.chars().take(72).collect();
+                                                ui.colored_label(
+                                                    warn_amber,
+                                                    format!("⚠ Fallback active: Magic Wand used ({clipped})"),
+                                                );
+                                                if crate::theme::button(ui, "AI Models…").clicked() {
+                                                    do_open_models = true;
+                                                }
+                                            }
+                                            None => {
+                                                ui.colored_label(
+                                                    warn_amber,
+                                                    "⚠ MobileSAM (~45 MB) not installed — Smart Select clicks use Magic Wand fallback",
+                                                );
+                                                if crate::theme::button(ui, "Install MobileSAM").clicked() {
+                                                    do_install_sam = true;
+                                                }
+                                                if crate::theme::button(ui, "AI Models…").clicked() {
+                                                    do_open_models = true;
+                                                }
+                                            }
+                                        }
+                                        if ui
+                                            .small_button("✕")
+                                            .on_hover_text("Dismiss notice")
+                                            .clicked()
+                                        {
+                                            do_dismiss = true;
+                                        }
+                                    });
+                                }
+                            });
+                    });
+
+                if do_cancel_install {
+                    if let Some(job) = &self.ai_install_job {
+                        job.cancel
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                } else if do_install_sam {
+                    self.install_smart_select_models();
+                } else if do_open_models {
+                    self.open_ai_models_dialog_for(Some(vpaint_core::ai_models::AiTask::Segment));
+                } else if do_dismiss {
+                    if self.smart_select_settings.fallback_notice.is_some() {
+                        self.smart_select_settings.fallback_notice = None;
+                    }
+                    if !sam_installed {
+                        self.smart_select_settings.missing_model_banner_dismissed = true;
+                    }
+                }
+            }
+        }
+
         if self.tool == Tool::SmartSelect
             && (self.smart_select_session.is_some() || self.doc.selection().is_some())
         {
@@ -3732,7 +3863,9 @@ impl EditorApp {
                 .map(|s| (!s.points.is_empty(), s.raw_mask.is_some(), s.mask_count, s.mask_index))
                 .unwrap_or((false, false, 1, 0));
             let has_sel = self.doc.selection().is_some();
+            let fallback_active = self.smart_select_settings.fallback_notice.is_some();
             let accent = self.accent_color();
+            let warn_amber = egui::Color32::from_rgb(245, 180, 70);
             let anchor_pos = egui::pos2(rect.center().x, rect.bottom() - 18.0);
             let mut do_apply = false;
             let mut do_cancel = false;
@@ -3750,11 +3883,21 @@ impl EditorApp {
                 .fixed_pos(anchor_pos)
                 .show(ctx, |ui| {
                     egui::Frame::popup(ui.style())
-                        .stroke(egui::Stroke::new(1.0_f32, accent))
+                        .stroke(egui::Stroke::new(
+                            1.0_f32,
+                            if fallback_active { warn_amber } else { accent },
+                        ))
                         .corner_radius(6.0)
                         .inner_margin(egui::Margin::symmetric(8, 4))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
+                                if fallback_active && !has_session {
+                                    ui.colored_label(
+                                        warn_amber,
+                                        egui::RichText::new("⚠ Magic Wand fallback").small(),
+                                    );
+                                    ui.separator();
+                                }
                                 if has_session {
                                     if has_raw && crate::theme::button(ui, "Apply (Enter)").clicked() {
                                         do_apply = true;
@@ -3826,7 +3969,7 @@ impl EditorApp {
             } else if do_remove_bg {
                 self.smart_select_remove_background();
             } else if do_toggle_refine {
-                self.smart_select_settings.sub_mode = match self.smart_select_settings.sub_mode {
+                let next = match self.smart_select_settings.sub_mode {
                     crate::smart_select::SmartSelectSubMode::Prompt => {
                         crate::smart_select::SmartSelectSubMode::RefineBrush
                     }
@@ -3834,6 +3977,7 @@ impl EditorApp {
                         crate::smart_select::SmartSelectSubMode::Prompt
                     }
                 };
+                self.set_smart_select_sub_mode(next);
             }
         }
         ai_zone_close_resp
