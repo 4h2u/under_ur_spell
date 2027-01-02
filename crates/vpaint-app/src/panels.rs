@@ -9342,10 +9342,11 @@ impl super::app::EditorApp {
                 ui.label(&self.visualizer_status);
                 ui.horizontal(|ui| {
                     if crate::theme::button(ui, "Start")
-                        .on_hover_text("Enable and retry the output monitor.")
+                        .on_hover_text("Enable and reconnect to the active output monitor.")
                         .clicked()
                     {
                         self.visualizer.enabled = true;
+                        self.audio.stop();
                         self.audio.retry_now();
                         self.settings_dirty = true;
                     }

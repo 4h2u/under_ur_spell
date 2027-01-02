@@ -296,7 +296,7 @@ fn fft_magnitudes(samples: &[f32]) -> Vec<f32> {
         .collect()
 }
 
-/// Average windowed magnitudes into log bands. Empty or tiny input is silence.
+/// Average windowed magnitudes into log bands (RMS per band). Empty or tiny input is silence.
 pub(crate) fn spectrum_bands(samples: &[f32], bars: usize, sample_rate: f32) -> Vec<f32> {
     let bars = bars.clamp(1, MAX_BARS as usize);
     if samples.len() < 32 || sample_rate <= 0.0 {
@@ -322,13 +322,18 @@ pub(crate) fn spectrum_bands(samples: &[f32], bars: usize, sample_rate: f32) -> 
         let last = ((hi / sample_rate) * n as f32).ceil() as usize;
         let first = first.clamp(1, n / 2);
         let last = last.clamp(first, n / 2);
-        let mut sum = 0.0_f32;
+        let mut sum_sq = 0.0_f32;
         let mut count = 0_u32;
         for bin in first..=last {
-            sum += magnitudes[bin];
+            let mag = magnitudes[bin];
+            sum_sq += mag * mag;
             count += 1;
         }
-        bands[band] = if count == 0 { 0.0 } else { sum / count as f32 };
+        bands[band] = if count == 0 {
+            0.0
+        } else {
+            (sum_sq / count as f32).sqrt()
+        };
     }
     bands
 }
@@ -355,22 +360,32 @@ pub(crate) fn smooth_bands(previous: &[f32], input: &[f32], smoothing: f32) -> V
 }
 
 pub(crate) fn scaled_level(band: f32, sensitivity: f32) -> f32 {
+    if !band.is_finite() || band <= 0.0 {
+        return 0.0;
+    }
     let gain = if sensitivity.is_finite() {
         sensitivity.clamp(0.2, 4.0)
     } else {
         1.0
     };
-    (band * gain * 8.0).clamp(0.0, 1.0)
+    // Soft perceptual curve so moderate desktop volumes (30-50% sink gain)
+    // still animate clearly without clipping loud bass immediately.
+    let linear = (band * gain * 12.0).clamp(0.0, 1.0);
+    linear.powf(0.75).clamp(0.0, 1.0)
 }
 
 /// Pick a Pulse/PipeWire output monitor. Microphone sources are rejected.
+/// Prefers an actively `RUNNING` monitor so playback on a non-default sink
+/// (e.g. headphones, Bluetooth, EasyEffects, or per-app routing) is captured
+/// instead of hanging on a `SUSPENDED` default sink.
 pub(crate) fn select_monitor(default_sink: &str, source_lines: &str) -> Result<String, String> {
     let sink = default_sink.trim();
-    if sink.is_empty() {
-        return Err("No default output sink.".to_owned());
-    }
-    let wanted = format!("{sink}.monitor");
-    let mut monitors = Vec::new();
+    let wanted = if sink.is_empty() {
+        String::new()
+    } else {
+        format!("{sink}.monitor")
+    };
+    let mut monitors: Vec<(String, bool)> = Vec::new();
     for line in source_lines.lines() {
         let mut parts = line.split('\t');
         let _id = parts.next();
@@ -378,18 +393,41 @@ pub(crate) fn select_monitor(default_sink: &str, source_lines: &str) -> Result<S
             continue;
         };
         let name = name.trim();
-        if name.ends_with(".monitor") {
-            monitors.push(name.to_owned());
+        if !name.ends_with(".monitor") {
+            continue;
+        }
+        let state = parts.nth(2).map(str::trim).unwrap_or("");
+        let running = state.eq_ignore_ascii_case("RUNNING");
+        monitors.push((name.to_owned(), running));
+    }
+    if !sink.is_empty() {
+        if let Some((exact, _)) = monitors
+            .iter()
+            .find(|(name, running)| *running && name == &wanted)
+        {
+            return Ok(exact.clone());
+        }
+        if let Some((partial, _)) = monitors
+            .iter()
+            .find(|(name, running)| *running && name.contains(sink))
+        {
+            return Ok(partial.clone());
         }
     }
-    if let Some(exact) = monitors.iter().find(|name| *name == &wanted) {
+    if let Some((any_running, _)) = monitors.iter().find(|(_, running)| *running) {
+        return Ok(any_running.clone());
+    }
+    if sink.is_empty() {
+        return Err("No default output sink.".to_owned());
+    }
+    if let Some((exact, _)) = monitors.iter().find(|(name, _)| name == &wanted) {
         return Ok(exact.clone());
     }
-    if let Some(partial) = monitors.iter().find(|name| name.contains(sink)) {
+    if let Some((partial, _)) = monitors.iter().find(|(name, _)| name.contains(sink)) {
         return Ok(partial.clone());
     }
     if monitors.len() == 1 {
-        return Ok(monitors[0].clone());
+        return Ok(monitors[0].0.clone());
     }
     Err("No output monitor found. Microphone sources are not used.".to_owned())
 }
@@ -433,10 +471,16 @@ pub(crate) fn probe_monitor() -> Result<String, String> {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let sink = command_output("pactl", &["get-default-sink"])?;
+        let sink = command_output("pactl", &["get-default-sink"]).unwrap_or_default();
         let sources = command_output("pactl", &["list", "short", "sources"])?;
         select_monitor(&sink, &sources)
     }
+}
+
+#[derive(Default)]
+struct BandsSlot {
+    bands: Vec<f32>,
+    updated_at: Option<Instant>,
 }
 
 pub(crate) struct AudioSession {
@@ -447,7 +491,7 @@ pub(crate) struct AudioSession {
     #[cfg(not(target_os = "windows"))]
     child: Option<Child>,
     join: Option<JoinHandle<()>>,
-    bands: Arc<Mutex<Vec<f32>>>,
+    bands: Arc<Mutex<BandsSlot>>,
     next_try: Option<Instant>,
     capture_bars: usize,
     probe: Option<JoinHandle<Result<String, String>>>,
@@ -474,7 +518,7 @@ impl AudioSession {
             #[cfg(not(target_os = "windows"))]
             child: None,
             join: None,
-            bands: Arc::new(Mutex::new(Vec::new())),
+            bands: Arc::new(Mutex::new(BandsSlot::default())),
             next_try: None,
             capture_bars: 0,
             probe: None,
@@ -496,10 +540,20 @@ impl AudioSession {
     }
 
     pub(crate) fn raw_bands(&self) -> Vec<f32> {
-        self.bands
+        let guard = self
+            .bands
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clone()
+            .unwrap_or_else(|poison| poison.into_inner());
+        // If PipeWire/PulseAudio suspends or corks the monitor when playback
+        // pauses, stdout.read() blocks without delivering new frames. Decay to
+        // zero after 250 ms so bars never freeze at the last loud frame.
+        if guard
+            .updated_at
+            .is_none_or(|updated| updated.elapsed() > Duration::from_millis(250))
+        {
+            return vec![0.0; self.capture_bars];
+        }
+        guard.bands.clone()
     }
 
     pub(crate) fn stop(&mut self) {
@@ -517,6 +571,14 @@ impl AudioSession {
         #[cfg(not(target_os = "windows"))]
         {
             self.child = None;
+        }
+        {
+            let mut guard = self
+                .bands
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            guard.bands.clear();
+            guard.updated_at = None;
         }
         self.stop = None;
         self.running = false;
@@ -542,9 +604,9 @@ impl AudioSession {
             self.stop();
         }
         if self.running {
-            // A background probe checks whether the default sink/monitor
-            // changed since capture started. This is common when a Bluetooth
-            // headset connects a moment after 4nd3r_4r_sp3ll starts.
+            // A background probe checks whether the active/default sink monitor
+            // changed since capture started (e.g. Bluetooth headset connects or
+            // audio starts playing on a different output sink).
             if self
                 .device_check
                 .as_ref()
@@ -564,7 +626,8 @@ impl AudioSession {
                     .as_mut()
                     .and_then(|child| child.try_wait().ok())
                     .flatten()
-                    .is_some();
+                    .is_some()
+                    || self.join.as_ref().is_some_and(|join| join.is_finished());
                 #[cfg(target_os = "windows")]
                 let exited = self.join.as_ref().is_some_and(|join| join.is_finished());
                 if exited {
@@ -692,24 +755,40 @@ impl Drop for AudioSession {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn read_parec(stdout: &mut dyn Read, stop: &AtomicBool, slot: &Mutex<Vec<f32>>, bars: usize) {
-    let mut pending = Vec::new();
+fn read_parec(
+    stdout: &mut dyn Read,
+    stop: &AtomicBool,
+    slot: &Mutex<BandsSlot>,
+    bars: usize,
+) {
+    let mut pending = Vec::with_capacity(FRAME * 4);
     let mut buf = [0_u8; 4096];
+    let frame_bytes = FRAME * 2;
     while !stop.load(Ordering::Relaxed) {
         match stdout.read(&mut buf) {
             Ok(0) | Err(_) => break,
             Ok(read) => {
                 pending.extend_from_slice(&buf[..read]);
-                let frame_bytes = FRAME * 2;
-                if pending.len() >= frame_bytes {
-                    let bytes: Vec<u8> = pending.drain(..frame_bytes).collect();
-                    let samples: Vec<f32> = bytes
-                        .chunks_exact(2)
-                        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]) as f32 / 32768.0)
-                        .collect();
-                    let bands = spectrum_bands(&samples, bars, SAMPLE_RATE);
-                    *slot.lock().unwrap_or_else(|poison| poison.into_inner()) = bands;
+                if pending.len() < frame_bytes {
+                    continue;
                 }
+                // `parec --latency-msec 40` writes ~3,528 bytes per chunk (> 2,048-byte
+                // FFT frame). Always skip older queued frames and FFT only the newest
+                // complete frame so latency stays < 25 ms and memory stays O(1).
+                let full_frames = pending.len() / frame_bytes;
+                let skip_bytes = (full_frames - 1) * frame_bytes;
+                if skip_bytes > 0 {
+                    pending.drain(..skip_bytes);
+                }
+                let bytes: Vec<u8> = pending.drain(..frame_bytes).collect();
+                let samples: Vec<f32> = bytes
+                    .chunks_exact(2)
+                    .map(|pair| i16::from_le_bytes([pair[0], pair[1]]) as f32 / 32768.0)
+                    .collect();
+                let bands = spectrum_bands(&samples, bars, SAMPLE_RATE);
+                let mut guard = slot.lock().unwrap_or_else(|poison| poison.into_inner());
+                guard.bands = bands;
+                guard.updated_at = Some(Instant::now());
             }
         }
     }
@@ -788,7 +867,7 @@ impl Drop for EventGuard {
 }
 
 #[cfg(target_os = "windows")]
-fn wasapi_capture_loop(stop: &AtomicBool, slot: &Mutex<Vec<f32>>, bars: usize) {
+fn wasapi_capture_loop(stop: &AtomicBool, slot: &Mutex<BandsSlot>, bars: usize) {
     use windows::Win32::Media::Audio::{
         AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
         AUDCLNT_STREAMFLAGS_LOOPBACK, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator,
@@ -813,7 +892,8 @@ fn wasapi_capture_loop(stop: &AtomicBool, slot: &Mutex<Vec<f32>>, bars: usize) {
         let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) else {
             return;
         };
-        let Ok(audio_client): Result<IAudioClient, _> = device.Activate(CLSCTX_ALL, None) else {
+        let Ok(mut audio_client): Result<IAudioClient, _> = device.Activate(CLSCTX_ALL, None)
+        else {
             return;
         };
         let Ok(mix_ptr) = audio_client.GetMixFormat() else {
@@ -849,7 +929,8 @@ fn wasapi_capture_loop(stop: &AtomicBool, slot: &Mutex<Vec<f32>>, bars: usize) {
 
         // Prefer event-driven WASAPI loopback (exact buffer-ready wakeups, no
         // 15.6 ms Windows timer quantization). Fall back to standard loopback
-        // if a virtual audio driver rejects EVENTCALLBACK.
+        // on a freshly activated IAudioClient if EVENTCALLBACK or SetEventHandle
+        // is rejected (avoids AUDCLNT_E_ALREADY_INITIALIZED).
         let mut event_guard: Option<EventGuard> = None;
         let event_init = CreateEventW(None, false, false, None)
             .ok()
@@ -871,7 +952,8 @@ fn wasapi_capture_loop(stop: &AtomicBool, slot: &Mutex<Vec<f32>>, bars: usize) {
         let init_ok = if let Some(guard) = event_init {
             event_guard = Some(guard);
             true
-        } else {
+        } else if let Ok(fresh_client) = device.Activate::<IAudioClient>(CLSCTX_ALL, None) {
+            audio_client = fresh_client;
             audio_client
                 .Initialize(
                     AUDCLNT_SHAREMODE_SHARED,
@@ -882,6 +964,8 @@ fn wasapi_capture_loop(stop: &AtomicBool, slot: &Mutex<Vec<f32>>, bars: usize) {
                     None,
                 )
                 .is_ok()
+        } else {
+            false
         };
         CoTaskMemFree(Some(mix_ptr as *const _));
         if !init_ok {
@@ -972,10 +1056,17 @@ fn wasapi_capture_loop(stop: &AtomicBool, slot: &Mutex<Vec<f32>>, bars: usize) {
                 }
                 let _ = capture_client.ReleaseBuffer(num_frames);
 
-                while pending.len() >= FRAME {
+                if pending.len() >= FRAME {
+                    let full_frames = pending.len() / FRAME;
+                    let skip_samples = (full_frames - 1) * FRAME;
+                    if skip_samples > 0 {
+                        pending.drain(..skip_samples);
+                    }
                     let samples: Vec<f32> = pending.drain(..FRAME).collect();
                     let bands = spectrum_bands(&samples, bars, sample_rate);
-                    *slot.lock().unwrap_or_else(|poison| poison.into_inner()) = bands;
+                    let mut guard = slot.lock().unwrap_or_else(|poison| poison.into_inner());
+                    guard.bands = bands;
+                    guard.updated_at = Some(Instant::now());
                 }
 
                 match capture_client.GetNextPacketSize() {
@@ -1191,5 +1282,64 @@ mod tests {
             let loaded: VisualizerSettings = serde_json::from_str(&json).expect("parse");
             assert_eq!(loaded.placement, placement);
         }
+    }
+
+    #[test]
+    fn select_monitor_prefers_running_monitor_over_suspended_default() {
+        let sources = "\
+0\talsa_output.pci.hdmi-stereo.monitor\tPipeWire\tfloat32le 2ch 48000Hz\tSUSPENDED
+1\talsa_output.pci.analog-stereo.monitor\tPipeWire\tfloat32le 2ch 48000Hz\tRUNNING
+2\talsa_input.usb-mic\tPipeWire\ts16le 1ch 48000Hz\tRUNNING
+";
+        let picked = select_monitor("alsa_output.pci.hdmi-stereo", sources).expect("monitor");
+        assert_eq!(picked, "alsa_output.pci.analog-stereo.monitor");
+
+        // Even if default sink is empty, a RUNNING .monitor is still accepted (never the mic).
+        let picked_no_default = select_monitor("", sources).expect("running monitor");
+        assert_eq!(picked_no_default, "alsa_output.pci.analog-stereo.monitor");
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn read_parec_skips_stale_silence_backlog_and_reacts_immediately_to_music() {
+        // Simulate 10 seconds of silence followed by 1 frame of a loud 440 Hz tone,
+        // delivered in 3528-byte parec chunks (40 ms @ 44.1 kHz s16le mono).
+        let silence_bytes = vec![0_u8; 44_100 * 2 * 2]; // 2 seconds of silence
+        let tone_bytes: Vec<u8> = (0..FRAME)
+            .flat_map(|i| {
+                let s = (std::f32::consts::TAU * 440.0 * i as f32 / SAMPLE_RATE).sin();
+                ((s * 20_000.0) as i16).to_le_bytes()
+            })
+            .collect();
+        let mut stream = Vec::with_capacity(silence_bytes.len() + tone_bytes.len());
+        stream.extend_from_slice(&silence_bytes);
+        stream.extend_from_slice(&tone_bytes);
+
+        let mut cursor = std::io::Cursor::new(stream);
+        let stop = AtomicBool::new(false);
+        let slot = Mutex::new(BandsSlot::default());
+        read_parec(&mut cursor, &stop, &slot, 32);
+
+        let guard = slot.lock().unwrap();
+        assert!(guard.updated_at.is_some());
+        assert!(
+            guard.bands.iter().any(|&v| v > 0.05),
+            "expected newest tone frame to win over earlier silence backlog, got {:?}",
+            guard.bands
+        );
+    }
+
+    #[test]
+    fn stale_bands_decay_to_zero_when_monitor_stream_pauses() {
+        let mut session = AudioSession::idle();
+        session.capture_bars = 24;
+        {
+            let mut guard = session.bands.lock().unwrap();
+            guard.bands = vec![0.8; 24];
+            guard.updated_at = Some(Instant::now() - Duration::from_secs(1));
+        }
+        let bands = session.raw_bands();
+        assert_eq!(bands.len(), 24);
+        assert!(bands.iter().all(|&v| v == 0.0));
     }
 }
