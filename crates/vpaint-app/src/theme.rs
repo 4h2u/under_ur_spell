@@ -182,7 +182,9 @@ pub(crate) fn install_ui_font(
         UiFont::DejaVuSans => "dejavu-sans",
         UiFont::ShipporiMincho => "shippori-mincho",
     };
-    if let Some(bytes) = custom_font.and_then(|path| std::fs::read(path).ok()) {
+    if let Some(bytes) =
+        custom_font.and_then(|path| vpaint_io::read_regular_file_capped(path, 32 * 1024 * 1024).ok())
+    {
         fonts.font_data.insert(
             "custom-ui-font".to_owned(),
             egui::FontData::from_owned(bytes).into(),

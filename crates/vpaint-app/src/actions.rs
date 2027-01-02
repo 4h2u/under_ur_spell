@@ -8217,11 +8217,22 @@ impl EditorApp {
                 }
             }
             FileDialog::LoadMacro => {
-                match std::fs::read_to_string(&path)
+                const MAX_MACRO_FILE_BYTES: u64 = 4 * 1024 * 1024;
+                const MAX_MACRO_STEPS: usize = 2_048;
+                match vpaint_io::read_regular_file_capped(&path, MAX_MACRO_FILE_BYTES)
                     .map_err(|e| e.to_string())
-                    .and_then(|raw| {
-                        serde_json::from_str::<vpaint_core::ActionMacro>(&raw)
+                    .and_then(|bytes| {
+                        serde_json::from_slice::<vpaint_core::ActionMacro>(&bytes)
                             .map_err(|e| e.to_string())
+                    })
+                    .and_then(|m| {
+                        if m.steps.len() > MAX_MACRO_STEPS {
+                            Err(format!(
+                                "Macro exceeds maximum allowed step count ({MAX_MACRO_STEPS})."
+                            ))
+                        } else {
+                            Ok(m)
+                        }
                     }) {
                     Ok(m) => {
                         self.krita_suite.macro_editing_idx = None;

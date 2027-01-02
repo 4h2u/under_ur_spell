@@ -109,10 +109,15 @@ fn load_psd_bytes(data: &[u8]) -> anyhow::Result<Document> {
                 .checked_mul(2)
                 .ok_or_else(|| anyhow::anyhow!("PSD: table overflow"))?;
             let table = data
-                .get(offset..offset + table_bytes)
+                .get(offset..offset.checked_add(table_bytes).ok_or_else(|| anyhow::anyhow!("PSD: table overflow"))?)
                 .ok_or_else(|| anyhow::anyhow!("PSD: missing RLE row table"))?;
             offset += table_bytes;
-            let mut output = Vec::with_capacity(total);
+            // PackBits expands at most 128x (2 bytes -> 128 bytes); reject impossible totals before allocating.
+            let remaining = data.len().saturating_sub(offset);
+            if remaining.saturating_mul(128) < total {
+                return Err(anyhow::anyhow!("PSD: truncated RLE payload"));
+            }
+            let mut output = Vec::with_capacity(total.min(256 * 1024));
             for row in 0..counts {
                 let length = u16::from_be_bytes([table[row * 2], table[row * 2 + 1]]) as usize;
                 let end = offset
@@ -151,17 +156,13 @@ fn load_psd_bytes(data: &[u8]) -> anyhow::Result<Document> {
 }
 
 pub fn load_psd(path: &Path) -> anyhow::Result<Document> {
-    let metadata = std::fs::metadata(path)?;
-    if metadata.len() > MAX_PROJECT_FILE_BYTES {
-        return Err(anyhow::anyhow!("PSD file exceeds the on-disk size limit"));
-    }
-    let file = std::fs::File::open(path)?;
-    let mut bytes = Vec::new();
-    file.take(MAX_PROJECT_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_PROJECT_FILE_BYTES as usize {
-        return Err(anyhow::anyhow!("PSD file exceeds the on-disk size limit"));
-    }
+    let bytes = match crate::limits::read_regular_file_capped(path, MAX_PROJECT_FILE_BYTES) {
+        Ok(b) => b,
+        Err(crate::error::IoError::ProjectTooLarge { .. }) => {
+            return Err(anyhow::anyhow!("PSD file exceeds the on-disk size limit"));
+        }
+        Err(err) => return Err(err.into()),
+    };
     let mut doc = load_psd_bytes(&bytes)?;
     doc.name = crate::image_io::document_name(path);
     Ok(doc)

@@ -1508,7 +1508,7 @@ impl Document {
         }
         self.layers = layers;
         self.active_path = vec![0];
-        self.next_layer_id = max_layer_id(&self.layers) + 1;
+        self.next_layer_id = max_layer_id(&self.layers).saturating_add(1).max(1);
         self.selection = None;
         true
     }
@@ -2186,7 +2186,7 @@ impl Document {
         self.selection = snapshot.selection;
         self.next_layer_id = snapshot
             .next_layer_id
-            .max(max_layer_id(&self.layers) + 1)
+            .max(max_layer_id(&self.layers).saturating_add(1))
             .max(1);
         self.name = snapshot.name;
         // Repair invalid DPI values from old/hand-written snapshots.

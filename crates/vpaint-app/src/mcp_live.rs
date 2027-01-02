@@ -2142,9 +2142,10 @@ fn run_live_listener_loop(
         {
             Ok(0) | Err(_) => continue,
             Ok(n) if n as u64 >= MAX_LIVE_IPC_LINE_BYTES && !line.ends_with('\n') => {
-                let err_val = serde_json::to_value(ToolResult::error(
-                    "Live IPC request exceeded maximum allowed size (4 MiB).",
-                ))
+                let err_val = serde_json::to_value(ToolResult::error(format!(
+                    "Live IPC request exceeded maximum allowed size ({} MiB).",
+                    MAX_LIVE_IPC_LINE_BYTES / (1024 * 1024)
+                )))
                 .unwrap_or_else(|_| json!({"content": [], "isError": true}));
                 let _ = write_json_line(&mut stream, &err_val);
                 continue;

@@ -156,7 +156,10 @@ pub fn list_workflows(dir: &Path) -> Vec<Workflow> {
     let mut workflows = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_file() {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
             continue;
         }
         let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -171,8 +174,9 @@ pub fn list_workflows(dir: &Path) -> Vec<Workflow> {
         {
             continue;
         }
-        let text = match fs::read_to_string(&path) {
-            Ok(t) => t,
+        const MAX_WORKFLOW_FILE_BYTES: u64 = 4 * 1024 * 1024;
+        let bytes = match vpaint_io::read_regular_file_capped(&path, MAX_WORKFLOW_FILE_BYTES) {
+            Ok(b) => b,
             Err(err) => {
                 eprintln!(
                     "vpaint: warning: skipping unreadable workflow `{}`: {err}",
@@ -181,7 +185,7 @@ pub fn list_workflows(dir: &Path) -> Vec<Workflow> {
                 continue;
             }
         };
-        let wf: Workflow = match serde_json::from_str(&text) {
+        let wf: Workflow = match serde_json::from_slice(&bytes) {
             Ok(w) => w,
             Err(err) => {
                 eprintln!(

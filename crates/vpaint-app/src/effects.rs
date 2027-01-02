@@ -3616,8 +3616,12 @@ impl EditorApp {
     }
 
     pub(crate) fn load_cube_lut_file(&mut self) {
-        let result = std::fs::read_to_string(self.cube_lut_params.path.trim())
+        let path = std::path::Path::new(self.cube_lut_params.path.trim());
+        let result = vpaint_io::read_regular_file_capped(path, 16 * 1024 * 1024)
             .map_err(|error| format!("LUT file: {error}"))
+            .and_then(|bytes| {
+                String::from_utf8(bytes).map_err(|error| format!("LUT file is not UTF-8: {error}"))
+            })
             .and_then(|text| vpaint_core::parse_cube_lut(&text));
         match result {
             Ok(lut) => {

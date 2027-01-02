@@ -107,7 +107,8 @@ enum OutputFormat {
 
 #[cfg(all(feature = "avif-pure", not(feature = "avif")))]
 fn has_avif_magic(path: &Path) -> bool {
-    let Ok(mut file) = File::open(path) else {
+    let Ok(mut file) = crate::limits::open_regular_file(path, crate::limits::MAX_PROJECT_FILE_BYTES)
+    else {
         return false;
     };
     let mut header = [0u8; 12];
@@ -163,7 +164,25 @@ pub fn load_image(path: &Path) -> anyhow::Result<Document> {
 }
 
 fn load_image_with_image_crate(path: &Path) -> anyhow::Result<Document> {
-    let dimensions_reader = open_supported_reader(path)?;
+    use std::io::{Seek, SeekFrom};
+
+    // Open once via `open_regular_file` and reuse the descriptor across header
+    // probing, decoding, and PNG ICC extraction to eliminate path TOCTOU and
+    // FIFO/device hangs.
+    let file = crate::limits::open_regular_file(path, crate::limits::MAX_PROJECT_FILE_BYTES)?;
+    let decode_file = file.try_clone().map_err(|source| IoError::ReadFile {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut icc_file = file.try_clone().map_err(|source| IoError::ReadFile {
+        path: path.to_path_buf(),
+        source,
+    })?;
+
+    let dimensions_reader = open_supported_reader_from_file(path, file)?;
+    let format = dimensions_reader.format().ok_or_else(|| IoError::UnsupportedFormat {
+        path: path.to_path_buf(),
+    })?;
     let (width, height) =
         dimensions_reader
             .into_dimensions()
@@ -174,8 +193,15 @@ fn load_image_with_image_crate(path: &Path) -> anyhow::Result<Document> {
     // Check the header before any pixel buffer is allocated.
     validate_dimensions(width, height)?;
 
-    let mut reader = open_supported_reader(path)?;
-    let is_png = reader.format() == Some(ImageFormat::Png);
+    let mut decode_reader = BufReader::new(decode_file);
+    decode_reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|source| IoError::ReadFile {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let mut reader = ImageReader::with_format(decode_reader, format);
+    let is_png = format == ImageFormat::Png;
     let mut limits = Limits::default();
     limits.max_image_width = Some(width);
     limits.max_image_height = Some(height);
@@ -196,8 +222,11 @@ fn load_image_with_image_crate(path: &Path) -> anyhow::Result<Document> {
     if is_png {
         // Best effort: an embedded ICC profile is converted to sRGB. Missing
         // liblcms2, malformed profiles or transform failures keep the pixels.
-        if let Some(profile) = crate::png_icc::read_icc_profile(path) {
-            let _ = vpaint_color::convert_to_srgb(&profile, &mut rgba);
+        if icc_file.seek(SeekFrom::Start(0)).is_ok() {
+            let mut icc_reader = BufReader::new(icc_file);
+            if let Some(profile) = crate::png_icc::read_icc_profile_from_reader(&mut icc_reader) {
+                let _ = vpaint_color::convert_to_srgb(&profile, &mut rgba);
+            }
         }
     }
     let surface = surface_from_rgba(width, height, rgba)?;
@@ -294,18 +323,19 @@ pub(crate) fn surface_from_rgba(
     })
 }
 
-fn open_supported_reader(path: &Path) -> anyhow::Result<ImageReader<BufReader<File>>> {
+fn open_supported_reader_from_file(
+    path: &Path,
+    file: File,
+) -> anyhow::Result<ImageReader<BufReader<File>>> {
     let path_buf = path.to_path_buf();
-    let reader = ImageReader::open(path)
-        .map_err(|source| IoError::ReadFile {
-            path: path_buf.clone(),
-            source,
-        })?
-        .with_guessed_format()
-        .map_err(|source| IoError::ReadFile {
-            path: path_buf.clone(),
-            source,
-        })?;
+    let mut reader = ImageReader::new(BufReader::new(file));
+    if let Ok(ext_format) = ImageFormat::from_path(path) {
+        reader.set_format(ext_format);
+    }
+    let reader = reader.with_guessed_format().map_err(|source| IoError::ReadFile {
+        path: path_buf.clone(),
+        source,
+    })?;
     match reader.format() {
         Some(format) if is_supported_import_format(format) => Ok(reader),
         _ => Err(IoError::UnsupportedFormat { path: path_buf }.into()),
@@ -524,7 +554,8 @@ fn uncompressed_dds_info(header: &[u8; DDS_FILE_HEADER_SIZE]) -> Option<Uncompre
 
 fn uncompressed_dds_header(path: &Path) -> Option<UncompressedDds> {
     let mut header = [0u8; DDS_FILE_HEADER_SIZE];
-    let mut file = File::open(path).ok()?;
+    let mut file =
+        crate::limits::open_regular_file(path, crate::limits::MAX_PROJECT_FILE_BYTES).ok()?;
     file.read_exact(&mut header).ok()?;
     uncompressed_dds_info(&header)
 }
@@ -537,10 +568,14 @@ fn dds_decode_error(path: &Path, error: std::io::Error) -> IoError {
 }
 
 fn load_uncompressed_dds(path: &Path) -> anyhow::Result<Document> {
-    let file = File::open(path).map_err(|source| IoError::ReadFile {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    let file = crate::limits::open_regular_file(path, crate::limits::MAX_PROJECT_FILE_BYTES)?;
+    let file_len = file
+        .metadata()
+        .map_err(|source| IoError::ReadFile {
+            path: path.to_path_buf(),
+            source,
+        })?
+        .len();
     let mut reader = BufReader::new(file);
     let mut header = [0u8; DDS_FILE_HEADER_SIZE];
     reader
@@ -557,7 +592,19 @@ fn load_uncompressed_dds(path: &Path) -> anyhow::Result<Document> {
     })?;
     validate_dimensions(info.width, info.height)?;
 
-    let expected = usize::try_from(surface_bytes(info.width, info.height)).unwrap_or(usize::MAX);
+    let payload_bytes = surface_bytes(info.width, info.height);
+    let required_bytes = (DDS_FILE_HEADER_SIZE as u64).saturating_add(payload_bytes);
+    if file_len < required_bytes {
+        return Err(dds_decode_error(
+            path,
+            std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "DDS file is shorter than declared pixel payload",
+            ),
+        )
+        .into());
+    }
+    let expected = usize::try_from(payload_bytes).unwrap_or(usize::MAX);
     let mut bgra = vec![0u8; expected];
     reader
         .read_exact(&mut bgra)

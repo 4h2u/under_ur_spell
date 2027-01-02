@@ -48,8 +48,8 @@ use crate::limits::{MAX_IMAGE_DIMENSION, MAX_PROJECT_FILE_BYTES, validate_docume
 /// artificial layer cap; the constant is kept for API compatibility.
 pub const MAX_PDN_LAYERS: u32 = 64;
 
-/// Decode cap handed to `jflib-img-pdn` (16384 × 16384 pixels).
-const PDN_MAX_PIXELS: u64 = MAX_IMAGE_DIMENSION as u64 * MAX_IMAGE_DIMENSION as u64;
+/// Decode cap handed to `jflib-img-pdn` (matches `MAX_DECODED_BYTES / 4` RGBA8 pixels).
+const PDN_MAX_PIXELS: u64 = crate::limits::MAX_DECODED_BYTES / 4;
 
 /// Whether `path` is a `.pdn` file (extension match, case-insensitive).
 pub(crate) fn is_pdn_path(path: &Path) -> bool {
@@ -135,38 +135,13 @@ pub fn save_pdn(doc: &Document, path: &Path) -> anyhow::Result<()> {
 }
 
 fn read_pdn_file(path: &Path) -> anyhow::Result<Vec<u8>> {
-    let metadata = fs::metadata(path).map_err(|source| IoError::ReadFile {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    if metadata.len() > MAX_PROJECT_FILE_BYTES {
-        return Err(IoError::PdnTooLarge {
-            path: path.to_path_buf(),
-            bytes: metadata.len(),
-            max: MAX_PROJECT_FILE_BYTES,
+    match crate::limits::read_regular_file_capped(path, MAX_PROJECT_FILE_BYTES) {
+        Ok(data) => Ok(data),
+        Err(IoError::ProjectTooLarge { path, bytes, max }) => {
+            Err(IoError::PdnTooLarge { path, bytes, max }.into())
         }
-        .into());
+        Err(err) => Err(err.into()),
     }
-    let file = fs::File::open(path).map_err(|source| IoError::ReadFile {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let mut data = Vec::new();
-    file.take(MAX_PROJECT_FILE_BYTES + 1)
-        .read_to_end(&mut data)
-        .map_err(|source| IoError::ReadFile {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    if data.len() as u64 > MAX_PROJECT_FILE_BYTES {
-        return Err(IoError::PdnTooLarge {
-            path: path.to_path_buf(),
-            bytes: data.len() as u64,
-            max: MAX_PROJECT_FILE_BYTES,
-        }
-        .into());
-    }
-    Ok(data)
 }
 
 fn convert_pdn_document(path: &Path, pdn: PdnDoc) -> anyhow::Result<Document> {
@@ -235,7 +210,16 @@ fn layer_rgba(sf: &GfxSurface, width: u32, height: u32, index: usize) -> Result<
         });
     }
     let stride = sf.stride as usize;
-    let row_bytes = width as usize * 4;
+    let row_bytes = (width as usize)
+        .checked_mul(4)
+        .ok_or_else(|| IoError::PdnFormat {
+            detail: format!("PDN layer {index} row byte length overflows"),
+        })?;
+    if stride < row_bytes {
+        return Err(IoError::PdnFormat {
+            detail: format!("PDN layer {index} stride ({stride}) is smaller than row width ({row_bytes})"),
+        });
+    }
     let needed = stride
         .checked_mul(height as usize)
         .filter(|needed| *needed <= sf.px.len())

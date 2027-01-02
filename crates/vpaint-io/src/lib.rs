@@ -86,7 +86,11 @@ pub use animation::{
 };
 pub use error::IoError;
 pub use image_io::{load_image, save_image, save_image_with_icc};
-pub use limits::{MAX_DECODED_BYTES, MAX_IMAGE_DIMENSION, MAX_PROJECT_FILE_BYTES};
+pub use limits::{
+    MAX_DECODED_BYTES, MAX_IMAGE_DIMENSION, MAX_NAME_BYTES, MAX_ORA_STACK_XML_BYTES,
+    MAX_PROJECT_ANIMATION_FRAMES, MAX_PROJECT_FILE_BYTES, MAX_PROJECT_LAYERS, MAX_PROJECT_TAGS,
+    open_regular_file, read_regular_file_capped,
+};
 pub use ora::load_ora;
 pub use pdf::{MAX_PDF_PAGE_POINTS, PdfOptions, PdfPageSize, save_pdf};
 pub use pdn::{MAX_PDN_LAYERS, load_pdn, save_pdn};

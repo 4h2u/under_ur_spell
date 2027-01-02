@@ -809,7 +809,8 @@ fn preview_from_surface(
 }
 
 fn decode_raster(path: &Path, max_side: u32) -> Result<RasterPreview, String> {
-    let file = std::fs::File::open(path).map_err(|err| format!("not readable: {err}"))?;
+    let file = vpaint_io::open_regular_file(path, vpaint_io::MAX_PROJECT_FILE_BYTES)
+        .map_err(|err| format!("not readable: {err}"))?;
     let mut reader = image::ImageReader::new(std::io::BufReader::new(file))
         .with_guessed_format()
         .map_err(|err| format!("Format not recognized: {err}"))?;
@@ -853,8 +854,8 @@ fn probe_raster_size(path: &Path) -> Option<(u32, u32)> {
     ) {
         return None;
     }
-    image::ImageReader::open(path)
-        .ok()?
+    let file = vpaint_io::open_regular_file(path, vpaint_io::MAX_PROJECT_FILE_BYTES).ok()?;
+    image::ImageReader::new(std::io::BufReader::new(file))
         .with_guessed_format()
         .ok()?
         .into_dimensions()

@@ -164,9 +164,13 @@ pub(crate) fn validate_png_file(path: &Path) -> Result<(), String> {
     if metadata.len() == 0 {
         return Err(format!("Scan file is empty: {}", path.display()));
     }
-    let bytes = std::fs::read(path)
+    use std::io::Read;
+    let mut file = vpaint_io::open_regular_file(path, vpaint_io::MAX_PROJECT_FILE_BYTES)
         .map_err(|err| format!("Scan file not readable ({}): {err}", path.display()))?;
-    if !bytes.starts_with(&PNG_SIGNATURE) {
+    let mut sig = [0u8; 8];
+    file.read_exact(&mut sig)
+        .map_err(|err| format!("Scan file not readable ({}): {err}", path.display()))?;
+    if sig != PNG_SIGNATURE {
         return Err(format!("Scan file is not a PNG: {}", path.display()));
     }
     Ok(())

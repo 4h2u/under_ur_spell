@@ -300,9 +300,17 @@ pub fn load_chain(source: &EffectSource) -> Result<Vec<ChainStep>, HeadlessError
             validate_workflow(&wf).map_err(HeadlessError::Recipe)
         }
         EffectSource::Recipe(path) => {
-            let text = fs::read_to_string(path).map_err(|error| {
+            const MAX_RECIPE_FILE_BYTES: u64 = 4 * 1024 * 1024;
+            let bytes =
+                vpaint_io::read_regular_file_capped(path, MAX_RECIPE_FILE_BYTES).map_err(|error| {
+                    HeadlessError::Input(format!(
+                        "cannot read recipe `{}`: {error} (check that the file exists and is readable)",
+                        path.display()
+                    ))
+                })?;
+            let text = String::from_utf8(bytes).map_err(|error| {
                 HeadlessError::Input(format!(
-                    "cannot read recipe `{}`: {error} (check that the file exists and is readable)",
+                    "recipe `{}` is not valid UTF-8: {error}",
                     path.display()
                 ))
             })?;

@@ -81,9 +81,17 @@ fn validate_frames(frames: &[Surface], delays_ms: &[u32]) -> anyhow::Result<(u32
 /// disposal methods, sub-frame offsets, and transparency are resolved into
 /// full-canvas RGBA surfaces.
 pub fn load_gif_animation(path: &Path) -> anyhow::Result<Vec<(Surface, u32)>> {
-    let file = File::open(path)?;
+    use image::{ImageDecoder, Limits};
+    let file = crate::limits::open_regular_file(path, crate::limits::MAX_PROJECT_FILE_BYTES)?;
     let reader = BufReader::new(file);
-    let decoder = GifDecoder::new(reader)?;
+    let mut decoder = GifDecoder::new(reader)?;
+    let (screen_w, screen_h) = decoder.dimensions();
+    validate_dimensions(screen_w, screen_h)?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(crate::limits::MAX_IMAGE_DIMENSION);
+    limits.max_image_height = Some(crate::limits::MAX_IMAGE_DIMENSION);
+    limits.max_alloc = Some(MAX_DECODED_BYTES);
+    decoder.set_limits(limits)?;
     let mut frames_out = Vec::new();
     let mut total_bytes: u64 = 0;
 
@@ -361,6 +369,11 @@ pub fn save_png_sequence(frames: &[Surface], dir: &Path, prefix: &str) -> anyhow
     }
     let prefix = prefix.trim();
     let prefix = if prefix.is_empty() { "frame" } else { prefix };
+    if prefix.contains('/') || prefix.contains('\\') || prefix.contains("..") || prefix.contains('\0') {
+        return Err(anyhow::anyhow!(
+            "PNG sequence: prefix must be a plain filename without path separators"
+        ));
+    }
     std::fs::create_dir_all(dir)?;
     for (index, surface) in frames.iter().enumerate() {
         let filename = format!("{prefix}_{:04}.png", index + 1);

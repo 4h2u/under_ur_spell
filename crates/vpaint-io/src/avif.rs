@@ -82,10 +82,7 @@ pub(crate) fn is_avif_magic(bytes: &[u8]) -> bool {
 pub(crate) fn load_avif_pure(path: &Path) -> anyhow::Result<Document> {
     use avif_decode::{Decoder, Image};
 
-    let bytes = fs::read(path).map_err(|source| IoError::ReadFile {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    let bytes = crate::limits::read_regular_file_capped(path, crate::limits::MAX_PROJECT_FILE_BYTES)?;
     let decode_err = |error: avif_decode::Error| IoError::DecodeImage {
         path: path.to_path_buf(),
         source: image::ImageError::Decoding(image::error::DecodingError::new(
@@ -93,10 +90,10 @@ pub(crate) fn load_avif_pure(path: &Path) -> anyhow::Result<Document> {
             error,
         )),
     };
-    let image = Decoder::from_avif(&bytes)
-        .map_err(decode_err)?
-        .to_image()
-        .map_err(decode_err)?;
+    let decoder = Decoder::from_avif(&bytes).map_err(decode_err)?;
+    let info = decoder.image_info();
+    validate_dimensions(info.width, info.height)?;
+    let image = decoder.to_image().map_err(decode_err)?;
 
     let (width, height) = match &image {
         Image::Rgb8(img) => (img.width(), img.height()),

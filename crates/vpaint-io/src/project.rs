@@ -449,6 +449,14 @@ fn load_project_inner(
             path: path.to_path_buf(),
             source,
         })?;
+    // Release raw JSON bytes before decoding PNG surfaces to avoid doubling peak RAM.
+    drop(data);
+    if header.name.len() > crate::limits::MAX_NAME_BYTES {
+        return Err(IoError::InvalidDocument {
+            reason: "project document name exceeds maximum length",
+        }
+        .into());
+    }
     let anim_in = header.animation.take();
     let version = header.version;
     let width = header.width;
@@ -467,6 +475,12 @@ fn load_project_inner(
             .into());
         }
     };
+    if top_surfaces > crate::limits::MAX_PROJECT_LAYERS {
+        return Err(IoError::InvalidDocument {
+            reason: "project exceeds maximum supported layer count",
+        }
+        .into());
+    }
     if let Some(ap) = active_path.as_deref()
         && !ap.is_empty()
     {
@@ -476,6 +490,18 @@ fn load_project_inner(
         && version == PROJECT_FILE_VERSION
         && let Some(anim) = anim_in
     {
+        if anim.frames.len() > crate::limits::MAX_PROJECT_ANIMATION_FRAMES {
+            return Err(IoError::InvalidDocument {
+                reason: "project exceeds maximum supported animation frame count",
+            }
+            .into());
+        }
+        if anim.tags.len() > crate::limits::MAX_PROJECT_TAGS {
+            return Err(IoError::InvalidDocument {
+                reason: "project exceeds maximum supported animation tag count",
+            }
+            .into());
+        }
         if !anim.frames.is_empty() {
             // Enforce cumulative MAX_DECODED_BYTES budget across top-level + all frames + masks
             // BEFORE decoding any frame PNGs so crafted multi-frame projects cannot OOM-kill.
@@ -486,6 +512,12 @@ fn load_project_inner(
                 }
                 let frame_surfaces: usize =
                     frame_in.layers.iter().map(count_entry_in_surfaces).sum();
+                if frame_surfaces > crate::limits::MAX_PROJECT_LAYERS {
+                    return Err(IoError::InvalidDocument {
+                        reason: "animation frame exceeds maximum supported layer count",
+                    }
+                    .into());
+                }
                 total_surfaces = total_surfaces.saturating_add(frame_surfaces);
                 validate_document(width, height, total_surfaces)?;
             }
@@ -520,6 +552,8 @@ fn load_project_inner(
                 .map(|mut tag| {
                     if tag.name.trim().is_empty() {
                         tag.name = "Tag".to_owned();
+                    } else if tag.name.len() > crate::limits::MAX_NAME_BYTES {
+                        tag.name = tag.name.chars().take(256).collect();
                     }
                     tag.start = tag.start.min(last_index);
                     tag.end = tag.end.min(last_index).max(tag.start);
@@ -683,29 +717,7 @@ pub fn save_project_with_animation(
 // ---------------------------------------------------------------------------
 
 fn read_project_bytes(path: &Path) -> anyhow::Result<Vec<u8>> {
-    let metadata = fs::metadata(path).map_err(|source| IoError::ReadFile {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    if metadata.len() > MAX_PROJECT_FILE_BYTES {
-        return Err(project_too_large(path, metadata.len()).into());
-    }
-    let file = fs::File::open(path).map_err(|source| IoError::ReadFile {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let mut data = Vec::new();
-    file.take(MAX_PROJECT_FILE_BYTES + 1)
-        .read_to_end(&mut data)
-        .map_err(|source| IoError::ReadFile {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    // Re-check after reading in case the file grew between `metadata` and `read`.
-    if data.len() as u64 > MAX_PROJECT_FILE_BYTES {
-        return Err(project_too_large(path, data.len() as u64).into());
-    }
-    Ok(data)
+    crate::limits::read_regular_file_capped(path, MAX_PROJECT_FILE_BYTES).map_err(Into::into)
 }
 
 fn project_too_large(path: &Path, bytes: u64) -> IoError {

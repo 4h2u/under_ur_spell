@@ -170,8 +170,14 @@ pub(crate) fn acquire(paths: &[PathBuf]) -> InstanceAcquire {
             if send_to_primary(&socket, paths).is_ok() {
                 return InstanceAcquire::Secondary;
             }
-            // Stale socket: remove it and bind again.
-            let _ = std::fs::remove_file(&socket);
+            // Stale socket: only remove if it is actually a Unix socket (never follow symlinks or delete regular files).
+            use std::os::unix::fs::FileTypeExt;
+            if std::fs::symlink_metadata(&socket)
+                .map(|m| m.file_type().is_socket())
+                .unwrap_or(false)
+            {
+                let _ = std::fs::remove_file(&socket);
+            }
             match bind_listener(&socket) {
                 Ok(listener) => InstanceAcquire::Primary(spawn_listener(listener, socket)),
                 Err(err) => {

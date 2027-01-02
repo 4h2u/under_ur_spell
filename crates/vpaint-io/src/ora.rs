@@ -107,29 +107,43 @@ fn entries(data: &[u8]) -> anyhow::Result<Vec<Entry>> {
     Ok(entries)
 }
 
-fn entry_data(data: &[u8], entry: &Entry) -> anyhow::Result<Vec<u8>> {
+fn entry_data(data: &[u8], entry: &Entry, max_bytes: u64) -> anyhow::Result<Vec<u8>> {
+    if entry.uncompressed_size as u64 > max_bytes {
+        return Err(anyhow::anyhow!(
+            "ORA: entry {} exceeds extraction budget",
+            entry.name
+        ));
+    }
     let offset = entry.local_offset;
-    if data.get(offset..offset + 4) != Some(b"PK\x03\x04") {
+    let sig_end = offset
+        .checked_add(4)
+        .ok_or_else(|| anyhow::anyhow!("ORA: local header overflow"))?;
+    if data.get(offset..sig_end) != Some(b"PK\x03\x04") {
         return Err(anyhow::anyhow!(
             "ORA: invalid local ZIP entry for {}",
             entry.name
         ));
     }
-    let name_len = u16_at(data, offset + 26)? as usize;
-    let extra_len = u16_at(data, offset + 28)? as usize;
-    let start = offset + 30 + name_len + extra_len;
+    let name_len = u16_at(data, offset.checked_add(26).ok_or_else(|| anyhow::anyhow!("ORA: header overflow"))?)? as usize;
+    let extra_len = u16_at(data, offset.checked_add(28).ok_or_else(|| anyhow::anyhow!("ORA: header overflow"))?)? as usize;
+    let start = offset
+        .checked_add(30)
+        .and_then(|v| v.checked_add(name_len))
+        .and_then(|v| v.checked_add(extra_len))
+        .ok_or_else(|| anyhow::anyhow!("ORA: entry start overflow"))?;
     let end = start
         .checked_add(entry.compressed_size)
         .ok_or_else(|| anyhow::anyhow!("ORA: entry overflow"))?;
     let compressed = data
         .get(start..end)
         .ok_or_else(|| anyhow::anyhow!("ORA: truncated entry {}", entry.name))?;
-    let mut output = Vec::with_capacity(entry.uncompressed_size);
+    // Never pre-allocate up to 1 GiB from an untrusted header field.
+    let mut output = Vec::with_capacity(entry.uncompressed_size.min(64 * 1024));
     match entry.compression {
         0 => output.extend_from_slice(compressed),
         8 => {
             DeflateDecoder::new(compressed)
-                .take(entry.uncompressed_size as u64 + 1)
+                .take((entry.uncompressed_size as u64).min(max_bytes).saturating_add(1))
                 .read_to_end(&mut output)?;
         }
         _ => return Err(anyhow::anyhow!("ORA: unsupported compression")),
@@ -190,17 +204,13 @@ fn blend_mode(value: &str) -> BlendMode {
 }
 
 pub fn load_ora(path: &Path) -> anyhow::Result<Document> {
-    let metadata = std::fs::metadata(path)?;
-    if metadata.len() > MAX_PROJECT_FILE_BYTES {
-        return Err(anyhow::anyhow!("ORA file exceeds the on-disk size limit"));
-    }
-    let file = std::fs::File::open(path)?;
-    let mut bytes = Vec::new();
-    file.take(MAX_PROJECT_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_PROJECT_FILE_BYTES as usize {
-        return Err(anyhow::anyhow!("ORA file exceeds the on-disk size limit"));
-    }
+    let bytes = match crate::limits::read_regular_file_capped(path, MAX_PROJECT_FILE_BYTES) {
+        Ok(b) => b,
+        Err(crate::error::IoError::ProjectTooLarge { .. }) => {
+            return Err(anyhow::anyhow!("ORA file exceeds the on-disk size limit"));
+        }
+        Err(err) => return Err(err.into()),
+    };
     let mut doc = load_ora_bytes(&bytes)?;
     doc.name = crate::image_io::document_name(path);
     Ok(doc)
@@ -212,11 +222,12 @@ fn load_ora_bytes(bytes: &[u8]) -> anyhow::Result<Document> {
         return Err(anyhow::anyhow!("ORA file exceeds the size limit"));
     }
     let entries = entries(bytes)?;
-    let stack = entries
+    let stack_entry = entries
         .iter()
         .find(|entry| entry.name == "stack.xml")
         .ok_or_else(|| anyhow::anyhow!("ORA: stack.xml missing"))?;
-    let stack = entry_data(bytes, stack)?;
+    let stack = entry_data(bytes, stack_entry, crate::limits::MAX_ORA_STACK_XML_BYTES)?;
+    let mut extracted_bytes = stack.len() as u64;
     let mut reader = Reader::from_reader(stack.as_slice());
     reader.config_mut().trim_text(true);
     let mut width = 0;
@@ -250,7 +261,14 @@ fn load_ora_bytes(bytes: &[u8]) -> anyhow::Result<Document> {
                         b"src" => source = Some(value.into_owned()),
                         b"name" => layer_name = value.into_owned(),
                         b"visibility" => visible = value != "hidden",
-                        b"opacity" => opacity = value.parse::<f32>().unwrap_or(1.0).clamp(0.0, 1.0),
+                        b"opacity" => {
+                            let parsed = value.parse::<f32>().unwrap_or(1.0);
+                            opacity = if parsed.is_finite() {
+                                parsed.clamp(0.0, 1.0)
+                            } else {
+                                1.0
+                            };
+                        }
                         b"composite-op" => blend = blend_mode(&value),
                         _ => {}
                     }
@@ -263,8 +281,11 @@ fn load_ora_bytes(bytes: &[u8]) -> anyhow::Result<Document> {
                 if layers.len() >= MAX_ORA_LAYERS {
                     return Err(anyhow::anyhow!("ORA: too many layers"));
                 }
+                let remaining_extract = MAX_DECODED_BYTES.saturating_sub(extracted_bytes);
+                let png_bytes = entry_data(bytes, entry, remaining_extract)?;
+                extracted_bytes = extracted_bytes.saturating_add(png_bytes.len() as u64);
                 let surface = decode_png(
-                    &entry_data(bytes, entry)?,
+                    &png_bytes,
                     MAX_DECODED_BYTES.saturating_sub(decoded_bytes),
                 )?;
                 decoded_bytes = decoded_bytes

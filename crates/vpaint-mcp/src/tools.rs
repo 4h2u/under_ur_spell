@@ -3243,8 +3243,11 @@ fn resolve_batch_chain(store: &SessionStore, args: &Value) -> Result<Vec<ChainSt
     }
 
     if let Some(rpath) = recipe_path {
-        let text = fs::read_to_string(rpath)
+        const MAX_RECIPE_FILE_BYTES: u64 = 4 * 1024 * 1024;
+        let bytes = vpaint_io::read_regular_file_capped(Path::new(rpath), MAX_RECIPE_FILE_BYTES)
             .map_err(|err| format!("failed to read recipe `{rpath}`: {err}"))?;
+        let text = String::from_utf8(bytes)
+            .map_err(|err| format!("recipe `{rpath}` is not valid UTF-8: {err}"))?;
         return parse_recipe(&text).map_err(|err| err.to_string());
     }
 

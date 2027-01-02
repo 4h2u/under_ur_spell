@@ -2549,6 +2549,7 @@ fn notify_update_complete(notice: &str) {
         let _ = std::process::Command::new("notify-send")
             .arg("--app-name")
             .arg("4nd3r_4r_sp3ll")
+            .arg("--")
             .arg("4nd3r_4r_sp3ll update")
             .arg(notice)
             .stdout(std::process::Stdio::null())
@@ -4916,6 +4917,9 @@ impl EditorApp {
             type Cache = std::collections::HashMap<std::path::PathBuf, (Option<std::time::SystemTime>, u64, Vec<u8>)>;
             static ICC_CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
             let meta = std::fs::metadata(path).map_err(|error| format!("{label}: {error}"))?;
+            if !meta.file_type().is_file() {
+                return Err(format!("{label}: path is not a regular file"));
+            }
             let modified = meta.modified().ok();
             let len = meta.len();
             let cache = ICC_CACHE.get_or_init(|| Mutex::new(Cache::new()));
@@ -4926,7 +4930,8 @@ impl EditorApp {
             {
                 return Ok(bytes.clone());
             }
-            let bytes = std::fs::read(path).map_err(|error| format!("{label}: {error}"))?;
+            let bytes = vpaint_io::read_regular_file_capped(path, 16 * 1024 * 1024)
+                .map_err(|error| format!("{label}: {error}"))?;
             if let Ok(mut guard) = cache.lock() {
                 if guard.len() > 16 {
                     guard.clear();

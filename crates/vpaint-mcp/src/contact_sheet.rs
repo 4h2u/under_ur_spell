@@ -766,7 +766,13 @@ pub fn encode_surface_png_base64(surface: &Surface) -> Result<String, String> {
 /// Decodes a base64-encoded image (raw base64 or `data:image/...;base64,...`)
 /// into an RGBA8 [`Surface`]. Supports PNG, JPEG, WebP, GIF, BMP, and TIFF.
 pub fn decode_image_base64(input: &str) -> Result<Surface, String> {
+    const MAX_BASE64_INPUT_BYTES: usize = 64 * 1024 * 1024;
     let trimmed = input.trim();
+    if trimmed.len() > MAX_BASE64_INPUT_BYTES {
+        return Err(format!(
+            "image_base64 exceeds maximum allowed length ({MAX_BASE64_INPUT_BYTES} bytes)"
+        ));
+    }
     let payload = if let Some(rest) = trimmed.strip_prefix("data:") {
         rest.split_once(";base64,")
             .map(|(_, b64)| b64)
@@ -781,12 +787,46 @@ pub fn decode_image_base64(input: &str) -> Result<Surface, String> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(clean)
         .map_err(|err| format!("invalid base64 image data: {err}"))?;
-    let dyn_img = image::load_from_memory(&bytes)
-        .map_err(|err| format!("failed to decode image bytes: {err}"))?;
-    let rgba = dyn_img.to_rgba8();
-    let (w, h) = rgba.dimensions();
+    let probe = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .map_err(|err| format!("failed to detect image format: {err}"))?;
+    let format = probe
+        .format()
+        .ok_or_else(|| "unsupported or unrecognized image format".to_owned())?;
+    let (w, h) = probe
+        .into_dimensions()
+        .map_err(|err| format!("invalid image header: {err}"))?;
     if w == 0 || h == 0 {
         return Err(format!("decoded image has zero dimension ({w}x{h})"));
+    }
+    if w > vpaint_io::MAX_IMAGE_DIMENSION || h > vpaint_io::MAX_IMAGE_DIMENSION {
+        return Err(format!(
+            "image dimensions {w}x{h} exceed maximum allowed ({})",
+            vpaint_io::MAX_IMAGE_DIMENSION
+        ));
+    }
+    let decoded_bytes = u64::from(w)
+        .checked_mul(u64::from(h))
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "image pixel buffer size overflows".to_owned())?;
+    if decoded_bytes > vpaint_io::MAX_DECODED_BYTES {
+        return Err(format!(
+            "image decoded size ({decoded_bytes} bytes) exceeds budget ({} bytes)",
+            vpaint_io::MAX_DECODED_BYTES
+        ));
+    }
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(&bytes), format);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(w);
+    limits.max_image_height = Some(h);
+    limits.max_alloc = Some(vpaint_io::MAX_DECODED_BYTES);
+    reader.limits(limits);
+    let dyn_img = reader
+        .decode()
+        .map_err(|err| format!("failed to decode image bytes: {err}"))?;
+    let rgba = dyn_img.into_rgba8();
+    if rgba.width() != w || rgba.height() != h {
+        return Err("image dimensions changed between header and decode".to_owned());
     }
     let mut surface = Surface::new(w, h, Rgba8::TRANSPARENT);
     for (dst, px) in surface.pixels_mut().iter_mut().zip(rgba.pixels()) {

@@ -67,8 +67,12 @@ pub(crate) fn embed_icc_profile(png: &[u8], profile: &[u8]) -> Option<Vec<u8>> {
 /// Returns `None` when the file is not a PNG, has no (usable) `iCCP` chunk or
 /// the profile exceeds the safety caps.
 pub(crate) fn read_icc_profile(path: &Path) -> Option<Vec<u8>> {
-    let file = File::open(path).ok()?;
+    let file = crate::limits::open_regular_file(path, crate::limits::MAX_PROJECT_FILE_BYTES).ok()?;
     let mut reader = BufReader::new(file);
+    read_icc_profile_from_reader(&mut reader)
+}
+
+pub(crate) fn read_icc_profile_from_reader<R: Read + Seek>(reader: &mut R) -> Option<Vec<u8>> {
     let mut signature = [0u8; 8];
     reader.read_exact(&mut signature).ok()?;
     if signature != PNG_SIGNATURE {
@@ -85,8 +89,15 @@ pub(crate) fn read_icc_profile(path: &Path) -> Option<Vec<u8>> {
             if length == 0 || u64::from(length) > MAX_COMPRESSED_ICC_BYTES {
                 return None;
             }
-            let mut data = vec![0u8; length as usize];
-            reader.read_exact(&mut data).ok()?;
+            let mut data = Vec::with_capacity((length as usize).min(64 * 1024));
+            reader
+                .by_ref()
+                .take(u64::from(length))
+                .read_to_end(&mut data)
+                .ok()?;
+            if data.len() != length as usize {
+                return None;
+            }
             return decode_iccp(&data);
         }
         // The profile must precede the image data; IEND ends the file.

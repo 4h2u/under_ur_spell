@@ -68,7 +68,17 @@ pub(crate) fn save_jxl(doc: &Document, path: &Path) -> anyhow::Result<()> {
     save_jxl_with(doc, path, &JxlTools::default())
 }
 
+fn safe_cli_path(path: &Path) -> std::path::PathBuf {
+    if path.is_relative() && path.to_string_lossy().starts_with('-') {
+        Path::new(".").join(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
 fn load_jxl_with(path: &Path, tools: &JxlTools) -> anyhow::Result<Document> {
+    // Reject FIFOs, devices, and oversized files before spawning external djxl.
+    let _ = crate::limits::open_regular_file(path, crate::limits::MAX_PROJECT_FILE_BYTES)?;
     // Same directory as the source so the temp file shares permissions/disk.
     let temp_png = TempPath::reserve(target_directory(path), "load", "png").map_err(|source| {
         IoError::ReadFile {
@@ -77,9 +87,11 @@ fn load_jxl_with(path: &Path, tools: &JxlTools) -> anyhow::Result<Document> {
         }
     })?;
 
+    let safe_in = safe_cli_path(path);
+    let safe_out = safe_cli_path(temp_png.path());
     run_tool(
         &tools.djxl,
-        &[path.as_os_str(), temp_png.path().as_os_str()],
+        &[safe_in.as_os_str(), safe_out.as_os_str()],
         path,
     )?;
 

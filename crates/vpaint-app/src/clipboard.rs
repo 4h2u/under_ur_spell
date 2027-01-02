@@ -255,8 +255,11 @@ impl ClipboardImage {
     }
 
     pub(crate) fn from_path(path: &Path) -> Option<Self> {
-        let reader = image::ImageReader::open(path)
-            .ok()?
+        use std::io::{Seek, SeekFrom};
+        let file =
+            vpaint_io::open_regular_file(path, vpaint_io::MAX_PROJECT_FILE_BYTES).ok()?;
+        let mut decode_file = file.try_clone().ok()?;
+        let reader = image::ImageReader::new(std::io::BufReader::new(file))
             .with_guessed_format()
             .ok()?;
         let format = reader.format()?;
@@ -264,10 +267,9 @@ impl ClipboardImage {
         if !Self::dimensions_within_budget(width as usize, height as usize) {
             return None;
         }
-        let mut reader = image::ImageReader::with_format(
-            std::io::BufReader::new(std::fs::File::open(path).ok()?),
-            format,
-        );
+        decode_file.seek(SeekFrom::Start(0)).ok()?;
+        let mut reader =
+            image::ImageReader::with_format(std::io::BufReader::new(decode_file), format);
         let mut limits = image::Limits::default();
         limits.max_image_width = Some(width);
         limits.max_image_height = Some(height);
@@ -324,10 +326,13 @@ pub(crate) fn decode_encoded_image_bytes(bytes: &[u8]) -> Result<ClipboardImage,
     if bytes.is_empty() {
         return Err("empty image clipboard payload".to_owned());
     }
-    let reader = image::ImageReader::new(Cursor::new(bytes))
+    let probe = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|err| format!("failed to detect clipboard image format: {err}"))?;
-    let (w, h) = reader
+    let format = probe
+        .format()
+        .ok_or_else(|| "unsupported clipboard image format".to_owned())?;
+    let (w, h) = probe
         .into_dimensions()
         .map_err(|err| format!("invalid clipboard image header: {err}"))?;
     let max_dim = vpaint_io::MAX_IMAGE_DIMENSION;
@@ -338,12 +343,22 @@ pub(crate) fn decode_encoded_image_bytes(bytes: &[u8]) -> Result<ClipboardImage,
         .checked_mul(u64::from(h))
         .and_then(|pixels| pixels.checked_mul(4))
         .ok_or_else(|| "clipboard image byte size overflow".to_owned())?;
-    if byte_count > vpaint_io::MAX_DECODED_BYTES as u64 {
+    if byte_count > vpaint_io::MAX_DECODED_BYTES {
         return Err("clipboard image exceeds decoded memory budget".to_owned());
     }
-    let decoded = image::load_from_memory(bytes)
+    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(w);
+    limits.max_image_height = Some(h);
+    limits.max_alloc = Some(vpaint_io::MAX_DECODED_BYTES);
+    reader.limits(limits);
+    let decoded = reader
+        .decode()
         .map_err(|err| format!("failed to decode clipboard image: {err}"))?
         .into_rgba8();
+    if decoded.width() != w || decoded.height() != h {
+        return Err("clipboard image dimensions changed between header and decode".to_owned());
+    }
     let width = decoded.width() as usize;
     let height = decoded.height() as usize;
     ClipboardImage::new(width, height, decoded.into_raw())
@@ -425,15 +440,30 @@ pub(crate) fn read_linux_external_clipboard_image() -> Option<ClipboardImage> {
 
     const IMAGE_MIMES: [&str; 4] = ["image/png", "image/webp", "image/jpeg", "image/bmp"];
 
+    const MAX_CLIPBOARD_BYTES: u64 = 64 * 1024 * 1024;
     let run_cmd = |program: &str, args: &[&str]| -> Option<Vec<u8>> {
-        let output = std::process::Command::new(program)
+        use std::io::Read;
+        let mut child = std::process::Command::new(program)
             .args(args)
             .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
-            .output()
+            .spawn()
             .ok()?;
-        if output.status.success() && !output.stdout.is_empty() {
-            Some(output.stdout)
+        let stdout = child.stdout.take()?;
+        let mut buf = Vec::new();
+        let read_ok = stdout
+            .take(MAX_CLIPBOARD_BYTES + 1)
+            .read_to_end(&mut buf)
+            .is_ok();
+        if buf.len() as u64 > MAX_CLIPBOARD_BYTES {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        let status = child.wait().ok()?;
+        if read_ok && status.success() && !buf.is_empty() {
+            Some(buf)
         } else {
             None
         }

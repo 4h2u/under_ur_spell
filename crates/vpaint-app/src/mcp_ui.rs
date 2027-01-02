@@ -1941,10 +1941,11 @@ impl EditorApp {
 }
 
 fn open_directory_in_file_manager(dir: &Path) -> Result<(), String> {
+    let target = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     #[cfg(target_os = "windows")]
     {
         std::process::Command::new("explorer")
-            .arg(dir)
+            .arg(&target)
             .spawn()
             .map(|_| ())
             .map_err(|err| format!("explorer failed: {err}"))
@@ -1952,7 +1953,8 @@ fn open_directory_in_file_manager(dir: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("open")
-            .arg(dir)
+            .arg("--")
+            .arg(&target)
             .spawn()
             .map(|_| ())
             .map_err(|err| format!("open failed: {err}"))
@@ -1960,7 +1962,7 @@ fn open_directory_in_file_manager(dir: &Path) -> Result<(), String> {
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         std::process::Command::new("xdg-open")
-            .arg(dir)
+            .arg(&target)
             .spawn()
             .map(|_| ())
             .map_err(|err| format!("xdg-open failed: {err}"))

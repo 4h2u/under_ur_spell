@@ -127,7 +127,17 @@ impl PluginEffect {
         if width == 0 || height == 0 {
             return Err(format!("Plugin \"{}\": empty image.", self.name));
         }
-        let expected = width as usize * height as usize * 4;
+        let expected = usize::try_from(width)
+            .ok()
+            .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+            .and_then(|px| px.checked_mul(4))
+            .filter(|&bytes| bytes as u64 <= vpaint_io::MAX_DECODED_BYTES)
+            .ok_or_else(|| {
+                format!(
+                    "Plugin \"{}\": image size {}×{} exceeds allowed buffer budget.",
+                    self.name, width, height
+                )
+            })?;
         if input.len() != expected {
             return Err(format!(
                 "Plugin \"{}\": buffer size {} does not match {}×{} RGBA.",
@@ -207,25 +217,35 @@ impl PluginHost {
         if let Some(data_home) = std::env::var_os("XDG_DATA_HOME")
             && !data_home.is_empty()
         {
-            return PathBuf::from(data_home).join("vpaint").join("plugins");
+            let p = PathBuf::from(data_home);
+            if p.is_absolute() {
+                return p.join("vpaint").join("plugins");
+            }
         }
         #[cfg(target_os = "windows")]
         if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA")
             && !local_app_data.is_empty()
         {
-            return PathBuf::from(local_app_data).join("vpaint").join("plugins");
+            let p = PathBuf::from(local_app_data);
+            if p.is_absolute() {
+                return p.join("vpaint").join("plugins");
+            }
         }
         if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
             && !home.is_empty()
         {
-            PathBuf::from(home)
-                .join(".local")
-                .join("share")
-                .join("vpaint")
-                .join("plugins")
-        } else {
-            PathBuf::from("plugins")
+            let p = PathBuf::from(home);
+            if p.is_absolute() {
+                return p
+                    .join(".local")
+                    .join("share")
+                    .join("vpaint")
+                    .join("plugins");
+            }
         }
+        // Empty path signals "no trusted absolute plugin directory available"
+        // (never fall back to a relative CWD `./plugins` directory).
+        PathBuf::new()
     }
 
     /// Plugin directory: portable mode (`<exe>/plugins`), otherwise XDG/HOME.
@@ -268,11 +288,19 @@ impl PluginHost {
     /// XDG_DATA_HOME must still find them.
     pub(crate) fn default_dirs_in(portable_root: Option<&Path>) -> Vec<PathBuf> {
         if let Some(root) = portable_root {
-            return vec![root.join("plugins")];
+            return if root.is_absolute() {
+                vec![root.join("plugins")]
+            } else {
+                Vec::new()
+            };
         }
-        let mut dirs = vec![Self::default_dir()];
+        let mut dirs = Vec::new();
+        let default = Self::default_dir();
+        if default.is_absolute() {
+            dirs.push(default);
+        }
         if let Some(installed) = Self::installed_share_dir() {
-            if !dirs.contains(&installed) {
+            if installed.is_absolute() && !dirs.contains(&installed) {
                 dirs.push(installed);
             }
         }
@@ -301,6 +329,27 @@ impl PluginHost {
     }
 
     fn load_dir_into(&mut self, dir: &Path) {
+        if !dir.is_absolute() {
+            return;
+        }
+        let Ok(dir_meta) = std::fs::symlink_metadata(dir) else {
+            return;
+        };
+        if !dir_meta.file_type().is_dir() {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Refuse to auto-load native shared libraries from a world-writable directory.
+            if dir_meta.permissions().mode() & 0o002 != 0 {
+                self.errors.push(PluginLoadError {
+                    path: dir.to_path_buf(),
+                    message: "Refusing to load plugins from a world-writable directory.".to_owned(),
+                });
+                return;
+            }
+        }
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
@@ -308,13 +357,24 @@ impl PluginHost {
             .filter_map(Result::ok)
             .map(|entry| entry.path())
             .filter(|path| {
-                path.is_file()
-                    && path
-                        .extension()
-                        .and_then(|ext| ext.to_str())
-                        .is_some_and(|ext| {
-                            ext.eq_ignore_ascii_case(std::env::consts::DLL_EXTENSION)
-                        })
+                let Ok(meta) = std::fs::symlink_metadata(path) else {
+                    return false;
+                };
+                if !meta.file_type().is_file() {
+                    return false;
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if meta.permissions().mode() & 0o002 != 0 {
+                        return false;
+                    }
+                }
+                path.extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case(std::env::consts::DLL_EXTENSION)
+                    })
             })
             .collect();
         paths.sort();
