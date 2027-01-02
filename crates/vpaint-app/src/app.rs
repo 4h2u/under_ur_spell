@@ -6289,16 +6289,17 @@ impl EditorApp {
             // Native TextEdit/DragValue keeps its own copy/cut/paste.
             return;
         }
-        if !self.any_effect_or_ai_dialog_open()
+        let shape_editing = matches!(self.drag, Some(DragState::Shape { .. }))
+            || self.floating_shape.is_some()
+            || (self.tool == Tool::FreeformShape && !self.freeform_points.is_empty());
+        if !self.any_non_text_dialog_open()
             && !self.show_text_dialog
-            && self.dialog.is_none()
+            && !shape_editing
+            && self.active_ai_lock_on_current_session().is_none()
             && self.try_trigger_macro_hotkey(ctx)
         {
             return;
         }
-        let shape_editing = matches!(self.drag, Some(DragState::Shape { .. }))
-            || self.floating_shape.is_some()
-            || (self.tool == Tool::FreeformShape && !self.freeform_points.is_empty());
         if shape_editing {
             let toggle = ctx.input(|input| {
                 if !input.modifiers.ctrl && !input.modifiers.command && !input.modifiers.alt {

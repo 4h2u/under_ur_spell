@@ -1506,6 +1506,101 @@ impl super::app::EditorApp {
                             ui.close_menu();
                         }
                     });
+                    ui.menu_button("Macros", |ui| {
+                        if crate::theme::button(ui, "Macro Recorder & Custom Hotkeys…").clicked() {
+                            self.krita_suite.show_macro_recorder = true;
+                            ui.close_menu();
+                        }
+                        let is_rec = self.krita_suite.macro_recording;
+                        let rec_label = if is_rec {
+                            format!(
+                                "■ Stop Recording ({} step{})",
+                                self.krita_suite.macro_steps.len(),
+                                if self.krita_suite.macro_steps.len() == 1 {
+                                    ""
+                                } else {
+                                    "s"
+                                }
+                            )
+                        } else {
+                            "● Start Recording".to_owned()
+                        };
+                        if crate::theme::button(ui, rec_label).clicked() {
+                            if is_rec {
+                                self.stop_macro_recording();
+                            } else {
+                                self.start_macro_recording();
+                            }
+                            ui.close_menu();
+                        }
+                        if !self.krita_suite.macro_steps.is_empty()
+                            && crate::theme::button(
+                                ui,
+                                format!("▶ Run Draft ({} steps)", self.krita_suite.macro_steps.len()),
+                            )
+                            .clicked()
+                        {
+                            let steps = self.krita_suite.macro_steps.clone();
+                            self.execute_macro_steps("Draft", &steps);
+                            ui.close_menu();
+                        }
+                        if !self.saved_macros.is_empty() {
+                            ui.separator();
+                            let saved: Vec<(String, Option<String>, Vec<vpaint_core::MacroStep>)> =
+                                self.saved_macros
+                                    .iter()
+                                    .map(|m| {
+                                        (
+                                            m.name.clone(),
+                                            m.hotkey.as_ref().map(|h| h.format_label()),
+                                            m.steps.clone(),
+                                        )
+                                    })
+                                    .collect();
+                            for (name, hotkey, steps) in saved {
+                                let label = match hotkey {
+                                    Some(hk) if !hk.is_empty() => format!("▶ {name}   [{hk}]"),
+                                    _ => format!("▶ {name}"),
+                                };
+                                if crate::theme::button(ui, label).clicked() {
+                                    self.execute_macro_steps(&name, &steps);
+                                    ui.close_menu();
+                                }
+                            }
+                        }
+                    });
+                    if self.krita_suite.macro_recording {
+                        ui.add_space(6.0);
+                        let count = self.krita_suite.macro_steps.len();
+                        let rec_red = egui::Color32::from_rgb(240, 86, 86);
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(format!("● REC ({count})"))
+                                        .small()
+                                        .strong()
+                                        .color(rec_red),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_text("Macro recording active — click to open Macro Recorder")
+                            .clicked()
+                        {
+                            self.krita_suite.show_macro_recorder = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("■ Stop").small().color(rec_red),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_text("Stop macro recording")
+                            .clicked()
+                        {
+                            self.stop_macro_recording();
+                        }
+                    }
                     if let Some(bridge) = &self.mcp_live {
                         let last = bridge.last_tool.as_deref().unwrap_or("none yet");
                         ui.add_space(6.0);

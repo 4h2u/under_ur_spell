@@ -579,8 +579,10 @@ impl EditorApp {
         self.paste_move_pending = false;
         self.pending_crop = None;
         self.gradient_preview = None;
-        self.history
-            .begin_transition_labeled(self.doc.snapshot(), label);
+        if !self.krita_suite.macro_replaying {
+            self.history
+                .begin_transition_labeled(self.doc.snapshot(), label);
+        }
         self.dirty = true;
         self.gpu_dirty = true;
         // Every non-brush mutation invalidates the partial upload.
@@ -748,6 +750,10 @@ impl EditorApp {
             Some(snapshot) => {
                 self.doc.restore(snapshot);
                 self.sync_edit_layer_mask();
+                if self.krita_suite.macro_recording {
+                    self.krita_suite.macro_steps.pop();
+                    self.refresh_macro_record_snapshot();
+                }
                 if let Some(tag) = anim_tag
                     && let Some(tr) = self.animation_history.get(&tag).cloned()
                 {
@@ -802,6 +808,9 @@ impl EditorApp {
             Some(snapshot) => {
                 self.doc.restore(snapshot);
                 self.sync_edit_layer_mask();
+                if self.krita_suite.macro_recording {
+                    self.refresh_macro_record_snapshot();
+                }
                 if let Some(tag) = anim_tag
                     && let Some(tr) = self.animation_history.get(&tag).cloned()
                 {
@@ -4525,6 +4534,9 @@ impl EditorApp {
                 self.record_before_labeled("Deselect");
             }
             self.doc.set_selection(None);
+            self.record_macro_step(vpaint_core::MacroStep::SelectionAction(
+                vpaint_core::MacroSelectionAction::Deselect,
+            ));
             self.status = "Selection cleared".to_owned();
         }
     }
@@ -4540,6 +4552,13 @@ impl EditorApp {
             self.status = "Everything is already selected.".to_owned();
             return;
         }
+        if self.krita_suite.macro_replaying {
+            self.doc.select_all();
+            self.dirty = true;
+            self.gpu_dirty = true;
+            self.status = "Everything selected".to_owned();
+            return;
+        }
         if apply_selection_change_with_history(
             &mut self.doc,
             &mut self.history,
@@ -4551,6 +4570,9 @@ impl EditorApp {
         ) {
             self.dirty = true;
             self.gpu_dirty = true;
+            self.record_macro_step(vpaint_core::MacroStep::SelectionAction(
+                vpaint_core::MacroSelectionAction::SelectAll,
+            ));
             self.status = "Everything selected".to_owned();
         }
     }
@@ -4562,6 +4584,14 @@ impl EditorApp {
         self.paste_transform = None;
         self.paste_drag = None;
         self.paste_move_pending = false;
+        if self.krita_suite.macro_replaying {
+            if self.doc.invert_selection() {
+                self.dirty = true;
+                self.gpu_dirty = true;
+                self.status = "Selection inverted".to_owned();
+            }
+            return;
+        }
         if apply_selection_change_with_history(
             &mut self.doc,
             &mut self.history,
@@ -4570,6 +4600,9 @@ impl EditorApp {
         ) {
             self.dirty = true;
             self.gpu_dirty = true;
+            self.record_macro_step(vpaint_core::MacroStep::SelectionAction(
+                vpaint_core::MacroSelectionAction::InvertSelection,
+            ));
             self.status = "Selection inverted".to_owned();
         } else {
             self.status = "Invert selection: no change.".to_owned();
@@ -5154,6 +5187,9 @@ impl EditorApp {
         match path.as_slice() {
             [top] => {
                 if self.doc.remove_layer(*top) {
+                    self.record_macro_step(vpaint_core::MacroStep::LayerAction(
+                        vpaint_core::MacroLayerAction::DeleteLayer,
+                    ));
                     self.status = "Layer deleted".to_owned();
                 }
             }
@@ -5164,10 +5200,14 @@ impl EditorApp {
                     group.children_mut().remove(*child);
                 }
                 self.doc.set_active_path(&[*top]);
+                self.record_macro_step(vpaint_core::MacroStep::LayerAction(
+                    vpaint_core::MacroLayerAction::DeleteLayer,
+                ));
                 self.status = "Group child deleted".to_owned();
             }
             _ => {}
         }
+        self.sync_edit_layer_mask();
     }
 
     pub(crate) fn duplicate_active_layer(&mut self) {
@@ -5180,6 +5220,9 @@ impl EditorApp {
         self.clear_collapsed_groups();
         if let Some(new_index) = self.doc.duplicate_layer(path[0]) {
             self.doc.set_active_index(new_index);
+            self.record_macro_step(vpaint_core::MacroStep::LayerAction(
+                vpaint_core::MacroLayerAction::DuplicateLayer,
+            ));
             self.status = "Layer duplicated".to_owned();
         }
     }
