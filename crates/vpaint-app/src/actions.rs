@@ -6509,26 +6509,32 @@ impl EditorApp {
             Ok((doc, anim)) => {
                 self.discard_live_effect_preview();
                 self.close_transient_dialogs();
+                self.cancel_canvas_transients();
+                self.cancel_smart_select_session();
+                self.cancel_ai_jobs_for_session(self.active_session_id);
+                self.gpu.invalidate_document_cache();
                 self.doc = doc;
                 self.history = self.fresh_history();
                 self.session_action_history.clear();
                 self.session_action_redo.clear();
-                self.refresh_macro_record_snapshot();
                 self.path = Some(path.clone());
                 self.dirty = false;
                 self.gpu_dirty = true;
                 self.fit_pending = true;
-                self.stroke = None;
-                self.drag = None;
+                self.edit_layer_mask = false;
+                self.collapsed_groups.clear();
                 self.ai_zone = None;
                 self.ai_zone_lock_layer = false;
                 self.paste_transform = None;
+                self.paste_move_pending = false;
+                self.pending_paste = None;
                 self.floating_shape = None;
                 self.clear_partial_upload();
+                self.apply_loaded_animation(anim, &path);
                 self.sync_active_session_metadata();
+                self.refresh_macro_record_snapshot();
                 self.error = None;
                 self.status = format!("Opened: {}", path.display());
-                self.apply_loaded_animation(anim, &path);
                 self.remember_recent(&path);
             }
             Err(err) => {
@@ -6538,6 +6544,57 @@ impl EditorApp {
         }
     }
 
+    /// Settles uncommitted previews and floating edits before saving so temporary
+    /// preview pixels are never baked into disk files and `dirty` stays consistent.
+    fn settle_transients_before_save(&mut self) -> bool {
+        if self.stroke.is_some()
+            || self.drag.is_some()
+            || self.pencil_last.is_some()
+            || self.clone_stroke.is_some()
+            || self.recolor_stroke.is_some()
+        {
+            self.status = "Finish the active stroke/drag before saving.".to_owned();
+            return false;
+        }
+        self.animation_playing = false;
+        self.discard_live_effect_preview();
+        self.cancel_gradient_preview();
+        self.commit_paste_transform();
+        self.commit_shape();
+        true
+    }
+
+    fn build_session_project_animation(
+        frames: &[crate::app::AnimationFrame],
+        active_index: usize,
+        fps: u32,
+        looped: bool,
+        tags: &[vpaint_io::ProjectAnimationTag],
+    ) -> Option<vpaint_io::ProjectAnimation> {
+        let has_meta = frames.len() >= 2
+            || (frames.len() == 1
+                && (fps != 10
+                    || !looped
+                    || !tags.is_empty()
+                    || frames[0].delay_ms != 100));
+        if !has_meta {
+            return None;
+        }
+        Some(vpaint_io::ProjectAnimation {
+            frames: frames
+                .iter()
+                .map(|frame| vpaint_io::ProjectAnimationFrame {
+                    document: frame.document.clone(),
+                    delay_ms: frame.delay_ms,
+                })
+                .collect(),
+            active_index: active_index.min(frames.len().saturating_sub(1)),
+            fps,
+            looped,
+            tags: tags.to_vec(),
+        })
+    }
+
     pub(crate) fn save_current(&mut self) {
         match self.path.clone() {
             Some(path) => self.save_to(&path),
@@ -6545,17 +6602,31 @@ impl EditorApp {
         }
     }
 
-    /// Saves every tab that has a path and unsaved changes.
+    /// Saves every tab that has a path and unsaved changes, preserving each tab's
+    /// multi-frame animation and without baking live previews or resetting zoom/pan.
     ///
-    /// Unnamed tabs are skipped and counted; errors are
-    /// collected without aborting. No history change.
+    /// Unnamed tabs are skipped and counted; errors are collected without aborting.
     pub(crate) fn save_all(&mut self) {
-        self.stash_active_session();
+        if !self.settle_transients_before_save() {
+            return;
+        }
+        self.sync_animation_frame();
+        // Snapshot active tab into `self.sessions[self.active_session]` without
+        // forcing `fit_pending = true` or cancelling live tools on reload.
+        let active_snapshot = self.snapshot_active_session();
+        if let Some(slot) = self.sessions.get_mut(self.active_session) {
+            *slot = active_snapshot;
+        } else {
+            self.sessions.push(active_snapshot);
+            self.active_session = self.sessions.len().saturating_sub(1);
+        }
+
         let mut saved = 0usize;
         let mut skipped = 0usize;
         let mut failed = 0usize;
         let mut errors: Vec<String> = Vec::new();
         let mut recently_saved: Vec<PathBuf> = Vec::new();
+        let gif_options = self.gif_export_options();
         for index in 0..self.sessions.len() {
             if !self.sessions[index].dirty {
                 continue;
@@ -6564,7 +6635,34 @@ impl EditorApp {
                 skipped += 1;
                 continue;
             };
-            match write_document_to_with_icc(&self.sessions[index].doc, &path, self.export_icc) {
+            let write_result = if is_project_path(&path) {
+                let s = &self.sessions[index];
+                let anim = Self::build_session_project_animation(
+                    &s.animation_frames,
+                    s.animation_index,
+                    s.animation_fps,
+                    s.animation_looped,
+                    &s.animation_tags,
+                );
+                vpaint_io::save_project_with_animation(&s.doc, anim.as_ref(), &path)
+            } else if is_gif_path(&path) && self.sessions[index].animation_frames.len() >= 2 {
+                let s = &self.sessions[index];
+                let frames: Vec<Surface> = s
+                    .animation_frames
+                    .iter()
+                    .map(|frame| frame.document.composite())
+                    .collect();
+                let delays: Vec<u32> = s
+                    .animation_frames
+                    .iter()
+                    .map(|frame| frame.delay_ms)
+                    .collect();
+                vpaint_io::save_gif_animation_with_options(&frames, &delays, &path, &gif_options)
+                    .map(|_| ())
+            } else {
+                write_document_to_with_icc(&self.sessions[index].doc, &path, self.export_icc)
+            };
+            match write_result {
                 Ok(()) => {
                     let session = &mut self.sessions[index];
                     session.dirty = false;
@@ -6582,8 +6680,11 @@ impl EditorApp {
                 }
             }
         }
-        // Load the active working fields from the (possibly updated) session.
-        self.load_active_session();
+        // Sync dirty flag & name back into active working fields without resetting zoom/pan.
+        if let Some(active) = self.sessions.get(self.active_session) {
+            self.dirty = active.dirty;
+            self.doc.name = active.doc.name.clone();
+        }
         for path in &recently_saved {
             self.remember_recent(path);
         }
@@ -6597,25 +6698,20 @@ impl EditorApp {
     }
 
     pub(crate) fn save_to(&mut self, path: &Path) {
-        self.discard_live_effect_preview();
+        if !self.settle_transients_before_save() {
+            return;
+        }
         let mut saved_gif_bytes = None;
-        let result = if is_project_path(path) && self.animation_frames.len() >= 2 {
+        let result = if is_project_path(path) {
             self.sync_animation_frame();
-            let anim = vpaint_io::ProjectAnimation {
-                frames: self
-                    .animation_frames
-                    .iter()
-                    .map(|frame| vpaint_io::ProjectAnimationFrame {
-                        document: frame.document.clone(),
-                        delay_ms: frame.delay_ms,
-                    })
-                    .collect(),
-                active_index: self.animation_index,
-                fps: self.animation_fps,
-                looped: self.animation_looped,
-                tags: self.animation_tags.clone(),
-            };
-            vpaint_io::save_project_with_animation(&self.doc, Some(&anim), path)
+            let anim = Self::build_session_project_animation(
+                &self.animation_frames,
+                self.animation_index,
+                self.animation_fps,
+                self.animation_looped,
+                &self.animation_tags,
+            );
+            vpaint_io::save_project_with_animation(&self.doc, anim.as_ref(), path)
         } else if is_gif_path(path) && self.animation_frames.len() >= 2 {
             self.sync_animation_frame();
             let frames: Vec<Surface> = self
@@ -6666,6 +6762,8 @@ impl EditorApp {
     }
 
     pub(crate) fn export_to(&mut self, path: &Path) {
+        self.discard_live_effect_preview();
+        self.cancel_gradient_preview();
         match vpaint_io::save_image(&self.doc, path) {
             Ok(()) => {
                 self.error = None;
@@ -6867,9 +6965,31 @@ impl EditorApp {
         self.open_dialog(FileDialog::Export);
     }
 
+    pub(crate) fn prefers_project_extension(&self) -> bool {
+        if self
+            .path
+            .as_deref()
+            .is_some_and(is_project_path)
+        {
+            return true;
+        }
+        self.doc.total_layer_count() > 1
+            || self.animation_frames.len() >= 2
+            || self.doc.layers().iter().any(|l| {
+                l.is_group()
+                    || l.mask.is_some()
+                    || l.adjustment.is_some()
+                    || l.alpha_lock
+                    || l.greyout
+            })
+    }
+
     fn default_save_path(&self) -> String {
-        // Save As starts as PNG by request; project/PDN remain selectable in
-        // the format dropdown of the dialog.
+        let ext = if self.prefers_project_extension() {
+            "vpaint"
+        } else {
+            "png"
+        };
         match &self.path {
             Some(path) => {
                 let stem = path
@@ -6877,9 +6997,9 @@ impl EditorApp {
                     .map(|stem| stem.to_string_lossy().into_owned())
                     .unwrap_or_else(|| sanitize_stem(&self.doc.name));
                 let dir = path.parent().unwrap_or_else(|| Path::new(""));
-                dir.join(format!("{stem}.png")).display().to_string()
+                dir.join(format!("{stem}.{ext}")).display().to_string()
             }
-            None => format!("{}.png", sanitize_stem(&self.doc.name)),
+            None => format!("{}.{ext}", sanitize_stem(&self.doc.name)),
         }
     }
 
@@ -8294,7 +8414,7 @@ impl EditorApp {
         self.show_batch_dialog = false;
     }
 
-    fn sync_animation_frame(&mut self) {
+    pub(crate) fn sync_animation_frame(&mut self) {
         self.discard_live_effect_preview();
         if let Some(frame) = self.animation_frames.get_mut(self.animation_index) {
             frame.document = self.doc.clone();
@@ -8339,7 +8459,7 @@ impl EditorApp {
         }
     }
 
-    fn apply_loaded_animation(&mut self, anim: Option<LoadedAnimation>, path: &Path) {
+    pub(crate) fn apply_loaded_animation(&mut self, anim: Option<LoadedAnimation>, path: &Path) {
         self.animation_playing = false;
         self.animation_thumbs.clear();
         self.animation_thumbnails_dirty = true;
@@ -9401,13 +9521,24 @@ impl EditorApp {
         if let Some(path) = &self.path {
             return next_copy_path(path);
         }
-        let base = crate::app::home_dir().join(format!("{}.png", sanitize_stem(&self.doc.name)));
+        let ext = if self.prefers_project_extension() {
+            "vpaint"
+        } else {
+            "png"
+        };
+        let base = crate::app::home_dir().join(format!("{}.{ext}", sanitize_stem(&self.doc.name)));
         next_copy_path(&base)
     }
 
-    /// Speichert als automatisch freien Namensvetter (`original(1).png`, ...)
+    /// Saves as an automatically unique sibling (`original(1).vpaint`/`.png`, ...)
     /// and then continues the pending action (quit/tab/open).
     pub(crate) fn save_copy_then_continue(&mut self, ctx: &egui::Context) {
+        if let Some(PendingAction::CloseTab(target)) = self.pending
+            && target != self.active_session
+            && target < self.sessions.len()
+        {
+            self.switch_session(target);
+        }
         let path = self.copy_save_path();
         self.save_to(&path);
         if self.error.is_none() && !self.dirty {
@@ -9417,15 +9548,56 @@ impl EditorApp {
 
     /// “Save and continue” in the confirmation dialog.
     pub(crate) fn save_then_continue(&mut self, ctx: &egui::Context) {
-        if self.path.is_some() {
-            self.save_current();
-            if self.error.is_none() && !self.dirty {
-                self.perform_pending(ctx);
+        match self.pending.clone() {
+            Some(PendingAction::CloseTab(target)) => {
+                if target != self.active_session && target < self.sessions.len() {
+                    self.switch_session(target);
+                }
+                if self.path.is_some() {
+                    self.save_current();
+                    if self.error.is_none() && !self.dirty {
+                        self.perform_pending(ctx);
+                    }
+                } else {
+                    self.pending = None;
+                    self.save_as_dialog();
+                    self.status = "Please save first; then close the tab again.".to_owned();
+                }
             }
-        } else {
-            self.pending = None;
-            self.save_as_dialog();
-            self.status = "Please save first; then trigger the action again.".to_owned();
+            Some(PendingAction::Quit) => {
+                // Save every dirty tab that already has a path; never silently discard other tabs.
+                self.save_all();
+                if self.error.is_some() {
+                    return;
+                }
+                if !self.any_dirty_session() {
+                    self.perform_pending(ctx);
+                } else {
+                    // Focus the first remaining dirty untitled tab so the user can save it.
+                    if let Some(idx) = self.sessions.iter().position(|s| s.dirty) {
+                        if idx != self.active_session {
+                            self.switch_session(idx);
+                        }
+                    }
+                    self.pending = None;
+                    self.save_as_dialog();
+                    self.status =
+                        "Saved named tabs — please save this unnamed tab, then quit again."
+                            .to_owned();
+                }
+            }
+            _ => {
+                if self.path.is_some() {
+                    self.save_current();
+                    if self.error.is_none() && !self.dirty {
+                        self.perform_pending(ctx);
+                    }
+                } else {
+                    self.pending = None;
+                    self.save_as_dialog();
+                    self.status = "Please save first; then trigger the action again.".to_owned();
+                }
+            }
         }
     }
 }
@@ -18189,6 +18361,88 @@ mod tests {
         }
         vpaint_io::save_image(&app.doc, std::path::Path::new(&out_path))
             .expect("save wet edges audit PNG");
+    }
+
+    #[test]
+    fn vpaint_save_load_causal_chains_per_tab_animation_save_all_and_transients() {
+        let dir = std::env::temp_dir().join(format!(
+            "vpaint_save_audit_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let anim_path = dir.join("anim.vpaint");
+
+        // 1. Create a 2-frame animated project in Tab 0 and save it.
+        let mut app = EditorApp::test_new(Document::new(8, 8));
+        app.doc.active_layer_mut().surface.fill(Rgba8::RED);
+        app.add_animation_frame();
+        app.doc.active_layer_mut().surface.fill(Rgba8::BLUE);
+        app.animation_fps = 18;
+        app.save_to(&anim_path);
+        assert!(app.error.is_none());
+        assert!(!app.dirty);
+        assert_eq!(app.animation_frames.len(), 2);
+
+        // 2. Open a second tab (static 1-frame doc), switch back to Tab 0 -> animation MUST survive!
+        app.new_empty_tab();
+        assert_eq!(app.animation_frames.len(), 1);
+        app.switch_session(0);
+        assert_eq!(
+            app.animation_frames.len(),
+            2,
+            "Tab 0 must keep its 2 animation frames after switching to/from another tab"
+        );
+        assert_eq!(app.animation_fps, 18);
+
+        // 3. Save All on a dirty animated tab preserves all frames and does not bake live preview.
+        app.doc.active_layer_mut().surface.fill(Rgba8::GREEN);
+        app.dirty = true;
+        let orig_zoom = 2.5;
+        app.zoom = orig_zoom;
+        app.fit_pending = false;
+        // Simulate an active live effect preview on top of the green surface.
+        app.live_effect_preview = Some(crate::app::LiveEffectPreview {
+            base: app.doc.clone(),
+            last_spec: vpaint_core::EffectSpec::Invert,
+            last_update: std::time::Instant::now(),
+        });
+        app.doc.active_layer_mut().surface.fill(Rgba8::WHITE);
+
+        app.save_all();
+        assert!(app.error.is_none());
+        assert!(!app.dirty);
+        assert!(
+            (app.zoom - orig_zoom).abs() < 1e-3 && !app.fit_pending,
+            "Save All must not reset zoom/pan on the active tab"
+        );
+
+        // Reload from disk: both frames exist and frame 1 has GREEN (not preview WHITE!).
+        let (_, loaded_anim) = vpaint_io::load_project_with_animation(&anim_path).unwrap();
+        let loaded_anim = loaded_anim.expect("Save All must preserve multi-frame animation");
+        assert_eq!(loaded_anim.frames.len(), 2);
+        assert_eq!(
+            loaded_anim.frames[1].document.layers()[0]
+                .surface
+                .get(Point::ZERO),
+            Some(Rgba8::GREEN),
+            "Save All must discard live preview before writing"
+        );
+
+        // 4. Save As defaults to .vpaint for multi-layer/animated projects.
+        assert!(app.default_save_path().ends_with(".vpaint"));
+
+        // 5. load_path_into_active_tab clears stale edit_layer_mask and collapsed_groups.
+        app.edit_layer_mask = true;
+        app.collapsed_groups.insert(0);
+        app.load_path_into_active_tab(anim_path.clone());
+        assert!(!app.edit_layer_mask);
+        assert!(app.collapsed_groups.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

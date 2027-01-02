@@ -154,6 +154,8 @@ struct ProjectHeader {
     dpi_x: f32,
     #[serde(default = "default_dpi")]
     dpi_y: f32,
+    #[serde(default)]
+    active_path: Option<Vec<usize>>,
     layers: serde_json::Value,
     #[serde(default)]
     animation: Option<AnimationIn>,
@@ -168,6 +170,8 @@ struct LayerIn {
     opacity: f32,
     blend_mode: BlendMode,
     png_base64: String,
+    #[serde(default)]
+    alpha_lock: bool,
     #[serde(default)]
     mask: Option<LayerMaskIn>,
     #[serde(default)]
@@ -192,8 +196,20 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
 fn is_default_greyout_color(color: &[u8; 3]) -> bool {
     *color == vpaint_core::DEFAULT_LAYER_GREYOUT_COLOR
+}
+
+fn finite_clamp(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        fallback
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -220,6 +236,8 @@ struct GroupIn {
     visible: bool,
     opacity: f32,
     blend_mode: BlendMode,
+    #[serde(default)]
+    alpha_lock: bool,
     #[serde(default)]
     greyout: bool,
     #[serde(default = "default_greyout_color")]
@@ -255,6 +273,8 @@ struct ProjectFileV1 {
     width: u32,
     height: u32,
     name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active_path: Option<Vec<usize>>,
     layers: Vec<LayerOut>,
 }
 
@@ -284,6 +304,8 @@ struct ProjectFileV2 {
     dpi_x: f32,
     /// Resolution in dots per inch (schema v2, optional on read, default 96).
     dpi_y: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active_path: Option<Vec<usize>>,
     layers: Vec<EntryOut>,
     #[serde(skip_serializing_if = "Option::is_none")]
     animation: Option<AnimationOut>,
@@ -304,10 +326,13 @@ struct LayerOut {
     opacity: f32,
     blend_mode: BlendMode,
     png_base64: String,
+    #[serde(skip_serializing_if = "is_false")]
+    alpha_lock: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     mask: Option<LayerMaskOut>,
     #[serde(skip_serializing_if = "Option::is_none")]
     adjustment: Option<EffectSpec>,
+    #[serde(skip_serializing_if = "is_true")]
     adjustment_enabled: bool,
     #[serde(skip_serializing_if = "is_false")]
     greyout: bool,
@@ -332,6 +357,8 @@ struct GroupOut {
     opacity: f32,
     blend_mode: BlendMode,
     #[serde(skip_serializing_if = "is_false")]
+    alpha_lock: bool,
+    #[serde(skip_serializing_if = "is_false")]
     greyout: bool,
     #[serde(skip_serializing_if = "is_default_greyout_color")]
     greyout_color: [u8; 3],
@@ -349,7 +376,7 @@ struct GroupOut {
 /// budget. Groups own a transparent placeholder surface, so they count towards
 /// the budget as well.
 pub fn load_project(path: &Path) -> anyhow::Result<Document> {
-    let (doc, _) = load_project_with_animation(path)?;
+    let (doc, _) = load_project_inner(path, false)?;
     Ok(doc)
 }
 
@@ -358,6 +385,59 @@ pub fn load_project(path: &Path) -> anyhow::Result<Document> {
 /// Legacy single-frame `.vpaint` files and `.pdn` files return `(doc, None)`.
 pub fn load_project_with_animation(
     path: &Path,
+) -> anyhow::Result<(Document, Option<ProjectAnimation>)> {
+    load_project_inner(path, true)
+}
+
+fn count_layer_in_surfaces(layer: &LayerIn) -> usize {
+    1 + usize::from(layer.mask.is_some())
+}
+
+fn count_entry_in_surfaces(entry: &EntryIn) -> usize {
+    match entry {
+        EntryIn::Layer(layer) => count_layer_in_surfaces(layer),
+        EntryIn::Group(group) => {
+            1 + group
+                .children
+                .iter()
+                .map(|c| match c {
+                    ChildIn::Layer(l) => count_layer_in_surfaces(l),
+                    ChildIn::Group(_) => 1,
+                })
+                .sum::<usize>()
+        }
+    }
+}
+
+fn count_doc_surfaces(doc: &Document) -> usize {
+    fn walk(layers: &[Layer]) -> usize {
+        layers
+            .iter()
+            .map(|l| {
+                let own = 1 + usize::from(l.mask.is_some());
+                own + walk(l.children())
+            })
+            .sum()
+    }
+    walk(doc.layers())
+}
+
+fn animation_has_metadata(anim: &ProjectAnimation) -> bool {
+    if anim.frames.len() >= 2 {
+        return true;
+    }
+    if anim.frames.len() == 1 {
+        return anim.fps != 10
+            || !anim.looped
+            || !anim.tags.is_empty()
+            || anim.frames[0].delay_ms != 100;
+    }
+    false
+}
+
+fn load_project_inner(
+    path: &Path,
+    include_animation: bool,
 ) -> anyhow::Result<(Document, Option<ProjectAnimation>)> {
     // `.pdn` files are project documents as well (MS-NRBF based, not JSON).
     if crate::pdn::is_pdn_path(path) {
@@ -370,11 +450,13 @@ pub fn load_project_with_animation(
             source,
         })?;
     let anim_in = header.animation.take();
+    let version = header.version;
     let width = header.width;
     let height = header.height;
     let name = header.name.clone();
     let dpi = (header.dpi_x, header.dpi_y);
-    let doc = match header.version {
+    let active_path = header.active_path.clone();
+    let (mut doc, top_surfaces) = match version {
         PROJECT_FILE_VERSION_V1 => load_v1(header, path)?,
         PROJECT_FILE_VERSION => load_v2(header, path)?,
         found => {
@@ -385,13 +467,31 @@ pub fn load_project_with_animation(
             .into());
         }
     };
-    let animation = if let Some(anim) = anim_in {
-        if anim.frames.len() >= 2 {
-            let mut frames = Vec::with_capacity(anim.frames.len());
-            for (frame_idx, frame_in) in anim.frames.into_iter().enumerate() {
+    if let Some(ap) = active_path.as_deref()
+        && !ap.is_empty()
+    {
+        let _ = doc.set_active_path(ap);
+    }
+    let animation = if include_animation
+        && version == PROJECT_FILE_VERSION
+        && let Some(anim) = anim_in
+    {
+        if !anim.frames.is_empty() {
+            // Enforce cumulative MAX_DECODED_BYTES budget across top-level + all frames + masks
+            // BEFORE decoding any frame PNGs so crafted multi-frame projects cannot OOM-kill.
+            let mut total_surfaces = top_surfaces;
+            for frame_in in &anim.frames {
                 if frame_in.layers.is_empty() {
                     return Err(IoError::EmptyProject.into());
                 }
+                let frame_surfaces: usize =
+                    frame_in.layers.iter().map(count_entry_in_surfaces).sum();
+                total_surfaces = total_surfaces.saturating_add(frame_surfaces);
+                validate_document(width, height, total_surfaces)?;
+            }
+
+            let mut frames = Vec::with_capacity(anim.frames.len());
+            for (frame_idx, frame_in) in anim.frames.into_iter().enumerate() {
                 let mut built = Vec::with_capacity(frame_in.layers.len());
                 for (layer_idx, entry) in frame_in.layers.into_iter().enumerate() {
                     built.push(decode_entry(
@@ -401,7 +501,12 @@ pub fn load_project_with_animation(
                         height,
                     )?);
                 }
-                let frame_doc = build_document(width, height, name.clone(), built, dpi)?;
+                let mut frame_doc = build_document(width, height, name.clone(), built, dpi)?;
+                if let Some(ap) = active_path.as_deref()
+                    && !ap.is_empty()
+                {
+                    let _ = frame_doc.set_active_path(ap);
+                }
                 frames.push(ProjectAnimationFrame {
                     document: frame_doc,
                     delay_ms: frame_in.delay_ms.clamp(10, 10_000),
@@ -448,9 +553,9 @@ pub fn save_project(doc: &Document, path: &Path) -> anyhow::Result<()> {
     save_project_with_animation(doc, None, path)
 }
 
-/// Save a `.vpaint` project along with optional multi-frame timeline animation data.
+/// Save a `.vpaint` project along with optional timeline animation data.
 ///
-/// When `animation` is `None` or has fewer than 2 frames, writes the exact same
+/// When `animation` is `None` (or a single default frame with no tags), writes the
 /// single-frame v1/v2 layout as [`save_project`].
 pub fn save_project_with_animation(
     doc: &Document,
@@ -460,21 +565,40 @@ pub fn save_project_with_animation(
     if crate::pdn::is_pdn_path(path) {
         return crate::pdn::save_pdn(doc, path);
     }
-    validate_document(doc.width(), doc.height(), doc.total_layer_count())?;
+    let top_surfaces = count_doc_surfaces(doc);
+    validate_document(doc.width(), doc.height(), top_surfaces)?;
     let contains_groups = doc
         .layers()
         .iter()
         .any(|layer| layer.is_group() || !layer.children().is_empty());
-    let (dpi_x, dpi_y) = doc.dpi();
+    let (raw_dpi_x, raw_dpi_y) = doc.dpi();
+    let dpi_x = finite_clamp(raw_dpi_x, 1.0, 1000.0, DPI_DEFAULT);
+    let dpi_y = finite_clamp(raw_dpi_y, 1.0, 1000.0, DPI_DEFAULT);
     let has_custom_dpi = dpi_x != DPI_DEFAULT || dpi_y != DPI_DEFAULT;
-    let has_animation = animation.is_some_and(|a| a.frames.len() >= 2);
+    let has_animation = animation.is_some_and(animation_has_metadata);
+    let active_path_out = {
+        let p = doc.active_path();
+        if p == [0] { None } else { Some(p.to_vec()) }
+    };
 
     let json = if contains_groups || has_custom_dpi || has_animation {
         let mut entries = Vec::with_capacity(doc.layers().len());
         for (index, layer) in doc.layers().iter().enumerate() {
             entries.push(encode_entry(layer, index, path)?);
         }
-        let animation_out = if let Some(anim) = animation.filter(|a| a.frames.len() >= 2) {
+        let animation_out = if let Some(anim) = animation.filter(|a| animation_has_metadata(a)) {
+            let mut total_surfaces = top_surfaces;
+            for frame in &anim.frames {
+                if frame.document.width() != doc.width() || frame.document.height() != doc.height()
+                {
+                    return Err(IoError::InvalidDocument {
+                        reason: "animation frame dimensions do not match document dimensions",
+                    }
+                    .into());
+                }
+                total_surfaces = total_surfaces.saturating_add(count_doc_surfaces(&frame.document));
+                validate_document(doc.width(), doc.height(), total_surfaces)?;
+            }
             let mut frames_out = Vec::with_capacity(anim.frames.len());
             for frame in &anim.frames {
                 let mut frame_entries = Vec::with_capacity(frame.document.layers().len());
@@ -523,6 +647,7 @@ pub fn save_project_with_animation(
                 name: doc.name.clone(),
                 dpi_x,
                 dpi_y,
+                active_path: active_path_out,
                 layers: entries,
                 animation: animation_out,
             },
@@ -539,6 +664,7 @@ pub fn save_project_with_animation(
                 width: doc.width(),
                 height: doc.height(),
                 name: doc.name.clone(),
+                active_path: active_path_out,
                 layers,
             },
             path,
@@ -590,7 +716,7 @@ fn project_too_large(path: &Path, bytes: u64) -> IoError {
     }
 }
 
-fn load_v1(header: ProjectHeader, path: &Path) -> anyhow::Result<Document> {
+fn load_v1(header: ProjectHeader, path: &Path) -> anyhow::Result<(Document, usize)> {
     validate_dimensions(header.width, header.height)?;
     let layers: Vec<LayerIn> =
         serde_json::from_value(header.layers).map_err(|source| IoError::ProjectJson {
@@ -600,7 +726,8 @@ fn load_v1(header: ProjectHeader, path: &Path) -> anyhow::Result<Document> {
     if layers.is_empty() {
         return Err(IoError::EmptyProject.into());
     }
-    validate_document(header.width, header.height, layers.len())?;
+    let surfaces: usize = layers.iter().map(count_layer_in_surfaces).sum();
+    validate_document(header.width, header.height, surfaces)?;
 
     let mut built = Vec::with_capacity(layers.len());
     for (index, layer) in layers.into_iter().enumerate() {
@@ -612,16 +739,17 @@ fn load_v1(header: ProjectHeader, path: &Path) -> anyhow::Result<Document> {
         )?);
     }
     // Schema v1 has no resolution field: documents load at the 96 DPI default.
-    build_document(
+    let doc = build_document(
         header.width,
         header.height,
         header.name,
         built,
         (DPI_DEFAULT, DPI_DEFAULT),
-    )
+    )?;
+    Ok((doc, surfaces))
 }
 
-fn load_v2(header: ProjectHeader, path: &Path) -> anyhow::Result<Document> {
+fn load_v2(header: ProjectHeader, path: &Path) -> anyhow::Result<(Document, usize)> {
     validate_dimensions(header.width, header.height)?;
     let entries: Vec<EntryIn> =
         serde_json::from_value(header.layers).map_err(|source| IoError::ProjectJson {
@@ -631,14 +759,8 @@ fn load_v2(header: ProjectHeader, path: &Path) -> anyhow::Result<Document> {
     if entries.is_empty() {
         return Err(IoError::EmptyProject.into());
     }
-    // One surface per bitmap layer and one placeholder surface per group.
-    let surfaces = entries
-        .iter()
-        .map(|entry| match entry {
-            EntryIn::Layer(_) => 1,
-            EntryIn::Group(group) => 1 + group.children.len(),
-        })
-        .sum::<usize>();
+    // Count every bitmap surface, group placeholder surface, and layer mask surface.
+    let surfaces: usize = entries.iter().map(count_entry_in_surfaces).sum();
     validate_document(header.width, header.height, surfaces)?;
 
     let mut built = Vec::with_capacity(entries.len());
@@ -650,13 +772,14 @@ fn load_v2(header: ProjectHeader, path: &Path) -> anyhow::Result<Document> {
             header.height,
         )?);
     }
-    build_document(
+    let doc = build_document(
         header.width,
         header.height,
         header.name,
         built,
         (header.dpi_x, header.dpi_y),
-    )
+    )?;
+    Ok((doc, surfaces))
 }
 
 fn decode_entry(entry: EntryIn, path: &str, width: u32, height: u32) -> anyhow::Result<Layer> {
@@ -681,6 +804,7 @@ fn decode_entry(entry: EntryIn, path: &str, width: u32, height: u32) -> anyhow::
             layer.visible = group.visible;
             layer.opacity = opacity;
             layer.blend_mode = group.blend_mode;
+            layer.alpha_lock = group.alpha_lock;
             layer.greyout = group.greyout;
             layer.greyout_color = group.greyout_color;
             Ok(layer)
@@ -701,6 +825,7 @@ fn decode_bitmap_layer(
         opacity,
         blend_mode,
         png_base64,
+        alpha_lock,
         mask,
         adjustment,
         adjustment_enabled,
@@ -715,13 +840,29 @@ fn decode_bitmap_layer(
     layer.visible = visible;
     layer.opacity = opacity;
     layer.blend_mode = blend_mode;
+    layer.alpha_lock = alpha_lock;
     layer.greyout = greyout;
     layer.greyout_color = greyout_color;
     layer.mask = match mask {
         Some(mask) => {
-            let png = decode_base64(path, &mask.png_base64)?;
+            let mask_path = format!("{path}.mask");
+            if !mask.density.is_finite() {
+                return Err(IoError::InvalidOpacity {
+                    path: format!("{mask_path}.density"),
+                    value: mask.density,
+                }
+                .into());
+            }
+            if !mask.feather.is_finite() {
+                return Err(IoError::InvalidOpacity {
+                    path: format!("{mask_path}.feather"),
+                    value: mask.feather,
+                }
+                .into());
+            }
+            let png = decode_base64(&mask_path, &mask.png_base64)?;
             Some(LayerMask {
-                surface: decode_layer_png(path, &png, width, height)?,
+                surface: decode_layer_png(&mask_path, &png, width, height)?,
                 density: mask.density.clamp(0.0, 1.0),
                 feather: mask.feather.clamp(0.0, 64.0),
                 invert: mask.invert,
@@ -730,7 +871,7 @@ fn decode_bitmap_layer(
         }
         None => None,
     };
-    layer.adjustment = adjustment;
+    layer.adjustment = adjustment.map(|spec| spec.sanitized());
     layer.adjustment_enabled = adjustment_enabled;
     Ok(layer)
 }
@@ -868,8 +1009,9 @@ fn encode_entry(layer: &Layer, index: usize, target: &Path) -> anyhow::Result<En
             id: layer.id,
             name: layer.name.clone(),
             visible: layer.visible,
-            opacity: layer.opacity.clamp(0.0, 1.0),
+            opacity: finite_clamp(layer.opacity, 0.0, 1.0, 1.0),
             blend_mode: layer.blend_mode,
+            alpha_lock: layer.alpha_lock,
             greyout: layer.greyout,
             greyout_color: layer.greyout_color,
             children,
@@ -896,9 +1038,10 @@ fn encode_layer(layer: &Layer, layer_path: &str, target: &Path) -> anyhow::Resul
         id: layer.id,
         name: layer.name.clone(),
         visible: layer.visible,
-        opacity: layer.opacity.clamp(0.0, 1.0),
+        opacity: finite_clamp(layer.opacity, 0.0, 1.0, 1.0),
         blend_mode: layer.blend_mode,
         png_base64: STANDARD.encode(&png),
+        alpha_lock: layer.alpha_lock,
         mask: layer
             .mask
             .as_ref()
@@ -908,15 +1051,15 @@ fn encode_layer(layer: &Layer, layer_path: &str, target: &Path) -> anyhow::Resul
                     source,
                 })?;
                 Ok(LayerMaskOut {
-                    density: mask.density.clamp(0.0, 1.0),
-                    feather: mask.feather.clamp(0.0, 64.0),
+                    density: finite_clamp(mask.density, 0.0, 1.0, 1.0),
+                    feather: finite_clamp(mask.feather, 0.0, 64.0, 0.0),
                     invert: mask.invert,
                     enabled: mask.enabled,
                     png_base64: STANDARD.encode(&png),
                 })
             })
             .transpose()?,
-        adjustment: layer.adjustment,
+        adjustment: layer.adjustment.map(|spec| spec.sanitized()),
         adjustment_enabled: layer.adjustment_enabled,
         greyout: layer.greyout,
         greyout_color: layer.greyout_color,
@@ -1945,5 +2088,107 @@ mod tests {
             loaded.layers()[1].greyout_color,
             vpaint_core::DEFAULT_LAYER_GREYOUT_COLOR
         );
+    }
+
+    #[test]
+    fn project_round_trip_alpha_lock_active_path_nan_u64max_and_all_effects() {
+        let dir = std::env::temp_dir().join(format!(
+            "vpaint_audit_roundtrip_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("full.vpaint");
+
+        // 1. alpha_lock, active_path, NaN floats, and u64::MAX layer ID.
+        let mut doc = Document::new(8, 8);
+        doc.layers_mut()[0].id = u64::MAX;
+        doc.layers_mut()[0].alpha_lock = true;
+        doc.layers_mut()[0].opacity = f32::NAN;
+        doc.layers_mut()[0].mask = Some(LayerMask {
+            surface: Surface::new(8, 8, Rgba8::WHITE),
+            density: f32::NAN,
+            feather: f32::INFINITY,
+            invert: true,
+            enabled: true,
+        });
+        let idx = doc.add_layer("Top");
+        doc.layers_mut()[idx].alpha_lock = true;
+        doc.set_active_index(idx);
+
+        save_project(&doc, &path).expect("save project with NaN & u64::MAX must succeed");
+        let loaded = load_project(&path).expect("reloading saved project must succeed");
+        assert!(loaded.layers()[0].alpha_lock);
+        assert!(loaded.layers()[1].alpha_lock);
+        assert_eq!(loaded.active_path(), &[1]);
+        assert!(loaded.layers()[0].opacity.is_finite());
+        let mask = loaded.layers()[0].mask.as_ref().expect("mask preserved");
+        assert!(mask.density.is_finite());
+        assert!(mask.feather.is_finite());
+
+        // 2. Every EffectSpec::ALL variant round-trips cleanly as an adjustment layer.
+        let mut eff_doc = Document::new(4, 4);
+        for (i, &spec) in EffectSpec::ALL.iter().enumerate() {
+            let li = eff_doc.add_layer(format!("Adj {i}"));
+            eff_doc.layers_mut()[li].adjustment = Some(spec);
+            eff_doc.layers_mut()[li].adjustment_enabled = i % 2 == 0;
+        }
+        let eff_path = dir.join("all_effects.vpaint");
+        save_project(&eff_doc, &eff_path).expect("save all EffectSpec::ALL adjustment layers");
+        let eff_loaded = load_project(&eff_path).expect("load all EffectSpec::ALL adjustment layers");
+        assert_eq!(eff_loaded.layers().len(), eff_doc.layers().len());
+        for (i, &spec) in EffectSpec::ALL.iter().enumerate() {
+            let layer = &eff_loaded.layers()[i + 1];
+            assert_eq!(layer.adjustment, Some(spec.sanitized()));
+            assert_eq!(layer.adjustment_enabled, i % 2 == 0);
+        }
+
+        // 3. Animation frame dimension mismatch is rejected on save; 1-frame metadata round-trips.
+        let bad_anim = ProjectAnimation {
+            frames: vec![
+                ProjectAnimationFrame {
+                    document: Document::new(8, 8),
+                    delay_ms: 100,
+                },
+                ProjectAnimationFrame {
+                    document: Document::new(16, 16),
+                    delay_ms: 100,
+                },
+            ],
+            active_index: 0,
+            fps: 12,
+            looped: true,
+            tags: Vec::new(),
+        };
+        assert!(
+            save_project_with_animation(&doc, Some(&bad_anim), &dir.join("bad_anim.vpaint"))
+                .is_err(),
+            "mismatched animation frame dimensions must be rejected on save"
+        );
+
+        let one_frame_meta = ProjectAnimation {
+            frames: vec![ProjectAnimationFrame {
+                document: Document::new(8, 8),
+                delay_ms: 250,
+            }],
+            active_index: 0,
+            fps: 24,
+            looped: false,
+            tags: vec![ProjectAnimationTag {
+                name: "Idle".to_owned(),
+                start: 0,
+                end: 0,
+                color: [255, 80, 120],
+            }],
+        };
+        let meta_path = dir.join("one_frame_meta.vpaint");
+        save_project_with_animation(&Document::new(8, 8), Some(&one_frame_meta), &meta_path)
+            .expect("save 1-frame animation metadata");
+        let (_, loaded_meta) =
+            load_project_with_animation(&meta_path).expect("load 1-frame animation metadata");
+        let loaded_meta = loaded_meta.expect("1-frame non-default animation metadata must round-trip");
+        assert_eq!(loaded_meta.fps, 24);
+        assert!(!loaded_meta.looped);
+        assert_eq!(loaded_meta.frames[0].delay_ms, 250);
+        assert_eq!(loaded_meta.tags.len(), 1);
     }
 }

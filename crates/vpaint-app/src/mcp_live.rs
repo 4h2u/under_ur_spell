@@ -2084,13 +2084,26 @@ impl EditorApp {
             ));
         }
 
-        write_atomic_image(&self.doc, output_path).map_err(|err| err.to_string())?;
+        let export_doc = self
+            .live_effect_preview
+            .as_ref()
+            .map(|p| &p.base)
+            .unwrap_or(&self.doc);
+        let is_vpaint = output_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("vpaint"));
+        if is_vpaint {
+            vpaint_io::save_project(export_doc, output_path).map_err(|err| format!("{err:#}"))?;
+        } else {
+            write_atomic_image(export_doc, output_path).map_err(|err| err.to_string())?;
+        }
         let bytes_written = std::fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
 
         let payload = json!({
             "output_path": output_path.display().to_string(),
-            "width": self.doc.width(),
-            "height": self.doc.height(),
+            "width": export_doc.width(),
+            "height": export_doc.height(),
             "bytes_written": bytes_written,
             "document_modified": false,
         });

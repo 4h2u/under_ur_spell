@@ -1022,6 +1022,15 @@ pub(crate) struct DocumentSession {
     /// Per-tab chronological action history (keyed by undo depth) for "Add Current History".
     pub(crate) session_action_history: Vec<(usize, vpaint_core::MacroStep)>,
     pub(crate) session_action_redo: Vec<(usize, vpaint_core::MacroStep)>,
+    /// Per-tab timeline animation state so switching tabs never leaks or destroys frames.
+    pub(crate) animation_frames: Vec<AnimationFrame>,
+    pub(crate) animation_frame_histories: Vec<History>,
+    pub(crate) animation_index: usize,
+    pub(crate) animation_fps: u32,
+    pub(crate) animation_looped: bool,
+    pub(crate) animation_tags: Vec<vpaint_io::ProjectAnimationTag>,
+    pub(crate) animation_active_tag: Option<usize>,
+    pub(crate) animation_selected_frames: std::collections::BTreeSet<usize>,
 }
 
 /// Live effect preview: base document + last applied spec.
@@ -3446,10 +3455,12 @@ impl EditorApp {
         let mut status = "Ready. Open a file via CLI, drag & drop, or the File menu.".to_owned();
         let mut error = None;
 
+        let mut loaded_animation = None;
         if let Some(p) = initial {
-            match actions::load_document(&p) {
-                Ok(loaded) => {
+            match actions::load_document_with_animation(&p) {
+                Ok((loaded, anim)) => {
                     doc = loaded;
+                    loaded_animation = anim;
                     status = format!("Opened: {}", p.display());
                     path = Some(p);
                 }
@@ -3472,6 +3483,11 @@ impl EditorApp {
             settings,
             &cc.egui_ctx,
         );
+        if loaded_animation.is_some()
+            && let Some(loaded_path) = app.path.clone()
+        {
+            app.apply_loaded_animation(loaded_animation, &loaded_path);
+        }
         if let Some(path) = app.path.clone() {
             app.remember_recent(&path);
         }
@@ -6812,6 +6828,7 @@ impl EditorApp {
 
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        let multi_drop_on_dirty = dropped.len() > 1 && self.dirty;
         let import_as_layer = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
         for (index, file) in dropped.into_iter().enumerate() {
             let path = file
@@ -6820,11 +6837,9 @@ impl EditorApp {
             if let Some(path) = path {
                 if import_as_layer {
                     self.import_layer_from_path(&path);
-                } else if index == 0 {
+                } else if index == 0 && !multi_drop_on_dirty {
                     self.request_open_in_active_tab(path);
                 } else {
-                    // Further files as tabs; a dirty dialog for the
-                    // first file stays unchanged.
                     self.load_path(path);
                 }
                 continue;
@@ -6956,11 +6971,21 @@ impl EditorApp {
             ai_zone_lock_layer: self.ai_zone_lock_layer,
             session_action_history: self.session_action_history.clone(),
             session_action_redo: self.session_action_redo.clone(),
+            animation_frames: self.animation_frames.clone(),
+            animation_frame_histories: self.animation_frame_histories.clone(),
+            animation_index: self.animation_index,
+            animation_fps: self.animation_fps,
+            animation_looped: self.animation_looped,
+            animation_tags: self.animation_tags.clone(),
+            animation_active_tag: self.animation_active_tag,
+            animation_selected_frames: self.animation_selected_frames.clone(),
         }
     }
 
     /// Writes the active fields back into the session vector.
     pub(crate) fn stash_active_session(&mut self) {
+        self.animation_playing = false;
+        self.sync_animation_frame();
         let mut session = self.snapshot_active_session();
         // On reactivation the tab should be fitted again.
         session.fit_pending = true;
@@ -6983,6 +7008,25 @@ impl EditorApp {
         self.history = std::mem::replace(&mut session.history, History::new(undo_limit));
         self.session_action_history = std::mem::take(&mut session.session_action_history);
         self.session_action_redo = std::mem::take(&mut session.session_action_redo);
+        self.animation_frames = std::mem::take(&mut session.animation_frames);
+        self.animation_frame_histories = std::mem::take(&mut session.animation_frame_histories);
+        self.animation_index = session.animation_index;
+        self.animation_fps = session.animation_fps.clamp(1, 60);
+        self.animation_looped = session.animation_looped;
+        self.animation_tags = std::mem::take(&mut session.animation_tags);
+        self.animation_active_tag = session.animation_active_tag;
+        self.animation_selected_frames = std::mem::take(&mut session.animation_selected_frames);
+        if self.animation_frames.is_empty() {
+            self.animation_frames = vec![AnimationFrame::new(self.doc.clone(), 100)];
+            self.animation_index = 0;
+        } else {
+            self.animation_index = self
+                .animation_index
+                .min(self.animation_frames.len().saturating_sub(1));
+        }
+        self.animation_playing = false;
+        self.animation_thumbs.clear();
+        self.animation_thumbnails_dirty = true;
         self.animation_history.clear();
         self.path = session.path.clone();
         self.dirty = session.dirty;
@@ -7003,6 +7047,9 @@ impl EditorApp {
         self.clear_partial_upload();
         self.gpu.invalidate_document_cache();
         self.cancel_canvas_transients();
+        self.cancel_smart_select_session();
+        self.edit_layer_mask = false;
+        self.collapsed_groups.clear();
         // Restore the tab's own uncommitted paste. Dropping it here used to
         // leave the selection marked while the baked preview had already
         // replaced the original layer.
@@ -7012,6 +7059,7 @@ impl EditorApp {
         self.ai_zone = ai_zone;
         self.ai_zone_lock_layer = ai_zone_lock_layer;
         self.paste_drag = None;
+        self.ensure_animation_frame_histories();
         self.refresh_macro_record_snapshot();
         if self.paste_transform.is_some() {
             self.tool = Tool::Move;
@@ -7102,7 +7150,9 @@ impl EditorApp {
             .unwrap_or_else(|| doc.name.clone());
         doc.name = name.clone();
         let history = self.fresh_history();
+        let frame_history = self.fresh_history();
         let session_id = self.alloc_session_id();
+        let initial_frame = AnimationFrame::new(doc.clone(), 100);
         let session = DocumentSession {
             id: session_id,
             doc,
@@ -7120,6 +7170,14 @@ impl EditorApp {
             ai_zone_lock_layer: false,
             session_action_history: Vec::new(),
             session_action_redo: Vec::new(),
+            animation_frames: vec![initial_frame],
+            animation_frame_histories: vec![frame_history],
+            animation_index: 0,
+            animation_fps: 10,
+            animation_looped: true,
+            animation_tags: Vec::new(),
+            animation_active_tag: None,
+            animation_selected_frames: std::collections::BTreeSet::new(),
         };
         if self.active_session_is_unused_empty() {
             self.sessions[self.active_session] = session;
@@ -7212,6 +7270,7 @@ impl EditorApp {
                 let mut doc = Document::new(1280, 800);
                 doc.name = "Unnamed".to_owned();
                 let new_id = self.alloc_session_id();
+                let initial_frame = AnimationFrame::new(doc.clone(), 100);
                 self.sessions.push(DocumentSession {
                     id: new_id,
                     doc,
@@ -7229,6 +7288,14 @@ impl EditorApp {
                     ai_zone_lock_layer: false,
                     session_action_history: Vec::new(),
                     session_action_redo: Vec::new(),
+                    animation_frames: vec![initial_frame],
+                    animation_frame_histories: vec![self.fresh_history()],
+                    animation_index: 0,
+                    animation_fps: 10,
+                    animation_looped: true,
+                    animation_tags: Vec::new(),
+                    animation_active_tag: None,
+                    animation_selected_frames: std::collections::BTreeSet::new(),
                 });
                 self.active_session = 0;
             } else {

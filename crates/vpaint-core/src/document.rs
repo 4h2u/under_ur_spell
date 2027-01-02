@@ -1466,7 +1466,7 @@ impl Document {
         if !layer_sizes_match(&layers, width, height) {
             return None;
         }
-        let next_layer_id = max_layer_id(&layers) + 1;
+        let next_layer_id = max_layer_id(&layers).saturating_add(1);
         Some(Self {
             width,
             height,
