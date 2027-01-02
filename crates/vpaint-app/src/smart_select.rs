@@ -124,6 +124,10 @@ pub(crate) struct SmartSelectSettings {
     pub(crate) fallback_notice: Option<SmartSelectFallbackNotice>,
     /// User dismissed the pre-click missing-model banner for this session.
     pub(crate) missing_model_banner_dismissed: bool,
+    /// Snap coarse MobileSAM masks onto image edges via fast Guided Filter.
+    pub(crate) edge_snap: bool,
+    /// Clip Smart Select masks by the active layer's alpha channel (`a == 0` -> 0).
+    pub(crate) clip_transparent: bool,
 }
 
 impl Default for SmartSelectSettings {
@@ -142,6 +146,8 @@ impl Default for SmartSelectSettings {
             pending_box_drag: None,
             fallback_notice: None,
             missing_model_banner_dismissed: false,
+            edge_snap: true,
+            clip_transparent: true,
         }
     }
 }
@@ -607,6 +613,70 @@ impl EditorApp {
         }
     }
 
+    /// Applies optional Guided-Filter edge snapping and transparent-alpha clipping
+    /// to a raw Smart Select mask against the active layer's surface.
+    pub(crate) fn refine_smart_select_mask(&self, raw: &Selection) -> Selection {
+        let mut out = raw.clone();
+        if self.active_is_group() {
+            return out;
+        }
+        let surface = &self.doc.active_layer().surface;
+        if self.smart_select_settings.edge_snap {
+            let radius = (surface.width().max(surface.height()) / 180).clamp(4, 16);
+            out = out.refine_edges_guided(surface, radius, 0.002);
+        }
+        if self.smart_select_settings.clip_transparent {
+            out = out.clip_to_surface_alpha(surface);
+        }
+        out
+    }
+
+    /// Recomputes the live Smart Select preview immediately when `edge_snap` or
+    /// `clip_transparent` is toggled, without re-running MobileSAM.
+    pub(crate) fn refresh_smart_select_preview(&mut self) {
+        let Some((raw, base_sel, combine_mode)) = self.smart_select_session.as_ref().and_then(|s| {
+            s.raw_mask
+                .as_ref()
+                .map(|r| (r.clone(), s.base_selection.clone(), s.combine_mode))
+        }) else {
+            return;
+        };
+        let refined = self.refine_smart_select_mask(&raw);
+        let preview = combine_selection(base_sel.as_ref(), &refined, combine_mode);
+        self.doc.set_selection(preview);
+        self.gpu_dirty = true;
+    }
+
+    /// One-click Guided-Filter edge snap + optional alpha clip on the current
+    /// selection for any selection tool, recorded as a single Undo step.
+    pub(crate) fn snap_selection_edges_to_layer(&mut self) -> bool {
+        if self.active_is_group() {
+            self.status = "Edge Snap requires an active bitmap layer.".to_owned();
+            return false;
+        }
+        self.commit_smart_select_session();
+        let Some(current) = self.doc.selection().cloned() else {
+            return false;
+        };
+        let surface = &self.doc.active_layer().surface;
+        let radius = (surface.width().max(surface.height()) / 180).clamp(4, 16);
+        let mut refined = current.refine_edges_guided(surface, radius, 0.002);
+        if self.smart_select_settings.clip_transparent {
+            refined = refined.clip_to_surface_alpha(surface);
+        }
+        let next = if refined.is_empty() { None } else { Some(refined) };
+        if self.doc.selection() == next.as_ref() {
+            return false;
+        }
+        let before = self.doc.snapshot();
+        self.doc.set_selection(next);
+        self.history
+            .record_transition_labeled(before, self.doc.snapshot(), "Edge Snap Selection");
+        self.gpu_dirty = true;
+        self.status = "Selection edges snapped to image.".to_owned();
+        true
+    }
+
     pub(crate) fn apply_smart_select_reply(&mut self, reply: SmartSelectWorkerReply) {
         let current_layer = self.doc.active_layer();
         let matches_target = self.smart_select_session.as_ref().is_some_and(|s| {
@@ -637,8 +707,8 @@ impl EditorApp {
                     s.raw_mask = Some(resp.selection.clone());
                     (s.base_selection.clone(), s.combine_mode, s.points.len())
                 };
-                let preview =
-                    combine_selection(base_sel.as_ref(), &resp.selection, combine_mode);
+                let refined = self.refine_smart_select_mask(&resp.selection);
+                let preview = combine_selection(base_sel.as_ref(), &refined, combine_mode);
                 self.doc.set_selection(preview);
                 self.gpu_dirty = true;
                 self.smart_select_settings.fallback_notice = None;
@@ -945,6 +1015,8 @@ mod tests {
     #[test]
     fn smart_select_commit_cancel_and_stale_guard() {
         let mut app = app_with_colored_rect();
+        app.smart_select_settings.edge_snap = false;
+        app.smart_select_settings.clip_transparent = false;
         let initial_sel = Selection::rectangle(
             app.doc.width(),
             app.doc.height(),
@@ -1228,5 +1300,47 @@ mod tests {
         app.smart_select_add_point(Point::new(8, 8), true, SelectionCombineMode::Replace);
         assert!(app.doc.selection().is_some());
         assert_eq!(app.smart_select_settings.fallback_notice, None);
+    }
+
+    #[test]
+    fn edge_snap_and_clip_transparent_live_preview_and_snap_action() {
+        let mut app = app_with_colored_rect();
+        // Make outside of (4..12, 4..12) transparent (Document::new starts opaque white).
+        let surface = &mut app.doc.active_layer_mut().surface;
+        surface.fill(Rgba8::TRANSPARENT);
+        for y in 4..12 {
+            for x in 4..12 {
+                surface.set(Point::new(x, y), Rgba8::opaque(220, 40, 80));
+            }
+        }
+        // Create a spilled raw mask covering x=2..14, y=2..14.
+        let spilled = Selection::rectangle(
+            app.doc.width(),
+            app.doc.height(),
+            vpaint_core::Rect::new(2, 2, 12, 12),
+        );
+        let s = app
+            .ensure_smart_select_session(SelectionCombineMode::Replace)
+            .unwrap();
+        s.raw_mask = Some(spilled);
+        app.refresh_smart_select_preview();
+        let clipped = app.doc.selection().expect("refined preview");
+        // Transparent pixel at (2, 2) must be clipped to 0 when clip_transparent=true.
+        assert_eq!(clipped.coverage(Point::new(2, 2)), 0);
+        assert!(clipped.coverage(Point::new(8, 8)) > 200);
+
+        // Disabling both flags restores the raw spilled pixel live.
+        app.smart_select_settings.edge_snap = false;
+        app.smart_select_settings.clip_transparent = false;
+        app.refresh_smart_select_preview();
+        assert_eq!(app.doc.selection().unwrap().coverage(Point::new(2, 2)), 255);
+
+        // One-click Edge Snap action clips & records a single Undo step.
+        app.smart_select_settings.clip_transparent = true;
+        app.commit_smart_select_session();
+        let h0 = app.history.undo_len();
+        assert!(app.snap_selection_edges_to_layer());
+        assert_eq!(app.doc.selection().unwrap().coverage(Point::new(2, 2)), 0);
+        assert_eq!(app.history.undo_len(), h0 + 1);
     }
 }

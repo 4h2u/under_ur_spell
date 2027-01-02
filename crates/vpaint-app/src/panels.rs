@@ -7062,6 +7062,16 @@ impl super::app::EditorApp {
             {
                 self.open_feather_dialog();
             }
+            if ui
+                .add_enabled(
+                    has_sel && !self.active_is_group(),
+                    crate::theme::CornerButton::new("Edge Snap"),
+                )
+                .on_hover_text("Snap soft/coarse selection edges onto real image edges (Guided Filter).")
+                .clicked()
+            {
+                self.snap_selection_edges_to_layer();
+            }
         });
         ui.label(
             egui::RichText::new(
@@ -7344,6 +7354,26 @@ impl super::app::EditorApp {
                         true,
                         "− Exclude",
                     );
+                });
+                ui.horizontal(|ui| {
+                    let edge_changed = ui
+                        .checkbox(&mut self.smart_select_settings.edge_snap, "Edge snap")
+                        .on_hover_text(
+                            "Snap MobileSAM's coarse mask tightly onto real image edges (Guided Filter).",
+                        )
+                        .changed();
+                    let alpha_changed = ui
+                        .checkbox(
+                            &mut self.smart_select_settings.clip_transparent,
+                            "Clip transparent",
+                        )
+                        .on_hover_text(
+                            "Multiply mask by layer alpha so transparent areas stay strictly unselected.",
+                        )
+                        .changed();
+                    if edge_changed || alpha_changed {
+                        self.refresh_smart_select_preview();
+                    }
                 });
                 if let Some((has_pts, mask_count, mask_index, has_raw)) =
                     self.smart_select_session.as_ref().map(|s| {

@@ -1198,6 +1198,114 @@ impl Selection {
         }
         changed
     }
+
+    /// Clips this selection mask by `surface`'s alpha channel so fully transparent
+    /// pixels (`a == 0`) always have zero coverage and semi-transparent edges stay
+    /// crisp. Returns a clone unchanged when dimensions differ or `surface` is
+    /// completely opaque.
+    pub fn clip_to_surface_alpha(&self, surface: &Surface) -> Selection {
+        if self.width != surface.width() || self.height != surface.height() {
+            return self.clone();
+        }
+        if surface.pixels().iter().all(|p| p.a == 255) {
+            return self.clone();
+        }
+        let mask: Vec<u8> = self
+            .mask
+            .iter()
+            .zip(surface.pixels().iter())
+            .map(|(&m, px)| {
+                if m == 0 || px.a == 0 {
+                    0
+                } else if px.a == 255 {
+                    m
+                } else {
+                    ((u32::from(m) * u32::from(px.a) + 127) / 255) as u8
+                }
+            })
+            .collect();
+        Selection::from_mask(self.width, self.height, mask).unwrap_or_else(|| self.clone())
+    }
+
+    /// Edge-aware mask refinement using a fast $O(N)$ separable Guided Filter
+    /// (He et al.) guided by `guide`'s premultiplied luminance. Snaps coarse masks
+    /// (such as MobileSAM's 256×256 decoder output) onto real pixel edges.
+    pub fn refine_edges_guided(&self, guide: &Surface, radius: u32, eps: f32) -> Selection {
+        if self.width != guide.width()
+            || self.height != guide.height()
+            || self.width == 0
+            || self.height == 0
+            || radius == 0
+        {
+            return self.clone();
+        }
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let n = w * h;
+        let r = (radius as usize).clamp(1, 64);
+        let eps = if eps.is_finite() {
+            eps.clamp(1e-5, 1.0)
+        } else {
+            0.002
+        };
+
+        // Premultiplied-aware normalized luminance guide I in [0, 1].
+        let mut guide_i = vec![0.0f32; n];
+        for (dst, px) in guide_i.iter_mut().zip(guide.pixels().iter()) {
+            let a = px.a as f32 * (1.0 / 255.0);
+            let luma = (0.299 * px.r as f32 + 0.587 * px.g as f32 + 0.114 * px.b as f32)
+                * (1.0 / 255.0);
+            *dst = luma * a;
+        }
+        let mut mask_p = vec![0.0f32; n];
+        for (dst, &m) in mask_p.iter_mut().zip(self.mask.iter()) {
+            *dst = m as f32 * (1.0 / 255.0);
+        }
+
+        let mut tmp = vec![0.0f32; n];
+        let mut mean_i = vec![0.0f32; n];
+        let mut mean_p = vec![0.0f32; n];
+        let mut corr_ii = vec![0.0f32; n];
+        let mut corr_ip = vec![0.0f32; n];
+
+        box_mean_f32(&guide_i, &mut mean_i, &mut tmp, w, h, r);
+        box_mean_f32(&mask_p, &mut mean_p, &mut tmp, w, h, r);
+
+        let mut prod = vec![0.0f32; n];
+        for idx in 0..n {
+            prod[idx] = guide_i[idx] * guide_i[idx];
+        }
+        box_mean_f32(&prod, &mut corr_ii, &mut tmp, w, h, r);
+
+        for idx in 0..n {
+            prod[idx] = guide_i[idx] * mask_p[idx];
+        }
+        box_mean_f32(&prod, &mut corr_ip, &mut tmp, w, h, r);
+
+        // Reuse `prod` for `a` and `mask_p` for `b`.
+        let mut coef_a = prod;
+        let mut coef_b = mask_p;
+        for idx in 0..n {
+            let var_i = (corr_ii[idx] - mean_i[idx] * mean_i[idx]).max(0.0);
+            let cov_ip = corr_ip[idx] - mean_i[idx] * mean_p[idx];
+            let a = cov_ip / (var_i + eps);
+            coef_a[idx] = a;
+            coef_b[idx] = mean_p[idx] - a * mean_i[idx];
+        }
+
+        // Reuse `corr_ii` for `mean_a` and `corr_ip` for `mean_b`.
+        let mut mean_a = corr_ii;
+        let mut mean_b = corr_ip;
+        box_mean_f32(&coef_a, &mut mean_a, &mut tmp, w, h, r);
+        box_mean_f32(&coef_b, &mut mean_b, &mut tmp, w, h, r);
+
+        let mut out = vec![0u8; n];
+        for idx in 0..n {
+            let q = (mean_a[idx] * guide_i[idx] + mean_b[idx]).clamp(0.0, 1.0);
+            out[idx] = (q * 255.0).round() as u8;
+        }
+        Selection::from_mask(self.width, self.height, out).unwrap_or_else(|| self.clone())
+    }
 }
 
 fn circular_kernel_offsets(r: i32) -> Vec<(i32, i32)> {
@@ -1211,6 +1319,43 @@ fn circular_kernel_offsets(r: i32) -> Vec<(i32, i32)> {
         }
     }
     offsets
+}
+
+/// Fast $O(N)$ separable box mean over a `w × h` slice with radius `r` (clamped
+/// window at image borders), using `f64` prefix sums to avoid catastrophic
+/// cancellation on large images.
+fn box_mean_f32(src: &[f32], dst: &mut [f32], tmp: &mut [f32], w: usize, h: usize, r: usize) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    let mut prefix = vec![0.0f64; w.max(h) + 1];
+
+    // Horizontal pass: src -> tmp
+    for y in 0..h {
+        let row = y * w;
+        prefix[0] = 0.0;
+        for x in 0..w {
+            prefix[x + 1] = prefix[x] + src[row + x] as f64;
+        }
+        for x in 0..w {
+            let x0 = x.saturating_sub(r);
+            let x1 = (x + r + 1).min(w);
+            tmp[row + x] = ((prefix[x1] - prefix[x0]) / (x1 - x0) as f64) as f32;
+        }
+    }
+
+    // Vertical pass: tmp -> dst
+    for x in 0..w {
+        prefix[0] = 0.0;
+        for y in 0..h {
+            prefix[y + 1] = prefix[y] + tmp[y * w + x] as f64;
+        }
+        for y in 0..h {
+            let y0 = y.saturating_sub(r);
+            let y1 = (y + r + 1).min(h);
+            dst[y * w + x] = ((prefix[y1] - prefix[y0]) / (y1 - y0) as f64) as f32;
+        }
+    }
 }
 
 /// Select all pixels across `surface` whose maximum per-channel distance
@@ -2593,5 +2738,37 @@ mod tests {
         assert!(sel.paint_brush_dab(Point::new(14, 24), 2.0, 1.0, false));
         assert_eq!(sel.coverage(Point::new(14, 24)), 0);
         assert_eq!(sel.coverage(Point::new(4, 24)), 255);
+    }
+
+    #[test]
+    fn guided_edge_snap_and_alpha_clip_sharpen_coarse_mask() {
+        // 32x16 image: left half (x < 16) transparent/black, right half (x >= 16) bright white.
+        let mut guide = Surface::transparent(32, 16);
+        for y in 0..16 {
+            for x in 16..32 {
+                guide.set(Point::new(x, y), Rgba8::WHITE);
+            }
+        }
+        // Coarse/offset mask that spills 3 px into the transparent left half.
+        let coarse = Selection::rectangle(32, 16, Rect::new(13, 0, 19, 16)).feather(2.5);
+        assert!(
+            coarse.coverage(Point::new(14, 8)) > 128,
+            "coarse mask spills across edge before refinement"
+        );
+
+        let snapped = coarse.refine_edges_guided(&guide, 4, 0.002);
+        assert!(
+            snapped.coverage(Point::new(14, 8)) < coarse.coverage(Point::new(14, 8)),
+            "guided filter must pull spilled coverage down on dark/transparent side"
+        );
+        assert!(
+            snapped.coverage(Point::new(18, 8)) > 200,
+            "guided filter must preserve high coverage on bright object side"
+        );
+
+        let clipped = snapped.clip_to_surface_alpha(&guide);
+        assert_eq!(clipped.coverage(Point::new(14, 8)), 0);
+        assert_eq!(clipped.coverage(Point::new(15, 8)), 0);
+        assert!(clipped.coverage(Point::new(18, 8)) > 200);
     }
 }
