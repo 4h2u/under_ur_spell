@@ -406,11 +406,16 @@ impl EditorApp {
     }
 
     fn generate_glitch_sweep_frames(&mut self) {
+        self.discard_live_effect_preview();
+        self.sync_animation_frame();
+        let before_doc = self.doc.snapshot();
+        let before_frames = self.animation_frames.clone();
+        let before_index = self.animation_index;
+
         let count = self.glitch_sweep.frame_count.clamp(4, 60);
         let fps = self.glitch_sweep.fps.clamp(1, 60);
         let delay_ms = (1000 / fps).max(16);
         let base_doc = self.doc.clone();
-        let active_idx = base_doc.active_index();
         let selection = base_doc.selection().cloned();
         let effect_name = self.glitch_sweep.effect.label();
 
@@ -418,7 +423,8 @@ impl EditorApp {
         for i in 0..count {
             let spec = self.glitch_sweep.spec_for_frame(i);
             let mut frame_doc = base_doc.clone();
-            if let Some(layer) = frame_doc.layers_mut().get_mut(active_idx) {
+            {
+                let layer = frame_doc.active_layer_mut();
                 if let Some((result, _)) =
                     self.compute_effect_surface_for(&layer.surface, &spec, selection.as_ref())
                 {
@@ -443,11 +449,63 @@ impl EditorApp {
 
         self.animation_fps = fps;
         self.animation_looped = true;
+        self.animation_playing = false;
+        self.ensure_animation_frame_histories();
+        self.animation_thumbs.clear();
         self.animation_thumbnails_dirty = true;
+        self.clamp_animation_tags();
         self.show_timeline = true;
+        self.dirty = true;
+        self.thumbnails_dirty = true;
         self.gpu_dirty = true;
+        self.record_timeline_transition(
+            format!("Parameter Sweep: {effect_name} ({count} frames)"),
+            before_doc,
+            before_frames,
+            before_index,
+        );
         self.status = format!(
             "Generated {count} sweep frames for {effect_name} at {fps} FPS — press Shift+Space to preview or Export…"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vpaint_core::{Document, Rgba8, geom::Point};
+
+    #[test]
+    fn glitch_parameter_sweep_replace_and_append_are_undoable_and_redoable() {
+        for replace_timeline in [true, false] {
+            let mut doc = Document::new(8, 8);
+            doc.active_layer_mut().surface.fill(Rgba8::opaque(40, 120, 200));
+            let original_pixel = doc.active_layer().surface.get(Point::new(2, 2));
+
+            let mut app = EditorApp::test_new(doc);
+            assert_eq!(app.animation_frames.len(), 1);
+            assert!(!app.history.can_undo());
+
+            app.glitch_sweep.frame_count = 6;
+            app.glitch_sweep.fps = 12;
+            app.glitch_sweep.replace_timeline = replace_timeline;
+            app.generate_glitch_sweep_frames();
+
+            let expected_after = if replace_timeline { 6 } else { 7 };
+            assert_eq!(app.animation_frames.len(), expected_after);
+            assert!(app.history.can_undo());
+
+            app.undo();
+            assert_eq!(app.animation_frames.len(), 1);
+            assert_eq!(app.animation_index, 0);
+            assert_eq!(
+                app.doc.active_layer().surface.get(Point::new(2, 2)),
+                original_pixel
+            );
+            assert!(app.history.can_redo());
+
+            app.redo();
+            assert_eq!(app.animation_frames.len(), expected_after);
+        }
     }
 }

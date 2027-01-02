@@ -8620,7 +8620,7 @@ impl EditorApp {
 
     /// Records an atomic Undo/Redo timeline snapshot pair for destructive frame
     /// edits (Delete, Reverse, Ping-Pong, Tween, Stamp Layer -> All).
-    fn record_timeline_transition(
+    pub(crate) fn record_timeline_transition(
         &mut self,
         label: impl Into<String>,
         before_doc: vpaint_core::DocumentSnapshot,
