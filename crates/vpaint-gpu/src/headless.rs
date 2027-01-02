@@ -470,7 +470,8 @@ fn apply_effect_preserves_alpha_and_input() {
                     );
                 }
                 // RadialBlur/ZoomBlur average the alpha channel;
-                // Bulge/Twist sample the RGBA of the distorted position.
+                // Bulge/Twist/spatial glitch effects sample or permute the RGBA
+                // of displaced positions (moving alpha with the pixel).
                 EffectSpec::RadialBlur { .. }
                 | EffectSpec::ZoomBlur { .. }
                 | EffectSpec::Bulge { .. }
@@ -479,7 +480,18 @@ fn apply_effect_preserves_alpha_and_input() {
                 | EffectSpec::Tile { .. }
                 | EffectSpec::Lens { .. }
                 | EffectSpec::Dents { .. }
-                | EffectSpec::PolarInversion { .. } => {}
+                | EffectSpec::PolarInversion { .. }
+                | EffectSpec::Cyberpsychosis { .. }
+                | EffectSpec::Datamosh { .. }
+                | EffectSpec::SlitScan { .. }
+                | EffectSpec::CrtPhosphor { .. }
+                | EffectSpec::InterlaceTear { .. }
+                | EffectSpec::DomainWarp { .. }
+                | EffectSpec::ShatterGlass { .. }
+                | EffectSpec::PixelMelt { .. }
+                | EffectSpec::Droste { .. }
+                | EffectSpec::RollingShutter { .. }
+                | EffectSpec::PixelEncrypt { .. } => {}
                 _ => {
                     assert_eq!(
                         out_pixel.a, input_pixel.a,

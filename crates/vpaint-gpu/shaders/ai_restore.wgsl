@@ -71,14 +71,36 @@ fn pack(r: i32, g: i32, b: i32, a: u32) -> u32 {
         | (a << 24u);
 }
 
-@compute @workgroup_size(8, 8, 1)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+var<workgroup> tile: array<u32, 324>; // 18 × 18 (16 × 16 + 1px halo)
+
+@compute @workgroup_size(16, 16, 1)
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(local_invocation_index) lidx: u32,
+    @builtin(workgroup_id) wgid: vec3<u32>,
+) {
+    let base_x = i32(wgid.x) * 16 - 1;
+    let base_y = i32(wgid.y) * 16 - 1;
+    // Cooperatively load all 324 (18 × 18) pixels using 256 threads.
+    var i = lidx;
+    loop {
+        if (i >= 324u) {
+            break;
+        }
+        let tx = i32(i % 18u);
+        let ty = i32(i / 18u);
+        tile[i] = sample_at(base_x + tx, base_y + ty);
+        i = i + 256u;
+    }
+    workgroupBarrier();
+
     if (gid.x >= params.width || gid.y >= params.height) {
         return;
     }
-    let x = i32(gid.x);
-    let y = i32(gid.y);
-    let center = sample_at(x, y);
+    let lx = i32(lid.x) + 1;
+    let ly = i32(lid.y) + 1;
+    let center = tile[u32(ly * 18 + lx)];
     let alpha = center >> 24u;
     let src_r = channel(center, 0u);
     let src_g = channel(center, 8u);
@@ -91,7 +113,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         var index = 0;
         for (var dy = -1; dy <= 1; dy = dy + 1) {
             for (var dx = -1; dx <= 1; dx = dx + 1) {
-                let px = select(sample_at(x + dx, y + dy), center, dx == 0 && dy == 0);
+                let px = tile[u32((ly + dy) * 18 + (lx + dx))];
                 red[index] = channel(px, 0u);
                 green[index] = channel(px, 8u);
                 blue[index] = channel(px, 16u);
@@ -108,15 +130,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             alpha,
         );
     } else {
-        var acc_r = src_r;
-        var acc_g = src_g;
-        var acc_b = src_b;
+        var acc_r = 0;
+        var acc_g = 0;
+        var acc_b = 0;
         for (var dy = -1; dy <= 1; dy = dy + 1) {
             for (var dx = -1; dx <= 1; dx = dx + 1) {
-                if (dx == 0 && dy == 0) {
-                    continue;
-                }
-                let px = sample_at(x + dx, y + dy);
+                let px = tile[u32((ly + dy) * 18 + (lx + dx))];
                 acc_r = acc_r + channel(px, 0u);
                 acc_g = acc_g + channel(px, 8u);
                 acc_b = acc_b + channel(px, 16u);

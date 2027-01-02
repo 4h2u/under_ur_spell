@@ -65,6 +65,16 @@ const WORKGROUP_SIZE: u32 = 8;
 /// Hard upper bound from `docs/API-CONTRACT.md` (vpaint-io max. image size).
 const MAX_CANVAS_DIMENSION: u32 = 16_384;
 
+fn blue_noise_f32() -> &'static [f32] {
+    static LUT: OnceLock<Vec<f32>> = OnceLock::new();
+    LUT.get_or_init(|| {
+        vpaint_core::effects::BLUE_NOISE_64
+            .iter()
+            .map(|&v| v as f32)
+            .collect()
+    })
+}
+
 const SHADER_SRC: &str = include_str!("../shaders/blend.wgsl");
 const EFFECT_SHADER_SRC: &str = include_str!("../shaders/effect.wgsl");
 const PALETTE_MAP_SHADER_SRC: &str = include_str!("../shaders/palette_map.wgsl");
@@ -865,6 +875,7 @@ pub struct GpuEngine {
     ping_gen: u64,
     clear_bind_group: Option<(u64, wgpu::BindGroup)>,
     effect_source: Option<GpuTexture>,
+    effect_source_rev: Option<(vpaint_core::SurfaceRevision, u32, u32)>,
     effect_output: Option<GpuTexture>,
     blur_ping: Option<[GpuTexture; 2]>,
     blur32_temp: Option<[GpuTexture; 2]>,
@@ -1626,6 +1637,7 @@ impl GpuEngine {
             ping_gen: 0,
             clear_bind_group: None,
             effect_source: None,
+            effect_source_rev: None,
             effect_output: None,
             blur_ping: None,
             blur32_temp: None,
@@ -1673,11 +1685,15 @@ impl GpuEngine {
         self.ping_gen = self.ping_gen.wrapping_add(1);
         self.clear_bind_group = None;
         self.effect_source = None;
+        self.effect_source_rev = None;
         self.effect_output = None;
+        self.effect_readback = None;
         self.blur_ping = None;
         self.blur32_temp = None;
         self.outline_mask = None;
         self.adjustment_scratch = None;
+        self.ai_restore = None;
+        self.ai_kernels = None;
         self.last_composite_layout = None;
     }
 
@@ -2022,11 +2038,6 @@ impl GpuEngine {
             });
         }
 
-        let extent = wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        };
         // Texture -> buffer copies need rows padded to 256 bytes.
         let row_bytes = u64::from(width) * 4;
         let alignment = u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
@@ -2421,10 +2432,15 @@ impl GpuEngine {
                 // core helper and pass it through the auxiliary storage buffer.
                 let width = target.width;
                 let height = target.height;
-                let mut luma_plane = vec![0.0f32; width as usize * height as usize];
-                for (slot, pixel) in input.pixels().iter().enumerate() {
-                    luma_plane[slot] = luma(*pixel) * 255.0;
-                }
+                let w_usize = width as usize;
+                let src_px = input.pixels();
+                let mut luma_plane = vec![0.0f32; w_usize * height as usize];
+                vpaint_core::parallel::par_chunks_mut(&mut luma_plane, w_usize, |y, row_out| {
+                    let srow = &src_px[y * w_usize..(y + 1) * w_usize];
+                    for (slot, &pixel) in row_out.iter_mut().zip(srow) {
+                        *slot = luma(pixel) * 255.0;
+                    }
+                });
                 return self.run_neighborhood(
                     input,
                     target,
@@ -2446,17 +2462,8 @@ impl GpuEngine {
         // exactly like the CPU reference which works on encoded channels).
         self.ensure_pointwise_resources(width, height);
         self.ensure_effect_readback(readback_size);
+        self.upload_effect_source_if_needed(input);
         let source = self.effect_source.take().expect("effect source");
-        self.queue.write_texture(
-            source.texture.as_image_copy(),
-            input.as_bytes(),
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 4),
-                rows_per_image: None,
-            },
-            extent,
-        );
         let output = self.effect_output.take().expect("effect output");
 
         // Levels/Posterize upload the exact CPU LUT so the GPU result is
@@ -2559,12 +2566,7 @@ impl GpuEngine {
             }
             _ => {}
         }
-        if matches!(spec, EffectSpec::BlueNoise { .. }) {
-            aux_data = vpaint_core::effects::BLUE_NOISE_64
-                .iter()
-                .map(|v| *v as f32)
-                .collect();
-        }
+        let is_blue_noise = matches!(spec, EffectSpec::BlueNoise { .. });
         if let EffectSpec::PaletteMap {
             colors,
             softness,
@@ -2605,7 +2607,9 @@ impl GpuEngine {
             // The amount is passed via params.p0 (as a float of the byte value).
             params.p0 = vpaint_core::effects::blend_amount_byte(*amount) as f32;
         }
-        if !aux_data.is_empty() {
+        if is_blue_noise {
+            self.write_effect_aux(blue_noise_f32());
+        } else if !aux_data.is_empty() {
             self.write_effect_aux(&aux_data);
         }
         if matches!(sanitized, EffectSpec::AutoLevel) {
@@ -2793,7 +2797,9 @@ impl GpuEngine {
             self.ensure_blur_ping(width, height);
         }
 
-        // Upload the input surface once into effect_source (slot 0).
+        // Upload the input surface once into effect_source (slot 0); ping-pong may
+        // overwrite slot 0 during multi-step runs, so invalidate the revision cache.
+        self.effect_source_rev = None;
         {
             let source = self.effect_source.as_ref().expect("effect source");
             self.queue.write_texture(
@@ -3107,10 +3113,7 @@ impl GpuEngine {
                     aux_data = vec![r[0], r[1], r[2], g[0], g[1], g[2], b[0], b[1], b[2]];
                 }
                 EffectSpec::BlueNoise { .. } => {
-                    aux_data = vpaint_core::effects::BLUE_NOISE_64
-                        .iter()
-                        .map(|v| *v as f32)
-                        .collect();
+                    self.write_effect_aux(blue_noise_f32());
                 }
                 EffectSpec::PaletteMap {
                     colors,
@@ -3406,11 +3409,6 @@ impl GpuEngine {
             padded_row,
             readback_size,
         } = target;
-        let extent = wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        };
         // Auxiliary f32 data: RadialBlur/ZoomBlur tables or the SurfaceBlur
         // luma plane. The storage buffer grows on demand.
         let aux_bytes = (aux.len() as u64) * 4;
@@ -3426,19 +3424,9 @@ impl GpuEngine {
         }
         self.ensure_pointwise_resources(width, height);
         self.ensure_effect_readback(readback_size);
+        self.upload_effect_source_if_needed(input);
         let source = self.effect_source.as_ref().expect("effect source");
         let output = self.effect_output.as_ref().expect("effect output");
-
-        self.queue.write_texture(
-            source.texture.as_image_copy(),
-            input.as_bytes(),
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 4),
-                rows_per_image: None,
-            },
-            extent,
-        );
         self.queue.write_buffer(
             &self.neighborhood_uniform_buffer,
             0,
@@ -3528,31 +3516,13 @@ impl GpuEngine {
             padded_row,
             readback_size,
         } = target;
-        let extent = wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        };
         let kernel = gaussian_kernel(radius);
         let integer_radius = kernel.len().saturating_sub(1);
 
         self.ensure_pointwise_resources(width, height);
         self.ensure_blur32_temp(width, height);
         self.ensure_effect_readback(readback_size);
-        let base = self.effect_source.as_ref().expect("effect source");
-        let output = self.effect_output.as_ref().expect("effect output");
-        let temp = self.blur32_temp.as_ref().expect("blur32 temp");
-
-        self.queue.write_texture(
-            base.texture.as_image_copy(),
-            input.as_bytes(),
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 4),
-                rows_per_image: None,
-            },
-            extent,
-        );
+        self.upload_effect_source_if_needed(input);
 
         // Upload the same normalized CPU Gaussian taps the blur path uses.
         self.queue
@@ -3703,32 +3673,10 @@ impl GpuEngine {
             padded_row,
             readback_size,
         } = target;
-        let extent = wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        };
-
         self.ensure_pointwise_resources(width, height);
         self.ensure_blur32_temp(width, height);
         self.ensure_effect_readback(readback_size);
-        let source = self.effect_source.as_ref().expect("effect source");
-        let output = self.effect_output.as_ref().expect("effect output");
-        let temp = self.blur32_temp.as_ref().expect("blur32 temp");
-
-        // Upload RGBA8 source once; the horizontal blur pass reads `source.a`
-        // directly on the GPU (`source_alpha_as_rgb = 1`), avoiding a 16 B/px
-        // CPU f32 mask allocation and upload.
-        self.queue.write_texture(
-            source.texture.as_image_copy(),
-            input.as_bytes(),
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 4),
-                rows_per_image: None,
-            },
-            extent,
-        );
+        self.upload_effect_source_if_needed(input);
 
         // Same normalized CPU Gaussian taps the CPU `gaussian_blur` uses.
         let kernel = gaussian_kernel(radius);
@@ -3880,29 +3828,13 @@ impl GpuEngine {
             padded_row,
             readback_size,
         } = target;
-        let extent = wgpu::Extent3d {
-            width: canvas_width,
-            height,
-            depth_or_array_layers: 1,
-        };
-
         self.ensure_pointwise_resources(canvas_width, height);
         self.ensure_outline_mask(canvas_width, height);
         self.ensure_effect_readback(readback_size);
+        self.upload_effect_source_if_needed(input);
         let source = self.effect_source.as_ref().expect("effect source");
         let output = self.effect_output.as_ref().expect("effect output");
         let mask = self.outline_mask.as_ref().expect("outline mask");
-
-        self.queue.write_texture(
-            source.texture.as_image_copy(),
-            input.as_bytes(),
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(canvas_width * 4),
-                rows_per_image: None,
-            },
-            extent,
-        );
 
         let params = NeighborhoodParams {
             mode,
@@ -4123,6 +4055,31 @@ impl GpuEngine {
         })
     }
 
+    fn upload_effect_source_if_needed(&mut self, input: &Surface) {
+        let width = input.width();
+        let height = input.height();
+        let source_key = (input.revision(), width, height);
+        if self.effect_source_rev == Some(source_key) {
+            return;
+        }
+        let source = self.effect_source.as_ref().expect("effect source");
+        self.queue.write_texture(
+            source.texture.as_image_copy(),
+            input.as_bytes(),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: None,
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.effect_source_rev = Some(source_key);
+    }
+
     fn ensure_pointwise_resources(&mut self, width: u32, height: u32) {
         if self
             .effect_source
@@ -4137,6 +4094,7 @@ impl GpuEngine {
                 wgpu::TextureFormat::Rgba8Unorm,
                 EFFECT_SOURCE_USAGE,
             ));
+            self.effect_source_rev = None;
         }
         if self
             .effect_output

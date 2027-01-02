@@ -3,7 +3,7 @@
 //! error so the caller can fall back to the CPU reference.
 
 use vpaint_core::{
-    AiRestoreKind, Rgba8, Surface, ai_restore::denoise_amount_q, ai_restore::sharpen_amount_q,
+    AiRestoreKind, Surface, ai_restore::denoise_amount_q, ai_restore::sharpen_amount_q,
 };
 
 use super::{GpuEngine, GpuError};
@@ -142,7 +142,7 @@ impl GpuEngine {
             });
             pass.set_pipeline(&pipeline.pipeline);
             pass.set_bind_group(0, bind, &[]);
-            pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
+            pass.dispatch_workgroups(width.div_ceil(16), height.div_ceil(16), 1);
         }
         encoder.copy_buffer_to_buffer(dst, 0, readback, 0, bytes);
         queue.submit(Some(encoder.finish()));
@@ -248,9 +248,9 @@ fn storage(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
 
 fn unpack_bytes(width: u32, height: u32, bytes: &[u8]) -> Surface {
     let mut out = Surface::transparent(width, height);
-    for (dst, chunk) in out.pixels_mut().iter_mut().zip(bytes.chunks_exact(4)) {
-        *dst = Rgba8::new(chunk[0], chunk[1], chunk[2], chunk[3]);
-    }
+    let dst = out.as_bytes_mut();
+    let len = dst.len().min(bytes.len() & !3);
+    dst[..len].copy_from_slice(&bytes[..len]);
     out
 }
 

@@ -995,14 +995,6 @@ const SNAPSHOT_MAX_PATH: usize = 4096;
 /// only supports one group level; deeper trees are rejected).
 const SNAPSHOT_MAX_DEPTH: u32 = 64;
 
-fn push_u32(out: &mut Vec<u8>, value: u32) {
-    out.extend_from_slice(&value.to_le_bytes());
-}
-
-fn push_u64(out: &mut Vec<u8>, value: u64) {
-    out.extend_from_slice(&value.to_le_bytes());
-}
-
 /// Encode a [`DocumentSnapshot`] into the compact binary codec used by the
 /// compressed history.
 ///

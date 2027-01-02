@@ -74,14 +74,19 @@ impl AiBufferPool {
         usage: wgpu::BufferUsages,
     ) -> wgpu::Buffer {
         let size = size.max(16);
-        if let Some(index) = self
+        let max_size = size.saturating_mul(2);
+        let best = self
             .idle
             .iter()
-            .position(|item| item.size == size && item.usage == usage)
-        {
+            .enumerate()
+            .filter(|(_, item)| item.usage == usage && item.size >= size && item.size <= max_size)
+            .min_by_key(|(_, item)| item.size)
+            .map(|(i, _)| i);
+        if let Some(index) = best {
             self.hits += 1;
-            self.live_bytes = self.live_bytes.saturating_sub(size);
-            return self.idle.swap_remove(index).buffer;
+            let item = self.idle.remove(index);
+            self.live_bytes = self.live_bytes.saturating_sub(item.size);
+            return item.buffer;
         }
         self.misses += 1;
         device.create_buffer(&wgpu::BufferDescriptor {
@@ -93,10 +98,9 @@ impl AiBufferPool {
     }
 
     /// Return a buffer that the GPU is finished with. Oversized returns are dropped.
-    pub(super) fn recycle(&mut self, size: u64, usage: wgpu::BufferUsages, buffer: wgpu::Buffer) {
-        let size = size.max(16);
+    pub(super) fn recycle(&mut self, _size: u64, usage: wgpu::BufferUsages, buffer: wgpu::Buffer) {
+        let size = buffer.size();
         if self.live_bytes.saturating_add(size) > self.budget {
-            self.evicted += 1;
             self.evict_until(self.budget.saturating_sub(size.min(self.budget)));
             if self.live_bytes.saturating_add(size) > self.budget {
                 self.evicted += 1;
@@ -114,9 +118,10 @@ impl AiBufferPool {
 
     fn evict_until(&mut self, limit: u64) {
         while self.live_bytes > limit {
-            let Some(old) = self.idle.pop() else {
+            if self.idle.is_empty() {
                 break;
-            };
+            }
+            let old = self.idle.remove(0);
             self.live_bytes = self.live_bytes.saturating_sub(old.size);
             self.evicted += 1;
         }

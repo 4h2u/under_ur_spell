@@ -1330,19 +1330,6 @@ impl Selection {
     }
 }
 
-fn circular_kernel_offsets(r: i32) -> Vec<(i32, i32)> {
-    let r2 = r * r;
-    let mut offsets = Vec::with_capacity(((2 * r + 1) * (2 * r + 1)) as usize);
-    for dy in -r..=r {
-        for dx in -r..=r {
-            if dx * dx + dy * dy <= r2 {
-                offsets.push((dx, dy));
-            }
-        }
-    }
-    offsets
-}
-
 /// Chord-decomposed O(W·H·R) circular morphology for soft/feathered masks using a
 /// per-row monotonic deque over each distinct chord half-width. Reuses a single
 /// `W × H` scratch buffer (`2 * W * H` total memory including `out`).

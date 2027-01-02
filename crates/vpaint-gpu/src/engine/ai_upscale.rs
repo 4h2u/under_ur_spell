@@ -641,7 +641,7 @@ fn read_f32(
     let readback = pool.checkout(device, "vpaint ai readback", bytes as u64, usage);
     encoder.copy_buffer_to_buffer(source, 0, &readback, 0, bytes as u64);
     queue.submit(Some(encoder.finish()));
-    let slice = readback.slice(..);
+    let slice = readback.slice(..bytes as u64);
     let (sender, receiver) = std::sync::mpsc::channel();
     slice.map_async(wgpu::MapMode::Read, move |result| {
         let _ = sender.send(result);

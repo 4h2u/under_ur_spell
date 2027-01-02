@@ -82,14 +82,23 @@ fn inside_gamut(rgb: vec3<f32>) -> bool {
 }
 
 fn oklab_to_srgb(lab: vec3<f32>) -> vec3<f32> {
-    var scale = 1.0;
     var rgb = oklab_to_linear_rgb(lab);
-    for (var i = 0; i < 24; i++) {
-        if (inside_gamut(rgb)) {
-            break;
+    if (!inside_gamut(rgb)) {
+        var lo = 0.0;
+        var hi = 1.0;
+        for (var i = 0; i < 6; i++) {
+            let mid = (lo + hi) * 0.5;
+            let test = oklab_to_linear_rgb(vec3<f32>(lab.x, lab.y * mid, lab.z * mid));
+            if (inside_gamut(test)) {
+                lo = mid;
+                rgb = test;
+            } else {
+                hi = mid;
+            }
         }
-        scale *= 0.9;
-        rgb = oklab_to_linear_rgb(vec3<f32>(lab.x, lab.y * scale, lab.z * scale));
+        if (!inside_gamut(rgb)) {
+            rgb = oklab_to_linear_rgb(vec3<f32>(lab.x, lab.y * lo, lab.z * lo));
+        }
     }
     return vec3<f32>(
         linear_to_srgb(rgb.r),
