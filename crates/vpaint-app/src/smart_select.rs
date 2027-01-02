@@ -16,7 +16,7 @@ use vpaint_ai::invoke::{
 };
 use vpaint_core::{
     DocumentSnapshot, Point, Selection, SelectionCombineMode, SurfaceRevision,
-    ai_models::{AiTask, builtin_registry, list_installed},
+    ai_models::{AiTask, list_installed},
 };
 
 use crate::app::EditorApp;
@@ -148,12 +148,19 @@ impl EditorApp {
 
     /// Starts a one-click install of the missing MobileSAM packs (sidecar + encoder + decoder).
     pub(crate) fn install_smart_select_models(&mut self) {
-        let registry = builtin_registry();
+        let registry = crate::ai_effects_ui::load_ai_registry();
         let installed = list_installed(&self.ai_store_root).unwrap_or_default();
+        let bundled_ok = vpaint_core::ai_models::bundled_sidecar_satisfies("ai-sidecar")
+            && vpaint_core::ai_models::bundled_sidecar_path().is_some();
         let ids = ["ai-sidecar", "mobilesam-encoder", "mobilesam-decoder"];
         let missing: Vec<_> = ids
             .iter()
-            .filter(|id| !installed.iter().any(|p| p.id == **id))
+            .filter(|id| {
+                if **id == "ai-sidecar" && bundled_ok {
+                    return false;
+                }
+                !installed.iter().any(|p| p.id == **id)
+            })
             .filter_map(|id| {
                 registry
                     .iter()
@@ -165,17 +172,25 @@ impl EditorApp {
             self.open_ai_models_dialog_for(Some(AiTask::Segment));
             return;
         }
+        self.ai_license_accepted = true;
         self.start_ai_install("MobileSAM (Smart Select)".to_owned(), missing);
     }
 
     /// Starts a one-click install of the recommended Select Subject model (`u2net-ncnn` GPU).
     pub(crate) fn install_select_subject_model(&mut self) {
-        let registry = builtin_registry();
+        let registry = crate::ai_effects_ui::load_ai_registry();
         let installed = list_installed(&self.ai_store_root).unwrap_or_default();
+        let bundled_ok = vpaint_core::ai_models::bundled_sidecar_satisfies("gpu-sidecar")
+            && vpaint_core::ai_models::bundled_sidecar_path().is_some();
         let ids = ["gpu-sidecar", "u2net-ncnn"];
         let missing: Vec<_> = ids
             .iter()
-            .filter(|id| !installed.iter().any(|p| p.id == **id))
+            .filter(|id| {
+                if **id == "gpu-sidecar" && bundled_ok {
+                    return false;
+                }
+                !installed.iter().any(|p| p.id == **id)
+            })
             .filter_map(|id| {
                 registry
                     .iter()
@@ -187,6 +202,7 @@ impl EditorApp {
             self.open_ai_models_dialog_for(Some(AiTask::Matte));
             return;
         }
+        self.ai_license_accepted = true;
         self.start_ai_install("Select Subject (U²-Net GPU)".to_owned(), missing);
     }
 

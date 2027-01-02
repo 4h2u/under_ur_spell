@@ -3752,7 +3752,12 @@ impl EditorApp {
 
             if show_banner {
                 let warn_amber = egui::Color32::from_rgb(245, 180, 70);
-                let top_anchor = egui::pos2(rect.center().x, rect.top() + 12.0);
+                let top_offset = if self.ai_install_notice.is_some() || self.ai_install_job.is_some() {
+                    62.0
+                } else {
+                    12.0
+                };
+                let top_anchor = egui::pos2(rect.center().x, rect.top() + top_offset);
                 let mut do_install_sam = false;
                 let mut do_open_models = false;
                 let mut do_dismiss = false;
