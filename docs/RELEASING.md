@@ -89,7 +89,7 @@ directory `vpaint-<version>-x86_64-linux/`.
 ## 5. GitHub Releases (automated)
 
 Pushing a version tag such as `v0.1.0` triggers `.github/workflows/release.yml`.
-The workflow verifies that the tag matches the Cargo version, builds the locked
+Both release jobs verify that the tag matches the Cargo version, build the locked
 release binary, runs `scripts/package-release.sh`, verifies the tarball checksum,
 and uploads the `.tar.gz` and `.sha256` as assets of that GitHub Release.
 Generate release notes automatically from the commits since the previous tag.

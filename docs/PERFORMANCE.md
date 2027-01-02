@@ -2,7 +2,7 @@
 
 ## Current-development performance waves
 
-Recent post-v0.8.0 work (see commits `db7de83`, `8bd3903`, `d4de6bb`) adds:
+Recent work included in 0.9.0 (see commits `db7de83`, `8bd3903`, `d4de6bb`) adds:
 
 - **Wave 1:** O(1) preview checksum, macro-diff fast path, `pixels_mut` hoisting,
   `Rgba8` align(4), reduced per-cell allocations, GPU limit/VRAM cleanup.

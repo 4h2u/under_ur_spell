@@ -1,6 +1,6 @@
 # Effects
 
-## Current effect set (post-v0.8.0)
+## Current effect set (0.9.0)
 
 The current editor/CLI build exposes **138 classical effects**, organized into
 Color, Tone, Blur, Photo, Stylize, Glitch (including Glitch Art), Dither, Line

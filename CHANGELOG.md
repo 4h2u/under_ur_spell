@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased — post-v0.8.0
+## 0.9.0 — 2027-01-02
 
 ### Added
 
@@ -11,24 +11,44 @@
 - **Refine Mask Brush** shared across selection tools, plus Select Subject,
   Cutout → Layer, Layer Mask, Copy Subject and Remove BG actions.
 - **Guided-Filter Edge Snap** and **Alpha Clipping** for Smart Select masks.
-- **8 new effects** (total 138): Rutt-Etra Scanlines, Sonification (Audio DSP),
-  Delaunay Low-Poly, Flow-Field Line Art, Primitive Shape Reconstruct, Keyed
-  Pixel Encrypt, C64 Attribute-Cell Dither and Raw Stride / Format Bend.
+- **8 new effects** (total **138**): Rutt-Etra Scanlines, Sonification (Audio
+  DSP), Delaunay Low-Poly, Flow-Field Line Art, Primitive Shape Reconstruct,
+  Keyed Pixel Encrypt, C64 Attribute-Cell Dither and Raw Stride / Format Bend.
 - **Glitch Parameter Sweep** animation and built-in **Glitch Chains**.
-- **Workchains UI**: Favorites-style **Effects → Workchains** list, quick-run,
-  and a builder with stacked/reorderable/duplicable steps, per-effect settings,
-  live preview, save/delete and one-undo apply.
-- **SAM 2.1 Small model packs** and sidecar runtime **0.8.0** in the central
+- **Workchains UI**: Favorites-style **Effects → Workchains** list with
+  folders/subcategories, quick-run, and a builder with stacked, reorderable,
+  duplicable steps, per-effect settings, live preview, save/delete and
+  one-undo apply.
+- **Macro Studio**: folders, `+ New`/Deselect, duplicate, move, grouped Macros
+  menu, effect picker/parameter editor, `+ Add Current History` for Macros and
+  Workchains, and hardened hotkey conflict handling.
+- **Eternal Black** theme, synced Floating/Radial window styles and borderless
+  panel handling.
+- **SAM 2.1 Small model packs** and sidecar runtime updates in the central
   `models` release, including int32 prompt-label support.
+- **Live MCP `live_paste_image`** with fit modes, blend/opacity, AI-work-zone
+  clipping and optional human-selection intersection.
 
-### Fixed / Changed
+### Changed / Performance
 
-- Selection combine-mode causal chains across all selection tools.
+- Performance waves for previews, CPU effect processing, GPU bind-group
+  caching, shader tiling, batching and VRAM effect chains.
+- Selection combine-mode causal chains now stay correct across all selection
+  tools.
 - AI model download progress is deduplicated into one top-bar indicator.
-- Performance waves for previews, CPU effect processing, GPU bind groups,
-  shader tiling, batching and VRAM effect chains.
-- Session/headless Workchain usage and tool/effect counters updated throughout
-  the documentation.
+- `.vpaint` format fixes, per-tab animation isolation, Save All/Quit/CloseTab
+  behavior, and Save/Load transient handling.
+- Layer logic fixes across Free Transform, Move, Alpha Lock, hidden layers,
+  masks and lifecycle transitions.
+
+### Fixed / Security
+
+- Hardened file-open/parser/plugin/IPC paths and Linux/Windows updaters.
+- Security fixes across parallel UB, pickle RCE, AppImage `LD_LIBRARY_PATH`,
+  tar-slip, ONNX/LCMS2/WASAPI FFI, G'MIC, MCP overwrite, GPU limits and CI.
+- Fixed release workflow publishing by verifying the tag against Cargo.toml in
+  both Linux and Windows jobs.
+- Workchain Delete button styling and Glitch preset/macro playback repaint lag.
 
 ## 0.8.0 — 2027-01-01
 

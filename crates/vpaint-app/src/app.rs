@@ -10362,7 +10362,7 @@ mod tests {
         let pdf = std::path::PathBuf::from("/tmp/my image.pdf");
         let (program, args) = print_command(3, &pdf);
         assert_eq!(program, "lp");
-        assert_eq!(args, vec!["-n", "3", "/tmp/my image.pdf"]);
+        assert_eq!(args, vec!["-n", "3", "--", "/tmp/my image.pdf"]);
         let (program, args) = print_command(0, &pdf);
         assert_eq!(program, "lp");
         assert_eq!(args[1], "1", "copies are clamped");

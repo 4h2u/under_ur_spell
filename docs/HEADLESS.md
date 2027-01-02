@@ -88,7 +88,7 @@ options `--portable`, `--no-detach`, `--session-socket`, `--session-id`, or
 
 **Workchains** are reusable ordered effect chains shared by the editor, live
 MCP and headless runs. In the editor they are available from
-**Effects → Workchains** (a Favorites-style list with a bottom
+**Effects → Workchains** (a Favorites-style list with folders/subcategories, a quick-run button and a bottom
 **Make new Workchain…** entry, quick-run button, and a builder with stacked,
 reorderable, duplicable steps, per-effect settings and live preview) as well as
 **MCP → Workchains…**. The same saved files are used by

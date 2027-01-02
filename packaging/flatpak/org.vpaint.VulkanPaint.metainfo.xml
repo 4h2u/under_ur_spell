@@ -48,6 +48,15 @@
   </categories>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.9.0" date="2027-01-02">
+      <description>
+        <p>Adds Smart Select with SAM 2.1 Small/MobileSAM and object scope,
+        a Favorites-style Workchains list with folders and live-preview
+        builder, eight new effects (138 total), Glitch Parameter Sweep and
+        Glitch Chains, Macro Studio, Eternal Black theme, and hardened
+        format, layer, updater and security paths.</p>
+      </description>
+    </release>
     <release version="0.8.0" date="2027-01-01">
       <description>
         <p>Adds 17 Glitch, Distort and Dither effects, mirrored side audio

@@ -19,7 +19,7 @@
 
 ![4nd3r_4r_sp3ll editor](assets/vpaint-screenshot.jpg)
 
-> **Latest release:** [v0.8.0](https://github.com/4h2u/under_ur_spell/releases/tag/v0.8.0) — prebuilt Linux tarballs and Windows portable zips (when available) live on [GitHub Releases](https://github.com/4h2u/under_ur_spell/releases); AI models and runtimes are centralized in the [`models` release](https://github.com/4h2u/under_ur_spell/releases/tag/models). Changelog: [`CHANGELOG.md`](CHANGELOG.md).
+> **Latest release:** [v0.9.0](https://github.com/4h2u/under_ur_spell/releases/tag/v0.9.0) — prebuilt Linux tarballs and Windows portable zips (when available) live on [GitHub Releases](https://github.com/4h2u/under_ur_spell/releases); AI models and runtimes are centralized in the [`models` release](https://github.com/4h2u/under_ur_spell/releases/tag/models). Changelog: [`CHANGELOG.md`](CHANGELOG.md).
 
 ---
 
@@ -31,7 +31,7 @@
 - **Layers, Vector & Transform** — Layer groups, **32 blend modes**, layer styles (stroke, shadow, glow, overlay), alpha-lock, editable vector layers with SVG export, adjustment layers, perspective/warp/cage transforms, live transform preview, masks, and reference-image dockers. → [`docs/BLEND-MODES.md`](docs/BLEND-MODES.md) · [`docs/LAYER-GROUPS.md`](docs/LAYER-GROUPS.md)
 - **Animation Timeline** — Multi-frame timeline with tinted GPU onion skin (wrap), frame tweening, multi-select batch edits, tags, easing, cel support, per-frame undo/redo, sprite-sheet import/export, APNG, GIF and PNG-sequence export. → [`docs/TABS.md`](docs/TABS.md)
 - **Headless CLI, Workchains & MCP** — Apply effect chains from the terminal (`--headless`), build reusable **Workchains** with live preview in **Effects → Workchains** (Favorites-style list, `Make new Workchain…`, stack/reorder/edit effects) or **MCP → Workchains…**, or connect AI agents over stdio via `vspell --mcp` / `vpaint --mcp` (headless) and `vspell --mcp-live` / `vpaint --mcp-live` (live editor). → [`docs/HEADLESS.md`](docs/HEADLESS.md) · [`docs/MCP.md`](docs/MCP.md)
-- **Flexible UI & Extras** — Sakura / Dark / Light themes, Docked / Floating / Radial window layouts, fullscreen Reference viewer, clean View dockers and real file pickers, Action Macro Recorder with custom hotkeys, pop-up color palette, view rotation/mirror/wrap-around, gamut/HDR tools, audio-reactive visualizer, ICC color management, and `.so`/`.dll` plugins. → [`docs/PLUGINS.md`](docs/PLUGINS.md) · [`docs/COLOR-MANAGEMENT.md`](docs/COLOR-MANAGEMENT.md)
+- **Flexible UI & Extras** — Sakura / Dark / Light / **Eternal Black** themes, Docked / Floating / Radial window layouts, fullscreen Reference viewer, clean View dockers and real file pickers, **Macro Studio** with folders, grouped Macros menu, effect picker/parameter editor and custom hotkeys, pop-up color palette, view rotation/mirror/wrap-around, gamut/HDR tools, audio-reactive visualizer, ICC color management, and `.so`/`.dll` plugins. → [`docs/PLUGINS.md`](docs/PLUGINS.md) · [`docs/COLOR-MANAGEMENT.md`](docs/COLOR-MANAGEMENT.md)
 
 ---
 
