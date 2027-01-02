@@ -2513,11 +2513,26 @@ impl Document {
             return false;
         }
         let offset = anchor.offset(self.width, self.height, width, height);
-        for_each_surface_mut(&mut self.layers, &mut |surface| {
-            let mut resized = Surface::new(width, height, fill);
-            resized.copy_from(surface, offset);
-            *surface = resized;
-        });
+        fn resize_layers_anchored(
+            layers: &mut [Layer],
+            width: u32,
+            height: u32,
+            offset: Point,
+            fill: Rgba8,
+        ) {
+            for layer in layers {
+                let mut resized = Surface::new(width, height, fill);
+                resized.copy_from(&layer.surface, offset);
+                layer.surface = resized;
+                if let Some(mask) = layer.mask.as_mut() {
+                    let mut resized_mask = Surface::transparent(width, height);
+                    resized_mask.copy_from(&mask.surface, offset);
+                    mask.surface = resized_mask;
+                }
+                resize_layers_anchored(&mut layer.children, width, height, offset, fill);
+            }
+        }
+        resize_layers_anchored(&mut self.layers, width, height, offset, fill);
         self.width = width;
         self.height = height;
         self.selection = None;

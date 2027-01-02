@@ -436,6 +436,8 @@ impl EditorApp {
             .as_ref()
             .is_some_and(|s| !s.points.is_empty());
         if has_points
+            && !self.active_is_group()
+            && self.active_is_effectively_visible()
             && let Some((program, encoder, decoder)) = self.resolve_active_prompt_models()
         {
             self.dispatch_smart_select_request(program, encoder, decoder, None, false);
@@ -450,6 +452,10 @@ impl EditorApp {
     ) {
         if self.active_is_group() {
             self.status = "Smart Select requires an active bitmap layer, not a group.".to_owned();
+            return;
+        }
+        if !self.active_is_effectively_visible() {
+            self.status = "Smart Select: active layer is hidden — make it visible first.".to_owned();
             return;
         }
         if self.smart_select_settings.prompt_engine == SmartSelectPromptEngine::MagicWand {
@@ -508,6 +514,10 @@ impl EditorApp {
     ) {
         if self.active_is_group() {
             self.status = "Smart Select requires an active bitmap layer, not a group.".to_owned();
+            return;
+        }
+        if !self.active_is_effectively_visible() {
+            self.status = "Smart Select: active layer is hidden — make it visible first.".to_owned();
             return;
         }
         let x0 = a.x.min(b.x);
@@ -1084,6 +1094,15 @@ impl EditorApp {
         self.commit_smart_select_session();
         if self.active_is_group() {
             self.status = "Remove BG requires an active bitmap layer.".to_owned();
+            return false;
+        }
+        if !self.active_is_effectively_visible() {
+            self.status = "Remove BG: active layer is hidden — make it visible first.".to_owned();
+            return false;
+        }
+        if self.doc.active_layer().alpha_lock {
+            self.status =
+                "Remove BG: Alpha Lock is enabled on this layer — unlock alpha first.".to_owned();
             return false;
         }
         let Some(selection) = self.doc.selection().cloned() else {

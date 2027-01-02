@@ -298,6 +298,7 @@ pub(crate) struct CachedPasteTransform {
     pub(crate) selection: vpaint_core::Selection,
     pub(crate) can_translate: bool,
     pub(crate) composited: Option<Surface>,
+    pub(crate) layer_mask: Option<Surface>,
 }
 
 #[derive(Clone)]
@@ -335,6 +336,9 @@ pub(crate) struct PasteTransform {
     pub(crate) is_text: bool,
     /// Existing selection to union with on commit when Auto-Select Drawn is in Add mode.
     pub(crate) auto_select_add_base: Option<vpaint_core::Selection>,
+    /// Original layer mask surface when Free-Transforming a masked layer so the mask
+    /// transforms in lockstep with `layer.surface`.
+    pub(crate) original_layer_mask: Option<Surface>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -512,6 +516,7 @@ impl PasteTransform {
             content_origin: at,
             is_text: false,
             auto_select_add_base: None,
+            original_layer_mask: None,
         }
     }
 
@@ -639,6 +644,38 @@ impl PasteTransform {
             .map(|(surface, _, _)| surface)
             .unwrap_or_else(|| self.mask.clone())
         };
+        let layer_mask = self.original_layer_mask.as_ref().map(|orig| {
+            if identity {
+                orig.clone()
+            } else if self.coarse_preview {
+                vpaint_core::document::transform_surface_freeform_preview_xy(
+                    orig,
+                    self.angle,
+                    self.scale_x,
+                    self.scale_y,
+                    self.shear_x,
+                    self.shear_y,
+                    self.perspective,
+                    self.nearest,
+                    262_144,
+                )
+                .map(|(surface, _, _)| surface)
+                .unwrap_or_else(|| orig.clone())
+            } else {
+                vpaint_core::document::transform_surface_freeform_xy(
+                    orig,
+                    self.angle,
+                    self.scale_x,
+                    self.scale_y,
+                    self.shear_x,
+                    self.shear_y,
+                    self.perspective,
+                    self.nearest,
+                )
+                .map(|(surface, _, _)| surface)
+                .unwrap_or_else(|| orig.clone())
+            }
+        });
         let coverage: Vec<u8> = mask.pixels().iter().map(|pixel| pixel.a).collect();
         let selection = vpaint_core::Selection::from_mask(mask.width(), mask.height(), coverage)
             .unwrap_or_else(|| vpaint_core::Selection::empty(mask.width(), mask.height()));
@@ -672,6 +709,7 @@ impl PasteTransform {
             selection,
             can_translate,
             composited,
+            layer_mask,
         });
         self.cache.take().expect("cache")
     }
@@ -863,6 +901,7 @@ pub(crate) enum DragState {
         start: Point,
         path: Vec<usize>,
         base: Surface,
+        base_mask: Option<Surface>,
         recorded: bool,
         /// With an active selection: lifted pixels instead of a whole-layer move.
         lifted: Option<crate::ops::LiftedSelection>,

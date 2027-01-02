@@ -3227,6 +3227,11 @@ impl EditorApp {
                     .to_owned();
             return;
         }
+        if !self.active_is_effectively_visible() {
+            self.status =
+                "Effect: active layer is hidden — make it visible to apply effects.".to_owned();
+            return;
+        }
         if effect_is_noop(&spec) {
             self.status = format!(
                 "Effect \"{}\": neutral parameters, no change.",
@@ -3238,7 +3243,7 @@ impl EditorApp {
         let base = self.doc.active_layer().surface.clone();
         let selection = self.doc.selection().cloned();
 
-        let (result, gpu_error) = if let Some(cached) = reused_preview {
+        let (mut result, gpu_error) = if let Some(cached) = reused_preview {
             (cached, None)
         } else {
             let gpu_result = if spec.runs_on_cpu_only() {
@@ -3264,6 +3269,9 @@ impl EditorApp {
             };
             (result, gpu_error)
         };
+        if self.doc.active_layer().alpha_lock {
+            vpaint_core::preserve_alpha_from_snapshot(&mut result, &base, None);
+        }
 
         // No pixel change (for example auto-level on an already stretched layer):
         // do not create an empty history step.

@@ -569,13 +569,16 @@ impl EditorApp {
     /// Record a snapshot before a mutation and set the dirty flags.
     pub(crate) fn record_before_labeled(&mut self, label: impl Into<String>) {
         self.discard_live_effect_preview();
+        self.cancel_smart_select_session();
         self.recolor_live = None;
         self.fill_live = None;
         self.selection_preview = None;
+        self.floating_shape = None;
         self.paste_transform = None;
         self.paste_drag = None;
         self.paste_move_pending = false;
         self.pending_crop = None;
+        self.gradient_preview = None;
         self.history
             .begin_transition_labeled(self.doc.snapshot(), label);
         self.dirty = true;
@@ -732,6 +735,7 @@ impl EditorApp {
         self.recolor_live = None;
         self.fill_live = None;
         self.magic_wand_live = None;
+        self.floating_shape = None;
         self.paste_transform = None;
         self.paste_drag = None;
         self.paste_move_pending = false;
@@ -743,6 +747,7 @@ impl EditorApp {
         match self.history.undo(&self.doc) {
             Some(snapshot) => {
                 self.doc.restore(snapshot);
+                self.sync_edit_layer_mask();
                 if let Some(tag) = anim_tag
                     && let Some(tr) = self.animation_history.get(&tag).cloned()
                 {
@@ -784,6 +789,7 @@ impl EditorApp {
         self.recolor_live = None;
         self.fill_live = None;
         self.magic_wand_live = None;
+        self.floating_shape = None;
         self.paste_transform = None;
         self.paste_drag = None;
         self.paste_move_pending = false;
@@ -795,6 +801,7 @@ impl EditorApp {
         match self.history.redo(&self.doc) {
             Some(snapshot) => {
                 self.doc.restore(snapshot);
+                self.sync_edit_layer_mask();
                 if let Some(tag) = anim_tag
                     && let Some(tr) = self.animation_history.get(&tag).cloned()
                 {
@@ -936,7 +943,7 @@ impl EditorApp {
     }
 
     fn prepare_auto_select_drawn(&mut self, _start_point: Option<Point>) {
-        if !self.auto_select_drawn || self.edit_layer_mask || self.active_is_group() {
+        if !self.auto_select_drawn || self.is_editing_active_mask() || self.active_is_group() {
             self.draw_select_before = None;
             self.draw_select_footprint = None;
             self.draw_select_prev_selection = None;
@@ -998,7 +1005,7 @@ impl EditorApp {
             }
             return;
         };
-        if !self.auto_select_drawn || self.edit_layer_mask || self.active_is_group() {
+        if !self.auto_select_drawn || self.is_editing_active_mask() || self.active_is_group() {
             if let Some(prev) = prev_sel {
                 self.doc.set_selection(Some(prev));
                 self.gpu_dirty = true;
@@ -1030,7 +1037,7 @@ impl EditorApp {
         self.stroke_spacing_carry = 0.0;
         self.airbrush_last_spray = Instant::now();
         self.stroke_alpha_snapshot =
-            if self.doc.active_layer().alpha_lock && !self.edit_layer_mask {
+            if self.doc.active_layer().alpha_lock && !self.is_editing_active_mask() {
                 Some(self.doc.active_layer().surface.clone())
             } else {
                 None
@@ -1179,11 +1186,12 @@ impl EditorApp {
     }
 
     pub(crate) fn paint_segment(&mut self, from: Point, to: Point, is_continuation: bool) {
-        if self.doc.active_layer().is_group() {
+        if self.doc.active_layer().is_group() || !self.active_is_effectively_visible() {
             return;
         }
+        let editing_mask = self.is_editing_active_mask();
         if self.doc.active_layer().alpha_lock
-            && !self.edit_layer_mask
+            && !editing_mask
             && self.stroke_alpha_snapshot.is_none()
         {
             self.stroke_alpha_snapshot = Some(self.doc.active_layer().surface.clone());
@@ -1233,17 +1241,16 @@ impl EditorApp {
                 self.liquify_mode,
                 self.liquify_options,
             )
-        } else if self.edit_layer_mask
-            && self.doc.active_layer().mask.is_some()
+        } else if editing_mask
             && !healing
             && !spot_healing
             && !smudging
             && filter.is_none()
         {
-            let mask_color = if kind == BrushKind::Erase {
-                Rgba8::BLACK
+            let (mask_kind, mask_color) = if kind == BrushKind::Erase {
+                (BrushKind::Erase, Rgba8::BLACK)
             } else {
-                Rgba8::WHITE
+                (BrushKind::Paint, Rgba8::WHITE)
             };
             let segments = self.expand_stroke_segments(from, to, seg_reach);
             let mut acc_opt = self.stroke_opacity_acc.take();
@@ -1258,7 +1265,7 @@ impl EditorApp {
                         mask_color,
                         &settings,
                         &v2,
-                        kind,
+                        mask_kind,
                         &segments,
                         radius_from,
                         is_continuation,
@@ -1490,7 +1497,7 @@ impl EditorApp {
             dirty
         };
         if let Some(snapshot) = self.stroke_alpha_snapshot.as_ref()
-            && !self.edit_layer_mask
+            && !editing_mask
         {
             let surface = &mut self.doc.active_layer_mut().surface;
             vpaint_core::preserve_alpha_from_snapshot(surface, snapshot, dirty_rect);
@@ -1795,7 +1802,10 @@ impl EditorApp {
         let Some(mut live) = self.fill_live.take() else {
             return;
         };
-        if self.active_path() != live.layer_path || self.active_is_group() {
+        if self.active_path() != live.layer_path
+            || self.active_is_group()
+            || !self.active_is_effectively_visible()
+        {
             return;
         }
         if self.fill_sample_all_layers && live.base_composite.is_none() {
@@ -1830,6 +1840,16 @@ impl EditorApp {
                 self.fill_contiguous,
             )
         };
+        let dirty = dirty.and_then(|dirty_rect| {
+            if self.doc.active_layer().alpha_lock {
+                vpaint_core::preserve_alpha_from_snapshot(
+                    &mut trial,
+                    &live.base_surface,
+                    Some(dirty_rect),
+                );
+            }
+            (trial != live.base_surface).then_some(dirty_rect)
+        });
 
         if let Some(dirty_rect) = dirty {
             if !live.recorded {
@@ -1846,7 +1866,7 @@ impl EditorApp {
                     self.clear_partial_upload();
                 }
             }
-            if self.auto_select_drawn && !self.edit_layer_mask {
+            if self.auto_select_drawn && !self.is_editing_active_mask() {
                 let drawn = vpaint_core::Selection::from_surface_diff(
                     &live.base_surface,
                     &self.doc.active_layer().surface,
@@ -1901,9 +1921,14 @@ impl EditorApp {
         if self.active_bitmap_layer_mut("Magic Eraser").is_none() {
             return;
         }
-        if self.edit_layer_mask && self.doc.active_layer().mask.is_some() {
+        if self.is_editing_active_mask() {
             self.status =
                 "Magic Eraser applies to bitmap layers; uncheck 'Edit mask' first.".to_owned();
+            return;
+        }
+        if self.doc.active_layer().alpha_lock {
+            self.status =
+                "Magic Eraser: Alpha Lock is enabled on this layer — unlock alpha first.".to_owned();
             return;
         }
         if self.doc.active_layer().surface.get(p).is_none() {
@@ -3191,6 +3216,12 @@ impl EditorApp {
         let size = self.pencil_size.clamp(1, 32);
         self.record_before_labeled("Pencil");
         self.prepare_auto_select_drawn(Some(point));
+        self.stroke_alpha_snapshot =
+            if self.doc.active_layer().alpha_lock && !self.is_editing_active_mask() {
+                Some(self.doc.active_layer().surface.clone())
+            } else {
+                None
+            };
         let pairs = (self.symmetry_mode != vpaint_core::SymmetryMode::Off).then(|| {
             let axis = self.effective_symmetry_axis();
             vpaint_core::symmetry_segment_pairs(
@@ -3227,6 +3258,10 @@ impl EditorApp {
             }
             paint_pencil_line_sized(surface, selection, color, point, point, size, false)
         };
+        if let Some(snapshot) = self.stroke_alpha_snapshot.as_ref() {
+            let surface = &mut self.doc.active_layer_mut().surface;
+            vpaint_core::preserve_alpha_from_snapshot(surface, snapshot, rect);
+        }
         if let Some(mut fp) = footprint_opt {
             fp.note_dirty_rect(rect);
             self.draw_select_footprint = Some(fp);
@@ -3243,6 +3278,9 @@ impl EditorApp {
 
     /// Continues the pencil stroke to `point` (Bresenham) with `self.pencil_color` and `self.pencil_size`.
     pub(crate) fn continue_pencil(&mut self, point: Point) {
+        if self.active_is_group() || !self.active_is_effectively_visible() {
+            return;
+        }
         let Some(last) = self.pencil_last else {
             return;
         };
@@ -3292,6 +3330,10 @@ impl EditorApp {
             }
             paint_pencil_line_sized(surface, selection, color, last, point, size, true)
         };
+        if let Some(snapshot) = self.stroke_alpha_snapshot.as_ref() {
+            let surface = &mut self.doc.active_layer_mut().surface;
+            vpaint_core::preserve_alpha_from_snapshot(surface, snapshot, rect);
+        }
         if let Some(mut fp) = footprint_opt {
             fp.note_dirty_rect(rect);
             self.draw_select_footprint = Some(fp);
@@ -3305,6 +3347,7 @@ impl EditorApp {
     }
 
     pub(crate) fn end_pencil(&mut self) {
+        self.stroke_alpha_snapshot = None;
         if self.pencil_last.take().is_some() {
             self.finalize_auto_select_drawn();
             self.record_recent_color(self.color);
@@ -4159,11 +4202,21 @@ impl EditorApp {
         // (out of bounds/opacity 0 -> no empty undo step).
         let before = self.doc.snapshot();
         self.prepare_auto_select_drawn(Some(destination));
+        self.stroke_alpha_snapshot =
+            if self.doc.active_layer().alpha_lock && !self.is_editing_active_mask() {
+                Some(self.doc.active_layer().surface.clone())
+            } else {
+                None
+            };
         let settings = self.brush.clone();
         let rect = {
             let (surface, selection) = self.doc.active_layer_surface_and_selection_mut();
             clone_stamp(surface, selection, &source, offset, &settings, destination)
         };
+        if let Some(snapshot) = self.stroke_alpha_snapshot.as_ref() {
+            let surface = &mut self.doc.active_layer_mut().surface;
+            vpaint_core::preserve_alpha_from_snapshot(surface, snapshot, rect);
+        }
         let pending_before = if rect.is_some() {
             self.history.begin_transition_labeled(before, "Clone stamp");
             self.dirty = true;
@@ -4188,6 +4241,9 @@ impl EditorApp {
 
     /// Continues an in-progress clone-stamp stroke (the offset stays constant).
     pub(crate) fn continue_clone_stroke(&mut self, destination: Point) {
+        if self.active_is_group() || !self.active_is_effectively_visible() {
+            return;
+        }
         let (offset, last) = match self.clone_stroke.as_ref() {
             Some(clone) => (clone.offset, clone.last),
             None => return,
@@ -4211,6 +4267,10 @@ impl EditorApp {
                 destination,
             )
         };
+        if let Some(snapshot) = self.stroke_alpha_snapshot.as_ref() {
+            let surface = &mut self.doc.active_layer_mut().surface;
+            vpaint_core::preserve_alpha_from_snapshot(surface, snapshot, rect);
+        }
         let changed = rect.is_some();
         if let Some(clone) = self.clone_stroke.as_mut() {
             clone.last = destination;
@@ -4231,6 +4291,7 @@ impl EditorApp {
 
     /// Ends the clone-stamp stroke.
     pub(crate) fn end_clone_stroke(&mut self) {
+        self.stroke_alpha_snapshot = None;
         if let Some(clone) = self.clone_stroke.take() {
             self.finalize_auto_select_drawn();
             let source = crate::app::clone_source_position(clone.last, clone.offset);
@@ -4330,6 +4391,9 @@ impl EditorApp {
 
     /// Continues an in-progress recolor stroke.
     pub(crate) fn continue_recolor_stroke(&mut self, point: Point) {
+        if self.active_is_group() || !self.active_is_effectively_visible() {
+            return;
+        }
         let Some(target) = self.recolor_target else {
             return;
         };
@@ -4342,12 +4406,21 @@ impl EditorApp {
         let color = self.color;
         let tolerance = self.recolor_tolerance;
         let settings = self.brush.clone();
+        let alpha_snap = self
+            .doc
+            .active_layer()
+            .alpha_lock
+            .then(|| self.doc.active_layer().surface.clone());
         let rect = {
             let (surface, selection) = self.doc.active_layer_surface_and_selection_mut();
             recolor_line_continue(
                 surface, selection, target, color, tolerance, &settings, last, point,
             )
         };
+        if let Some(snapshot) = alpha_snap.as_ref() {
+            let surface = &mut self.doc.active_layer_mut().surface;
+            vpaint_core::preserve_alpha_from_snapshot(surface, snapshot, rect);
+        }
         let changed = rect.is_some();
         if let Some(stroke) = self.recolor_stroke.as_mut() {
             stroke.last = point;
@@ -4388,7 +4461,11 @@ impl EditorApp {
         let Some(live) = self.recolor_live.clone() else {
             return;
         };
-        if self.active_path() != live.layer_path || live.points.is_empty() {
+        if self.active_path() != live.layer_path
+            || self.active_is_group()
+            || !self.active_is_effectively_visible()
+            || live.points.is_empty()
+        {
             return;
         }
         let target = self.recolor_target.unwrap_or(live.target);
@@ -4416,12 +4493,15 @@ impl EditorApp {
                 segment[1],
             );
         }
+        if self.doc.active_layer().alpha_lock {
+            vpaint_core::preserve_alpha_from_snapshot(&mut surface, &live.base_surface, None);
+        }
         if self.doc.active_layer().surface != surface {
             self.doc.active_layer_mut().surface = surface;
             self.dirty = true;
             self.gpu_dirty = true;
         }
-        if self.auto_select_drawn && !self.edit_layer_mask {
+        if self.auto_select_drawn && !self.is_editing_active_mask() {
             let drawn = vpaint_core::Selection::from_surface_diff(
                 &live.base_surface,
                 &self.doc.active_layer().surface,
@@ -4674,6 +4754,43 @@ impl EditorApp {
             return;
         }
         let selection = self.doc.selection().cloned();
+        if self.is_editing_active_mask() {
+            let will_change = self.doc.active_layer().mask.as_ref().is_some_and(|mask| {
+                match &selection {
+                    None => mask.surface.pixels().iter().any(|p| p.a > 0),
+                    Some(sel) => sel.bounds().is_some_and(|bounds| {
+                        (bounds.y..bounds.bottom()).any(|y| {
+                            (bounds.x..bounds.right()).any(|x| {
+                                sel.coverage(Point::new(x, y)) > 0
+                                    && mask.surface.get(Point::new(x, y)).is_some_and(|p| p.a > 0)
+                            })
+                        })
+                    }),
+                }
+            });
+            if !will_change {
+                self.status = "Delete: mask area already hidden.".to_owned();
+                return;
+            }
+            self.record_before_labeled("Delete mask area");
+            let changed = self
+                .doc
+                .active_layer_mut()
+                .mask
+                .as_mut()
+                .is_some_and(|mask| ops::clear_surface(&mut mask.surface, selection.as_ref()));
+            self.status = if changed {
+                "Mask area cleared".to_owned()
+            } else {
+                "Delete: nothing changed.".to_owned()
+            };
+            return;
+        }
+        if self.doc.active_layer().alpha_lock {
+            self.status =
+                "Delete: Alpha Lock is enabled on this layer — unlock alpha first.".to_owned();
+            return;
+        }
         let will_change = match &selection {
             None => self
                 .doc
@@ -4720,19 +4837,59 @@ impl EditorApp {
         self.doc.active_layer().is_group()
     }
 
+    /// `true` when the active layer AND every ancestor group containing it are visible.
+    pub(crate) fn active_is_effectively_visible(&self) -> bool {
+        let path = self.active_path();
+        if let Some(&top) = path.first()
+            && let Some(top_layer) = self.doc.layers().get(top)
+        {
+            if !top_layer.visible {
+                return false;
+            }
+            if let Some(&child) = path.get(1)
+                && let Some(child_layer) = top_layer.children().get(child)
+            {
+                return child_layer.visible;
+            }
+            return true;
+        }
+        self.doc.active_layer().visible
+    }
+
+    /// `true` only when `edit_layer_mask` is enabled AND the active layer is a
+    /// bitmap layer that actually has a mask. Prevents stuck `edit_layer_mask`
+    /// from bypassing Alpha Lock or Auto-Select Drawn on unmasked layers.
+    pub(crate) fn is_editing_active_mask(&self) -> bool {
+        self.edit_layer_mask && !self.active_is_group() && self.doc.active_layer().mask.is_some()
+    }
+
+    /// Clears `edit_layer_mask` if the current active layer is a group or has no mask.
+    pub(crate) fn sync_edit_layer_mask(&mut self) {
+        if self.edit_layer_mask
+            && (self.active_is_group() || self.doc.active_layer().mask.is_none())
+        {
+            self.edit_layer_mask = false;
+        }
+    }
+
     fn clear_collapsed_groups(&mut self) {
         self.collapsed_groups.clear();
     }
 
-    /// Returns the active bitmap layer for painting.
+    /// Returns the active bitmap layer for painting/editing.
     ///
-    /// A group selection produces a status/error message and `None`, so
-    /// no bitmap action runs on the transparent group placeholder surface
-    /// landet.
+    /// Rejects groups and hidden layers (including children of hidden groups)
+    /// with a clear status message so edits never silently mutate invisible or
+    /// placeholder surfaces.
     fn active_bitmap_layer_mut(&mut self, action: &str) -> Option<&mut vpaint_core::Layer> {
         if self.doc.active_layer().is_group() {
             self.status =
                 format!("{action}: active selection is a group — bitmap action not possible.");
+            return None;
+        }
+        if !self.active_is_effectively_visible() {
+            self.status =
+                format!("{action}: active layer is hidden — make it visible to edit.");
             return None;
         }
         Some(self.doc.active_layer_mut())
@@ -4741,10 +4898,15 @@ impl EditorApp {
     pub(crate) fn set_active_path(&mut self, path: &[usize]) {
         self.discard_live_effect_preview();
         self.commit_smart_select_session();
+        self.cancel_canvas_transients();
+        self.stroke_alpha_snapshot = None;
         self.recolor_live = None;
         self.fill_live = None;
         self.magic_wand_live = None;
+        self.floating_shape = None;
+        self.show_layer_transform_dialog = false;
         self.commit_paste_transform();
+        self.edit_layer_mask = false;
         if !self.doc.set_active_path(path) {
             self.status = "Invalid layer selection.".to_owned();
         }
@@ -5033,10 +5195,19 @@ impl EditorApp {
         if source == target {
             return;
         }
+        self.discard_live_effect_preview();
+        self.commit_smart_select_session();
+        self.commit_paste_transform();
+        self.cancel_canvas_transients();
+        self.recolor_live = None;
+        self.fill_live = None;
+        self.magic_wand_live = None;
+        self.floating_shape = None;
         let before = self.doc.snapshot();
         if self.doc.move_layer_relative(source, target, after) {
             self.history.begin_transition_labeled(before, "Layer: move");
             self.clear_collapsed_groups();
+            self.sync_edit_layer_mask();
             self.dirty = true;
             self.gpu_dirty = true;
             self.status = "Layer moved".to_owned();
@@ -5086,12 +5257,21 @@ impl EditorApp {
         self.record_before_labeled("Image: flatten to background");
         self.clear_collapsed_groups();
         self.doc.flatten();
+        self.sync_edit_layer_mask();
         self.status = "Layers merged".to_owned();
     }
 
     /// Set the visibility of any tree node (the caller records history).
     pub(crate) fn set_layer_visible_at(&mut self, path: &[usize], visible: bool) {
         self.discard_live_effect_preview();
+        if !visible {
+            self.commit_smart_select_session();
+            self.commit_paste_transform();
+            self.cancel_canvas_transients();
+            self.recolor_live = None;
+            self.fill_live = None;
+            self.magic_wand_live = None;
+        }
         if let Some(layer) = crate::app::layer_at_path_mut(&mut self.doc, path) {
             layer.visible = visible;
             self.dirty = true;
@@ -5924,6 +6104,11 @@ impl EditorApp {
                 "Move: active selection is a group — bitmap action not possible.".to_owned();
             return;
         }
+        if !self.active_is_effectively_visible() {
+            self.status =
+                "Move: active layer is hidden — make it visible to move.".to_owned();
+            return;
+        }
         let path = self.active_path();
         let base: Surface = self.doc.active_layer().surface.clone();
         // Active, non-empty selection -> lift only the selected pixels.
@@ -5935,6 +6120,15 @@ impl EditorApp {
         let lifted = selection
             .as_ref()
             .and_then(|sel| ops::lift_selection(&base, sel));
+        let base_mask = if lifted.is_none() {
+            self.doc
+                .active_layer()
+                .mask
+                .as_ref()
+                .map(|m| m.surface.clone())
+        } else {
+            None
+        };
         let content_bounds = lifted
             .as_ref()
             .map_or_else(|| ops::alpha_bounds(&base), |lift| Some(lift.bounds));
@@ -5950,6 +6144,7 @@ impl EditorApp {
             start: p,
             path,
             base,
+            base_mask,
             recorded: self.paste_move_pending && lifted.is_some(),
             lifted,
             work,
@@ -5967,6 +6162,7 @@ impl EditorApp {
             start,
             path,
             base,
+            base_mask,
             recorded,
             lifted,
             work,
@@ -6006,6 +6202,11 @@ impl EditorApp {
         let path = path.clone();
         if let Some(layer) = crate::app::layer_at_path_mut(&mut self.doc, &path) {
             layer.surface = surface;
+            if lifted.is_none()
+                && let (Some(orig_mask), Some(mask)) = (base_mask.as_ref(), layer.mask.as_mut())
+            {
+                mask.surface = ops::translated_surface(orig_mask, dx, dy);
+            }
         }
         if let Some(lift) = lifted.as_ref() {
             self.doc
@@ -6943,7 +7144,15 @@ impl EditorApp {
                     surface.blit(content, at, BlendMode::Normal, 1.0);
                 }
             }
+            let (doc_w, doc_h) = (surface.width(), surface.height());
             layer.surface = surface;
+            if let (Some(transformed_mask), Some(layer_mask)) =
+                (cached.layer_mask.as_ref(), layer.mask.as_mut())
+            {
+                let mut next_mask = Surface::transparent(doc_w, doc_h);
+                next_mask.copy_from(transformed_mask, at);
+                layer_mask.surface = next_mask;
+            }
         }
         state.applied_bounds = Some(new_bounds);
         let geometry_changed = state.applied_key != Some(cached.key);
@@ -7077,6 +7286,10 @@ impl EditorApp {
             self.status = "Center: select a bitmap layer, not a group.".to_owned();
             return;
         }
+        if !self.active_is_effectively_visible() {
+            self.status = "Center: active layer is hidden — make it visible first.".to_owned();
+            return;
+        }
         let Some((min_x, min_y, max_x, max_y)) = self
             .doc
             .active_layer()
@@ -7112,8 +7325,18 @@ impl EditorApp {
         }
         let before = self.doc.snapshot();
         let surface = crate::ops::translated_surface(&self.doc.active_layer().surface, dx, dy);
+        let translated_mask = self
+            .doc
+            .active_layer()
+            .mask
+            .as_ref()
+            .map(|mask| crate::ops::translated_surface(&mask.surface, dx, dy));
         self.clear_partial_upload();
-        self.doc.active_layer_mut().surface = surface;
+        let layer = self.doc.active_layer_mut();
+        layer.surface = surface;
+        if let (Some(mask), Some(next_mask)) = (layer.mask.as_mut(), translated_mask) {
+            mask.surface = next_mask;
+        }
         self.history
             .record_transition_labeled(before, self.doc.snapshot(), "Layer: center");
         self.dirty = true;
@@ -7186,12 +7409,18 @@ impl EditorApp {
         let previous_dirty = self.dirty;
         let history_undo_len = self.history.undo_len();
         let content = self.doc.active_layer().surface.clone();
+        let original_layer_mask = self
+            .doc
+            .active_layer()
+            .mask
+            .as_ref()
+            .map(|mask| mask.surface.clone());
         let layer_path = self.active_path();
         let layer_base = self.free_transform_layer_base();
         let selection = Selection::full(self.doc.width(), self.doc.height());
         self.record_before_labeled("Free transform");
         self.doc.set_selection(Some(selection.clone()));
-        self.paste_transform = Some(crate::app::PasteTransform::new(
+        let mut transform = crate::app::PasteTransform::new(
             content,
             &selection,
             layer_base,
@@ -7200,7 +7429,9 @@ impl EditorApp {
             previous_tool,
             previous_dirty,
             history_undo_len,
-        ));
+        );
+        transform.original_layer_mask = original_layer_mask;
+        self.paste_transform = Some(transform);
         self.paste_drag = None;
         self.paste_move_pending = true;
         self.tool = Tool::Move;
@@ -7212,12 +7443,14 @@ impl EditorApp {
         let path = self.active_path();
         let below = self.doc.composite_below_path(&path);
         if below.pixels().iter().any(|pixel| pixel.a != 0) {
-            return below;
+            // Lower layers are already composited underneath by Document::composite();
+            // never bake them into the active layer's own pixels.
+            return Surface::transparent(self.doc.width(), self.doc.height());
         }
         let layer = self.doc.active_layer().masked_surface();
         let (width, height) = (layer.width(), layer.height());
         if width == 0 || height == 0 {
-            return below;
+            return Surface::transparent(self.doc.width(), self.doc.height());
         }
         let corners = [
             Point::ZERO,
@@ -7226,12 +7459,12 @@ impl EditorApp {
             Point::new(width as i32 - 1, height as i32 - 1),
         ];
         let Some(color) = layer.get(corners[0]) else {
-            return below;
+            return Surface::transparent(self.doc.width(), self.doc.height());
         };
         if color.a == 255 && corners.iter().all(|point| layer.get(*point) == Some(color)) {
             Surface::new(self.doc.width(), self.doc.height(), color)
         } else {
-            below
+            Surface::transparent(self.doc.width(), self.doc.height())
         }
     }
 
@@ -9562,10 +9795,14 @@ mod tests {
             app.doc.active_layer().surface,
             ops::translated_surface(&base, 2, 1)
         );
-        assert_eq!(app.doc.active_layer().mask, mask);
+        assert_eq!(
+            app.doc.active_layer().mask.as_ref().unwrap().surface,
+            ops::translated_surface(&mask.as_ref().unwrap().surface, 2, 1)
+        );
         assert_eq!(app.history.undo_len(), 1);
         app.undo();
         assert_eq!(app.doc.active_layer().surface, base);
+        assert_eq!(app.doc.active_layer().mask, mask);
     }
 
     #[test]
@@ -11760,9 +11997,11 @@ mod tests {
                 .layer_base
                 .pixels()
                 .iter()
-                .all(|pixel| *pixel == Rgba8::WHITE)
+                .all(|pixel| *pixel == Rgba8::TRANSPARENT),
+            "upper layer free transform must not bake lower layers into its own surface"
         );
         app.move_paste_by(1.0, 1.0);
+        assert_eq!(app.doc.active_layer().surface.get(Point::ZERO), Some(Rgba8::TRANSPARENT));
         assert_eq!(app.doc.composite().get(Point::ZERO), Some(Rgba8::WHITE));
         assert_eq!(app.doc.composite().get(Point::new(1, 1)), Some(Rgba8::RED));
         app.set_freeform_options(0.2, -0.1, 0.2, false, true);
@@ -11783,6 +12022,76 @@ mod tests {
             app.doc.active_layer().surface.get(Point::ZERO),
             Some(Rgba8::RED)
         );
+    }
+
+    #[test]
+    fn layer_logic_causal_chains_hidden_alpha_lock_mask_and_reorder() {
+        let mut doc = Document::new(8, 8);
+        doc.active_layer_mut().surface.fill(Rgba8::TRANSPARENT);
+        doc.active_layer_mut().surface.set(Point::new(2, 2), Rgba8::RED);
+        doc.active_layer_mut().mask = Some(LayerMask::from_selection(&Selection::rectangle(
+            8,
+            8,
+            Rect::new(2, 2, 2, 2),
+        )));
+        let layer_b = doc.add_layer("B");
+        doc.layers_mut()[layer_b].surface.fill(Rgba8::TRANSPARENT);
+        doc.layers_mut()[layer_b].surface.set(Point::new(3, 3), Rgba8::BLUE);
+        doc.layers_mut()[layer_b].alpha_lock = true;
+
+        let mut app = crate::app::EditorApp::test_new(doc);
+
+        // 1. P0 #3: edit_layer_mask resets on layer switch so Alpha Lock is never bypassed.
+        app.set_active_path(&[0]);
+        app.edit_layer_mask = true;
+        assert!(app.is_editing_active_mask());
+        app.set_active_path(&[layer_b]);
+        assert!(!app.edit_layer_mask);
+        assert!(!app.is_editing_active_mask());
+
+        // 2. P1 #5: Alpha Lock enforced on Pencil, Fill, Delete, and Effects.
+        app.begin_pencil_with_color(Point::new(0, 0), Rgba8::GREEN);
+        app.end_pencil();
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(0, 0)),
+            Some(Rgba8::TRANSPARENT),
+            "Pencil must not paint onto transparent pixels under Alpha Lock"
+        );
+        app.begin_pencil_with_color(Point::new(3, 3), Rgba8::GREEN);
+        app.end_pencil();
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(3, 3)),
+            Some(Rgba8::GREEN),
+            "Pencil must still recolor opaque pixels under Alpha Lock"
+        );
+        app.delete_selection();
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(3, 3)),
+            Some(Rgba8::GREEN),
+            "Delete must not erase pixels under Alpha Lock"
+        );
+
+        // 3. P1 #4: Hidden layer rejects edits (Paint, Pencil, Move, Center, Effects).
+        app.doc.active_layer_mut().alpha_lock = false;
+        app.set_layer_visible_at(&[layer_b], false);
+        assert!(!app.active_is_effectively_visible());
+        app.begin_pencil_with_color(Point::new(1, 1), Rgba8::RED);
+        app.end_pencil();
+        assert_eq!(
+            app.doc.active_layer().surface.get(Point::new(1, 1)),
+            Some(Rgba8::TRANSPARENT),
+            "Hidden layer must reject edits"
+        );
+        app.set_layer_visible_at(&[layer_b], true);
+
+        // 4. P0 #1: Free Transform transforms layer.mask in lockstep.
+        app.set_active_path(&[0]);
+        app.start_free_transform();
+        app.move_paste_by(2.0, 1.0);
+        app.commit_paste_transform();
+        let mask_surf = &app.doc.active_layer().mask.as_ref().unwrap().surface;
+        assert_eq!(mask_surf.get(Point::new(2, 2)).unwrap().a, 0);
+        assert_eq!(mask_surf.get(Point::new(4, 3)).unwrap().a, 255);
     }
 
     #[test]
