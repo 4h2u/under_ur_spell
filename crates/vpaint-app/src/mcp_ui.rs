@@ -64,6 +64,7 @@ pub(crate) struct McpWorkchainState {
     pub(crate) rename_folder_input: String,
     pub(crate) notice: Option<(bool, String)>,
     pub(crate) dirty: bool,
+    pub(crate) parsed_cache: Option<(Vec<String>, Result<Vec<ChainStep>, String>)>,
 }
 
 impl Default for McpWorkchainState {
@@ -88,6 +89,7 @@ impl Default for McpWorkchainState {
             rename_folder_input: String::new(),
             notice: None,
             dirty: false,
+            parsed_cache: None,
         }
     }
 }
@@ -324,6 +326,23 @@ impl McpWorkchainState {
             parsed.push(step);
         }
         Ok(parsed)
+    }
+
+    /// Cached version of [`Self::parse_steps_for_run`] that skips JSON parsing
+    /// when `self.steps` has not changed since the last call.
+    pub(crate) fn parse_steps_for_run_cached(&mut self) -> Result<&[ChainStep], String> {
+        let hit = self
+            .parsed_cache
+            .as_ref()
+            .is_some_and(|(cached_steps, _)| cached_steps == &self.steps);
+        if !hit {
+            let parsed = self.parse_steps_for_run();
+            self.parsed_cache = Some((self.steps.clone(), parsed));
+        }
+        match self.parsed_cache.as_ref().expect("cache populated").1 {
+            Ok(ref steps) => Ok(steps.as_slice()),
+            Err(ref err) => Err(err.clone()),
+        }
     }
 
     /// Parses and validates the editor's current Workchain fields.
@@ -804,7 +823,7 @@ impl EditorApp {
         }
         let sanitized: Vec<EffectSpec> = specs.iter().map(|s| s.sanitized()).collect();
         let now = std::time::Instant::now();
-        let (base_surface, base_selection) = match &mut self.workchain_live_preview {
+        let (base_surface, base_selection, mut step_cache) = match &mut self.workchain_live_preview {
             Some(preview) => {
                 if preview.last_specs == sanitized {
                     return None;
@@ -820,6 +839,7 @@ impl EditorApp {
                 (
                     preview.base.active_layer().surface.clone(),
                     preview.base.selection().cloned(),
+                    std::mem::take(&mut preview.step_cache),
                 )
             }
             None => {
@@ -829,19 +849,64 @@ impl EditorApp {
                 self.workchain_live_preview = Some(crate::app::WorkchainLivePreview {
                     base,
                     last_specs: sanitized.clone(),
+                    step_cache: Vec::new(),
                     last_update: now,
                 });
-                (surface, selection)
+                (surface, selection, Vec::new())
             }
         };
 
-        let mut current = base_surface;
-        for spec in &sanitized {
+        // Find longest matching prefix from step_cache.
+        let mut prefix_len = 0usize;
+        for (i, spec) in sanitized.iter().enumerate() {
+            if step_cache.get(i).is_some_and(|(cs, _)| cs == spec) {
+                prefix_len = i + 1;
+            } else {
+                break;
+            }
+        }
+        step_cache.truncate(prefix_len);
+        let mut current = if prefix_len > 0 {
+            step_cache[prefix_len - 1].1.clone()
+        } else {
+            base_surface
+        };
+
+        let mut idx = prefix_len;
+        while idx < sanitized.len() {
+            let spec = sanitized[idx];
             if spec.is_identity() {
+                step_cache.push((spec, current.clone()));
+                idx += 1;
                 continue;
             }
+            // When there is no selection mask and multiple contiguous GPU-eligible
+            // steps remain, run them via apply_effect_chain to keep VRAM resident.
+            if base_selection.is_none() && !spec.runs_on_cpu_only() {
+                let mut end = idx + 1;
+                while end < sanitized.len()
+                    && !sanitized[end].is_identity()
+                    && !sanitized[end].runs_on_cpu_only()
+                {
+                    end += 1;
+                }
+                if end - idx >= 2 && self.gpu.is_gpu() {
+                    let run = &sanitized[idx..end];
+                    if let Some(Ok(computed)) = self.gpu.apply_effect_chain(&current, run) {
+                        if computed.width() != current.width()
+                            || computed.height() != current.height()
+                        {
+                            self.discard_workchain_live_preview();
+                            return None;
+                        }
+                        current = computed;
+                        idx = end;
+                        continue;
+                    }
+                }
+            }
             let Some((computed, _gpu_error)) =
-                self.compute_effect_surface_for(&current, spec, base_selection.as_ref())
+                self.compute_effect_surface_for(&current, &spec, base_selection.as_ref())
             else {
                 self.discard_workchain_live_preview();
                 return None;
@@ -851,6 +916,13 @@ impl EditorApp {
                 return None;
             }
             current = computed;
+            if idx == step_cache.len() {
+                step_cache.push((spec, current.clone()));
+            }
+            idx += 1;
+        }
+        if let Some(preview) = self.workchain_live_preview.as_mut() {
+            preview.step_cache = step_cache;
         }
         self.doc.active_layer_mut().surface = current;
         self.gpu_dirty = true;
@@ -898,9 +970,9 @@ impl EditorApp {
             );
             return;
         }
-        let specs: Vec<EffectSpec> = match self.mcp_workchains.parse_steps_for_run() {
+        let specs: Vec<EffectSpec> = match self.mcp_workchains.parse_steps_for_run_cached() {
             Ok(parsed) => parsed
-                .into_iter()
+                .iter()
                 .filter_map(|s| s.as_classical().copied())
                 .collect(),
             Err(err) => {
@@ -1859,15 +1931,8 @@ impl EditorApp {
 
     /// Runs a Workchain's classical effect steps on the active bitmap layer as one undo step.
     pub(crate) fn run_workchain_on_active_layer(&mut self, steps: &[ChainStep], wf_name: &str) {
-        self.discard_live_effect_preview();
-        if self.doc.active_layer().is_group() {
-            self.mcp_workchains.notice = Some((
-                true,
-                "Active selection is a group — select a bitmap layer first.".to_owned(),
-            ));
-            return;
-        }
         if let Some(ai) = steps.iter().find_map(ChainStep::as_ai) {
+            self.discard_live_effect_preview();
             self.mcp_workchains.notice = Some((
                 true,
                 format!(
@@ -1878,41 +1943,114 @@ impl EditorApp {
             ));
             return;
         }
+        let sanitized_specs: Vec<EffectSpec> = steps
+            .iter()
+            .filter_map(ChainStep::as_classical)
+            .map(EffectSpec::sanitized)
+            .collect();
+        let preview_hit = self.workchain_live_preview.as_ref().and_then(|preview| {
+            let cur_layer = self.doc.active_layer();
+            let base_layer = preview.base.active_layer();
+            let same_layer = cur_layer.id == base_layer.id
+                && !cur_layer.is_group()
+                && cur_layer.surface.width() == base_layer.surface.width()
+                && cur_layer.surface.height() == base_layer.surface.height();
+            let same_sel = self.doc.selection().map(vpaint_core::Selection::revision)
+                == preview.base.selection().map(vpaint_core::Selection::revision);
+            (same_layer && same_sel && preview.last_specs == sanitized_specs)
+                .then(|| cur_layer.surface.clone())
+        });
+
+        self.discard_live_effect_preview();
+        if self.doc.active_layer().is_group() {
+            self.mcp_workchains.notice = Some((
+                true,
+                "Active selection is a group — select a bitmap layer first.".to_owned(),
+            ));
+            return;
+        }
 
         let base = self.doc.active_layer().surface.clone();
         let selection = self.doc.selection().cloned();
-        let mut current = base.clone();
         let mut gpu_warnings = Vec::new();
-
-        for step in steps {
-            let Some(spec) = step.as_classical() else {
-                continue;
-            };
-            let spec = spec.sanitized();
-            let effected = if spec.runs_on_cpu_only() {
-                vpaint_core::apply_effect(&current, &spec)
-            } else {
-                match self.gpu.apply_effect(&current, &spec) {
-                    Some(Ok(surface)) => surface,
-                    Some(Err(err)) => {
-                        gpu_warnings.push(err);
-                        vpaint_core::apply_effect(&current, &spec)
-                    }
-                    None => vpaint_core::apply_effect(&current, &spec),
+        let current = if let Some(cached) = preview_hit {
+            cached
+        } else {
+            let mut cur = base.clone();
+            let mut idx = 0usize;
+            while idx < sanitized_specs.len() {
+                let spec = sanitized_specs[idx];
+                if spec.is_identity() {
+                    idx += 1;
+                    continue;
                 }
-            };
-            if effected.width() != current.width() || effected.height() != current.height() {
-                self.mcp_workchains.notice = Some((
-                    true,
-                    format!(
-                        "Effect `{}` changed layer dimensions; aborted.",
-                        spec.label()
-                    ),
-                ));
-                return;
+                if selection.is_none() && !spec.runs_on_cpu_only() && self.gpu.is_gpu() {
+                    let mut end = idx + 1;
+                    while end < sanitized_specs.len()
+                        && !sanitized_specs[end].is_identity()
+                        && !sanitized_specs[end].runs_on_cpu_only()
+                    {
+                        end += 1;
+                    }
+                    if end - idx >= 2 {
+                        let run = &sanitized_specs[idx..end];
+                        match self.gpu.apply_effect_chain(&cur, run) {
+                            Some(Ok(surface)) => {
+                                if surface.width() != cur.width()
+                                    || surface.height() != cur.height()
+                                {
+                                    self.mcp_workchains.notice = Some((
+                                        true,
+                                        "Effect chain changed layer dimensions; aborted.".to_owned(),
+                                    ));
+                                    return;
+                                }
+                                cur = surface;
+                                idx = end;
+                                continue;
+                            }
+                            Some(Err(err)) => {
+                                gpu_warnings.push(err);
+                            }
+                            None => {}
+                        }
+                    }
+                }
+                let effected = if spec.runs_on_cpu_only() {
+                    vpaint_core::apply_effect_with_selection(&cur, &spec, selection.as_ref())
+                } else {
+                    match self.gpu.apply_effect(&cur, &spec) {
+                        Some(Ok(surface)) => surface,
+                        Some(Err(err)) => {
+                            gpu_warnings.push(err);
+                            vpaint_core::apply_effect_with_selection(
+                                &cur,
+                                &spec,
+                                selection.as_ref(),
+                            )
+                        }
+                        None => vpaint_core::apply_effect_with_selection(
+                            &cur,
+                            &spec,
+                            selection.as_ref(),
+                        ),
+                    }
+                };
+                if effected.width() != cur.width() || effected.height() != cur.height() {
+                    self.mcp_workchains.notice = Some((
+                        true,
+                        format!(
+                            "Effect `{}` changed layer dimensions; aborted.",
+                            spec.label()
+                        ),
+                    ));
+                    return;
+                }
+                cur = vpaint_core::apply_masked(&cur, &effected, selection.as_ref());
+                idx += 1;
             }
-            current = vpaint_core::apply_masked(&current, &effected, selection.as_ref());
-        }
+            cur
+        };
 
         if current == base {
             self.mcp_workchains.notice =

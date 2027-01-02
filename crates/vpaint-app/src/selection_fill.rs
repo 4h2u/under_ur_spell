@@ -116,8 +116,8 @@ pub(crate) struct SelectionFillCache {
     revision: Option<vpaint_core::SelectionRevision>,
     rects: Vec<SelectionFillRect>,
     outline_segments: Vec<[vpaint_core::Point; 2]>,
-    cached_fill_view: Option<(FillViewCacheKey, Option<egui::Mesh>)>,
-    cached_outline_view: Option<(OutlineViewCacheKey, Option<egui::Mesh>)>,
+    cached_fill_view: Option<(FillViewCacheKey, Option<std::sync::Arc<egui::Mesh>>)>,
+    cached_outline_view: Option<(OutlineViewCacheKey, Option<std::sync::Arc<egui::Mesh>>)>,
 }
 
 impl SelectionFillCache {
@@ -182,7 +182,7 @@ impl SelectionFillCache {
         image_origin: egui::Pos2,
         zoom: f32,
         tint: egui::Color32,
-    ) -> Option<egui::Mesh> {
+    ) -> Option<std::sync::Arc<egui::Mesh>> {
         if !self.ready || self.rects.is_empty() {
             return None;
         }
@@ -202,7 +202,7 @@ impl SelectionFillCache {
         }
         let rects = prepare_visible_fill_rects(&self.rects, visible, zoom, QUAD_BUDGET);
         let mesh = selection_fill_mesh(&rects, image_origin, zoom, tint);
-        let built = (!mesh.vertices.is_empty()).then_some(mesh);
+        let built = (!mesh.vertices.is_empty()).then(|| std::sync::Arc::new(mesh));
         self.cached_fill_view = Some((key, built.clone()));
         built
     }
@@ -217,7 +217,7 @@ impl SelectionFillCache {
         zoom: f32,
         stroke_width: f32,
         color: egui::Color32,
-    ) -> Option<egui::Mesh> {
+    ) -> Option<std::sync::Arc<egui::Mesh>> {
         if !self.ready
             || self.outline_segments.is_empty()
             || !zoom.is_finite()
@@ -268,7 +268,7 @@ impl SelectionFillCache {
             );
             push_quad(&mut mesh, quad, color);
         }
-        let built = (!mesh.vertices.is_empty()).then_some(mesh);
+        let built = (!mesh.vertices.is_empty()).then(|| std::sync::Arc::new(mesh));
         self.cached_outline_view = Some((key, built.clone()));
         built
     }

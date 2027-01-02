@@ -1472,9 +1472,9 @@ impl EditorApp {
         has_active: bool,
         dialog_open: bool,
     ) {
-        let workflows = self.mcp_workchains.workflows.clone();
+        let total = self.mcp_workchains.workflows.len();
         let can_open_builder = !dialog_open || self.show_mcp_workchains_dialog;
-        if workflows.is_empty() {
+        if total == 0 {
             ui.add_enabled(
                 false,
                 crate::theme::CornerButton::new("None yet — click \"Make new Workchain…\" below")
@@ -1484,15 +1484,18 @@ impl EditorApp {
             let folders = self.mcp_workchains.all_folders();
             let mut rendered_any_folder = false;
             for folder in &folders {
-                let in_folder: Vec<vpaint_headless::Workflow> = workflows
+                let in_folder: Vec<usize> = self
+                    .mcp_workchains
+                    .workflows
                     .iter()
-                    .filter(|wf| {
+                    .enumerate()
+                    .filter(|(_, wf)| {
                         wf.folder
                             .as_deref()
                             .map(str::trim)
                             .is_some_and(|f| f == folder.as_str())
                     })
-                    .cloned()
+                    .map(|(i, _)| i)
                     .collect();
                 if in_folder.is_empty() {
                     continue;
@@ -1541,16 +1544,19 @@ impl EditorApp {
                 });
             }
 
-            let unfiled: Vec<vpaint_headless::Workflow> = workflows
+            let unfiled: Vec<usize> = self
+                .mcp_workchains
+                .workflows
                 .iter()
-                .filter(|wf| {
+                .enumerate()
+                .filter(|(_, wf)| {
                     wf.folder
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .is_none()
                 })
-                .cloned()
+                .map(|(i, _)| i)
                 .collect();
 
             if !unfiled.is_empty() {
@@ -1599,7 +1605,7 @@ impl EditorApp {
     fn show_workchain_menu_rows(
         &mut self,
         ui: &mut egui::Ui,
-        workflows: &[vpaint_headless::Workflow],
+        workflow_indices: &[usize],
         has_active: bool,
         dialog_open: bool,
         can_open_builder: bool,
@@ -1607,8 +1613,9 @@ impl EditorApp {
         let font_id = egui::TextStyle::Button.resolve(ui.style());
         let text_color = ui.visuals().text_color();
         let max_text_width = ui.fonts(|fonts| {
-            workflows
+            workflow_indices
                 .iter()
+                .filter_map(|&idx| self.mcp_workchains.workflows.get(idx))
                 .map(|wf| {
                     let label = format!("{} ({})", wf.name, wf.effects.len());
                     fonts
@@ -1620,7 +1627,12 @@ impl EditorApp {
         });
         let button_width = (max_text_width + 26.0).ceil().max(160.0);
 
-        for wf in workflows {
+        let mut open_idx: Option<usize> = None;
+        let mut run_idx: Option<usize> = None;
+        for &idx in workflow_indices {
+            let Some(wf) = self.mcp_workchains.workflows.get(idx) else {
+                continue;
+            };
             let label = format!("{} ({})", wf.name, wf.effects.len());
             let has_ai = wf.effects.iter().any(|v| v.get("ai").is_some());
             let hover_text = if wf.description.trim().is_empty() {
@@ -1648,7 +1660,7 @@ impl EditorApp {
                     .on_hover_text(&hover_text)
                     .on_disabled_hover_text("Close the active effect dialog first.");
                 if open_resp.clicked() {
-                    self.open_workchain_in_builder(wf);
+                    open_idx = Some(idx);
                     ui.close_menu();
                 }
 
@@ -1669,15 +1681,25 @@ impl EditorApp {
                         "Workchain has no steps."
                     });
                 if run_resp.clicked() {
-                    match vpaint_headless::validate_workflow(wf) {
-                        Ok(steps) => self.run_workchain_on_active_layer(&steps, &wf.name),
-                        Err(err) => {
-                            self.error = Some(format!("Workchain \"{}\": {err}", wf.name));
-                        }
-                    }
+                    run_idx = Some(idx);
                     ui.close_menu();
                 }
             });
+        }
+        if let Some(idx) = open_idx
+            && let Some(wf) = self.mcp_workchains.workflows.get(idx).cloned()
+        {
+            self.open_workchain_in_builder(&wf);
+        }
+        if let Some(idx) = run_idx
+            && let Some(wf) = self.mcp_workchains.workflows.get(idx).cloned()
+        {
+            match vpaint_headless::validate_workflow(&wf) {
+                Ok(steps) => self.run_workchain_on_active_layer(&steps, &wf.name),
+                Err(err) => {
+                    self.error = Some(format!("Workchain \"{}\": {err}", wf.name));
+                }
+            }
         }
     }
 }

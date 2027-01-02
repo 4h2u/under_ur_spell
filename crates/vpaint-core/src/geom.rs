@@ -9,15 +9,18 @@ pub struct Point {
 impl Point {
     pub const ZERO: Self = Self { x: 0, y: 0 };
 
+    #[inline]
     pub const fn new(x: i32, y: i32) -> Self {
         Self { x, y }
     }
 
     /// Component-wise offset with saturating arithmetic.
+    #[inline]
     pub const fn offset(self, dx: i32, dy: i32) -> Self {
         Self::new(self.x.saturating_add(dx), self.y.saturating_add(dy))
     }
 
+    #[inline]
     pub fn to_f32(self) -> [f32; 2] {
         [self.x as f32, self.y as f32]
     }
@@ -30,14 +33,17 @@ pub struct Size {
 }
 
 impl Size {
+    #[inline]
     pub const fn new(width: u32, height: u32) -> Self {
         Self { width, height }
     }
 
+    #[inline]
     pub fn is_empty(self) -> bool {
         self.width == 0 || self.height == 0
     }
 
+    #[inline]
     pub fn area(self) -> u64 {
         u64::from(self.width) * u64::from(self.height)
     }
@@ -52,6 +58,7 @@ pub struct Rect {
 }
 
 impl Rect {
+    #[inline]
     pub const fn new(x: i32, y: i32, width: u32, height: u32) -> Self {
         Self {
             x,
@@ -61,26 +68,32 @@ impl Rect {
         }
     }
 
+    #[inline]
     pub const fn right(self) -> i32 {
         self.x.saturating_add(self.width as i32)
     }
 
+    #[inline]
     pub const fn bottom(self) -> i32 {
         self.y.saturating_add(self.height as i32)
     }
 
+    #[inline]
     pub fn is_empty(self) -> bool {
         self.width == 0 || self.height == 0
     }
 
+    #[inline]
     pub fn area(self) -> u64 {
         u64::from(self.width) * u64::from(self.height)
     }
 
+    #[inline]
     pub fn contains(self, p: Point) -> bool {
         p.x >= self.x && p.y >= self.y && p.x < self.right() && p.y < self.bottom()
     }
 
+    #[inline]
     pub fn translate(self, dx: i32, dy: i32) -> Self {
         Self::new(
             self.x.saturating_add(dx),
@@ -90,6 +103,7 @@ impl Rect {
         )
     }
 
+    #[inline]
     pub fn intersect(self, other: Self) -> Option<Self> {
         if self.is_empty() || other.is_empty() {
             return None;
@@ -105,6 +119,7 @@ impl Rect {
     }
 
     /// Smallest rectangle covering both inputs, or `None` if both are empty.
+    #[inline]
     pub fn union(self, other: Self) -> Option<Self> {
         match (self.is_empty(), other.is_empty()) {
             (true, true) => None,

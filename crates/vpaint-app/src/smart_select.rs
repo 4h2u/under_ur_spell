@@ -728,6 +728,7 @@ impl EditorApp {
 
         if let Some(reply) = reply {
             self.apply_smart_select_reply(reply);
+            ctx.request_repaint();
         }
 
         // Release worker RAM after idle timeout when no request is running.
@@ -772,7 +773,6 @@ impl EditorApp {
         let refined = self.refine_smart_select_mask(&raw);
         let preview = combine_selection(base_sel.as_ref(), &refined, combine_mode);
         self.doc.set_selection(preview);
-        self.gpu_dirty = true;
     }
 
     /// One-click Guided-Filter edge snap + optional alpha clip on the current
@@ -800,7 +800,6 @@ impl EditorApp {
         self.doc.set_selection(next);
         self.history
             .record_transition_labeled(before, self.doc.snapshot(), "Edge Snap Selection");
-        self.gpu_dirty = true;
         self.status = "Selection edges snapped to image.".to_owned();
         true
     }
@@ -838,7 +837,6 @@ impl EditorApp {
                 let refined = self.refine_smart_select_mask(&resp.selection);
                 let preview = combine_selection(base_sel.as_ref(), &refined, combine_mode);
                 self.doc.set_selection(preview);
-                self.gpu_dirty = true;
                 self.smart_select_settings.fallback_notice = None;
                 self.smart_select_worker.last_activity = Some(Instant::now());
                 let mode_tag = if resp.used_worker { "cached" } else { "one-shot" };
@@ -887,7 +885,6 @@ impl EditorApp {
                     self.status =
                         format!("Smart Select failed ({err}) — Magic Wand fallback used.");
                 } else {
-                    self.gpu_dirty = true;
                     self.status = format!("Smart Select failed ({err}).");
                 }
             }
@@ -902,7 +899,6 @@ impl EditorApp {
         };
         if session.raw_mask.is_none() {
             self.doc.set_selection(session.base_selection);
-            self.gpu_dirty = true;
             return false;
         }
         let after = self.doc.snapshot();
@@ -911,7 +907,6 @@ impl EditorApp {
                 .record_transition_labeled(session.base_snapshot, after, "Smart Select");
             self.status = "Smart Select applied.".to_owned();
         }
-        self.gpu_dirty = true;
         true
     }
 
@@ -923,7 +918,6 @@ impl EditorApp {
             return false;
         };
         self.doc.set_selection(session.base_selection);
-        self.gpu_dirty = true;
         self.status = "Smart Select cancelled.".to_owned();
         true
     }
@@ -945,14 +939,12 @@ impl EditorApp {
         let hardness = self.smart_select_settings.refine_hardness;
         let mut sel = self
             .doc
-            .selection()
-            .cloned()
+            .take_selection()
             .unwrap_or_else(|| Selection::empty(self.doc.width(), self.doc.height()));
         if sel.paint_brush_dab(point, radius, hardness, add) {
             self.smart_select_settings.refine_changed = true;
-            self.doc.set_selection(if sel.is_empty() { None } else { Some(sel) });
-            self.gpu_dirty = true;
         }
+        self.doc.set_selection(if sel.is_empty() { None } else { Some(sel) });
     }
 
     pub(crate) fn drag_refine_selection_brush(&mut self, point: Point, add: bool) {
@@ -969,14 +961,12 @@ impl EditorApp {
         let hardness = self.smart_select_settings.refine_hardness;
         let mut sel = self
             .doc
-            .selection()
-            .cloned()
+            .take_selection()
             .unwrap_or_else(|| Selection::empty(self.doc.width(), self.doc.height()));
         if sel.paint_brush_stroke(from, point, radius, hardness, add) {
             self.smart_select_settings.refine_changed = true;
-            self.doc.set_selection(if sel.is_empty() { None } else { Some(sel) });
-            self.gpu_dirty = true;
         }
+        self.doc.set_selection(if sel.is_empty() { None } else { Some(sel) });
     }
 
     pub(crate) fn end_refine_selection_brush(&mut self) {

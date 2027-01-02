@@ -271,14 +271,17 @@ impl Selection {
         s
     }
 
+    #[inline]
     pub fn width(&self) -> u32 {
         self.width
     }
 
+    #[inline]
     pub fn height(&self) -> u32 {
         self.height
     }
 
+    #[inline]
     pub fn revision(&self) -> SelectionRevision {
         SelectionRevision {
             identity: self.identity,
@@ -286,6 +289,7 @@ impl Selection {
         }
     }
 
+    #[inline]
     fn mask_for_mutation(&mut self) -> &mut Vec<u8> {
         if Arc::strong_count(&self.mask) > 1 {
             self.identity = next_selection_identity();
@@ -294,14 +298,17 @@ impl Selection {
         Arc::make_mut(&mut self.mask)
     }
 
+    #[inline]
     pub fn bounds_rect(&self) -> Rect {
         Rect::new(0, 0, self.width, self.height)
     }
 
+    #[inline]
     pub fn mask(&self) -> &[u8] {
         &self.mask
     }
 
+    #[inline]
     pub fn mask_mut(&mut self) -> &mut [u8] {
         self.mask_for_mutation().as_mut_slice()
     }
@@ -315,6 +322,7 @@ impl Selection {
         self.mask.iter().filter(|&&v| v > 0).count()
     }
 
+    #[inline]
     pub fn coverage(&self, p: Point) -> u8 {
         if p.x < 0 || p.y < 0 || p.x >= self.width as i32 || p.y >= self.height as i32 {
             return 0;
@@ -323,6 +331,7 @@ impl Selection {
     }
 
     /// Set one pixel's coverage; returns `false` if the point is out of bounds.
+    #[inline]
     pub fn set_coverage(&mut self, p: Point, coverage: u8) -> bool {
         if p.x < 0 || p.y < 0 || p.x >= self.width as i32 || p.y >= self.height as i32 {
             return false;
@@ -853,19 +862,37 @@ impl Selection {
         if self.width != other.width || self.height != other.height {
             return false;
         }
-        for (a, b) in self.mask_for_mutation().iter_mut().zip(other.mask.iter()) {
-            *a = match mode {
-                SelectionCombineMode::Replace => *b,
-                SelectionCombineMode::Add => (*a).max(*b),
-                SelectionCombineMode::Subtract => coverage_mul(*a, 255 - *b),
-                SelectionCombineMode::Intersect => coverage_mul(*a, *b),
-                SelectionCombineMode::Xor => {
-                    let product = u16::from(coverage_mul(*a, *b));
-                    (u16::from(*a) + u16::from(*b))
-                        .saturating_sub(2 * product)
-                        .min(255) as u8
+        match mode {
+            SelectionCombineMode::Replace => {
+                if !Arc::ptr_eq(&self.mask, &other.mask) {
+                    self.identity = next_selection_identity();
+                    self.mask = Arc::clone(&other.mask);
                 }
-            };
+                self.generation = self.generation.wrapping_add(1);
+            }
+            SelectionCombineMode::Add => {
+                for (a, &b) in self.mask_for_mutation().iter_mut().zip(other.mask.iter()) {
+                    *a = (*a).max(b);
+                }
+            }
+            SelectionCombineMode::Subtract => {
+                for (a, &b) in self.mask_for_mutation().iter_mut().zip(other.mask.iter()) {
+                    *a = coverage_mul(*a, 255 - b);
+                }
+            }
+            SelectionCombineMode::Intersect => {
+                for (a, &b) in self.mask_for_mutation().iter_mut().zip(other.mask.iter()) {
+                    *a = coverage_mul(*a, b);
+                }
+            }
+            SelectionCombineMode::Xor => {
+                for (a, &b) in self.mask_for_mutation().iter_mut().zip(other.mask.iter()) {
+                    let product = u16::from(coverage_mul(*a, b));
+                    *a = (u16::from(*a) + u16::from(b))
+                        .saturating_sub(2 * product)
+                        .min(255) as u8;
+                }
+            }
         }
         true
     }
@@ -1125,7 +1152,9 @@ impl Selection {
         }
         let w = self.width as usize;
         let r_sq = r * r;
-        let mask = Arc::make_mut(&mut self.mask);
+        let prev_gen = self.generation;
+        let prev_id = self.identity;
+        let mask = self.mask_for_mutation();
         let mut changed = false;
         for y in y0..=y1 {
             let dy = y as f32 - center.y as f32;
@@ -1159,8 +1188,8 @@ impl Selection {
                 }
             }
         }
-        if changed {
-            self.generation = self.generation.wrapping_add(1);
+        if !changed && self.identity == prev_id {
+            self.generation = prev_gen;
         }
         changed
     }

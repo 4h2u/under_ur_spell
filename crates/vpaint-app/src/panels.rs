@@ -415,8 +415,31 @@ impl super::app::EditorApp {
                             if recent.is_empty() {
                                 ui.label("(no files)");
                             }
+                            let now = std::time::Instant::now();
+                            let cache_id = egui::Id::new("vpaint_recent_exists_cache");
+                            let mut cache: std::collections::HashMap<
+                                std::path::PathBuf,
+                                (std::time::Instant, bool),
+                            > = ui
+                                .ctx()
+                                .data(|d| d.get_temp(cache_id))
+                                .unwrap_or_default();
+                            let mut cache_changed = false;
                             for path in recent {
-                                let exists = path.exists();
+                                let exists = match cache.get(&path) {
+                                    Some(&(checked_at, ex))
+                                        if now.duration_since(checked_at)
+                                            < std::time::Duration::from_secs(2) =>
+                                    {
+                                        ex
+                                    }
+                                    _ => {
+                                        let ex = path.exists();
+                                        cache.insert(path.clone(), (now, ex));
+                                        cache_changed = true;
+                                        ex
+                                    }
+                                };
                                 let label = path
                                     .file_name()
                                     .map(|name| name.to_string_lossy().into_owned())
@@ -433,6 +456,9 @@ impl super::app::EditorApp {
                                     self.request_open(path);
                                     ui.close_menu();
                                 }
+                            }
+                            if cache_changed {
+                                ui.ctx().data_mut(|d| d.insert_temp(cache_id, cache));
                             }
                             ui.separator();
                             if ui
@@ -1554,25 +1580,22 @@ impl super::app::EditorApp {
                         if !self.saved_macros.is_empty() {
                             ui.separator();
                             let folders = self.all_macro_folders();
-                            let mut to_run: Option<(String, Vec<vpaint_core::MacroStep>)> = None;
+                            let mut run_idx: Option<usize> = None;
                             for folder in &folders {
-                                let in_folder: Vec<(
-                                    String,
-                                    Option<String>,
-                                    Vec<vpaint_core::MacroStep>,
-                                )> = self
+                                let in_folder: Vec<(usize, String, Option<String>)> = self
                                     .saved_macros
                                     .iter()
-                                    .filter(|m| {
+                                    .enumerate()
+                                    .filter(|(_, m)| {
                                         m.folder
                                             .as_deref()
                                             .is_some_and(|f| f.eq_ignore_ascii_case(folder))
                                     })
-                                    .map(|m| {
+                                    .map(|(i, m)| {
                                         (
+                                            i,
                                             m.name.clone(),
                                             m.hotkey.as_ref().map(|h| h.format_label()),
-                                            m.steps.clone(),
                                         )
                                     })
                                     .collect();
@@ -1582,7 +1605,7 @@ impl super::app::EditorApp {
                                 ui.menu_button(
                                     format!("📁 {folder} ({})", in_folder.len()),
                                     |ui| {
-                                        for (name, hotkey, steps) in in_folder {
+                                        for (idx, name, hotkey) in in_folder {
                                             let label = match hotkey {
                                                 Some(hk) if !hk.is_empty() => {
                                                     format!("▶ {name}   [{hk}]")
@@ -1590,40 +1613,41 @@ impl super::app::EditorApp {
                                                 _ => format!("▶ {name}"),
                                             };
                                             if crate::theme::button(ui, label).clicked() {
-                                                to_run = Some((name, steps));
+                                                run_idx = Some(idx);
                                                 ui.close_menu();
                                             }
                                         }
                                     },
                                 );
                             }
-                            let unfiled: Vec<(
-                                String,
-                                Option<String>,
-                                Vec<vpaint_core::MacroStep>,
-                            )> = self
+                            let unfiled: Vec<(usize, String, Option<String>)> = self
                                 .saved_macros
                                 .iter()
-                                .filter(|m| m.folder.is_none())
-                                .map(|m| {
+                                .enumerate()
+                                .filter(|(_, m)| m.folder.is_none())
+                                .map(|(i, m)| {
                                     (
+                                        i,
                                         m.name.clone(),
                                         m.hotkey.as_ref().map(|h| h.format_label()),
-                                        m.steps.clone(),
                                     )
                                 })
                                 .collect();
-                            for (name, hotkey, steps) in unfiled {
+                            for (idx, name, hotkey) in unfiled {
                                 let label = match hotkey {
                                     Some(hk) if !hk.is_empty() => format!("▶ {name}   [{hk}]"),
                                     _ => format!("▶ {name}"),
                                 };
                                 if crate::theme::button(ui, label).clicked() {
-                                    to_run = Some((name, steps));
+                                    run_idx = Some(idx);
                                     ui.close_menu();
                                 }
                             }
-                            if let Some((name, steps)) = to_run {
+                            if let Some(idx) = run_idx
+                                && let Some(m) = self.saved_macros.get(idx)
+                            {
+                                let name = m.name.clone();
+                                let steps = m.steps.clone();
                                 self.execute_macro_steps(&name, &steps);
                             }
                         }

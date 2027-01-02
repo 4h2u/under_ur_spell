@@ -2560,7 +2560,7 @@ impl EditorApp {
                     self.zoom,
                     tint,
                 ) {
-                    clipped_painter.add(egui::Shape::mesh(mesh));
+                    clipped_painter.add(egui::Shape::Mesh(mesh));
                 }
                 if !self.has_view_transform() {
                     if let Some(outline_mesh) =
@@ -2572,7 +2572,7 @@ impl EditorApp {
                             accent,
                         )
                     {
-                        clipped_painter.add(egui::Shape::mesh(outline_mesh));
+                        clipped_painter.add(egui::Shape::Mesh(outline_mesh));
                     }
                 } else {
                     let stroke = egui::Stroke::new(1.5_f32, accent);

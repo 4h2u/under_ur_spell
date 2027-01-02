@@ -1673,6 +1673,11 @@ impl Document {
         self.selection = selection;
     }
 
+    #[inline]
+    pub fn take_selection(&mut self) -> Option<Selection> {
+        self.selection.take()
+    }
+
     pub fn clear_selection(&mut self) {
         self.selection = None;
     }

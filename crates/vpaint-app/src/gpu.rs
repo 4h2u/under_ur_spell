@@ -293,6 +293,21 @@ impl GpuBridge {
         )
     }
 
+    /// Applies a contiguous sequence of effects, keeping VRAM-chainable runs
+    /// resident on the GPU without intermediate readbacks.
+    pub(crate) fn apply_effect_chain(
+        &mut self,
+        input: &Surface,
+        specs: &[EffectSpec],
+    ) -> Option<Result<Surface, String>> {
+        let engine = self.engine.as_mut()?;
+        Some(
+            engine
+                .apply_effect_chain(input, specs)
+                .map_err(|err| format!("GPU effect chain failed: {err}")),
+        )
+    }
+
     /// Anime4K 2×/4× on the eframe wgpu device.
     ///
     /// `None` means no GPU engine is running. `Some(Err)` is a real GPU error;

@@ -420,18 +420,25 @@ impl EditorApp {
         let effect_name = self.glitch_sweep.effect.label();
 
         let mut generated = Vec::with_capacity(count as usize);
+        let mut cached_frames: Vec<(EffectSpec, vpaint_core::Surface)> = Vec::new();
         for i in 0..count {
             let spec = self.glitch_sweep.spec_for_frame(i);
             let mut frame_doc = base_doc.clone();
             {
                 let layer = frame_doc.active_layer_mut();
-                if let Some((result, _)) =
-                    self.compute_effect_surface_for(&layer.surface, &spec, selection.as_ref())
-                {
-                    layer.surface = result;
+                if let Some((_, cached)) = cached_frames.iter().find(|(s, _)| *s == spec) {
+                    layer.surface = cached.clone();
                 } else {
-                    let effected = apply_effect(&layer.surface, &spec);
-                    layer.surface = apply_masked(&layer.surface, &effected, selection.as_ref());
+                    let result = if let Some((result, _)) =
+                        self.compute_effect_surface_for(&layer.surface, &spec, selection.as_ref())
+                    {
+                        result
+                    } else {
+                        let effected = apply_effect(&layer.surface, &spec);
+                        apply_masked(&layer.surface, &effected, selection.as_ref())
+                    };
+                    cached_frames.push((spec, result.clone()));
+                    layer.surface = result;
                 }
             }
             generated.push(AnimationFrame::new(frame_doc, delay_ms));

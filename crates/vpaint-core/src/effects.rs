@@ -10944,35 +10944,102 @@ pub fn apply_effect_with_selection(
 }
 
 pub fn apply_masked(base: &Surface, effected: &Surface, selection: Option<&Selection>) -> Surface {
-    let mut out = base.clone();
     let width = base.width() as usize;
-    if width == 0 || base.height() == 0 {
-        return out;
+    let height = base.height() as usize;
+    if width == 0 || height == 0 {
+        return base.clone();
     }
     match selection {
         None => {
-            for (index, dst) in out.pixels_mut().iter_mut().enumerate() {
-                if let Some(src) = effected.pixels().get(index) {
-                    *dst = *src;
-                }
+            if base.size() == effected.size() {
+                return effected.clone();
             }
+            let mut out = base.clone();
+            let eff_w = effected.width() as usize;
+            let eff_h = effected.height() as usize;
+            let copy_w = width.min(eff_w);
+            let copy_h = height.min(eff_h);
+            let eff_px = effected.pixels();
+            let out_px = out.pixels_mut();
+            for y in 0..copy_h {
+                let dst_row = y * width;
+                let src_row = y * eff_w;
+                out_px[dst_row..dst_row + copy_w]
+                    .copy_from_slice(&eff_px[src_row..src_row + copy_w]);
+            }
+            out
         }
         Some(mask) => {
-            for (index, dst) in out.pixels_mut().iter_mut().enumerate() {
-                let coverage =
-                    mask.coverage(Point::new((index % width) as i32, (index / width) as i32));
-                if coverage == 0 {
-                    continue;
+            let mut out = base.clone();
+            let Some(roi) = mask
+                .bounds()
+                .and_then(|r| r.intersect(base.bounds()))
+                .and_then(|r| r.intersect(effected.bounds()))
+            else {
+                return out;
+            };
+            let x0 = roi.x as usize;
+            let x1 = roi.right() as usize;
+            let y0 = roi.y as usize;
+            let y1 = roi.bottom() as usize;
+            let eff_w = effected.width() as usize;
+            let mask_w = mask.width() as usize;
+            let eff_px = effected.pixels();
+            let mask_px = mask.mask();
+            let roi_area = (x1 - x0) * (y1 - y0);
+            let blend_row = |y: usize, row: &mut [Rgba8]| {
+                if y < y0 || y >= y1 {
+                    return;
                 }
-                if let Some(src) =
-                    effected.get(Point::new((index % width) as i32, (index / width) as i32))
+                let eff_row = y * eff_w;
+                let mask_row = y * mask_w;
+                let dst_slice = &mut row[x0..x1];
+                let src_slice = &eff_px[eff_row + x0..eff_row + x1];
+                let cov_slice = &mask_px[mask_row + x0..mask_row + x1];
+                for ((dst, &src), &cov) in dst_slice
+                    .iter_mut()
+                    .zip(src_slice.iter())
+                    .zip(cov_slice.iter())
                 {
-                    *dst = dst.lerp(src, f32::from(coverage) / 255.0);
+                    if cov == 0 {
+                        continue;
+                    }
+                    if cov == 255 {
+                        *dst = src;
+                        continue;
+                    }
+                    let c = u32::from(cov);
+                    let inv = 255 - c;
+                    *dst = Rgba8::new(
+                        ((u32::from(dst.r) * inv + u32::from(src.r) * c + 127) / 255) as u8,
+                        ((u32::from(dst.g) * inv + u32::from(src.g) * c + 127) / 255) as u8,
+                        ((u32::from(dst.b) * inv + u32::from(src.b) * c + 127) / 255) as u8,
+                        ((u32::from(dst.a) * inv + u32::from(src.a) * c + 127) / 255) as u8,
+                    );
+                }
+            };
+            let out_px = out.pixels_mut();
+            let roi_h = y1 - y0;
+            if roi_h > 0 && roi_area >= 16_384 {
+                let start_off = y0 * width;
+                let end_off = y1 * width;
+                crate::parallel::par_rows_mut(
+                    &mut out_px[start_off..end_off],
+                    width,
+                    roi_h,
+                    |ly, row| {
+                        blend_row(y0 + ly, row);
+                    },
+                );
+            } else {
+                for y in y0..y1 {
+                    let row_start = y * width;
+                    blend_row(y, &mut out_px[row_start..row_start + width]);
                 }
             }
+            out
         }
     }
-    out
 }
 
 #[cfg(test)]

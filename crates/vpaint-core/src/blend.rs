@@ -118,10 +118,12 @@ impl BlendMode {
     }
 
     /// Stable numeric id shared with the GPU shader.
+    #[inline]
     pub const fn shader_id(self) -> u32 {
         self as u32
     }
 
+    #[inline]
     pub const fn from_shader_id(id: u32) -> Option<Self> {
         match id {
             0 => Some(Self::Normal),
@@ -184,6 +186,7 @@ fn unit(v: f32) -> f32 {
 /// Separable blend function applied per color channel, before source-over
 /// compositing. Both inputs and the result are straight-alpha channel values in
 /// `[0, 1]`.
+#[inline]
 pub fn blend_channel(mode: BlendMode, base: f32, src: f32) -> f32 {
     let base = unit(base);
     let src = unit(src);

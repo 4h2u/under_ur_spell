@@ -15,47 +15,27 @@ use vpaint_core::{
 /// Maximum edge length of the preview in pixels.
 pub(crate) const MAX_PREVIEW_SIZE: u32 = 256;
 
-/// Cheap signature of a surface (dimensions + sampled checksum).
+/// O(1) signature of a surface (dimensions + monotonic revision).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SurfaceSignature {
     pub(crate) width: u32,
     pub(crate) height: u32,
-    pub(crate) checksum: u64,
+    pub(crate) revision: vpaint_core::SurfaceRevision,
 }
 
-/// Cheap signature of a selection mask.
+/// O(1) signature of a selection mask (dimensions + monotonic revision).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SelectionSignature {
     pub(crate) width: u32,
     pub(crate) height: u32,
-    pub(crate) checksum: u64,
-}
-
-fn sample_checksum(bytes: &[u8]) -> u64 {
-    // FNV-1a over at most ~8192 sampled bytes (genuinely O(1) independent of
-    // image size, deterministic).
-    let mut checksum = 0xcbf2_9ce4_8422_2325u64;
-    let head = bytes.len().min(4096);
-    for &byte in &bytes[..head] {
-        checksum ^= u64::from(byte);
-        checksum = checksum.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    if bytes.len() > 4096 {
-        let tail = &bytes[4096..];
-        let step = (bytes.len() / 4096).max(1);
-        for &byte in tail.iter().step_by(step) {
-            checksum ^= u64::from(byte);
-            checksum = checksum.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    }
-    checksum ^ (bytes.len() as u64)
+    pub(crate) revision: vpaint_core::SelectionRevision,
 }
 
 pub(crate) fn surface_signature(surface: &Surface) -> SurfaceSignature {
     SurfaceSignature {
         width: surface.width(),
         height: surface.height(),
-        checksum: sample_checksum(surface.as_bytes()),
+        revision: surface.revision(),
     }
 }
 
@@ -63,7 +43,7 @@ pub(crate) fn selection_signature(selection: &Selection) -> SelectionSignature {
     SelectionSignature {
         width: selection.width(),
         height: selection.height(),
-        checksum: sample_checksum(selection.mask()),
+        revision: selection.revision(),
     }
 }
 

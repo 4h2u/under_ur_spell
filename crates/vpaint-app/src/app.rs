@@ -1046,6 +1046,7 @@ pub(crate) struct WorkchainLivePreview {
     /// State before the preview; restored on Apply/Cancel/Close.
     pub(crate) base: Document,
     pub(crate) last_specs: Vec<EffectSpec>,
+    pub(crate) step_cache: Vec<(EffectSpec, Surface)>,
     pub(crate) last_update: std::time::Instant,
 }
 
@@ -4233,7 +4234,32 @@ impl EditorApp {
             update_install_progress: None,
             update_can_install: false,
         };
-        app.sessions.push(app.snapshot_active_session());
+        app.sessions.push(DocumentSession {
+            id: app.active_session_id,
+            doc: Document::new(1, 1),
+            history: app.fresh_history(),
+            path: app.path.clone(),
+            dirty: app.dirty,
+            zoom: app.zoom,
+            offset: app.offset,
+            fit_pending: app.fit_pending,
+            name: app.doc.name.clone(),
+            paste_transform: None,
+            paste_move_pending: false,
+            floating_shape: None,
+            ai_zone: None,
+            ai_zone_lock_layer: false,
+            session_action_history: Vec::new(),
+            session_action_redo: Vec::new(),
+            animation_frames: Vec::new(),
+            animation_frame_histories: Vec::new(),
+            animation_index: 0,
+            animation_fps: app.animation_fps,
+            animation_looped: app.animation_looped,
+            animation_tags: Vec::new(),
+            animation_active_tag: None,
+            animation_selected_frames: std::collections::BTreeSet::new(),
+        });
         // egui activates new font definitions at the start of the next pass.
         // Install them before the first update so custom radial families are
         // bound when the first frame draws.
@@ -4886,10 +4912,20 @@ impl EditorApp {
             || self.recolor_stroke.is_some()
             || self.pencil_last.is_some()
             || self.paste_drag.is_some()
+            || self.smart_select_settings.refine_drag_before.is_some()
             || matches!(
                 self.drag,
                 Some(DragState::Move { .. } | DragState::Gradient { .. })
             )
+    }
+
+    pub(crate) fn any_live_preview_active(&self) -> bool {
+        self.live_effect_preview.is_some()
+            || self.workchain_live_preview.is_some()
+            || self.gradient_preview.is_some()
+            || self.krita_suite.transform.preview_base.is_some()
+            || self.krita_suite.layer_styles_preview_base.is_some()
+            || self.krita_suite.color_studio_preview_base.is_some()
     }
 
     /// The same overlay priority for the ordinary texture and enhanced zoom:
@@ -5531,7 +5567,7 @@ impl EditorApp {
             &onion_ghosts,
             self.vector_zoom,
         );
-        if dirty && self.live_effect_preview.is_none() {
+        if dirty && !self.any_live_preview_active() {
             self.thumbnails_dirty = true;
             if !self.animation_playing {
                 self.animation_thumbnails_dirty = true;
@@ -7363,14 +7399,20 @@ impl EditorApp {
 
     /// `true` when the active session or another one is unsaved.
     pub(crate) fn any_dirty_session(&self) -> bool {
-        self.dirty || self.sessions.iter().any(|session| session.dirty)
+        self.dirty
+            || self
+                .sessions
+                .iter()
+                .enumerate()
+                .any(|(i, session)| i != self.active_session && session.dirty)
     }
 
     /// Updates the metadata of the active session (after saving).
     pub(crate) fn sync_active_session_metadata(&mut self) {
-        if self.sessions.get(self.active_session).is_some() {
-            let session = self.snapshot_active_session();
-            self.sessions[self.active_session] = session;
+        if let Some(slot) = self.sessions.get_mut(self.active_session) {
+            slot.name = self.doc.name.clone();
+            slot.path = self.path.clone();
+            slot.dirty = self.dirty;
         }
     }
 
@@ -7782,7 +7824,11 @@ impl eframe::App for EditorApp {
         self.finish_live_effect_preview();
         self.update_title(ctx);
         self.persist_settings_if_needed();
-        if self.gpu_dirty || self.thumbnails_dirty {
+        if self.gpu_dirty
+            || (self.thumbnails_dirty
+                && !self.animation_playing
+                && !self.is_interactive_canvas_drag())
+        {
             ctx.request_repaint();
         }
     }

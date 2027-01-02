@@ -4480,7 +4480,9 @@ impl EditorApp {
         let settings = self.brush.clone();
         let selection = self.doc.selection().cloned();
         let layer_path = self.active_path();
+        let alpha_lock = self.doc.active_layer().alpha_lock;
         let base_surface = self.doc.active_layer().surface.clone();
+        self.stroke_alpha_snapshot = alpha_lock.then(|| base_surface.clone());
         let tolerance = self.recolor_tolerance;
         let rect = {
             let (surface, sel) = self.doc.active_layer_surface_and_selection_mut();
@@ -4534,18 +4536,13 @@ impl EditorApp {
         let color = self.color;
         let tolerance = self.recolor_tolerance;
         let settings = self.brush.clone();
-        let alpha_snap = self
-            .doc
-            .active_layer()
-            .alpha_lock
-            .then(|| self.doc.active_layer().surface.clone());
         let rect = {
             let (surface, selection) = self.doc.active_layer_surface_and_selection_mut();
             recolor_line_continue(
                 surface, selection, target, color, tolerance, &settings, last, point,
             )
         };
-        if let Some(snapshot) = alpha_snap.as_ref() {
+        if let Some(snapshot) = self.stroke_alpha_snapshot.as_ref() {
             let surface = &mut self.doc.active_layer_mut().surface;
             vpaint_core::preserve_alpha_from_snapshot(surface, snapshot, rect);
         }
@@ -4572,6 +4569,7 @@ impl EditorApp {
     }
 
     pub(crate) fn end_recolor_stroke(&mut self) {
+        self.stroke_alpha_snapshot = None;
         if let Some(stroke) = self.recolor_stroke.take() {
             self.finalize_auto_select_drawn();
             self.recolor_live = if stroke.before.is_none() {
@@ -6231,6 +6229,9 @@ impl EditorApp {
         else {
             return;
         };
+        if point == *current {
+            return;
+        }
         *current = point;
         let dx = point.x - start.x;
         let dy = point.y - start.y;
@@ -6348,6 +6349,10 @@ impl EditorApp {
             return;
         };
         let (dx, dy) = (p.x - start.x, p.y - start.y);
+        if (dx, dy) == (*last_dx, *last_dy) {
+            self.drag = Some(drag);
+            return;
+        }
         let moving = dx != 0 || dy != 0;
         if moving && !*recorded {
             *recorded = true;
@@ -6700,15 +6705,8 @@ impl EditorApp {
             return;
         }
         self.sync_animation_frame();
-        // Snapshot active tab into `self.sessions[self.active_session]` without
-        // forcing `fit_pending = true` or cancelling live tools on reload.
-        let active_snapshot = self.snapshot_active_session();
-        if let Some(slot) = self.sessions.get_mut(self.active_session) {
-            *slot = active_snapshot;
-        } else {
-            self.sessions.push(active_snapshot);
-            self.active_session = self.sessions.len().saturating_sub(1);
-        }
+        // Sync active tab metadata into its slot without cloning doc/history/animation.
+        self.sync_active_session_metadata();
 
         let mut saved = 0usize;
         let mut skipped = 0usize;
@@ -6717,14 +6715,46 @@ impl EditorApp {
         let mut recently_saved: Vec<PathBuf> = Vec::new();
         let gif_options = self.gif_export_options();
         for index in 0..self.sessions.len() {
-            if !self.sessions[index].dirty {
+            let is_active = index == self.active_session;
+            let (dirty, path_opt) = if is_active {
+                (self.dirty, self.path.clone())
+            } else {
+                (self.sessions[index].dirty, self.sessions[index].path.clone())
+            };
+            if !dirty {
                 continue;
             }
-            let Some(path) = self.sessions[index].path.clone() else {
+            let Some(path) = path_opt else {
                 skipped += 1;
                 continue;
             };
-            let write_result = if is_project_path(&path) {
+            let write_result = if is_active {
+                if is_project_path(&path) {
+                    let anim = Self::build_session_project_animation(
+                        &self.animation_frames,
+                        self.animation_index,
+                        self.animation_fps,
+                        self.animation_looped,
+                        &self.animation_tags,
+                    );
+                    vpaint_io::save_project_with_animation(&self.doc, anim.as_ref(), &path)
+                } else if is_gif_path(&path) && self.animation_frames.len() >= 2 {
+                    let frames: Vec<Surface> = self
+                        .animation_frames
+                        .iter()
+                        .map(|frame| frame.document.composite())
+                        .collect();
+                    let delays: Vec<u32> = self
+                        .animation_frames
+                        .iter()
+                        .map(|frame| frame.delay_ms)
+                        .collect();
+                    vpaint_io::save_gif_animation_with_options(&frames, &delays, &path, &gif_options)
+                        .map(|_| ())
+                } else {
+                    write_document_to_with_icc(&self.doc, &path, self.export_icc)
+                }
+            } else if is_project_path(&path) {
                 let s = &self.sessions[index];
                 let anim = Self::build_session_project_animation(
                     &s.animation_frames,
@@ -6753,10 +6783,18 @@ impl EditorApp {
             };
             match write_result {
                 Ok(()) => {
+                    let stem_name = path
+                        .file_stem()
+                        .map(|stem| stem.to_string_lossy().into_owned());
+                    if is_active {
+                        self.dirty = false;
+                        if let Some(name) = stem_name.clone() {
+                            self.doc.name = name;
+                        }
+                    }
                     let session = &mut self.sessions[index];
                     session.dirty = false;
-                    if let Some(stem) = path.file_stem() {
-                        let name = stem.to_string_lossy().into_owned();
+                    if let Some(name) = stem_name {
                         session.doc.name = name.clone();
                         session.name = name;
                     }
@@ -6768,11 +6806,6 @@ impl EditorApp {
                     errors.push(format!("{}: {err:#}", path.display()));
                 }
             }
-        }
-        // Sync dirty flag & name back into active working fields without resetting zoom/pan.
-        if let Some(active) = self.sessions.get(self.active_session) {
-            self.dirty = active.dirty;
-            self.doc.name = active.doc.name.clone();
         }
         for path in &recently_saved {
             self.remember_recent(path);

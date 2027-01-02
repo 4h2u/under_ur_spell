@@ -1774,17 +1774,22 @@ pub fn pixel_encrypt(
                 } else {
                     perm
                 };
-                for (dst_bi, &src_bi) in map.iter().enumerate() {
-                    let dx0 = (dst_bi % cols) * b;
-                    let dy0 = (dst_bi / cols) * b;
-                    let sx0 = (src_bi % cols) * b;
-                    let sy0 = (src_bi / cols) * b;
-                    for ly in 0..b {
-                        let d_off = (dy0 + ly) * w + dx0;
-                        let s_off = (sy0 + ly) * w + sx0;
-                        out[d_off..d_off + b].copy_from_slice(&src[s_off..s_off + b]);
+                let block_row_elems = b * w;
+                let full_elems = rows * block_row_elems;
+                par_chunks_mut(&mut out[..full_elems], block_row_elems, |dst_by, row_slice| {
+                    let base_bi = dst_by * cols;
+                    for dst_bx in 0..cols {
+                        let src_bi = map[base_bi + dst_bx];
+                        let dx0 = dst_bx * b;
+                        let sx0 = (src_bi % cols) * b;
+                        let sy0 = (src_bi / cols) * b;
+                        for ly in 0..b {
+                            let d_off = ly * w + dx0;
+                            let s_off = (sy0 + ly) * w + sx0;
+                            row_slice[d_off..d_off + b].copy_from_slice(&src[s_off..s_off + b]);
+                        }
                     }
-                }
+                });
             }
             // Right edge strip permutation (if w % b != 0)
             let rem_w = w - cols * b;
@@ -1827,41 +1832,26 @@ pub fn pixel_encrypt(
                 }
             }
         }
-        // 1: Row + Column Scramble
+        // 1: Row + Column Scramble (fused single parallel pass, zero tmp buffer)
         1 => {
             let row_perm = build_permutation(h, seed ^ 0x243F_6A88_85A3_08D3);
             let col_perm = build_permutation(w, seed ^ 0x1319_8A2E_0370_7344);
-            let mut tmp = vec![Rgba8::BLACK; w * h];
-            if !decrypt {
-                // Encrypt: permute rows, then permute columns
-                for (dy, &sy) in row_perm.iter().enumerate() {
-                    tmp[dy * w..(dy + 1) * w].copy_from_slice(&src[sy * w..(sy + 1) * w]);
-                }
-                par_rows_mut(&mut out, w, h, |y, row_out| {
-                    let row_in = &tmp[y * w..(y + 1) * w];
-                    for (dx, &sx) in col_perm.iter().enumerate() {
-                        row_out[dx] = row_in[sx];
-                    }
-                });
+            let (rmap, cmap) = if !decrypt {
+                (row_perm, col_perm)
             } else {
-                // Decrypt: inverse column perm, then inverse row perm
-                let inv_col = invert_permutation(&col_perm);
-                let inv_row = invert_permutation(&row_perm);
-                par_rows_mut(&mut tmp, w, h, |y, row_out| {
-                    let row_in = &src[y * w..(y + 1) * w];
-                    for (dx, &sx) in inv_col.iter().enumerate() {
-                        row_out[dx] = row_in[sx];
-                    }
-                });
-                for (dy, &sy) in inv_row.iter().enumerate() {
-                    out[dy * w..(dy + 1) * w].copy_from_slice(&tmp[sy * w..(sy + 1) * w]);
+                (invert_permutation(&row_perm), invert_permutation(&col_perm))
+            };
+            par_rows_mut(&mut out, w, h, |dy, row_out| {
+                let row_in = &src[rmap[dy] * w..(rmap[dy] + 1) * w];
+                for (dx, &sx) in cmap.iter().enumerate() {
+                    row_out[dx] = row_in[sx];
                 }
-            }
+            });
         }
         // 2: Pixel Permutation + XOR Stream
         _ => {
             let n = w * h;
-            let perm = build_permutation(n, seed ^ 0xCAFE_BABE_DEAD_BEEF);
+            let perm_usize = build_permutation(n, seed ^ 0xCAFE_BABE_DEAD_BEEF);
             let mut rng = Rng::new(seed ^ 0xF00D_FACE_B00C_1234);
             let mut masks = vec![[0u8; 3]; n];
             for m in &mut masks {
@@ -1871,12 +1861,13 @@ pub fn pixel_encrypt(
                 m[2] = ((r >> 16) & 0xFF) as u8;
             }
             if !decrypt {
+                let perm: Vec<u32> = perm_usize.into_iter().map(|i| i as u32).collect();
                 // Encrypt: XOR RGB by keystream at original index, then permute pixels
                 par_chunks_mut(&mut out, 4096, |chunk_idx, slice| {
                     let base = chunk_idx * 4096;
                     for (off, dst) in slice.iter_mut().enumerate() {
                         let di = base + off;
-                        let si = perm[di];
+                        let si = perm[di] as usize;
                         let p = src[si];
                         let m = masks[si];
                         dst.r = p.r ^ m[0];
@@ -1887,12 +1878,15 @@ pub fn pixel_encrypt(
                 });
             } else {
                 // Decrypt: inverse permute pixels, then XOR RGB by original-index keystream
-                let inv = invert_permutation(&perm);
+                let mut inv = vec![0u32; n];
+                for (i, p) in perm_usize.into_iter().enumerate() {
+                    inv[p] = i as u32;
+                }
                 par_chunks_mut(&mut out, 4096, |chunk_idx, slice| {
                     let base = chunk_idx * 4096;
                     for (off, dst) in slice.iter_mut().enumerate() {
                         let di = base + off;
-                        let si = inv[di];
+                        let si = inv[di] as usize;
                         let p = src[si];
                         let m = masks[di];
                         dst.r = p.r ^ m[0];
@@ -2254,73 +2248,116 @@ pub fn raw_format_bend(
     let total_bytes = (row_bytes * h) as isize;
     let mut out = input.clone();
 
-    let read_rgb_byte = |bi: isize| -> u8 {
-        let wrapped = bi.rem_euclid(total_bytes) as usize;
-        let pix = src[wrapped / 3];
-        match wrapped % 3 {
-            0 => pix.r,
-            1 => pix.g,
-            _ => pix.b,
-        }
-    };
-
     par_rows_mut(out.pixels_mut(), w, h, |y, row_out| {
         let srow = &src[y * w..(y + 1) * w];
-        let base = (y * row_bytes) as isize + byte_offset as isize + (y as isize * stride_skew as isize);
+        let base =
+            (y * row_bytes) as isize + byte_offset as isize + (y as isize * stride_skew as isize);
+        let total_px = w * h;
 
-        for (x, dst) in row_out.iter_mut().enumerate() {
-            let off = base + (x * 3) as isize;
-            let b0 = read_rgb_byte(off);
-            let b1 = read_rgb_byte(off + 1);
-            let b2 = read_rgb_byte(off + 2);
+        let init_cursor = |bi: isize| -> (usize, u8) {
+            let wrapped = bi.rem_euclid(total_bytes) as usize;
+            (wrapped / 3, (wrapped % 3) as u8)
+        };
+        let next_byte = |px_idx: &mut usize, ch: &mut u8| -> u8 {
+            let pix = src[*px_idx];
+            let val = match *ch {
+                0 => pix.r,
+                1 => {
+                    *ch = 2;
+                    return pix.g;
+                }
+                _ => {
+                    *ch = 0;
+                    *px_idx += 1;
+                    if *px_idx == total_px {
+                        *px_idx = 0;
+                    }
+                    return pix.b;
+                }
+            };
+            *ch = 1;
+            val
+        };
 
-            let rgb = match format_mode {
-                // 0: Interpret packed RGB24 bytes as YUV444 (BT.601)
-                0 => {
+        let (mut px0, mut ch0) = init_cursor(base);
+
+        match format_mode {
+            // 0: Interpret packed RGB24 bytes as YUV444 (BT.601)
+            0 => {
+                for (x, dst) in row_out.iter_mut().enumerate() {
+                    let b0 = next_byte(&mut px0, &mut ch0);
+                    let b1 = next_byte(&mut px0, &mut ch0);
+                    let b2 = next_byte(&mut px0, &mut ch0);
                     let yv = f32::from(b0);
                     let u = f32::from(b1) - 128.0;
                     let v = f32::from(b2) - 128.0;
-                    [
-                        to_u8(yv + 1.402 * v),
-                        to_u8(yv - 0.344136 * u - 0.714136 * v),
-                        to_u8(yv + 1.772 * u),
-                    ]
+                    let sp = srow[x];
+                    dst.r = lerp_u8(sp.r, to_u8(yv + 1.402 * v), mix);
+                    dst.g = lerp_u8(sp.g, to_u8(yv - 0.344136 * u - 0.714136 * v), mix);
+                    dst.b = lerp_u8(sp.b, to_u8(yv + 1.772 * u), mix);
+                    dst.a = sp.a;
                 }
-                // 1: Interpret consecutive byte pairs as little-endian RGB565
-                1 => {
+            }
+            // 1: Interpret consecutive byte pairs as little-endian RGB565
+            1 => {
+                for (x, dst) in row_out.iter_mut().enumerate() {
+                    let b0 = next_byte(&mut px0, &mut ch0);
+                    let b1 = next_byte(&mut px0, &mut ch0);
+                    let _ = next_byte(&mut px0, &mut ch0);
                     let word = u16::from(b0) | (u16::from(b1) << 8);
                     let r = ((word >> 11) & 0x1F) as u8;
                     let g = ((word >> 5) & 0x3F) as u8;
                     let b = (word & 0x1F) as u8;
-                    [(r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2)]
+                    let sp = srow[x];
+                    dst.r = lerp_u8(sp.r, (r << 3) | (r >> 2), mix);
+                    dst.g = lerp_u8(sp.g, (g << 2) | (g >> 4), mix);
+                    dst.b = lerp_u8(sp.b, (b << 3) | (b >> 2), mix);
+                    dst.a = sp.a;
                 }
-                // 2: Interpret packed RGB24 bytes as YUYV 4:2:2 macropixels
-                2 => {
-                    let pair_base = base + ((x & !1) * 3) as isize;
-                    let y0 = f32::from(read_rgb_byte(pair_base));
-                    let u = f32::from(read_rgb_byte(pair_base + 1)) - 128.0;
-                    let y1 = f32::from(read_rgb_byte(pair_base + 2));
-                    let v = f32::from(read_rgb_byte(pair_base + 3)) - 128.0;
-                    let yv = if x & 1 == 0 { y0 } else { y1 };
-                    [
-                        to_u8(yv + 1.402 * v),
-                        to_u8(yv - 0.344136 * u - 0.714136 * v),
-                        to_u8(yv + 1.772 * u),
-                    ]
+            }
+            // 2: Interpret packed RGB24 bytes as YUYV 4:2:2 macropixels
+            2 => {
+                let mut pair_y1 = 0.0f32;
+                let mut pair_u = 0.0f32;
+                let mut pair_v = 0.0f32;
+                for (x, dst) in row_out.iter_mut().enumerate() {
+                    let yv = if x & 1 == 0 {
+                        let y0 = f32::from(next_byte(&mut px0, &mut ch0));
+                        pair_u = f32::from(next_byte(&mut px0, &mut ch0)) - 128.0;
+                        pair_y1 = f32::from(next_byte(&mut px0, &mut ch0));
+                        pair_v = f32::from(next_byte(&mut px0, &mut ch0)) - 128.0;
+                        let _ = next_byte(&mut px0, &mut ch0);
+                        let _ = next_byte(&mut px0, &mut ch0);
+                        y0
+                    } else {
+                        pair_y1
+                    };
+                    let sp = srow[x];
+                    dst.r = lerp_u8(sp.r, to_u8(yv + 1.402 * pair_v), mix);
+                    dst.g = lerp_u8(
+                        sp.g,
+                        to_u8(yv - 0.344136 * pair_u - 0.714136 * pair_v),
+                        mix,
+                    );
+                    dst.b = lerp_u8(sp.b, to_u8(yv + 1.772 * pair_u), mix);
+                    dst.a = sp.a;
                 }
-                // 3: Planar / Channel-Order Bend (GBR + shifted channel stride)
-                _ => {
-                    let bp = base + (x as isize) + (w as isize);
-                    let b3 = read_rgb_byte(bp);
-                    [b2, b0, b3]
+            }
+            // 3: Planar / Channel-Order Bend (GBR + shifted channel stride)
+            _ => {
+                let (mut pxp, mut chp) = init_cursor(base + (w as isize));
+                for (x, dst) in row_out.iter_mut().enumerate() {
+                    let b0 = next_byte(&mut px0, &mut ch0);
+                    let _b1 = next_byte(&mut px0, &mut ch0);
+                    let b2 = next_byte(&mut px0, &mut ch0);
+                    let b3 = next_byte(&mut pxp, &mut chp);
+                    let sp = srow[x];
+                    dst.r = lerp_u8(sp.r, b2, mix);
+                    dst.g = lerp_u8(sp.g, b0, mix);
+                    dst.b = lerp_u8(sp.b, b3, mix);
+                    dst.a = sp.a;
                 }
-            };
-
-            let sp = srow[x];
-            dst.r = lerp_u8(sp.r, rgb[0], mix);
-            dst.g = lerp_u8(sp.g, rgb[1], mix);
-            dst.b = lerp_u8(sp.b, rgb[2], mix);
-            dst.a = sp.a;
+            }
         }
     });
 

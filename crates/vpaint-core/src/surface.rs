@@ -64,8 +64,11 @@ pub struct Surface {
 }
 
 impl PartialEq for Surface {
+    #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.width == other.width && self.height == other.height && self.pixels == other.pixels
+        self.width == other.width
+            && self.height == other.height
+            && (Arc::ptr_eq(&self.pixels, &other.pixels) || self.pixels == other.pixels)
     }
 }
 
@@ -101,30 +104,37 @@ impl Surface {
         })
     }
 
+    #[inline]
     pub fn width(&self) -> u32 {
         self.width
     }
 
+    #[inline]
     pub fn height(&self) -> u32 {
         self.height
     }
 
+    #[inline]
     pub fn size(&self) -> Size {
         Size::new(self.width, self.height)
     }
 
+    #[inline]
     pub fn bounds(&self) -> Rect {
         Rect::new(0, 0, self.width, self.height)
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.width == 0 || self.height == 0
     }
 
+    #[inline]
     pub fn pixel_count(&self) -> usize {
         self.pixels.len()
     }
 
+    #[inline]
     pub fn revision(&self) -> SurfaceRevision {
         SurfaceRevision {
             identity: self.identity,
@@ -132,6 +142,7 @@ impl Surface {
         }
     }
 
+    #[inline]
     fn mark_mutated(&mut self) {
         self.generation = self.generation.wrapping_add(1);
     }
@@ -172,24 +183,29 @@ impl Surface {
         Arc::make_mut(&mut self.pixels)
     }
 
+    #[inline]
     pub fn shares_pixels_with(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.pixels, &other.pixels)
     }
 
+    #[inline]
     pub fn pixels(&self) -> &[Rgba8] {
         &self.pixels
     }
 
+    #[inline]
     pub fn pixels_mut(&mut self) -> &mut [Rgba8] {
         self.mark_mutated();
         self.pixels_for_mutation().as_mut_slice()
     }
 
+    #[inline]
     pub fn as_bytes(&self) -> &[u8] {
         // Rgba8 is repr(C, align(4)) with four u8 fields, so this is a safe byte view.
         unsafe { std::slice::from_raw_parts(self.pixels.as_ptr().cast(), self.pixels.len() * 4) }
     }
 
+    #[inline]
     pub fn as_bytes_mut(&mut self) -> &mut [u8] {
         let len = self.pixels.len();
         let pointer = self.pixels_for_mutation().as_mut_ptr();
@@ -197,6 +213,7 @@ impl Surface {
         unsafe { std::slice::from_raw_parts_mut(pointer.cast(), len * 4) }
     }
 
+    #[inline]
     pub fn index(&self, p: Point) -> Option<usize> {
         if p.x < 0 || p.y < 0 || p.x >= self.width as i32 || p.y >= self.height as i32 {
             return None;
@@ -204,10 +221,12 @@ impl Surface {
         Some(p.y as usize * self.width as usize + p.x as usize)
     }
 
+    #[inline]
     pub fn get(&self, p: Point) -> Option<Rgba8> {
         self.index(p).map(|i| self.pixels[i])
     }
 
+    #[inline]
     pub fn set(&mut self, p: Point, color: Rgba8) -> bool {
         let Some(i) = self.index(p) else {
             return false;
@@ -219,14 +238,19 @@ impl Surface {
 
     /// Replace every pixel (also clears a zero-sized surface to nothing).
     pub fn fill(&mut self, color: Rgba8) {
-        self.pixels_for_mutation().fill(color);
+        if Arc::strong_count(&self.pixels) > 1 {
+            let len = self.pixels.len();
+            self.identity = NEXT_SURFACE_IDENTITY.fetch_add(1, Ordering::Relaxed);
+            self.pixels = Arc::new(vec![color; len]);
+        } else {
+            self.pixels_for_mutation().fill(color);
+        }
         self.mark_mutated();
     }
 
     /// Clear to transparent.
     pub fn clear(&mut self) {
-        self.pixels_for_mutation().fill(Rgba8::TRANSPARENT);
-        self.mark_mutated();
+        self.fill(Rgba8::TRANSPARENT);
     }
 
     pub fn fill_rect(&mut self, rect: Rect, color: Rgba8) {
@@ -263,6 +287,7 @@ impl Surface {
         self.mark_mutated();
     }
 
+    #[inline]
     pub fn blend_pixel(&mut self, p: Point, src: Rgba8, mode: BlendMode, opacity: f32) -> bool {
         let Some(i) = self.index(p) else {
             return false;

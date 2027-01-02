@@ -18,18 +18,22 @@ impl Rgba8 {
     pub const GREEN: Self = Self::new(0, 255, 0, 255);
     pub const BLUE: Self = Self::new(0, 0, 255, 255);
 
+    #[inline]
     pub const fn new(r: u8, g: u8, b: u8, a: u8) -> Self {
         Self { r, g, b, a }
     }
 
+    #[inline]
     pub const fn opaque(r: u8, g: u8, b: u8) -> Self {
         Self::new(r, g, b, 255)
     }
 
+    #[inline]
     pub const fn from_array(v: [u8; 4]) -> Self {
         Self::new(v[0], v[1], v[2], v[3])
     }
 
+    #[inline]
     pub const fn to_array(self) -> [u8; 4] {
         [self.r, self.g, self.b, self.a]
     }
