@@ -3,6 +3,29 @@ use std::path::PathBuf;
 use crate::Job;
 use crate::image_ops::{MaskChannel, MaskPolarity};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MaskGranularity {
+    #[default]
+    Auto,
+    Small,
+    Medium,
+    Large,
+}
+
+impl MaskGranularity {
+    pub fn parse(text: &str) -> Result<Self, CliError> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "small" | "detail" | "part" => Ok(Self::Small),
+            "medium" => Ok(Self::Medium),
+            "large" | "whole" | "object" => Ok(Self::Large),
+            other => Err(CliError(format!(
+                "unknown granularity {other}; expected auto, small, medium, or large"
+            ))),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DevicePreference {
     Auto,
@@ -124,6 +147,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, CliErr
     let mut mask = None;
     let mut points = None;
     let mut mask_index: Option<usize> = None;
+    let mut granularity = MaskGranularity::Auto;
     let mut interactive_segment = false;
     let mut timestep = 0.5f32;
     let mut depth_blur = 0.0f32;
@@ -156,6 +180,9 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, CliErr
                     .parse()
                     .map_err(|_| CliError("--mask-index must be a non-negative integer".into()))?;
                 mask_index = Some(parsed);
+            }
+            "--granularity" => {
+                granularity = MaskGranularity::parse(&value("--granularity", &mut iter)?)?;
             }
             "--effect" => effect = Some(EffectName::parse(&value("--effect", &mut iter)?)?),
             "--input" => input = Some(PathBuf::from(value("--input", &mut iter)?)),
@@ -299,6 +326,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, CliErr
             mask,
             points,
             mask_index,
+            granularity,
             timestep,
             depth_blur,
             focus,

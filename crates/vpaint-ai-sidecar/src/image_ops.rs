@@ -312,7 +312,8 @@ pub fn run_fixture(
                 Some(raw) => crate::effects_onnx::parse_points(raw)?,
                 None => Vec::new(),
             };
-            let (out, _, _, _) = fixture_segment_mask(input, &points, job.mask_index);
+            let (out, _, _, _) =
+                fixture_segment_mask(input, &points, job.mask_index, job.granularity);
             Ok(out)
         }
         FixtureKind::LineArtEdges => {
@@ -778,9 +779,18 @@ mod tests {
     #[test]
     fn fixture_segment_supports_box_negative_and_multi_mask() {
         let input = RgbaImage::from_pixel(40, 40, Rgba([100, 100, 100, 255]));
-        let (m0, count, idx0, ious) =
-            fixture_segment_mask(&input, &[(20.0, 20.0, 1.0)], Some(0));
-        let (m1, _, idx1, _) = fixture_segment_mask(&input, &[(20.0, 20.0, 1.0)], Some(1));
+        let (m0, count, idx0, ious) = fixture_segment_mask(
+            &input,
+            &[(20.0, 20.0, 1.0)],
+            Some(0),
+            crate::MaskGranularity::Auto,
+        );
+        let (m1, _, idx1, _) = fixture_segment_mask(
+            &input,
+            &[(20.0, 20.0, 1.0)],
+            Some(1),
+            crate::MaskGranularity::Auto,
+        );
         assert_eq!(count, 3);
         assert_eq!(idx0, 0);
         assert_eq!(idx1, 1);
@@ -789,14 +799,41 @@ mod tests {
         let a1: usize = m1.pixels().filter(|p| p.0[3] > 128).count();
         assert!(a1 < a0);
 
+        // Granularity picks smallest (Detail) vs largest (Whole Object) candidate automatically.
+        let (m_small, _, idx_small, _) = fixture_segment_mask(
+            &input,
+            &[(20.0, 20.0, 1.0)],
+            None,
+            crate::MaskGranularity::Small,
+        );
+        let (m_large, _, idx_large, _) = fixture_segment_mask(
+            &input,
+            &[(20.0, 20.0, 1.0)],
+            None,
+            crate::MaskGranularity::Large,
+        );
+        assert_eq!(idx_small, 1);
+        assert_eq!(idx_large, 2);
+        let area_small: usize = m_small.pixels().filter(|p| p.0[3] > 128).count();
+        let area_large: usize = m_large.pixels().filter(|p| p.0[3] > 128).count();
+        assert!(area_small < area_large);
+
         // Negative prompt carves a hole at the center.
-        let (carved, _, _, _) =
-            fixture_segment_mask(&input, &[(20.0, 20.0, 1.0), (20.0, 20.0, 0.0)], Some(0));
+        let (carved, _, _, _) = fixture_segment_mask(
+            &input,
+            &[(20.0, 20.0, 1.0), (20.0, 20.0, 0.0)],
+            Some(0),
+            crate::MaskGranularity::Auto,
+        );
         assert!(carved.get_pixel(20, 20).0[3] < 64);
 
         // Box prompt selects inside the box and excludes outside corners.
-        let (boxed, _, _, _) =
-            fixture_segment_mask(&input, &[(10.0, 10.0, 2.0), (30.0, 30.0, 3.0)], Some(0));
+        let (boxed, _, _, _) = fixture_segment_mask(
+            &input,
+            &[(10.0, 10.0, 2.0), (30.0, 30.0, 3.0)],
+            Some(0),
+            crate::MaskGranularity::Auto,
+        );
         assert_eq!(boxed.get_pixel(20, 20).0[3], 255);
         assert_eq!(boxed.get_pixel(1, 1).0[3], 0);
     }
@@ -806,10 +843,20 @@ pub(crate) fn fixture_segment_mask(
     input: &RgbaImage,
     points: &[(f32, f32, f32)],
     mask_index: Option<usize>,
+    granularity: crate::MaskGranularity,
 ) -> (RgbaImage, usize, usize, Vec<f32>) {
     let (w, h) = input.dimensions();
     let ious = vec![0.92f32, 0.81, 0.68];
-    let selected_index = mask_index.unwrap_or(0) % ious.len();
+    // Candidate 1 = 0.65x (smallest/detail), 0 = 1.0x (medium/best IoU), 2 = 1.35x (largest/whole).
+    let selected_index = match mask_index {
+        Some(idx) => idx % ious.len(),
+        None => match granularity {
+            crate::MaskGranularity::Auto => 0,
+            crate::MaskGranularity::Small => 1,
+            crate::MaskGranularity::Medium => 0,
+            crate::MaskGranularity::Large => 2,
+        },
+    };
     let scale = match selected_index {
         1 => 0.65f32,
         2 => 1.35f32,

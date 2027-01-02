@@ -11,7 +11,7 @@ mod interactive;
 mod ncnn_backend;
 mod ort_backend;
 
-pub use cli::{Args, CliError, DevicePreference, EffectName, help_text, parse_args};
+pub use cli::{Args, CliError, DevicePreference, EffectName, MaskGranularity, help_text, parse_args};
 pub use image::RgbaImage;
 pub use image_ops::{
     MAX_EDGE, MAX_PIXELS, MaskChannel, MaskPolarity, check_dimensions, coverage_from_mask,
@@ -49,6 +49,7 @@ pub struct Job {
     pub mask: Option<PathBuf>,
     pub points: Option<String>,
     pub mask_index: Option<usize>,
+    pub granularity: MaskGranularity,
     pub timestep: f32,
     pub depth_blur: f32,
     pub focus: f32,
@@ -1050,6 +1051,7 @@ mod tests {
             mask,
             points: None,
             mask_index: None,
+            granularity: MaskGranularity::Auto,
             timestep: 0.5,
             depth_blur: 0.0,
             focus: 0.5,

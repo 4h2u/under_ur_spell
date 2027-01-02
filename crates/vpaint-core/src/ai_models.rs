@@ -150,7 +150,8 @@ impl PackManifest {
             "zhang2016-ncnn" => "Zhang 2016 (GPU)",
             "deoldify-ncnn" => "DeOldify (GPU)",
             "dacon-v1.1" => "DACoN v1.1 (Reference)",
-            "mobilesam-encoder" | "mobilesam-decoder" => "MobileSAM",
+            "mobilesam-encoder" | "mobilesam-decoder" => "MobileSAM (Fast)",
+            "sam2-hiera-small-encoder" | "sam2-hiera-small-decoder" => "SAM 2.1 Small (HQ)",
             "lineart-anime" => "Line-Art Anime",
             "depth-anything-v2" => "Depth-Anything V2",
             "nafnet-deblur" => "NAFNet Deblur",
@@ -180,7 +181,10 @@ impl PackManifest {
                 "Copies colors from a reference image into closed anime line-art regions."
             }
             "mobilesam-encoder" | "mobilesam-decoder" => {
-                "Click foreground and background points to create a smart selection."
+                "Lightweight click/box smart selection (~45 MB, fast on CPU)."
+            }
+            "sam2-hiera-small-encoder" | "sam2-hiera-small-decoder" => {
+                "High-quality SAM 2.1 click/box smart selection with multi-scale detail & whole-object masks."
             }
             "lineart-anime" => "Extracts clean anime and manga ink outlines for coloring.",
             "depth-anything-v2" => "Estimates per-pixel depth maps or depth-of-field bokeh blur.",
@@ -1008,6 +1012,50 @@ pub fn builtin_registry() -> Vec<PackManifest> {
             test_only: false,
         },
         PackManifest {
+            id: "sam2-hiera-small-encoder",
+            kind: PackKind::Model,
+            task: Some(AiTask::Segment),
+            version: "2.1",
+            platform: "any",
+            arch: "any",
+            license: PackLicense::Apache2,
+            size: 0,
+            sha256: None,
+            https_url: Some(
+                "https://github.com/4h2u/under_ur_spell/releases/download/models/vpaint-ai-model-sam2.1-hiera-small-encoder.onnx"
+                    .to_owned(),
+            ),
+            runtime_id: Some("ai-sidecar"),
+            min_ram_mb: 3072,
+            min_vram_mb: 0,
+            entry: "model.bin",
+            is_archive: false,
+            note: "SAM 2.1 Hiera-Small image encoder ONNX (Apache-2.0) for High-Quality Smart Select. Not stored in git.",
+            test_only: false,
+        },
+        PackManifest {
+            id: "sam2-hiera-small-decoder",
+            kind: PackKind::Model,
+            task: Some(AiTask::Segment),
+            version: "2.1",
+            platform: "any",
+            arch: "any",
+            license: PackLicense::Apache2,
+            size: 0,
+            sha256: None,
+            https_url: Some(
+                "https://github.com/4h2u/under_ur_spell/releases/download/models/vpaint-ai-model-sam2.1-hiera-small-decoder.onnx"
+                    .to_owned(),
+            ),
+            runtime_id: Some("ai-sidecar"),
+            min_ram_mb: 3072,
+            min_vram_mb: 0,
+            entry: "model.bin",
+            is_archive: false,
+            note: "SAM 2.1 Hiera-Small mask decoder ONNX (Apache-2.0) for High-Quality Smart Select. Not stored in git.",
+            test_only: false,
+        },
+        PackManifest {
             id: "lama",
             kind: PackKind::Model,
             task: Some(AiTask::Inpaint),
@@ -1643,17 +1691,19 @@ pub fn resolve_pair(root: &Path, task: AiTask) -> Result<Option<(PathBuf, PathBu
         .map(|(_, runtime, model)| (runtime, model)))
 }
 
-pub fn resolve_sam_triple_in_installed(
+pub fn resolve_sam_pair_in_installed(
     root: &Path,
     installed: &[InstalledPack],
+    encoder_id: &str,
+    decoder_id: &str,
 ) -> Option<(PathBuf, PathBuf, PathBuf)> {
     let registry = builtin_registry();
     let encoder = installed
         .iter()
-        .find(|pack| pack.kind == PackKind::Model && pack.id == "mobilesam-encoder")?;
+        .find(|pack| pack.kind == PackKind::Model && pack.id == encoder_id)?;
     let decoder = installed
         .iter()
-        .find(|pack| pack.kind == PackKind::Model && pack.id == "mobilesam-decoder")?;
+        .find(|pack| pack.kind == PackKind::Model && pack.id == decoder_id)?;
     let runtime_id = registry
         .iter()
         .find(|pack| pack.id == encoder.id)
@@ -1669,9 +1719,35 @@ pub fn resolve_sam_triple_in_installed(
     Some((runtime, encoder.path.clone(), decoder.path.clone()))
 }
 
+pub fn resolve_sam_triple_in_installed(
+    root: &Path,
+    installed: &[InstalledPack],
+) -> Option<(PathBuf, PathBuf, PathBuf)> {
+    resolve_sam_pair_in_installed(root, installed, "mobilesam-encoder", "mobilesam-decoder")
+}
+
 pub fn resolve_sam_triple(root: &Path) -> Result<Option<(PathBuf, PathBuf, PathBuf)>, ModelError> {
     let installed = list_installed(root)?;
     Ok(resolve_sam_triple_in_installed(root, &installed))
+}
+
+pub fn resolve_sam2_small_triple_in_installed(
+    root: &Path,
+    installed: &[InstalledPack],
+) -> Option<(PathBuf, PathBuf, PathBuf)> {
+    resolve_sam_pair_in_installed(
+        root,
+        installed,
+        "sam2-hiera-small-encoder",
+        "sam2-hiera-small-decoder",
+    )
+}
+
+pub fn resolve_sam2_small_triple(
+    root: &Path,
+) -> Result<Option<(PathBuf, PathBuf, PathBuf)>, ModelError> {
+    let installed = list_installed(root)?;
+    Ok(resolve_sam2_small_triple_in_installed(root, &installed))
 }
 
 fn extract_tar_safely(bytes: &[u8], dest: &Path) -> Result<(), ModelError> {

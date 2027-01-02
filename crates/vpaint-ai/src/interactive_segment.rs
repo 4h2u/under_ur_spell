@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 use vpaint_core::{Selection, Surface, SurfaceRevision};
 
 use crate::invoke::{
-    EXTRA_EFFECT_TIMEOUT, InvokeError, SamPromptPoint, SidecarJob, ensure_executable,
-    format_sam_prompt_points, mask_surface_to_selection, normalize_device,
+    EXTRA_EFFECT_TIMEOUT, InvokeError, SamPromptPoint, SegmentGranularity, SidecarJob,
+    ensure_executable, format_sam_prompt_points, mask_surface_to_selection, normalize_device,
     run_sidecar_job_detailed, validate_sidecar, write_png,
 };
 
@@ -97,12 +97,14 @@ impl InteractiveSegmentClient {
         self.worker_unsupported
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn segment(
         &mut self,
         cache_key: (u64, SurfaceRevision),
         surface: &Surface,
         points: &[SamPromptPoint],
         mask_index: Option<usize>,
+        granularity: SegmentGranularity,
         use_prev_mask: bool,
         cancel: &AtomicBool,
     ) -> Result<SegmentResponse, InvokeError> {
@@ -125,6 +127,7 @@ impl InteractiveSegmentClient {
                 surface,
                 points,
                 mask_index,
+                granularity,
                 use_prev_mask,
                 cancel,
             ) {
@@ -142,7 +145,7 @@ impl InteractiveSegmentClient {
             }
         }
 
-        let resp = self.segment_oneshot(surface, points, mask_index, cancel)?;
+        let resp = self.segment_oneshot(surface, points, mask_index, granularity, cancel)?;
         self.last_used = Instant::now();
         Ok(resp)
     }
@@ -231,12 +234,14 @@ impl InteractiveSegmentClient {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn segment_via_worker(
         &mut self,
         cache_key: (u64, SurfaceRevision),
         surface: &Surface,
         points: &[SamPromptPoint],
         mask_index: Option<usize>,
+        granularity: SegmentGranularity,
         use_prev_mask: bool,
         cancel: &AtomicBool,
     ) -> Result<SegmentResponse, InvokeError> {
@@ -280,6 +285,7 @@ impl InteractiveSegmentClient {
             "points": pts_json,
             "output": out_path.display().to_string(),
             "mask_index": mask_index,
+            "granularity": granularity.as_str(),
             "use_prev_mask": use_prev_mask,
         });
         let resp = self.send_command(&req, cancel)?;
@@ -365,6 +371,7 @@ impl InteractiveSegmentClient {
         surface: &Surface,
         points: &[SamPromptPoint],
         mask_index: Option<usize>,
+        granularity: SegmentGranularity,
         cancel: &AtomicBool,
     ) -> Result<SegmentResponse, InvokeError> {
         let started = Instant::now();
@@ -381,6 +388,7 @@ impl InteractiveSegmentClient {
         job.decoder = Some(&self.decoder);
         job.points = Some(&points_str);
         job.mask_index = mask_index;
+        job.granularity = Some(granularity);
         job.cancel = Some(cancel);
         let mask_surface = run_sidecar_job_detailed(&job)?;
         let selection = mask_surface_to_selection(&mask_surface).ok_or_else(|| {
@@ -519,7 +527,10 @@ for line in sys.stdin:
         print(json.dumps({{"ok": True, "cmd": "encode", "width": 12, "height": 12, "encode_ms": 5}}), flush=True)
     elif cmd == "decode":
         shutil.copy(sample, req["output"])
-        idx = req.get("mask_index") or 0
+        idx = req.get("mask_index")
+        if idx is None:
+            gran = req.get("granularity", "auto")
+            idx = 1 if gran == "small" else (2 if gran == "large" else 0)
         print(json.dumps({{"ok": True, "cmd": "decode", "mask_count": 3, "selected_index": idx, "ious": [0.9, 0.7, 0.5], "decode_ms": 2}}), flush=True)
     elif cmd == "quit":
         print(json.dumps({{"ok": True, "cmd": "quit"}}), flush=True)
@@ -536,7 +547,15 @@ for line in sys.stdin:
         let cancel = AtomicBool::new(false);
 
         let r1 = client
-            .segment((1, rev1), &s1, &[SamPromptPoint::fg(6, 6)], None, false, &cancel)
+            .segment(
+                (1, rev1),
+                &s1,
+                &[SamPromptPoint::fg(6, 6)],
+                None,
+                SegmentGranularity::Auto,
+                false,
+                &cancel,
+            )
             .unwrap();
         assert!(r1.used_worker);
         assert_eq!(r1.mask_count, 3);
@@ -544,7 +563,15 @@ for line in sys.stdin:
         assert_eq!(r1.encode_ms, Some(5));
 
         let r2 = client
-            .segment((1, rev1), &s1, &[SamPromptPoint::fg(6, 6)], Some(2), true, &cancel)
+            .segment(
+                (1, rev1),
+                &s1,
+                &[SamPromptPoint::fg(6, 6)],
+                None,
+                SegmentGranularity::Large,
+                true,
+                &cancel,
+            )
             .unwrap();
         assert!(r2.used_worker);
         assert_eq!(r2.selected_index, 2);
@@ -553,8 +580,17 @@ for line in sys.stdin:
         let s2 = test_surface(Rgba8::opaque(80, 90, 100));
         let rev2 = s2.revision();
         let r3 = client
-            .segment((1, rev2), &s2, &[SamPromptPoint::fg(4, 4)], None, false, &cancel)
+            .segment(
+                (1, rev2),
+                &s2,
+                &[SamPromptPoint::fg(4, 4)],
+                None,
+                SegmentGranularity::Small,
+                false,
+                &cancel,
+            )
             .unwrap();
+        assert_eq!(r3.selected_index, 1);
         assert_eq!(r3.encode_ms, Some(5), "new revision must trigger re-encode");
 
         let count = std::fs::read_to_string(&log).unwrap().lines().count();
@@ -598,7 +634,15 @@ shutil.copy({sample:?}, sys.argv[out_idx])
         let s = test_surface(Rgba8::opaque(10, 20, 30));
         let cancel = AtomicBool::new(false);
         let resp = client
-            .segment((1, s.revision()), &s, &[SamPromptPoint::fg(5, 5)], None, false, &cancel)
+            .segment(
+                (1, s.revision()),
+                &s,
+                &[SamPromptPoint::fg(5, 5)],
+                None,
+                SegmentGranularity::Auto,
+                false,
+                &cancel,
+            )
             .unwrap();
         assert!(!resp.used_worker);
         assert!(client.worker_unsupported());

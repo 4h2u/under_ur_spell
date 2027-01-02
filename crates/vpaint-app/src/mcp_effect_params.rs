@@ -743,6 +743,7 @@ pub(crate) fn ai_models_with_labels(effect_name: &str) -> Vec<(String, String)> 
                 && p.kind == PackKind::Model
                 && p.task == Some(task)
                 && p.id != "mobilesam-decoder"
+                && p.id != "sam2-hiera-small-decoder"
         })
         .map(|p| {
             let label = format!("{} ({})", p.display_name(), p.storage_and_memory_label());

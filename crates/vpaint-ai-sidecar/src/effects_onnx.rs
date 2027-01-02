@@ -632,14 +632,20 @@ pub(crate) fn run_upscale(
     Ok(out)
 }
 
-/// MobileSAM two-stage ONNX segmentation (encoder + decoder with point prompts).
+/// Captured float32 output tensor from a SAM / SAM 2.1 image encoder.
+pub(crate) struct EncodedTensor {
+    pub name: String,
+    pub shape: Vec<i64>,
+    pub bytes: Vec<u8>,
+}
+
+/// MobileSAM / SAM 2.1 two-stage ONNX segmentation (encoder + decoder with point/box prompts).
 pub(crate) struct EncodedSegmentImage {
     pub width: u32,
     pub height: u32,
     pub scaled_w: u32,
     pub scaled_h: u32,
-    pub shape: Vec<i64>,
-    pub bytes: Vec<u8>,
+    pub tensors: Vec<EncodedTensor>,
 }
 
 pub(crate) struct DecodedSegmentResult {
@@ -656,20 +662,40 @@ pub(crate) fn encode_segment_image(
     input: &RgbaImage,
 ) -> Result<EncodedSegmentImage, SidecarError> {
     let enc_info = ort_backend::parse_describe(described)?;
-    let (enc_in, enc_out) = first_input_output(&enc_info, "segment encoder")?;
+    let (enc_in, _) = first_input_output(&enc_info, "segment encoder")?;
     if enc_in.dtype != 1 {
         return Err(SidecarError::Model(
             "segment encoder input must be float32".into(),
         ));
     }
+    let out_names: Vec<&str> = enc_info
+        .iter()
+        .filter(|t| t.role == "output")
+        .map(|t| t.name.as_str())
+        .collect();
+    if out_names.is_empty() {
+        return Err(SidecarError::Model(
+            "segment encoder has no output tensors".into(),
+        ));
+    }
 
     let (width, height) = input.dimensions();
-    let max_side = width.max(height).max(1) as f32;
-    let scale = 1024.0 / max_side;
-    let scaled_w = ((width as f32 * scale).round() as u32).clamp(1, 1024);
-    let scaled_h = ((height as f32 * scale).round() as u32).clamp(1, 1024);
-    let resized = image::imageops::resize(input, scaled_w, scaled_h, FilterType::Triangle);
-    let padded = crop_and_pad(&resized, 0, 0, 1024, 1024, Some(Rgba([0, 0, 0, 255])));
+    let is_sam2_pyramid = out_names.len() >= 3
+        || out_names
+            .iter()
+            .any(|n| n.to_ascii_lowercase().contains("high_res_feats"));
+    let (scaled_w, scaled_h, padded) = if is_sam2_pyramid {
+        let resized = image::imageops::resize(input, 1024, 1024, FilterType::Triangle);
+        (1024u32, 1024u32, resized)
+    } else {
+        let max_side = width.max(height).max(1) as f32;
+        let scale = 1024.0 / max_side;
+        let sw = ((width as f32 * scale).round() as u32).clamp(1, 1024);
+        let sh = ((height as f32 * scale).round() as u32).clamp(1, 1024);
+        let resized = image::imageops::resize(input, sw, sh, FilterType::Triangle);
+        let padded = crop_and_pad(&resized, 0, 0, 1024, 1024, Some(Rgba([0, 0, 0, 255])));
+        (sw, sh, padded)
+    };
 
     let mean = [123.675f32, 116.28, 103.53];
     let std = [58.395f32, 57.12, 57.375];
@@ -690,16 +716,25 @@ pub(crate) fn encode_segment_image(
             shape: &enc_shape,
             bytes: bytemuck_f32(&enc_tensor),
         }],
-        &[&enc_out.name],
+        &out_names,
     )?;
-    let embeddings = enc_outputs
-        .into_iter()
-        .next()
-        .ok_or_else(|| SidecarError::Runtime("segment encoder returned no embeddings".into()))?;
-    if embeddings.dtype != 1 {
+    if enc_outputs.is_empty() {
         return Err(SidecarError::Runtime(
-            "segment encoder embeddings must be float32".into(),
+            "segment encoder returned no embeddings".into(),
         ));
+    }
+    let mut tensors = Vec::with_capacity(enc_outputs.len());
+    for (name, out) in out_names.iter().zip(enc_outputs.into_iter()) {
+        if out.dtype != 1 {
+            return Err(SidecarError::Runtime(format!(
+                "segment encoder output '{name}' must be float32"
+            )));
+        }
+        tensors.push(EncodedTensor {
+            name: (*name).to_owned(),
+            shape: out.shape,
+            bytes: out.bytes,
+        });
     }
 
     Ok(EncodedSegmentImage {
@@ -707,9 +742,97 @@ pub(crate) fn encode_segment_image(
         height,
         scaled_w,
         scaled_h,
-        shape: embeddings.shape,
-        bytes: embeddings.bytes,
+        tensors,
     })
+}
+
+fn find_encoded_tensor<'a>(
+    encoded: &'a EncodedSegmentImage,
+    input_name_lower: &str,
+) -> Option<&'a EncodedTensor> {
+    if let Some(t) = encoded
+        .tensors
+        .iter()
+        .find(|t| t.name.eq_ignore_ascii_case(input_name_lower))
+    {
+        return Some(t);
+    }
+    if input_name_lower == "image_embeddings" || input_name_lower == "image_embed" {
+        return encoded
+            .tensors
+            .iter()
+            .find(|t| {
+                let n = t.name.to_ascii_lowercase();
+                n.contains("embed") || t.shape.as_slice() == [1, 256, 64, 64]
+            })
+            .or_else(|| encoded.tensors.first());
+    }
+    if input_name_lower.contains("high_res_feats_0") {
+        return encoded
+            .tensors
+            .iter()
+            .find(|t| t.shape.as_slice() == [1, 32, 256, 256])
+            .or_else(|| encoded.tensors.get(1));
+    }
+    if input_name_lower.contains("high_res_feats_1") {
+        return encoded
+            .tensors
+            .iter()
+            .find(|t| t.shape.as_slice() == [1, 64, 128, 128])
+            .or_else(|| encoded.tensors.get(2));
+    }
+    None
+}
+
+fn select_mask_candidate_index(
+    logits: &[f32],
+    plane: usize,
+    n_masks: usize,
+    ious: &[f32],
+    mask_index: Option<usize>,
+    granularity: crate::MaskGranularity,
+) -> usize {
+    if n_masks <= 1 {
+        return 0;
+    }
+    if let Some(idx) = mask_index {
+        return idx % n_masks;
+    }
+    if granularity == crate::MaskGranularity::Auto {
+        return ious
+            .iter()
+            .take(n_masks)
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(idx, _)| idx)
+            .unwrap_or(0);
+    }
+    let mut ranked: Vec<(usize, usize, f32)> = (0..n_masks)
+        .map(|idx| {
+            let off = (idx * plane).min(logits.len() - plane);
+            let fg_count = logits[off..off + plane]
+                .iter()
+                .filter(|&&v| v > 0.0)
+                .count();
+            let iou = ious.get(idx).copied().unwrap_or(1.0);
+            (idx, fg_count, iou)
+        })
+        .collect();
+    let valid: Vec<(usize, usize, f32)> = ranked
+        .iter()
+        .copied()
+        .filter(|&(_, fg, iou)| fg > 0 && iou >= 0.45)
+        .collect();
+    if !valid.is_empty() {
+        ranked = valid;
+    }
+    ranked.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| b.2.total_cmp(&a.2)));
+    match granularity {
+        crate::MaskGranularity::Small => ranked.first().map(|e| e.0).unwrap_or(0),
+        crate::MaskGranularity::Medium => ranked[ranked.len() / 2].0,
+        crate::MaskGranularity::Large => ranked.last().map(|e| e.0).unwrap_or(0),
+        crate::MaskGranularity::Auto => 0,
+    }
 }
 
 pub(crate) fn decode_segment_masks(
@@ -718,6 +841,7 @@ pub(crate) fn decode_segment_masks(
     encoded: &EncodedSegmentImage,
     points: &[(f32, f32, f32)],
     mask_index: Option<usize>,
+    granularity: crate::MaskGranularity,
     prev_low_res: Option<&[f32]>,
 ) -> Result<DecodedSegmentResult, SidecarError> {
     if points.is_empty() {
@@ -748,6 +872,7 @@ pub(crate) fn decode_segment_masks(
     };
     let has_mask_input = [has_mask_val];
     let orig_im_size = [height as f32, width as f32];
+    let orig_im_size_i32 = [height as i32, width as i32];
 
     let coords_shape = [1i64, n_pts as i64, 2];
     let labels_shape = [1i64, n_pts as i64];
@@ -758,12 +883,12 @@ pub(crate) fn decode_segment_masks(
     let mut dec_inputs: Vec<ort_backend::Input<'_>> = Vec::new();
     for item in dec_info.iter().filter(|t| t.role == "input") {
         let lower = item.name.to_ascii_lowercase();
-        if lower == "image_embeddings" {
+        if let Some(enc_tensor) = find_encoded_tensor(encoded, &lower) {
             dec_inputs.push(ort_backend::Input {
                 name: &item.name,
                 dtype: 1,
-                shape: &encoded.shape,
-                bytes: &encoded.bytes,
+                shape: &enc_tensor.shape,
+                bytes: &enc_tensor.bytes,
             });
         } else if lower == "point_coords" {
             dec_inputs.push(ort_backend::Input {
@@ -794,17 +919,32 @@ pub(crate) fn decode_segment_masks(
                 bytes: bytemuck_f32(&has_mask_input),
             });
         } else if lower == "orig_im_size" {
-            dec_inputs.push(ort_backend::Input {
-                name: &item.name,
-                dtype: 1,
-                shape: &orig_size_shape,
-                bytes: bytemuck_f32(&orig_im_size),
-            });
+            if item.dtype == 6 {
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        orig_im_size_i32.as_ptr() as *const u8,
+                        std::mem::size_of_val(&orig_im_size_i32),
+                    )
+                };
+                dec_inputs.push(ort_backend::Input {
+                    name: &item.name,
+                    dtype: 6,
+                    shape: &orig_size_shape,
+                    bytes,
+                });
+            } else {
+                dec_inputs.push(ort_backend::Input {
+                    name: &item.name,
+                    dtype: 1,
+                    shape: &orig_size_shape,
+                    bytes: bytemuck_f32(&orig_im_size),
+                });
+            }
         }
     }
     if dec_inputs.is_empty() {
         return Err(SidecarError::Model(
-            "segment decoder has no recognized MobileSAM inputs".into(),
+            "segment decoder has no recognized SAM / SAM 2.1 inputs".into(),
         ));
     }
 
@@ -816,11 +956,11 @@ pub(crate) fn decode_segment_masks(
         .ok_or_else(|| SidecarError::Model("segment decoder has no output tensor".into()))?;
     let iou_out_name = dec_info
         .iter()
-        .find(|t| t.role == "output" && t.name.eq_ignore_ascii_case("iou_predictions"))
+        .find(|t| t.role == "output" && t.name.to_ascii_lowercase().contains("iou"))
         .map(|t| t.name.as_str());
     let low_res_out_name = dec_info
         .iter()
-        .find(|t| t.role == "output" && t.name.eq_ignore_ascii_case("low_res_masks"))
+        .find(|t| t.role == "output" && t.name.to_ascii_lowercase().contains("low_res"))
         .map(|t| t.name.as_str());
 
     let mut out_names = vec![masks_out_name];
@@ -871,21 +1011,11 @@ pub(crate) fn decode_segment_masks(
         .map(|vals| vals.into_iter().take(n_masks).collect())
         .unwrap_or_else(|| vec![1.0; n_masks]);
 
-    let selected_index = match mask_index {
-        Some(idx) => idx % n_masks,
-        None if n_masks > 1 => ious
-            .iter()
-            .take(n_masks)
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .map(|(idx, _)| idx)
-            .unwrap_or(0),
-        None => 0,
-    };
+    let selected_index =
+        select_mask_candidate_index(&logits, plane, n_masks, &ious, mask_index, granularity);
     let offset = (selected_index * plane).min(logits.len() - plane);
     let selected = &logits[offset..offset + plane];
 
-    // Capture the 256×256 low-res logit mask for optional iterative feedback.
     let low_res_mask = low_res_slot
         .and_then(|slot| dec_outputs.get(slot))
         .and_then(|t| bytes_to_f32(&t.bytes).ok())
@@ -897,12 +1027,20 @@ pub(crate) fn decode_segment_masks(
             } else {
                 None
             }
+        })
+        .or_else(|| {
+            if mw == 256 && mh == 256 && selected.len() == 256 * 256 {
+                Some(selected.to_vec())
+            } else {
+                None
+            }
         });
 
-    // If logits are in padded square space (256 or 1024), crop valid region first.
     let mask_full = if mw == width && mh == height {
         selected.to_vec()
-    } else if (mw == 256 && mh == 256) || (mw == 1024 && mh == 1024) {
+    } else if ((mw == 256 && mh == 256) || (mw == 1024 && mh == 1024))
+        && (scaled_w != 1024 || scaled_h != 1024)
+    {
         let valid_w = ((scaled_w as f32 / 1024.0) * mw as f32)
             .round()
             .clamp(1.0, mw as f32) as u32;
@@ -921,7 +1059,6 @@ pub(crate) fn decode_segment_masks(
 
     let mut out = RgbaImage::new(width, height);
     for (px, &logit) in out.pixels_mut().zip(mask_full.iter()) {
-        // Smooth sigmoid centered at logit = 0.0.
         let prob = 1.0 / (1.0 + (-logit).exp());
         let m = (prob * 255.0).round().clamp(0.0, 255.0) as u8;
         px.0 = [m, m, m, m];
@@ -955,7 +1092,15 @@ pub(crate) fn run_segment(
     let prefer_gpu = cfg!(target_os = "windows") && job.device != crate::DevicePreference::Cpu;
     let decoder = Session::open_with_device(decoder_path, job.threads, prefer_gpu)?;
     let dec_desc = decoder.describe()?;
-    let decoded = decode_segment_masks(&decoder, &dec_desc, &encoded, &points, job.mask_index, None)?;
+    let decoded = decode_segment_masks(
+        &decoder,
+        &dec_desc,
+        &encoded,
+        &points,
+        job.mask_index,
+        job.granularity,
+        None,
+    )?;
     Ok(decoded.mask)
 }
 

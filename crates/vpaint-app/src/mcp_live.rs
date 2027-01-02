@@ -1576,9 +1576,12 @@ impl EditorApp {
             "segment" | "smart_select" => {
                 let prompts = parse_sam_prompt_points_and_box(args)?;
                 let mask_index = parse_optional_mask_index(args)?;
-                let (program, encoder, decoder) =
-                    self.resolve_smart_select_models().ok_or_else(|| {
-                        "MobileSAM is not installed (requires ai-sidecar, mobilesam-encoder, and mobilesam-decoder). Install them in AI Models or use `magic_wand`."
+                let (program, encoder, decoder) = self
+                    .resolve_active_prompt_models()
+                    .or_else(|| self.resolve_sam2_small_models())
+                    .or_else(|| self.resolve_smart_select_models())
+                    .ok_or_else(|| {
+                        "No Smart Select AI model is installed (install SAM 2.1 Small or MobileSAM in AI Models, or use `magic_wand`)."
                             .to_owned()
                     })?;
                 let program_str = program.display().to_string();

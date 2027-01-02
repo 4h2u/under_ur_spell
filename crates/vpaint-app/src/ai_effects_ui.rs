@@ -85,6 +85,8 @@ pub(crate) struct AiInstallCache {
         Vec<(String, std::path::PathBuf, std::path::PathBuf)>,
     >,
     pub(crate) sam_triple: Option<(std::path::PathBuf, std::path::PathBuf, std::path::PathBuf)>,
+    pub(crate) sam2_small_triple:
+        Option<(std::path::PathBuf, std::path::PathBuf, std::path::PathBuf)>,
 }
 
 pub(crate) struct ModelPickerOutcome {
@@ -349,10 +351,15 @@ impl EditorApp {
             &self.ai_store_root,
             &installed,
         );
+        let sam2_small_triple = vpaint_core::ai_models::resolve_sam2_small_triple_in_installed(
+            &self.ai_store_root,
+            &installed,
+        );
         self.ai_install_cache.root = self.ai_store_root.clone();
         self.ai_install_cache.installed = installed;
         self.ai_install_cache.by_task.clear();
         self.ai_install_cache.sam_triple = sam_triple;
+        self.ai_install_cache.sam2_small_triple = sam2_small_triple;
         self.ai_install_cache.loaded = true;
     }
 
@@ -383,6 +390,13 @@ impl EditorApp {
     ) -> Option<(std::path::PathBuf, std::path::PathBuf, std::path::PathBuf)> {
         self.ensure_ai_install_cache();
         self.ai_install_cache.sam_triple.clone()
+    }
+
+    pub(crate) fn cached_sam2_small_triple(
+        &mut self,
+    ) -> Option<(std::path::PathBuf, std::path::PathBuf, std::path::PathBuf)> {
+        self.ensure_ai_install_cache();
+        self.ai_install_cache.sam2_small_triple.clone()
     }
 
     pub(crate) fn cached_outdated_runtime(&mut self, runtime_id: &str) -> Option<(String, String)> {
@@ -1606,6 +1620,27 @@ impl EditorApp {
                             }
                             if task == vpaint_core::ai_models::AiTask::Segment {
                                 if let (Some(enc), Some(_dec)) = (
+                                    packs.iter().find(|p| p.id == "sam2-hiera-small-encoder"),
+                                    packs.iter().find(|p| p.id == "sam2-hiera-small-decoder"),
+                                ) {
+                                    let rt_id = enc.runtime_id.unwrap_or("ai-sidecar");
+                                    let title =
+                                        format!("{} ({})", task.display_name(), enc.display_name());
+                                    self.ai_models_pair_card(
+                                        ui,
+                                        &root,
+                                        &installed,
+                                        &packs,
+                                        &title,
+                                        rt_id,
+                                        "sam2-hiera-small-encoder",
+                                        "sam2-hiera-small-decoder",
+                                        enc.short_summary(),
+                                        &mut message,
+                                        &mut changed,
+                                    );
+                                }
+                                if let (Some(enc), Some(_dec)) = (
                                     packs.iter().find(|p| p.id == "mobilesam-encoder"),
                                     packs.iter().find(|p| p.id == "mobilesam-decoder"),
                                 ) {
@@ -1635,6 +1670,8 @@ impl EditorApp {
                                         && pack.task == Some(task)
                                         && pack.id != "mobilesam-encoder"
                                         && pack.id != "mobilesam-decoder"
+                                        && pack.id != "sam2-hiera-small-encoder"
+                                        && pack.id != "sam2-hiera-small-decoder"
                                 })
                                 .cloned()
                                 .collect();

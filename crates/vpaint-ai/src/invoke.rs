@@ -67,6 +67,31 @@ pub fn validate_sidecar(program: &str, model: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Preferred mask scale for SAM / SAM 2.1 multi-mask decoding.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SegmentGranularity {
+    /// Highest predicted IoU candidate.
+    #[default]
+    Auto,
+    /// Smallest foreground mask (fine details like helmets, ties, eyes).
+    Small,
+    /// Middle-sized foreground mask (sub-object / part).
+    Medium,
+    /// Largest foreground mask (whole object / full character).
+    Large,
+}
+
+impl SegmentGranularity {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Small => "small",
+            Self::Medium => "medium",
+            Self::Large => "large",
+        }
+    }
+}
+
 /// Every flag the sidecar effect contract understands.
 #[derive(Clone, Debug)]
 pub struct ExtraSidecarArgs<'a> {
@@ -79,6 +104,7 @@ pub struct ExtraSidecarArgs<'a> {
     pub decoder: Option<&'a Path>,
     pub points: Option<&'a str>,
     pub mask_index: Option<usize>,
+    pub granularity: Option<SegmentGranularity>,
     pub depth_blur: Option<f32>,
     pub focus: Option<f32>,
     pub input2: Option<&'a Path>,
@@ -105,6 +131,7 @@ impl<'a> ExtraSidecarArgs<'a> {
             decoder: None,
             points: None,
             mask_index: None,
+            granularity: None,
             depth_blur: None,
             focus: None,
             input2: None,
@@ -226,6 +253,12 @@ pub fn sidecar_args_extra(params: &ExtraSidecarArgs<'_>) -> Vec<String> {
             if let Some(mask_index) = params.mask_index {
                 args.push("--mask-index".into());
                 args.push(mask_index.to_string());
+            }
+            if let Some(granularity) = params.granularity
+                && granularity != SegmentGranularity::Auto
+            {
+                args.push("--granularity".into());
+                args.push(granularity.as_str().to_owned());
             }
         }
         "depth" => {
@@ -382,6 +415,7 @@ pub struct SidecarJob<'a> {
     pub decoder: Option<&'a Path>,
     pub points: Option<&'a str>,
     pub mask_index: Option<usize>,
+    pub granularity: Option<SegmentGranularity>,
     pub depth_blur: Option<f32>,
     pub focus: Option<f32>,
     pub timestep: Option<f32>,
@@ -412,6 +446,7 @@ impl<'a> SidecarJob<'a> {
             decoder: None,
             points: None,
             mask_index: None,
+            granularity: None,
             depth_blur: None,
             focus: None,
             timestep: None,
@@ -540,6 +575,7 @@ pub fn run_sidecar_job_detailed(job: &SidecarJob<'_>) -> Result<Surface, InvokeE
         decoder: job.decoder,
         points: job.points,
         mask_index: job.mask_index,
+        granularity: job.granularity,
         depth_blur: job.depth_blur,
         focus: job.focus,
         input2: input2_path,

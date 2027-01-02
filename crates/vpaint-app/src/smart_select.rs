@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use vpaint_ai::interactive_segment::{InteractiveSegmentClient, SegmentResponse};
 use vpaint_ai::invoke::{
-    InvokeError, SamPromptPoint, SidecarJob, mask_surface_to_selection, run_sidecar_job_detailed,
-    validate_sidecar,
+    InvokeError, SamPromptPoint, SegmentGranularity, SidecarJob, mask_surface_to_selection,
+    run_sidecar_job_detailed, validate_sidecar,
 };
 use vpaint_core::{
     DocumentSnapshot, Point, Selection, SelectionCombineMode, SurfaceRevision,
@@ -92,24 +92,50 @@ impl SmartSelectWorkerState {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum SmartSelectPromptEngine {
-    /// MobileSAM AI when installed (falls back to Magic Wand with warning if missing).
+    /// SAM 2.1 Hiera-Small (HQ, crisp edges, Apache-2.0) when installed.
+    Sam2Small,
+    /// MobileSAM AI (fast, compact ~45 MB) when installed.
     #[default]
     MobileSam,
     /// Color-based Magic Wand explicitly chosen by the user (no fallback warning).
     MagicWand,
 }
 
+impl SmartSelectPromptEngine {
+    pub(crate) const fn is_ai(self) -> bool {
+        matches!(self, Self::Sam2Small | Self::MobileSam)
+    }
+
+    pub(crate) const fn display_name(self) -> &'static str {
+        match self {
+            Self::Sam2Small => "SAM 2.1 Small",
+            Self::MobileSam => "MobileSAM",
+            Self::MagicWand => "Magic Wand",
+        }
+    }
+
+    pub(crate) const fn size_hint(self) -> &'static str {
+        match self {
+            Self::Sam2Small => "~178 MB",
+            Self::MobileSam => "~45 MB",
+            Self::MagicWand => "Built-in",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SmartSelectFallbackNotice {
-    /// MobileSAM packs are not installed; clicks use Magic Wand fallback.
+    /// Selected AI prompt model is not installed; clicks use Magic Wand fallback.
     MissingModel,
-    /// MobileSAM sidecar failed at runtime; fell back to Magic Wand.
+    /// AI sidecar failed at runtime; fell back to Magic Wand.
     SidecarError(String),
 }
 
 pub(crate) struct SmartSelectSettings {
     pub(crate) sub_mode: SmartSelectSubMode,
     pub(crate) prompt_engine: SmartSelectPromptEngine,
+    /// Preferred object scale for SAM / SAM 2.1 multi-mask output (Auto, Detail/Part, Whole Object).
+    pub(crate) granularity: SegmentGranularity,
     /// Preferred `AiTask::Matte` model ID for Select Subject (`None` = auto/best installed).
     pub(crate) subject_model_id: Option<String>,
     pub(crate) prompt_negative: bool,
@@ -124,7 +150,7 @@ pub(crate) struct SmartSelectSettings {
     pub(crate) fallback_notice: Option<SmartSelectFallbackNotice>,
     /// User dismissed the pre-click missing-model banner for this session.
     pub(crate) missing_model_banner_dismissed: bool,
-    /// Snap coarse MobileSAM masks onto image edges via fast Guided Filter.
+    /// Snap coarse SAM masks onto image edges via fast Guided Filter.
     pub(crate) edge_snap: bool,
     /// Clip Smart Select masks by the active layer's alpha channel (`a == 0` -> 0).
     pub(crate) clip_transparent: bool,
@@ -135,6 +161,7 @@ impl Default for SmartSelectSettings {
         Self {
             sub_mode: SmartSelectSubMode::Prompt,
             prompt_engine: SmartSelectPromptEngine::MobileSam,
+            granularity: SegmentGranularity::Auto,
             subject_model_id: None,
             prompt_negative: false,
             refine_add: true,
@@ -182,6 +209,21 @@ impl EditorApp {
         self.cached_sam_triple()
     }
 
+    /// Returns `(sidecar_program, encoder_path, decoder_path)` for SAM 2.1 Small (HQ) if installed.
+    pub(crate) fn resolve_sam2_small_models(&mut self) -> Option<(PathBuf, PathBuf, PathBuf)> {
+        self.cached_sam2_small_triple()
+    }
+
+    /// Returns the installed `(sidecar_program, encoder_path, decoder_path)` for the
+    /// currently selected `prompt_engine`, or `None` for Magic Wand / uninstalled AI model.
+    pub(crate) fn resolve_active_prompt_models(&mut self) -> Option<(PathBuf, PathBuf, PathBuf)> {
+        match self.smart_select_settings.prompt_engine {
+            SmartSelectPromptEngine::Sam2Small => self.resolve_sam2_small_models(),
+            SmartSelectPromptEngine::MobileSam => self.resolve_smart_select_models(),
+            SmartSelectPromptEngine::MagicWand => None,
+        }
+    }
+
     /// Returns `(model_id, sidecar_program, model_path)` for automatic Select Subject,
     /// honoring the user's selected `subject_model_id` first, then preferring `u2net-ncnn` (GPU).
     pub(crate) fn resolve_select_subject_model(&mut self) -> Option<(String, PathBuf, PathBuf)> {
@@ -194,13 +236,12 @@ impl EditorApp {
         installed.into_iter().next()
     }
 
-    /// Starts a one-click install of the missing MobileSAM packs (sidecar + encoder + decoder).
-    pub(crate) fn install_smart_select_models(&mut self) {
+    fn install_sam_pair(&mut self, label: &str, encoder_id: &str, decoder_id: &str) {
         let registry = crate::ai_effects_ui::load_ai_registry();
         let installed = list_installed(&self.ai_store_root).unwrap_or_default();
         let bundled_ok = vpaint_core::ai_models::bundled_sidecar_satisfies("ai-sidecar")
             && vpaint_core::ai_models::bundled_sidecar_path().is_some();
-        let ids = ["ai-sidecar", "mobilesam-encoder", "mobilesam-decoder"];
+        let ids = ["ai-sidecar", encoder_id, decoder_id];
         let missing: Vec<_> = ids
             .iter()
             .filter(|id| {
@@ -221,7 +262,36 @@ impl EditorApp {
             return;
         }
         self.ai_license_accepted = true;
-        self.start_ai_install("MobileSAM (Smart Select)".to_owned(), missing);
+        self.start_ai_install(label.to_owned(), missing);
+    }
+
+    /// Starts a one-click install of the missing MobileSAM packs (sidecar + encoder + decoder).
+    pub(crate) fn install_smart_select_models(&mut self) {
+        self.install_sam_pair(
+            "MobileSAM (Smart Select)",
+            "mobilesam-encoder",
+            "mobilesam-decoder",
+        );
+    }
+
+    /// Starts a one-click install of the missing SAM 2.1 Small (HQ) packs.
+    pub(crate) fn install_sam2_small_models(&mut self) {
+        self.install_sam_pair(
+            "SAM 2.1 Small (Smart Select HQ)",
+            "sam2-hiera-small-encoder",
+            "sam2-hiera-small-decoder",
+        );
+    }
+
+    /// Installs whichever AI prompt model is currently selected in Smart Select.
+    pub(crate) fn install_active_prompt_models(&mut self) {
+        match self.smart_select_settings.prompt_engine {
+            SmartSelectPromptEngine::Sam2Small => self.install_sam2_small_models(),
+            SmartSelectPromptEngine::MobileSam => self.install_smart_select_models(),
+            SmartSelectPromptEngine::MagicWand => {
+                self.open_ai_models_dialog_for(Some(AiTask::Segment));
+            }
+        }
     }
 
     /// Starts a one-click install of a specific `AiTask::Matte` model + its required runtime.
@@ -331,6 +401,25 @@ impl EditorApp {
         self.smart_select_settings.sub_mode = next;
     }
 
+    /// Updates the preferred mask scale (`Auto` | `Detail` | `Whole`) and, if a
+    /// Smart Select session already has prompt points, immediately re-decodes
+    /// using the cached image embedding so the user sees the new scope live.
+    pub(crate) fn set_smart_select_granularity(&mut self, next: SegmentGranularity) {
+        if self.smart_select_settings.granularity == next {
+            return;
+        }
+        self.smart_select_settings.granularity = next;
+        let has_points = self
+            .smart_select_session
+            .as_ref()
+            .is_some_and(|s| !s.points.is_empty());
+        if has_points
+            && let Some((program, encoder, decoder)) = self.resolve_active_prompt_models()
+        {
+            self.dispatch_smart_select_request(program, encoder, decoder, None, false);
+        }
+    }
+
     pub(crate) fn smart_select_add_point(
         &mut self,
         point: Point,
@@ -351,7 +440,8 @@ impl EditorApp {
             self.apply_magic_wand(point, wand_mode);
             return;
         }
-        let Some((program, encoder, decoder)) = self.resolve_smart_select_models() else {
+        let Some((program, encoder, decoder)) = self.resolve_active_prompt_models() else {
+            let engine_name = self.smart_select_settings.prompt_engine.display_name();
             let fallback_mode = if !fg {
                 SelectionCombineMode::Subtract
             } else {
@@ -360,7 +450,9 @@ impl EditorApp {
             self.smart_select_settings.fallback_notice =
                 Some(SmartSelectFallbackNotice::MissingModel);
             self.apply_magic_wand(point, fallback_mode);
-            self.status = "MobileSAM not installed — used Magic Wand fallback. Click 'Install MobileSAM' to enable AI Smart Select.".to_owned();
+            self.status = format!(
+                "{engine_name} not installed — used Magic Wand fallback. Click 'Install {engine_name}' to enable AI Smart Select."
+            );
             return;
         };
         if matches!(
@@ -410,12 +502,14 @@ impl EditorApp {
             self.apply_magic_wand(center, mode);
             return;
         }
-        let Some((program, encoder, decoder)) = self.resolve_smart_select_models() else {
+        let Some((program, encoder, decoder)) = self.resolve_active_prompt_models() else {
+            let engine_name = self.smart_select_settings.prompt_engine.display_name();
             let center = Point::new((x0 + x1) / 2, (y0 + y1) / 2);
             self.smart_select_settings.fallback_notice =
                 Some(SmartSelectFallbackNotice::MissingModel);
             self.apply_magic_wand(center, mode);
-            self.status = "MobileSAM not installed — used Magic Wand fallback at box center.".to_owned();
+            self.status =
+                format!("{engine_name} not installed — used Magic Wand fallback at box center.");
             return;
         };
         if matches!(
@@ -444,7 +538,7 @@ impl EditorApp {
         if mask_count <= 1 {
             return;
         }
-        let Some((program, encoder, decoder)) = self.resolve_smart_select_models() else {
+        let Some((program, encoder, decoder)) = self.resolve_active_prompt_models() else {
             return;
         };
         let next_idx = if let Some(s) = self.smart_select_session.as_mut() {
@@ -484,7 +578,7 @@ impl EditorApp {
             self.status = "Smart Select: points cleared.".to_owned();
             return;
         }
-        if let Some((program, encoder, decoder)) = self.resolve_smart_select_models() {
+        if let Some((program, encoder, decoder)) = self.resolve_active_prompt_models() {
             self.dispatch_smart_select_request(program, encoder, decoder, None, false);
         }
     }
@@ -524,6 +618,7 @@ impl EditorApp {
         };
         let surface = self.doc.active_layer().surface.clone();
         let device = self.ai_tool_state.device.clone();
+        let granularity = self.smart_select_settings.granularity;
         let client_arc = Arc::clone(&self.smart_select_worker.client);
         let (tx, rx) = mpsc::channel();
         self.smart_select_worker.pending_rx = Some(rx);
@@ -556,6 +651,7 @@ impl EditorApp {
                         &surface,
                         &points,
                         mask_index,
+                        granularity,
                         use_prev_mask,
                         &cancel,
                     )
@@ -1342,5 +1438,39 @@ mod tests {
         assert!(app.snap_selection_edges_to_layer());
         assert_eq!(app.doc.selection().unwrap().coverage(Point::new(2, 2)), 0);
         assert_eq!(app.history.undo_len(), h0 + 1);
+    }
+
+    #[test]
+    fn sam2_small_prompt_engine_and_granularity_settings() {
+        let mut app = app_with_colored_rect();
+        app.ai_install_cache.root = app.ai_store_root.clone();
+        app.ai_install_cache.loaded = true;
+        app.ai_install_cache.sam_triple = Some((
+            PathBuf::from("/tmp/sidecar"),
+            PathBuf::from("/tmp/mobilesam-enc.onnx"),
+            PathBuf::from("/tmp/mobilesam-dec.onnx"),
+        ));
+        app.ai_install_cache.sam2_small_triple = Some((
+            PathBuf::from("/tmp/sidecar"),
+            PathBuf::from("/tmp/sam2-enc.onnx"),
+            PathBuf::from("/tmp/sam2-dec.onnx"),
+        ));
+
+        app.smart_select_settings.prompt_engine = SmartSelectPromptEngine::Sam2Small;
+        let (_, enc, _) = app.resolve_active_prompt_models().unwrap();
+        assert_eq!(enc, PathBuf::from("/tmp/sam2-enc.onnx"));
+
+        app.smart_select_settings.prompt_engine = SmartSelectPromptEngine::MobileSam;
+        let (_, enc, _) = app.resolve_active_prompt_models().unwrap();
+        assert_eq!(enc, PathBuf::from("/tmp/mobilesam-enc.onnx"));
+
+        app.smart_select_settings.prompt_engine = SmartSelectPromptEngine::MagicWand;
+        assert!(app.resolve_active_prompt_models().is_none());
+
+        assert_eq!(app.smart_select_settings.granularity, SegmentGranularity::Auto);
+        app.set_smart_select_granularity(SegmentGranularity::Small);
+        assert_eq!(app.smart_select_settings.granularity, SegmentGranularity::Small);
+        app.set_smart_select_granularity(SegmentGranularity::Large);
+        assert_eq!(app.smart_select_settings.granularity, SegmentGranularity::Large);
     }
 }

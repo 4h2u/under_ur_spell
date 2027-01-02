@@ -3785,8 +3785,8 @@ impl EditorApp {
         }
 
         if self.tool == Tool::SmartSelect {
-            let sam_installed = self.resolve_smart_select_models().is_some();
-            if sam_installed
+            let active_ai_installed = self.resolve_active_prompt_models().is_some();
+            if active_ai_installed
                 && matches!(
                     self.smart_select_settings.fallback_notice,
                     Some(crate::smart_select::SmartSelectFallbackNotice::MissingModel)
@@ -3808,12 +3808,13 @@ impl EditorApp {
                 (text, snap.fraction())
             });
             let fallback_notice = self.smart_select_settings.fallback_notice.clone();
-            let wants_sam = self.smart_select_settings.prompt_engine
-                == crate::smart_select::SmartSelectPromptEngine::MobileSam;
+            let wants_ai = self.smart_select_settings.prompt_engine.is_ai();
+            let active_engine_name = self.smart_select_settings.prompt_engine.display_name();
+            let active_engine_size = self.smart_select_settings.prompt_engine.size_hint();
             let show_banner = install_banner.is_some()
                 || fallback_notice.is_some()
-                || (wants_sam
-                    && !sam_installed
+                || (wants_ai
+                    && !active_ai_installed
                     && !self.smart_select_settings.missing_model_banner_dismissed);
 
             if show_banner {
@@ -3856,9 +3857,16 @@ impl EditorApp {
                                             Some(crate::smart_select::SmartSelectFallbackNotice::MissingModel) => {
                                                 ui.colored_label(
                                                     warn_amber,
-                                                    "⚠ Fallback active: Magic Wand used (MobileSAM ~45 MB not installed)",
+                                                    format!(
+                                                        "⚠ Fallback active: Magic Wand used ({active_engine_name} {active_engine_size} not installed)"
+                                                    ),
                                                 );
-                                                if crate::theme::button(ui, "Install MobileSAM").clicked() {
+                                                if crate::theme::button(
+                                                    ui,
+                                                    format!("Install {active_engine_name}"),
+                                                )
+                                                .clicked()
+                                                {
                                                     do_install_sam = true;
                                                 }
                                                 if crate::theme::button(ui, "AI Models…").clicked() {
@@ -3882,9 +3890,16 @@ impl EditorApp {
                                             None => {
                                                 ui.colored_label(
                                                     warn_amber,
-                                                    "⚠ MobileSAM (~45 MB) not installed — Smart Select clicks use Magic Wand fallback",
+                                                    format!(
+                                                        "⚠ {active_engine_name} ({active_engine_size}) not installed — Smart Select clicks use Magic Wand fallback"
+                                                    ),
                                                 );
-                                                if crate::theme::button(ui, "Install MobileSAM").clicked() {
+                                                if crate::theme::button(
+                                                    ui,
+                                                    format!("Install {active_engine_name}"),
+                                                )
+                                                .clicked()
+                                                {
                                                     do_install_sam = true;
                                                 }
                                                 if crate::theme::button(ui, "AI Models…").clicked() {
@@ -3910,14 +3925,14 @@ impl EditorApp {
                             .store(true, std::sync::atomic::Ordering::Relaxed);
                     }
                 } else if do_install_sam {
-                    self.install_smart_select_models();
+                    self.install_active_prompt_models();
                 } else if do_open_models {
                     self.open_ai_models_dialog_for(Some(vpaint_core::ai_models::AiTask::Segment));
                 } else if do_dismiss {
                     if self.smart_select_settings.fallback_notice.is_some() {
                         self.smart_select_settings.fallback_notice = None;
                     }
-                    if !sam_installed {
+                    if !active_ai_installed {
                         self.smart_select_settings.missing_model_banner_dismissed = true;
                     }
                 }
@@ -3947,6 +3962,7 @@ impl EditorApp {
             let mut do_copy = false;
             let mut do_remove_bg = false;
             let mut do_toggle_refine = false;
+            let mut next_granularity: Option<vpaint_ai::invoke::SegmentGranularity> = None;
 
             egui::Area::new(egui::Id::new("smart_select_quick_bar"))
                 .order(egui::Order::Foreground)
@@ -3975,6 +3991,34 @@ impl EditorApp {
                                     }
                                     if crate::theme::button(ui, "Cancel (Esc)").clicked() {
                                         do_cancel = true;
+                                    }
+                                    let mut gran = self.smart_select_settings.granularity;
+                                    let mut gran_changed = false;
+                                    gran_changed |= crate::theme::selectable_value(
+                                        ui,
+                                        &mut gran,
+                                        vpaint_ai::invoke::SegmentGranularity::Auto,
+                                        "Auto",
+                                    )
+                                    .clicked();
+                                    gran_changed |= crate::theme::selectable_value(
+                                        ui,
+                                        &mut gran,
+                                        vpaint_ai::invoke::SegmentGranularity::Small,
+                                        "Detail",
+                                    )
+                                    .on_hover_text("Small parts (helmet, tie, eyes)")
+                                    .clicked();
+                                    gran_changed |= crate::theme::selectable_value(
+                                        ui,
+                                        &mut gran,
+                                        vpaint_ai::invoke::SegmentGranularity::Large,
+                                        "Whole",
+                                    )
+                                    .on_hover_text("Whole object / full character")
+                                    .clicked();
+                                    if gran_changed {
+                                        next_granularity = Some(gran);
                                     }
                                     if mask_count > 1
                                         && crate::theme::button(
@@ -4023,7 +4067,9 @@ impl EditorApp {
                         });
                 });
 
-            if do_apply {
+            if let Some(g) = next_granularity {
+                self.set_smart_select_granularity(g);
+            } else if do_apply {
                 self.commit_smart_select_session();
             } else if do_cancel {
                 self.cancel_smart_select_session();

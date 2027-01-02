@@ -242,6 +242,11 @@ fn handle_decode(
         .get("mask_index")
         .and_then(Value::as_u64)
         .map(|v| v as usize);
+    let granularity = match req.get("granularity").and_then(Value::as_str) {
+        Some(raw) => crate::MaskGranularity::parse(raw)
+            .map_err(|e| SidecarError::Usage(e.0))?,
+        None => crate::MaskGranularity::Auto,
+    };
     let use_prev_mask = req
         .get("use_prev_mask")
         .and_then(Value::as_bool)
@@ -255,7 +260,7 @@ fn handle_decode(
             ));
         }
         (WorkerBackend::Fixture, CachedImage::Fixture(img)) => {
-            fixture_segment_mask(img, &points, mask_index)
+            fixture_segment_mask(img, &points, mask_index, granularity)
         }
         (
             WorkerBackend::Onnx {
@@ -268,8 +273,15 @@ fn handle_decode(
             } else {
                 None
             };
-            let decoded =
-                decode_segment_masks(decoder, dec_desc, encoded, &points, mask_index, prev)?;
+            let decoded = decode_segment_masks(
+                decoder,
+                dec_desc,
+                encoded,
+                &points,
+                mask_index,
+                granularity,
+                prev,
+            )?;
             *last_low_res = decoded.low_res_mask;
             (
                 decoded.mask,
