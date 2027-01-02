@@ -463,7 +463,7 @@ class DaconEngine:
         from models import DACoNModel  # type: ignore
 
         model = DACoNModel(net_cfg, self.version)
-        state_dict = torch.load(str(self.model_path), map_location="cpu", weights_only=False)
+        state_dict = torch.load(str(self.model_path), map_location="cpu", weights_only=True)
         model.load_state_dict(state_dict, strict=False)
         model.eval()
         model.to(self.device)

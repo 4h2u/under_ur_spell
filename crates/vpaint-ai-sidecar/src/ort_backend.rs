@@ -73,9 +73,14 @@ impl Session {
         if code != 0 || raw.is_null() {
             return Err(SidecarError::Model(err_text(&err)));
         }
-        let version = unsafe { CStr::from_ptr(vp_ort_runtime_version()) }
-            .to_string_lossy()
-            .into_owned();
+        let version_ptr = unsafe { vp_ort_runtime_version() };
+        let version = if version_ptr.is_null() {
+            String::new()
+        } else {
+            unsafe { CStr::from_ptr(version_ptr) }
+                .to_string_lossy()
+                .into_owned()
+        };
         Ok(Self { raw, version })
     }
 
@@ -84,7 +89,11 @@ impl Session {
     }
 
     pub fn provider(&self) -> String {
-        unsafe { CStr::from_ptr(vp_ort_provider()) }
+        let ptr = unsafe { vp_ort_provider() };
+        if ptr.is_null() {
+            return String::new();
+        }
+        unsafe { CStr::from_ptr(ptr) }
             .to_string_lossy()
             .into_owned()
     }
@@ -161,7 +170,9 @@ impl Session {
         if code != 0 {
             return Err(SidecarError::Runtime(err_text(&err)));
         }
+        const MAX_TENSOR_BYTES: usize = 512 * 1024 * 1024;
         let mut owned = Vec::new();
+        let mut first_err: Option<SidecarError> = None;
         for slot in outs.into_iter().take(outputs.len()) {
             let name_end = slot
                 .name
@@ -169,19 +180,39 @@ impl Session {
                 .position(|byte| *byte == 0)
                 .unwrap_or(slot.name.len());
             let name = String::from_utf8_lossy(&slot.name[..name_end]).into_owned();
+            let rank = usize::try_from(slot.rank).ok().filter(|&r| r <= slot.shape.len());
             let bytes = if slot.data.is_null() {
                 Vec::new()
+            } else if slot.nbytes > MAX_TENSOR_BYTES || rank.is_none() {
+                unsafe { vp_ort_free(slot.data as *mut c_void) };
+                if first_err.is_none() {
+                    first_err = Some(SidecarError::Runtime(
+                        "ONNX output tensor rank or byte size exceeds safety limits".into(),
+                    ));
+                }
+                continue;
             } else {
                 let copy = unsafe { std::slice::from_raw_parts(slot.data, slot.nbytes) }.to_vec();
                 unsafe { vp_ort_free(slot.data as *mut c_void) };
                 copy
             };
+            let Some(rank) = rank else {
+                if first_err.is_none() {
+                    first_err = Some(SidecarError::Runtime(
+                        "ONNX output tensor rank exceeds shape buffer".into(),
+                    ));
+                }
+                continue;
+            };
             owned.push(OwnedTensor {
                 name,
                 dtype: slot.dtype,
-                shape: slot.shape[..slot.rank as usize].to_vec(),
+                shape: slot.shape[..rank].to_vec(),
                 bytes,
             });
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
         Ok(owned)
     }
@@ -315,8 +346,16 @@ fn cache_dir() -> Result<std::path::PathBuf, SidecarError> {
 
 #[cfg(feature = "ort")]
 fn write_if_needed(path: &std::path::Path, bytes: &[u8]) -> Result<(), SidecarError> {
-    if let Ok(meta) = std::fs::metadata(path) {
-        if meta.is_file() && meta.len() == bytes.len() as u64 {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if !meta.file_type().is_file() {
+            return Err(SidecarError::Runtime(format!(
+                "refusing non-regular ONNX Runtime cache entry: {}",
+                path.display()
+            )));
+        }
+        if meta.len() == bytes.len() as u64
+            && std::fs::read(path).ok().as_deref() == Some(bytes)
+        {
             return Ok(());
         }
     }
@@ -329,7 +368,7 @@ fn write_if_needed(path: &std::path::Path, bytes: &[u8]) -> Result<(), SidecarEr
         let mut permissions = std::fs::metadata(&tmp)
             .map_err(|err| SidecarError::Runtime(err.to_string()))?
             .permissions();
-        permissions.set_mode(0o755);
+        permissions.set_mode(0o700);
         std::fs::set_permissions(&tmp, permissions)
             .map_err(|err| SidecarError::Runtime(err.to_string()))?;
     }

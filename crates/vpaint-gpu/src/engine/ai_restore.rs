@@ -46,7 +46,17 @@ impl GpuEngine {
         let width = input.width();
         let height = input.height();
         let pixel_count = input.pixels().len();
-        let bytes = ((pixel_count * 4) as u64).max(4);
+        let bytes = ((pixel_count as u64).saturating_mul(4)).max(4);
+        let limits = self.device.limits();
+        let max_binding = u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
+        let max_wg = limits.max_compute_workgroups_per_dimension;
+        if bytes > max_binding || width.div_ceil(8) > max_wg || height.div_ceil(8) > max_wg {
+            return Err(GpuError::InvalidSize {
+                width,
+                height,
+                reason: "image exceeds GPU storage buffer or compute workgroup limits".into(),
+            });
+        }
         let device = std::sync::Arc::clone(&self.device);
         let queue = std::sync::Arc::clone(&self.queue);
         let pipeline = self
@@ -59,7 +69,7 @@ impl GpuEngine {
             || pipeline.readback_buf.is_none()
             || pipeline.bind_group.is_none()
         {
-            let alloc = bytes.next_power_of_two().max(4096);
+            let alloc = bytes.next_power_of_two().max(4096).min(max_binding);
             let src = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("vpaint ai restore src"),
                 size: alloc,

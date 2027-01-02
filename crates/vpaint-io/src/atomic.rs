@@ -23,8 +23,9 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
             "target path has no file name component",
         )
     })?;
-    let target_permissions = fs::metadata(path)
+    let target_permissions = fs::symlink_metadata(path)
         .ok()
+        .filter(|metadata| metadata.file_type().is_file())
         .map(|metadata| metadata.permissions());
 
     let mut last_collision = None;

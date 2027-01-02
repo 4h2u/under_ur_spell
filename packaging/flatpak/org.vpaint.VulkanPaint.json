@@ -16,7 +16,7 @@
   },
   "finish-args": [
     "--share=ipc",
-    "--socket=x11",
+    "--socket=fallback-x11",
     "--socket=wayland",
     "--device=dri",
     "--filesystem=home",
@@ -29,7 +29,7 @@
       "name": "vpaint",
       "buildsystem": "simple",
       "build-commands": [
-        "cargo build --release -p vpaint-app",
+        "cargo build --release --locked -p vpaint-app",
         "install -Dm755 target/release/vpaint /app/bin/vpaint",
         "install -Dm644 packaging/flatpak/org.vpaint.VulkanPaint.desktop /app/share/applications/org.vpaint.VulkanPaint.desktop",
         "install -Dm644 assets/vpaint.svg /app/share/icons/hicolor/scalable/apps/org.vpaint.VulkanPaint.svg",

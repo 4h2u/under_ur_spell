@@ -2042,6 +2042,7 @@ pub(crate) fn print_command(copies: u32, pdf: &std::path::Path) -> (String, Vec<
         vec![
             "-n".to_owned(),
             sanitize_print_copies(copies).to_string(),
+            "--".to_owned(),
             pdf.display().to_string(),
         ],
     )

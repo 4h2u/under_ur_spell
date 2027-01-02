@@ -1496,8 +1496,12 @@ pub fn uninstall(root: &Path, id: &str) -> Result<(), ModelError> {
         return Err(ModelError::NotInstalled);
     };
     let pack = installed.remove(pos);
-    if let Some(parent) = pack.path.parent() {
-        let _ = fs::remove_dir_all(parent);
+    if let (Ok(canon_root), Some(parent)) = (fs::canonicalize(root), pack.path.parent())
+        && let Ok(canon_parent) = fs::canonicalize(parent)
+        && canon_parent.starts_with(&canon_root)
+        && canon_parent != canon_root
+    {
+        let _ = fs::remove_dir_all(&canon_parent);
     }
     write_records(root, &installed)
 }
@@ -1756,7 +1760,7 @@ pub fn resolve_sam2_small_triple(
 
 fn extract_tar_safely(bytes: &[u8], dest: &Path) -> Result<(), ModelError> {
     if bytes.starts_with(&[0x1f, 0x8b]) {
-        let mut decoder = flate2::read::GzDecoder::new(bytes);
+        let decoder = flate2::read::GzDecoder::new(bytes);
         let mut tar = Vec::new();
         decoder
             .take(2 * 1024 * 1024 * 1024 + 1)
@@ -1765,15 +1769,31 @@ fn extract_tar_safely(bytes: &[u8], dest: &Path) -> Result<(), ModelError> {
         if tar.len() > 2 * 1024 * 1024 * 1024 {
             return Err(ModelError::Io("archive exceeds 2 GiB unpacked".into()));
         }
-        return extract_tar_safely(&tar, dest);
+        // Reject nested gzip streams to prevent recursive gzip decompression bombs.
+        if tar.starts_with(&[0x1f, 0x8b]) {
+            return Err(ModelError::Io("nested gzip archive is not allowed".into()));
+        }
+        return extract_tar_entries(&tar, dest);
     }
+    extract_tar_entries(bytes, dest)
+}
+
+fn extract_tar_entries(bytes: &[u8], dest: &Path) -> Result<(), ModelError> {
+    const MAX_TAR_ENTRIES: usize = 2_000;
+    const MAX_TAR_EXTRACTED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
     let mut pos = 0usize;
     let mut long_name: Option<String> = None;
-    while pos + 512 <= bytes.len() {
+    let mut entry_count = 0usize;
+    let mut extracted_bytes = 0u64;
+    while pos.checked_add(512).is_some_and(|end| end <= bytes.len()) {
         let header = &bytes[pos..pos + 512];
         pos += 512;
         if header.iter().all(|b| *b == 0) {
             break;
+        }
+        entry_count += 1;
+        if entry_count > MAX_TAR_ENTRIES {
+            return Err(ModelError::Io("tar archive exceeds maximum entry count".into()));
         }
         let name_raw = &header[0..100];
         let name_end = name_raw.iter().position(|b| *b == 0).unwrap_or(100);
@@ -1789,21 +1809,29 @@ fn extract_tar_safely(bytes: &[u8], dest: &Path) -> Result<(), ModelError> {
             .trim_matches(|c: char| c == '\0' || c == ' ');
         let size = usize::from_str_radix(size_str, 8).unwrap_or(0);
         let typeflag = header[156];
-        let data_blocks = size.div_ceil(512) * 512;
-        if pos + data_blocks > bytes.len() {
-            return Err(ModelError::Io("truncated tar archive".into()));
-        }
+        let data_blocks = size
+            .div_ceil(512)
+            .checked_mul(512)
+            .ok_or_else(|| ModelError::Io("tar entry size overflow".into()))?;
+        let next_pos = pos
+            .checked_add(data_blocks)
+            .filter(|&end| end <= bytes.len())
+            .ok_or_else(|| ModelError::Io("truncated tar archive".into()))?;
+        let data_end = pos
+            .checked_add(size)
+            .filter(|&end| end <= bytes.len())
+            .ok_or_else(|| ModelError::Io("truncated tar entry".into()))?;
         if typeflag == b'L' {
-            let data = &bytes[pos..pos + size];
+            let data = &bytes[pos..data_end];
             let end = data.iter().position(|b| *b == 0).unwrap_or(data.len());
             let value = std::str::from_utf8(&data[..end])
                 .map_err(|_| ModelError::Io("GNU long name is not utf-8".into()))?;
             long_name = Some(value.to_owned());
-            pos += data_blocks;
+            pos = next_pos;
             continue;
         }
         if typeflag == b'K' {
-            pos += data_blocks;
+            pos = next_pos;
             continue;
         }
         if typeflag == b'0' || typeflag == 0 {
@@ -1815,23 +1843,31 @@ fn extract_tar_safely(bytes: &[u8], dest: &Path) -> Result<(), ModelError> {
                 name.to_owned()
             };
             let clean = entry_name.trim_start_matches("./");
-            if clean.is_empty()
-                || clean.starts_with('/')
-                || clean.contains("..")
-                || clean.contains('\\')
-            {
+            let has_windows_drive = clean.as_bytes().get(1) == Some(&b':');
+            let all_normal = !clean.is_empty()
+                && !clean.contains('\0')
+                && !clean.contains('\\')
+                && !has_windows_drive
+                && Path::new(clean)
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)));
+            if !all_normal {
                 return Err(ModelError::Io(format!(
                     "unsafe tar entry path: {entry_name}"
                 )));
+            }
+            extracted_bytes = extracted_bytes.saturating_add(size as u64);
+            if extracted_bytes > MAX_TAR_EXTRACTED_BYTES {
+                return Err(ModelError::Io("tar archive exceeds extracted byte budget".into()));
             }
             let out_path = dest.join(clean);
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent).map_err(|err| ModelError::Io(err.to_string()))?;
             }
-            fs::write(&out_path, &bytes[pos..pos + size])
+            fs::write(&out_path, &bytes[pos..data_end])
                 .map_err(|err| ModelError::Io(err.to_string()))?;
         }
-        pos += data_blocks;
+        pos = next_pos;
     }
     Ok(())
 }

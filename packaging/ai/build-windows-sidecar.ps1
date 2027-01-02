@@ -100,14 +100,14 @@ if ($Ncnn) {
 
     $env:NCNN_ROOT = $NcnnRoot
     Write-Host "Building vpaint-ai-gpu-runtime-windows-x86_64.exe with ORT $OrtVer and ncnn $NcnnVersion (DirectML=$DirectML, ORT_ROOT=$OrtRoot, NCNN_ROOT=$NcnnRoot)"
-    cargo build --release --manifest-path (Join-Path $Root 'Cargo.toml') -p vpaint-ai-sidecar --features 'ort,ncnn'
+    cargo build --release --locked --manifest-path (Join-Path $Root 'Cargo.toml') -p vpaint-ai-sidecar --features 'ort,ncnn'
     if ($LASTEXITCODE -ne 0) {
         exit $LASTEXITCODE
     }
     $OutName = 'vpaint-ai-gpu-runtime-windows-x86_64.exe'
 } else {
     Write-Host "Building vpaint-ai-sidecar.exe with embedded ONNX Runtime $OrtVer (DirectML=$DirectML, ORT_ROOT=$OrtRoot)"
-    cargo build --release --manifest-path (Join-Path $Root 'Cargo.toml') -p vpaint-ai-sidecar --features ort
+    cargo build --release --locked --manifest-path (Join-Path $Root 'Cargo.toml') -p vpaint-ai-sidecar --features ort
     if ($LASTEXITCODE -ne 0) {
         exit $LASTEXITCODE
     }

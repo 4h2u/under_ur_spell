@@ -196,16 +196,15 @@ pub fn convert_to_srgb(profile: &[u8], rgba: &mut [u8]) -> Result<(), ColorError
     if rgba.is_empty() {
         return Ok(());
     }
-    if profile.is_empty() {
+    const MAX_ICC_PROFILE_BYTES: usize = 16 * 1024 * 1024;
+    if profile.len() < 128 || profile.len() > MAX_ICC_PROFILE_BYTES || &profile[36..40] != b"acsp" {
         return Err(ColorError::Profile {
-            detail: "empty ICC profile".to_owned(),
+            detail: "invalid or oversized ICC profile header".to_owned(),
         });
     }
     let profile_size = u32::try_from(profile.len()).map_err(|_| ColorError::Profile {
         detail: "ICC profile is larger than 4 GiB".to_owned(),
     })?;
-    let pixel_count =
-        u32::try_from(rgba.len() / 4).map_err(|_| ColorError::Size { len: rgba.len() })?;
     let lcms = lcms()?;
 
     // SAFETY: all pointers come from lcms2 itself or from live Rust buffers; the
@@ -243,15 +242,20 @@ pub fn convert_to_srgb(profile: &[u8], rgba: &mut [u8]) -> Result<(), ColorError
             });
         }
 
-        // Convert from an immutable copy; lcms2 makes no promise about in-place
-        // operation with overlapping buffers.
-        let source = rgba.to_vec();
-        (lcms.do_transform)(
-            transform,
-            source.as_ptr().cast(),
-            rgba.as_mut_ptr().cast(),
-            pixel_count,
-        );
+        // Convert in bounded chunks so we never double RAM on 512 MiB surfaces
+        // while still keeping source and destination buffers non-overlapping.
+        const CHUNK_PIXELS: usize = 65_536;
+        let mut scratch = vec![0u8; CHUNK_PIXELS * 4];
+        for chunk in rgba.chunks_mut(CHUNK_PIXELS * 4) {
+            let len = chunk.len();
+            scratch[..len].copy_from_slice(chunk);
+            (lcms.do_transform)(
+                transform,
+                scratch.as_ptr().cast(),
+                chunk.as_mut_ptr().cast(),
+                (len / 4) as u32,
+            );
+        }
 
         (lcms.delete_transform)(transform);
         (lcms.close_profile)(input_profile);

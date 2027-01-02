@@ -636,18 +636,49 @@ impl EditorApp {
             self.error = Some("G'MIC: set the executable path and a filter command.".to_owned());
             return;
         }
-        let dir = std::env::temp_dir().join(format!(
-            "vpaint-gmic-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        if let Err(error) = std::fs::create_dir_all(&dir) {
-            self.error = Some(format!("G'MIC temp folder: {error}"));
-            return;
+        for arg in &arguments {
+            let lowered = arg.trim().to_ascii_lowercase();
+            let stripped = lowered.trim_start_matches(['-', '+']);
+            let head = stripped.split([' ', ',', ':', ';', '(']).next().unwrap_or("");
+            if matches!(
+                head,
+                "exec" | "x" | "run" | "command" | "m" | "output" | "o" | "input" | "i"
+            ) || lowered.contains("http://")
+                || lowered.contains("https://")
+                || lowered.contains("file://")
+                || arg.contains('`')
+            {
+                self.error = Some(format!(
+                    "G'MIC: refused unsafe directive `{arg}` (shell/file/network commands are blocked)."
+                ));
+                return;
+            }
         }
+        let mut dir = None;
+        for attempt in 0..16u32 {
+            let candidate = std::env::temp_dir().join(format!(
+                "vpaint-gmic-{}-{}-{attempt}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            if builder.create(&candidate).is_ok() {
+                dir = Some(candidate);
+                break;
+            }
+        }
+        let Some(dir) = dir else {
+            self.error = Some("G'MIC temp folder: could not create private directory".to_owned());
+            return;
+        };
         let input = dir.join("input.png");
         let output = dir.join("output.png");
         let source = Document::from_surface(self.doc.active_layer().surface.clone(), "G'MIC input");

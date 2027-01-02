@@ -2586,14 +2586,29 @@ fn handle_export_image(store: &mut SessionStore, args: &Value) -> Result<ToolRes
     let output_path = PathBuf::from(output_str);
     let session = store.get(session_id)?;
 
-    if !overwrite
-        && let Some(src) = &session.source_path
-        && same_file(src, &output_path)
-    {
-        return Err(format!(
-            "refusing to overwrite original input `{}` without `overwrite: true`",
-            output_path.display()
-        ));
+    if !overwrite {
+        if let Some(src) = &session.source_path
+            && same_file(src, &output_path)
+        {
+            return Err(format!(
+                "refusing to overwrite original input `{}` without `overwrite: true`",
+                output_path.display()
+            ));
+        }
+        if output_path.symlink_metadata().is_ok() {
+            return Err(format!(
+                "refusing to overwrite existing file `{}` without `overwrite: true`",
+                output_path.display()
+            ));
+        }
+        if let Some(rpath) = &recipe_path
+            && rpath.symlink_metadata().is_ok()
+        {
+            return Err(format!(
+                "refusing to overwrite existing recipe `{}` without `overwrite: true`",
+                rpath.display()
+            ));
+        }
     }
 
     let current = session.current_surface().clone();

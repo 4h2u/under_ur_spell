@@ -4813,10 +4813,8 @@ impl GpuEngine {
         let frame_bytes = (width as usize)
             .saturating_mul(height as usize)
             .saturating_mul(4);
-        // Always allow at least 8 concurrent textures so active + up to 6 onion
-        // ghosts never self-evict within a single command submission.
         let max_entries = (MAX_ONION_CACHE_BYTES / frame_bytes.max(1))
-            .clamp(4, MAX_ONION_CACHE_TEXTURES);
+            .clamp(1, MAX_ONION_CACHE_TEXTURES);
 
         self.last_onion_uploads += 1;
         self.last_upload_bytes += frame_bytes;

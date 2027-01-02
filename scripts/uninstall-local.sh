@@ -120,9 +120,10 @@ for uninstall_path in \
     "$PREFIX/share/mime/packages/vpaint.xml" \
     "$PREFIX/share/thumbnailers/vpaint.thumbnailer"
 do
-    # A symlink at the final path is unlinked, not followed. Every other
-    # existing or missing owned path must still have no symlinked parent.
+    # A symlink at the final path is unlinked, not followed — but its parent
+    # components must still never escape PREFIX via a symlinked directory.
     if [ -L "$uninstall_path" ]; then
+        refuse_symlink_components "$(dirname -- "$uninstall_path")"
         continue
     fi
     refuse_symlink_components "$uninstall_path"

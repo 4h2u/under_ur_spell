@@ -178,11 +178,11 @@ pub(crate) struct PluginLoadError {
 
 /// Loaded plugins, including the libraries that keep their function pointers alive.
 pub(crate) struct PluginHost {
-    // Order: libraries first, then effects; drop order
-    // (fields in declaration order) keeps the libraries alive until the end.
-    libraries: Vec<Library>,
+    // Rust drops fields in declaration order: `effects` MUST precede `libraries`
+    // so function pointers are dropped before their backing shared libraries unload.
     effects: Vec<PluginEffect>,
     errors: Vec<PluginLoadError>,
+    libraries: Vec<Library>,
 }
 
 impl std::fmt::Debug for PluginHost {

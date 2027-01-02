@@ -83,15 +83,20 @@ impl ThreadPool {
                 next_task: AlignedAtomic(AtomicUsize::new(0)),
                 remaining_workers: AlignedAtomic(AtomicUsize::new(0)),
             }));
+            let mut spawned = 0usize;
             for worker_idx in 0..num_workers {
-                let _ = thread::Builder::new()
+                if thread::Builder::new()
                     .name(format!("vpaint-worker-{worker_idx}"))
-                    .spawn(move || worker_loop(shared, worker_idx));
+                    .spawn(move || worker_loop(shared, worker_idx))
+                    .is_ok()
+                {
+                    spawned += 1;
+                }
             }
             ThreadPool {
                 dispatch_lock: Mutex::new(()),
                 shared,
-                num_workers,
+                num_workers: spawned,
             }
         })
     }
@@ -278,7 +283,10 @@ where
     if width == 0 || height == 0 {
         return;
     }
-    debug_assert_eq!(buf.len(), width * height);
+    let expected = width
+        .checked_mul(height)
+        .expect("par_rows_mut dimensions overflow");
+    assert_eq!(buf.len(), expected, "par_rows_mut buffer length mismatch");
     let workers = worker_count(buf.len(), height);
     if workers <= 1 {
         for (y, row) in buf.chunks_exact_mut(width).enumerate() {

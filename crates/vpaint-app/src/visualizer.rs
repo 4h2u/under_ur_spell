@@ -823,22 +823,28 @@ fn wasapi_capture_loop(stop: &AtomicBool, slot: &Mutex<Vec<f32>>, bars: usize) {
         let sample_rate = (mix.nSamplesPerSec as f32).max(8_000.0);
         let channels = (mix.nChannels as usize).max(1);
         let format_tag = mix.wFormatTag as u32;
-        let sample_format = if format_tag == WAVE_FORMAT_IEEE_FLOAT {
+        let sample_format = if format_tag == WAVE_FORMAT_IEEE_FLOAT && mix.wBitsPerSample == 32 {
             WasapiSampleFormat::Float32
-        } else if format_tag == WAVE_FORMAT_EXTENSIBLE {
+        } else if format_tag == WAVE_FORMAT_EXTENSIBLE && mix.cbSize >= 22 {
             let ext = &*(mix_ptr as *const WAVEFORMATEXTENSIBLE);
             let subformat = std::ptr::addr_of!(ext.SubFormat).read_unaligned();
             if subformat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT && mix.wBitsPerSample == 32 {
                 WasapiSampleFormat::Float32
             } else if mix.wBitsPerSample == 32 {
                 WasapiSampleFormat::Int32
-            } else {
+            } else if mix.wBitsPerSample == 16 {
                 WasapiSampleFormat::Int16
+            } else {
+                CoTaskMemFree(Some(mix_ptr as *const _));
+                return;
             }
         } else if mix.wBitsPerSample == 32 {
             WasapiSampleFormat::Int32
-        } else {
+        } else if mix.wBitsPerSample == 16 {
             WasapiSampleFormat::Int16
+        } else {
+            CoTaskMemFree(Some(mix_ptr as *const _));
+            return;
         };
 
         // Prefer event-driven WASAPI loopback (exact buffer-ready wakeups, no
@@ -920,36 +926,46 @@ fn wasapi_capture_loop(stop: &AtomicBool, slot: &Mutex<Vec<f32>>, bars: usize) {
                     pending.resize(pending.len() + frames, 0.0);
                 } else {
                     let inv_ch = 1.0 / channels as f32;
-                    match sample_format {
-                        WasapiSampleFormat::Float32 => {
-                            let slice = std::slice::from_raw_parts(
-                                data_ptr as *const f32,
-                                frames * channels,
-                            );
-                            for frame in slice.chunks_exact(channels) {
-                                let sum: f32 = frame.iter().copied().sum();
-                                pending.push((sum * inv_ch).clamp(-1.0, 1.0));
+                    let bytes_per_sample = match sample_format {
+                        WasapiSampleFormat::Int16 => 2usize,
+                        WasapiSampleFormat::Float32 | WasapiSampleFormat::Int32 => 4usize,
+                    };
+                    if let Some(byte_len) = frames
+                        .checked_mul(channels)
+                        .and_then(|n| n.checked_mul(bytes_per_sample))
+                    {
+                        let raw = std::slice::from_raw_parts(data_ptr, byte_len);
+                        let frame_bytes = channels * bytes_per_sample;
+                        match sample_format {
+                            WasapiSampleFormat::Float32 => {
+                                for frame in raw.chunks_exact(frame_bytes) {
+                                    let sum: f32 = frame
+                                        .chunks_exact(4)
+                                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                                        .sum();
+                                    pending.push((sum * inv_ch).clamp(-1.0, 1.0));
+                                }
                             }
-                        }
-                        WasapiSampleFormat::Int16 => {
-                            let slice = std::slice::from_raw_parts(
-                                data_ptr as *const i16,
-                                frames * channels,
-                            );
-                            for frame in slice.chunks_exact(channels) {
-                                let sum: f32 = frame.iter().map(|&s| s as f32 / 32768.0).sum();
-                                pending.push((sum * inv_ch).clamp(-1.0, 1.0));
+                            WasapiSampleFormat::Int16 => {
+                                for frame in raw.chunks_exact(frame_bytes) {
+                                    let sum: f32 = frame
+                                        .chunks_exact(2)
+                                        .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
+                                        .sum();
+                                    pending.push((sum * inv_ch).clamp(-1.0, 1.0));
+                                }
                             }
-                        }
-                        WasapiSampleFormat::Int32 => {
-                            let slice = std::slice::from_raw_parts(
-                                data_ptr as *const i32,
-                                frames * channels,
-                            );
-                            for frame in slice.chunks_exact(channels) {
-                                let sum: f32 =
-                                    frame.iter().map(|&s| s as f32 / 2_147_483_648.0).sum();
-                                pending.push((sum * inv_ch).clamp(-1.0, 1.0));
+                            WasapiSampleFormat::Int32 => {
+                                for frame in raw.chunks_exact(frame_bytes) {
+                                    let sum: f32 = frame
+                                        .chunks_exact(4)
+                                        .map(|c| {
+                                            i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f32
+                                                / 2_147_483_648.0
+                                        })
+                                        .sum();
+                                    pending.push((sum * inv_ch).clamp(-1.0, 1.0));
+                                }
                             }
                         }
                     }

@@ -79,7 +79,7 @@ def main() -> int:
 
     cfg = load_config(str(repo_path / "configs" / "inference.yaml"))
     model = DACoNModel(cfg["network"], "1_1")
-    state = torch.load(str(model_path), map_location="cpu", weights_only=False)
+    state = torch.load(str(model_path), map_location="cpu", weights_only=True)
     model.load_state_dict(state, strict=False)
     model.eval()
 
