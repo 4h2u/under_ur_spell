@@ -3375,6 +3375,9 @@ impl EditorApp {
         let Some(pressed) = capture_pressed_macro_hotkey(ctx) else {
             return false;
         };
+        if check_builtin_macro_hotkey_conflict(&pressed).is_some() {
+            return false;
+        }
         let found = self
             .saved_macros
             .iter()
@@ -3660,10 +3663,13 @@ impl EditorApp {
                     if let Some(conflict) =
                         check_macro_hotkey_conflict(&candidate, capture_idx, &self.saved_macros)
                     {
-                        self.krita_suite.macro_hotkey_error = Some(format!(
+                        let msg = format!(
                             "Hotkey {} is already used by: {conflict}",
                             candidate.format_label()
-                        ));
+                        );
+                        self.krita_suite.macro_hotkey_error = Some(msg.clone());
+                        self.krita_suite.macro_feedback = Some((true, msg.clone()));
+                        self.status = msg;
                     } else {
                         let label = candidate.format_label();
                         let name = self.saved_macros[capture_idx].name.clone();
@@ -3671,7 +3677,9 @@ impl EditorApp {
                         self.krita_suite.macro_hotkey_capture = None;
                         self.krita_suite.macro_hotkey_error = None;
                         self.settings_dirty = true;
-                        self.status = format!("Assigned hotkey {label} to macro '{name}'");
+                        let msg = format!("Assigned hotkey {label} to macro '{name}'");
+                        self.status = msg.clone();
+                        self.krita_suite.macro_feedback = Some((false, msg));
                     }
                 }
             }
@@ -4745,15 +4753,29 @@ fn capture_pressed_macro_hotkey(ctx: &egui::Context) -> Option<vpaint_core::Macr
         let alt = i.modifiers.alt;
         let shift = i.modifiers.shift;
         for ev in &i.events {
-            if let egui::Event::Key {
-                key,
-                pressed: true,
-                repeat: false,
-                ..
-            } = ev
-                && let Some(name) = egui_key_to_macro_name(*key)
-            {
-                return Some(vpaint_core::MacroHotkey::new(ctrl, alt, shift, name));
+            match ev {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat: false,
+                    ..
+                } => {
+                    if let Some(name) = egui_key_to_macro_name(*key) {
+                        return Some(vpaint_core::MacroHotkey::new(ctrl, alt, shift, name));
+                    }
+                }
+                // egui-winit translates Ctrl+C / Ctrl+X / Ctrl+V into clipboard events;
+                // capture them too so conflict protection rejects them with a clear error.
+                egui::Event::Copy => {
+                    return Some(vpaint_core::MacroHotkey::new(true, alt, shift, "C"));
+                }
+                egui::Event::Cut => {
+                    return Some(vpaint_core::MacroHotkey::new(true, alt, shift, "X"));
+                }
+                egui::Event::Paste(_) => {
+                    return Some(vpaint_core::MacroHotkey::new(true, alt, shift, "V"));
+                }
+                _ => {}
             }
         }
         None
@@ -4782,53 +4804,106 @@ fn normalize_builtin_combo(combo: &str) -> Option<vpaint_core::MacroHotkey> {
     Some(vpaint_core::MacroHotkey::new(ctrl, alt, shift, key?))
 }
 
-/// Returns `Some(conflict_description)` if `candidate` is already occupied by a
-/// built-in shortcut, tool key, reserved key, or another saved macro.
-pub(crate) fn check_macro_hotkey_conflict(
+/// Returns `Some(conflict_description)` if `candidate` is already occupied by any
+/// built-in shortcut, tool key, timeline key, or reserved key.
+pub(crate) fn check_builtin_macro_hotkey_conflict(
     candidate: &vpaint_core::MacroHotkey,
-    target_idx: usize,
-    saved_macros: &[vpaint_core::ActionMacro],
 ) -> Option<String> {
-    // Reserved navigation/confirmation & timeline keys (bare)
+    let key = candidate.key.as_str();
+
+    // Always-reserved keys regardless of modifiers (Escape cancels dialogs/tools, F4 opens Layer Properties).
+    if key == "Escape" {
+        return Some("Reserved key (Escape)".to_owned());
+    }
+    if key == "F4" {
+        return Some("Layer Properties (F4)".to_owned());
+    }
+
+    // Reserved bare keys & timeline navigation keys.
     if !candidate.ctrl && !candidate.alt && !candidate.shift {
-        match candidate.key.as_str() {
-            "Escape" | "Enter" | "Space" | "Tab" => {
-                return Some(format!("Reserved key ({})", candidate.key));
+        match key {
+            "Enter" | "Space" | "Tab" => {
+                return Some(format!("Reserved key ({key})"));
             }
-            "Comma" => return Some("Timeline: Previous Frame".to_owned()),
-            "Period" => return Some("Timeline: Next Frame".to_owned()),
+            "," => return Some("Timeline: Previous Frame (,)".to_owned()),
+            "." => return Some("Timeline: Next Frame (.)".to_owned()),
+            "Up" | "Down" | "Left" | "Right" => {
+                return Some(format!("Canvas nudge ({key})"));
+            }
             _ => {}
         }
     }
-    // Check Shift+Space (Timeline Play/Pause)
-    if !candidate.ctrl && !candidate.alt && candidate.shift && candidate.key == "Space" {
-        return Some("Timeline: Play / Pause".to_owned());
+
+    // Shift+Arrow nudges & Shift+Space (Timeline Play/Pause).
+    if !candidate.ctrl && !candidate.alt && candidate.shift {
+        match key {
+            "Space" => return Some("Timeline: Play / Pause (Shift+Space)".to_owned()),
+            "Up" | "Down" | "Left" | "Right" => {
+                return Some(format!("Canvas nudge (Shift+{key})"));
+            }
+            _ => {}
+        }
     }
-    // Check Alt+S (Smart Select), Alt+N / Alt+D (Timeline Add/Duplicate Frame)
+
+    // Bare or Shift+ shortcuts handled without checking `!shift` in `handle_shortcuts`.
+    if !candidate.ctrl && !candidate.alt {
+        match key {
+            "X" => return Some("Swap primary/secondary color (X)".to_owned()),
+            "[" => return Some("Brush smaller ([)".to_owned()),
+            "]" => return Some("Brush bigger (])".to_owned()),
+            "Backspace" => return Some("Fill selection with primary color (Backspace)".to_owned()),
+            "F5" => return Some("Toggle toolbar (F5)".to_owned()),
+            "F6" => return Some("Toggle history panel (F6)".to_owned()),
+            "F7" => return Some("Toggle layers panel (F7)".to_owned()),
+            "F8" => return Some("Toggle colors panel (F8)".to_owned()),
+            "F9" => return Some("Toggle settings panel (F9)".to_owned()),
+            _ => {}
+        }
+    }
+
+    // Alt-only shortcuts: Smart Select (Alt+S), Timeline Add/Duplicate Frame (Alt+N / Alt+D).
     if !candidate.ctrl && candidate.alt && !candidate.shift {
-        match candidate.key.as_str() {
-            "S" => return Some("Tool: Smart Select".to_owned()),
-            "N" => return Some("Timeline: Add Frame".to_owned()),
-            "D" => return Some("Timeline: Duplicate Frame".to_owned()),
+        match key {
+            "S" => return Some("Tool: Smart Select (Alt+S)".to_owned()),
+            "N" => return Some("Timeline: Add Frame (Alt+N)".to_owned()),
+            "D" => return Some("Timeline: Duplicate Frame (Alt+D)".to_owned()),
             _ => {}
         }
     }
-    // Check Ctrl+1..9 tab switching
+
+    // Alt+<any>+X opens Settings (`alt && key(Key::X)` in `handle_shortcuts`).
+    if candidate.alt && key == "X" {
+        return Some("Settings (Alt+X)".to_owned());
+    }
+
+    // Ctrl shortcuts matched regardless of Shift/Alt in `handle_shortcuts`.
+    if candidate.ctrl {
+        match key {
+            "0" => return Some("Zoom 100% (Ctrl+0)".to_owned()),
+            "+" => return Some("Zoom in (Ctrl++)".to_owned()),
+            "-" => return Some("Zoom out (Ctrl+-)".to_owned()),
+            "," => return Some("Toggle active layer visibility (Ctrl+,)".to_owned()),
+            "F" if !candidate.shift => return Some("Repeat last effect (Ctrl+F)".to_owned()),
+            "Y" => return Some("Redo (Ctrl+Y)".to_owned()),
+            _ => {}
+        }
+    }
+
+    // Check Ctrl+1..9 tab switching.
     if candidate.ctrl
         && !candidate.alt
         && !candidate.shift
-        && matches!(
-            candidate.key.as_str(),
-            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
-        )
+        && matches!(key, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")
     {
-        return Some(format!("Switch to Tab {}", candidate.key));
+        return Some(format!("Switch to Tab {key}"));
     }
-    // Check Ctrl+Shift+Z (Redo alias)
-    if candidate.ctrl && !candidate.alt && candidate.shift && candidate.key == "Z" {
-        return Some("Redo".to_owned());
+
+    // Check Ctrl+Shift+Z (Redo alias).
+    if candidate.ctrl && !candidate.alt && candidate.shift && key == "Z" {
+        return Some("Redo (Ctrl+Shift+Z)".to_owned());
     }
-    // Check all PAINTNET_MENU_SHORTCUTS (including '/' alternatives)
+
+    // Check all PAINTNET_MENU_SHORTCUTS (including '/' alternatives).
     for &(combos, action) in crate::app::PAINTNET_MENU_SHORTCUTS {
         for part in combos.split('/') {
             if let Some(parsed) = normalize_builtin_combo(part.trim())
@@ -4838,18 +4913,33 @@ pub(crate) fn check_macro_hotkey_conflict(
             }
         }
     }
-    // Check all Tool shortcuts (bare and Shift+ group cycling)
+
+    // Check all Tool shortcuts (bare and Shift+ group cycling).
     if !candidate.ctrl && !candidate.alt {
         for tool in vpaint_core::Tool::ALL {
             if let Some(ch) = tool.shortcut() {
                 let upper = ch.to_ascii_uppercase().to_string();
-                if candidate.key == upper {
+                if key == upper {
                     return Some(format!("Tool: {}", tool.label()));
                 }
             }
         }
     }
-    // Check other saved macros
+
+    None
+}
+
+/// Returns `Some(conflict_description)` if `candidate` is already occupied by a
+/// built-in shortcut, tool key, reserved key, or another saved macro.
+pub(crate) fn check_macro_hotkey_conflict(
+    candidate: &vpaint_core::MacroHotkey,
+    target_idx: usize,
+    saved_macros: &[vpaint_core::ActionMacro],
+) -> Option<String> {
+    if let Some(builtin) = check_builtin_macro_hotkey_conflict(candidate) {
+        return Some(builtin);
+    }
+    // Check other saved macros.
     for (i, m) in saved_macros.iter().enumerate() {
         if i != target_idx && m.hotkey.as_ref() == Some(candidate) {
             return Some(format!("Macro \"{}\"", m.name));
@@ -5301,5 +5391,62 @@ mod tests {
             Some((vec![(0, 0)], Rgba8::RED, 4.0, 1.0, 1.0, false));
         app.cancel_canvas_transients();
         assert!(app.krita_suite.macro_active_stroke.is_none());
+    }
+
+    #[test]
+    fn macro_hotkey_conflict_blocks_all_builtins_and_duplicates() {
+        use vpaint_core::{ActionMacro, MacroHotkey, MacroStep};
+
+        let existing = vec![ActionMacro {
+            name: "Existing".to_owned(),
+            folder: None,
+            hotkey: Some(MacroHotkey::new(false, true, false, "2")),
+            steps: vec![MacroStep::FlipHorizontal],
+        }];
+
+        // Must block timeline ',', '.', Shift+Space, Alt+N, Alt+D, Alt+S
+        for hk in [
+            MacroHotkey::new(false, false, false, ","),
+            MacroHotkey::new(false, false, false, "."),
+            MacroHotkey::new(false, false, true, "Space"),
+            MacroHotkey::new(false, true, false, "N"),
+            MacroHotkey::new(false, true, false, "D"),
+            MacroHotkey::new(false, true, false, "S"),
+            // Modifier-overlapping built-ins from handle_shortcuts
+            MacroHotkey::new(false, false, true, "X"),
+            MacroHotkey::new(false, false, true, "["),
+            MacroHotkey::new(false, false, true, "]"),
+            MacroHotkey::new(false, false, true, "F5"),
+            MacroHotkey::new(true, false, false, "F4"),
+            MacroHotkey::new(false, true, true, "X"),
+            MacroHotkey::new(true, false, true, "0"),
+            MacroHotkey::new(false, false, false, "Up"),
+            MacroHotkey::new(false, false, true, "Down"),
+            // Clipboard & menu shortcuts
+            MacroHotkey::new(true, false, false, "C"),
+            MacroHotkey::new(true, false, false, "V"),
+            MacroHotkey::new(true, false, false, "X"),
+            // Duplicate of another saved macro
+            MacroHotkey::new(false, true, false, "2"),
+        ] {
+            assert!(
+                check_macro_hotkey_conflict(&hk, 1, &existing).is_some(),
+                "hotkey {} must be rejected as conflicting",
+                hk.format_label()
+            );
+        }
+
+        // Free hotkeys remain allowed
+        for hk in [
+            MacroHotkey::new(false, true, false, "3"),
+            MacroHotkey::new(true, true, false, "K"),
+            MacroHotkey::new(false, false, false, "F2"),
+        ] {
+            assert!(
+                check_macro_hotkey_conflict(&hk, 1, &existing).is_none(),
+                "free hotkey {} should be allowed",
+                hk.format_label()
+            );
+        }
     }
 }
