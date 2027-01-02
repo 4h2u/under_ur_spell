@@ -4273,7 +4273,9 @@ impl EditorApp {
                 format!("{distance:.2} {} · {angle:.1}°", self.measure_unit.label()),
                 egui::FontId::proportional(crate::theme::scaled_font_size(12.0, self.ui_font_size)),
                 match self.theme {
-                    crate::settings::Theme::Dark => egui::Color32::WHITE,
+                    crate::settings::Theme::Dark | crate::settings::Theme::EternalBlack => {
+                        egui::Color32::WHITE
+                    }
                     _ => egui::Color32::BLACK,
                 },
             );

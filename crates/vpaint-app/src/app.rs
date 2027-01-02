@@ -6922,7 +6922,9 @@ impl EditorApp {
         if !unchanged {
             let mut visuals = match self.theme {
                 crate::settings::Theme::Sakura => egui::Visuals::light(),
-                crate::settings::Theme::Dark => egui::Visuals::dark(),
+                crate::settings::Theme::Dark | crate::settings::Theme::EternalBlack => {
+                    egui::Visuals::dark()
+                }
                 crate::settings::Theme::Light => egui::Visuals::light(),
             };
             crate::theme::apply(&mut visuals, self.theme, self.accent_color());
@@ -10566,6 +10568,11 @@ mod tests {
         app.theme = crate::settings::Theme::Light;
         app.apply_theme(&ctx);
         assert!(!ctx.style().visuals.dark_mode, "Light-Visuals");
+        app.theme = crate::settings::Theme::EternalBlack;
+        app.apply_theme(&ctx);
+        assert!(ctx.style().visuals.dark_mode, "EternalBlack-Visuals");
+        assert_eq!(ctx.style().visuals.panel_fill, egui::Color32::BLACK);
+        assert_eq!(ctx.style().visuals.window_fill, egui::Color32::BLACK);
         app.theme = crate::settings::Theme::Dark;
         app.apply_theme(&ctx);
         assert!(ctx.style().visuals.dark_mode);
@@ -10581,7 +10588,7 @@ mod tests {
                 .iter()
                 .map(|theme| theme.label())
                 .collect::<Vec<_>>(),
-            vec!["Sakura", "Dark", "Light"]
+            vec!["Sakura", "Dark", "Eternal Black", "Light"]
         );
 
         // Starting values from settings (Light).

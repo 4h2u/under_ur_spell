@@ -27,6 +27,7 @@ fn ui_accent(ui: &egui::Ui) -> egui::Color32 {
 pub(crate) fn surface_fill(theme: Theme) -> egui::Color32 {
     match theme {
         Theme::Dark => egui::Color32::from_gray(26),
+        Theme::EternalBlack => egui::Color32::BLACK,
         Theme::Light => egui::Color32::from_gray(244),
         Theme::Sakura => egui::Color32::from_rgb(0xff, 0xf7, 0xf9),
     }
@@ -35,6 +36,7 @@ pub(crate) fn surface_fill(theme: Theme) -> egui::Color32 {
 pub(crate) fn toolbar_fill(theme: Theme) -> egui::Color32 {
     match theme {
         Theme::Dark => egui::Color32::from_gray(14),
+        Theme::EternalBlack => egui::Color32::BLACK,
         Theme::Light => egui::Color32::from_gray(226),
         Theme::Sakura => egui::Color32::from_rgb(0xfb, 0xe7, 0xea),
     }
@@ -42,7 +44,7 @@ pub(crate) fn toolbar_fill(theme: Theme) -> egui::Color32 {
 
 fn text_color(theme: Theme) -> egui::Color32 {
     match theme {
-        Theme::Dark => egui::Color32::WHITE,
+        Theme::Dark | Theme::EternalBlack => egui::Color32::WHITE,
         Theme::Light => egui::Color32::from_rgb(28, 32, 36),
         Theme::Sakura => INK,
     }
@@ -51,6 +53,7 @@ fn text_color(theme: Theme) -> egui::Color32 {
 fn track_fill(theme: Theme) -> egui::Color32 {
     match theme {
         Theme::Dark => egui::Color32::from_gray(40),
+        Theme::EternalBlack => egui::Color32::BLACK,
         Theme::Light => egui::Color32::from_gray(214),
         Theme::Sakura => egui::Color32::from_rgb(0xf2, 0xdc, 0xe1),
     }
@@ -59,6 +62,7 @@ fn track_fill(theme: Theme) -> egui::Color32 {
 fn field_fill(theme: Theme) -> egui::Color32 {
     match theme {
         Theme::Dark => egui::Color32::from_gray(18),
+        Theme::EternalBlack => egui::Color32::BLACK,
         Theme::Light => egui::Color32::from_gray(236),
         Theme::Sakura => egui::Color32::from_rgb(0xff, 0xfa, 0xfb),
     }
@@ -102,7 +106,10 @@ pub(crate) fn apply(visuals: &mut egui::Visuals, theme: Theme, accent: egui::Col
     visuals.widgets.hovered = flat_widget(track, accent);
     visuals.widgets.active = flat_widget(track, accent);
     visuals.widgets.open = flat_widget(track, accent);
-    if theme == Theme::Sakura {
+    if theme == Theme::EternalBlack {
+        visuals.window_shadow = egui::Shadow::NONE;
+        visuals.popup_shadow = egui::Shadow::NONE;
+    } else if theme == Theme::Sakura {
         visuals.widgets.noninteractive.weak_bg_fill = egui::Color32::from_rgb(0x6b, 0x4a, 0x56);
         visuals.widgets.noninteractive.bg_stroke =
             egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(0xf2, 0xdc, 0xe1));
@@ -559,6 +566,13 @@ pub(crate) fn ruler_colors(theme: Theme, accent: egui::Color32) -> RulerColors {
             label: egui::Color32::from_gray(205),
             marker: accent,
         },
+        Theme::EternalBlack => RulerColors {
+            background: egui::Color32::BLACK,
+            border: accent,
+            tick: egui::Color32::WHITE,
+            label: egui::Color32::WHITE,
+            marker: accent,
+        },
         Theme::Light => RulerColors {
             background: egui::Color32::from_gray(238),
             border: egui::Color32::from_gray(180),
@@ -573,7 +587,7 @@ pub(crate) fn ruler_colors(theme: Theme, accent: egui::Color32) -> RulerColors {
 pub(crate) fn canvas_paper_fill(theme: Theme) -> egui::Color32 {
     match theme {
         Theme::Sakura => WASHI,
-        Theme::Dark => egui::Color32::from_gray(64),
+        Theme::Dark | Theme::EternalBlack => egui::Color32::from_gray(64),
         Theme::Light => egui::Color32::from_gray(64),
     }
 }
@@ -959,6 +973,10 @@ fn is_sakura_ui(ui: &egui::Ui) -> bool {
     ui.visuals().extreme_bg_color == field_fill(Theme::Sakura)
 }
 
+fn is_eternal_black_ui(ui: &egui::Ui) -> bool {
+    ui.visuals().dark_mode && ui.visuals().panel_fill == egui::Color32::BLACK
+}
+
 /// (rest fill, hover fill, text) for modern chips.
 fn chip_colors(
     ui: &egui::Ui,
@@ -969,7 +987,10 @@ fn chip_colors(
     let dark = ui.visuals().dark_mode;
     let accent = ui_accent(ui);
     let sakura = is_sakura_ui(ui);
-    let base = if selected {
+    let eternal_black = is_eternal_black_ui(ui);
+    let base = if eternal_black {
+        egui::Color32::BLACK
+    } else if selected {
         if dark {
             egui::Color32::from_white_alpha(22)
         } else if sakura {
@@ -984,7 +1005,11 @@ fn chip_colors(
     } else {
         egui::Color32::from_black_alpha(6)
     };
-    let hover = ui.visuals().widgets.hovered.bg_fill;
+    let hover = if eternal_black {
+        accent
+    } else {
+        ui.visuals().widgets.hovered.bg_fill
+    };
     let pressed_fill = accent;
     let normal_text = if selected {
         accent
@@ -1223,6 +1248,26 @@ mod tests {
         apply(&mut sakura, Theme::Sakura, custom);
         assert_eq!(sakura.selection.stroke.color, custom);
         assert_eq!(sakura.hyperlink_color, custom);
+
+        let mut black = egui::Visuals::dark();
+        apply(&mut black, Theme::EternalBlack, ROSE);
+        assert!(black.dark_mode);
+        assert_eq!(black.panel_fill, egui::Color32::BLACK);
+        assert_eq!(black.window_fill, egui::Color32::BLACK);
+        assert_eq!(black.faint_bg_color, egui::Color32::BLACK);
+        assert_eq!(black.extreme_bg_color, egui::Color32::BLACK);
+        assert_eq!(black.code_bg_color, egui::Color32::BLACK);
+        assert_eq!(surface_fill(Theme::EternalBlack), egui::Color32::BLACK);
+        assert_eq!(toolbar_fill(Theme::EternalBlack), egui::Color32::BLACK);
+        assert_eq!(track_fill(Theme::EternalBlack), egui::Color32::BLACK);
+        assert_eq!(field_fill(Theme::EternalBlack), egui::Color32::BLACK);
+        assert_eq!(black.widgets.inactive.bg_fill, egui::Color32::BLACK);
+        assert_eq!(black.widgets.hovered.bg_fill, egui::Color32::BLACK);
+        assert_eq!(black.widgets.active.bg_fill, egui::Color32::BLACK);
+        assert_eq!(black.text_color(), egui::Color32::WHITE);
+        assert_eq!(black.selection.stroke.color, ROSE);
+        assert_eq!(black.window_shadow, egui::Shadow::NONE);
+        assert_eq!(black.popup_shadow, egui::Shadow::NONE);
     }
 
     #[test]

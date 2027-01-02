@@ -12198,6 +12198,7 @@ fn paint_visualizer(
 ) {
     let panel = match theme {
         crate::settings::Theme::Dark => egui::Color32::from_rgb(24, 26, 32),
+        crate::settings::Theme::EternalBlack => egui::Color32::BLACK,
         _ => egui::Color32::from_rgb(248, 244, 246),
     };
     let alpha = (settings.background.clamp(0.0, 1.0) * 255.0).round() as u8;

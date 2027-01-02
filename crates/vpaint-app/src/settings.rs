@@ -102,16 +102,18 @@ pub(crate) enum Theme {
     Sakura,
     #[default]
     Dark,
+    EternalBlack,
     Light,
 }
 
 impl Theme {
-    pub(crate) const ALL: [Self; 3] = [Self::Sakura, Self::Dark, Self::Light];
+    pub(crate) const ALL: [Self; 4] = [Self::Sakura, Self::Dark, Self::EternalBlack, Self::Light];
 
     pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::Sakura => "Sakura",
             Self::Dark => "Dark",
+            Self::EternalBlack => "Eternal Black",
             Self::Light => "Light",
         }
     }

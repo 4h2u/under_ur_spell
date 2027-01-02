@@ -1217,7 +1217,7 @@ impl EditorApp {
                     }
                     let can_delete = self.mcp_workchains.selected_id.is_some();
                     if ui
-                        .add_enabled(can_delete, egui::Button::new("Delete"))
+                        .add_enabled(can_delete, crate::theme::CornerButton::new("Delete"))
                         .clicked()
                     {
                         match default_workflows_dir() {
@@ -1451,14 +1451,17 @@ impl EditorApp {
                                                 if ui
                                                     .add_enabled(
                                                         idx + 1 < step_count,
-                                                        egui::Button::new("↓"),
+                                                        crate::theme::CornerButton::new("↓"),
                                                     )
                                                     .clicked()
                                                 {
                                                     move_down = Some(idx);
                                                 }
                                                 if ui
-                                                    .add_enabled(idx > 0, egui::Button::new("↑"))
+                                                    .add_enabled(
+                                                        idx > 0,
+                                                        crate::theme::CornerButton::new("↑"),
+                                                    )
                                                     .clicked()
                                                 {
                                                     move_up = Some(idx);

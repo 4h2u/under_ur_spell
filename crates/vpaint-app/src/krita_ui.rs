@@ -639,7 +639,11 @@ impl EditorApp {
             .fixed_pos(pill_pos)
             .show(ctx, |ui| {
                 egui::Frame::NONE
-                    .fill(egui::Color32::from_rgba_unmultiplied(18, 18, 22, 185))
+                    .fill(if self.theme == crate::settings::Theme::EternalBlack {
+                        egui::Color32::BLACK
+                    } else {
+                        egui::Color32::from_rgba_unmultiplied(18, 18, 22, 185)
+                    })
                     .stroke(egui::Stroke::new(1.0_f32, accent.gamma_multiply(0.65)))
                     .corner_radius(6.0)
                     .inner_margin(egui::Margin::symmetric(5, 3))
