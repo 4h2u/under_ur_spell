@@ -131,6 +131,55 @@ pub(crate) fn texture_uses_height_map(kind: BrushTextureKind) -> bool {
     )
 }
 
+#[inline(always)]
+fn pow080_lut(v: f32) -> f32 {
+    use std::sync::OnceLock;
+    static LUT: OnceLock<[f32; 257]> = OnceLock::new();
+    let table = LUT.get_or_init(|| {
+        let mut t = [0.0f32; 257];
+        for (i, slot) in t.iter_mut().enumerate() {
+            *slot = (i as f32 / 256.0).powf(0.80);
+        }
+        t
+    });
+    let x = v.clamp(0.0, 1.0) * 256.0;
+    let idx = (x as usize).min(255);
+    let frac = x - idx as f32;
+    table[idx] + (table[idx + 1] - table[idx]) * frac
+}
+
+#[inline(always)]
+fn splatter_sin_cos_lut() -> &'static [(f32, f32); 256] {
+    use std::sync::OnceLock;
+    static LUT: OnceLock<[(f32, f32); 256]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut t = [(0.0f32, 1.0f32); 256];
+        for (i, slot) in t.iter_mut().enumerate() {
+            *slot = (i as f32 * (std::f32::consts::TAU / 256.0)).sin_cos();
+        }
+        t
+    })
+}
+
+/// Fast exact `(prod + 0x8000) / 65535` integer division without hardware div.
+#[inline(always)]
+fn div_65535(prod: u32) -> u32 {
+    (prod + 1 + (prod >> 16)) >> 16
+}
+
+/// Compute `u16` Porter-Duff accumulation: `65535 - (65535 - prev) * (65535 - dab) / 65535`.
+#[inline(always)]
+fn accum_u16(prev: u16, dab_q16: u32) -> u16 {
+    let inv_prev = 65_535u32 - u32::from(prev);
+    let inv_dab = 65_535u32 - dab_q16.min(65_535);
+    let rem = div_65535(inv_prev * inv_dab);
+    let mut next = 65_535u32.saturating_sub(rem) as u16;
+    if next == prev && prev < u16::MAX {
+        next = prev + 1;
+    }
+    next
+}
+
 /// Dry-media paper-tooth height transfer (`load`, `height`, `strength` in `[0, 1]`).
 /// Uses a gentle tooth-pickup curve so light Flow passes lay down crisp sketchy
 /// ridges on paper peaks while heavy passes build velvety tone with open pores.
@@ -139,7 +188,7 @@ pub(crate) fn eval_height_map_transfer(load: f32, height: f32, strength: f32) ->
     if load <= 0.0 {
         return 0.0;
     }
-    let eff_load = load.powf(0.80);
+    let eff_load = pow080_lut(load);
     let valley = (1.0 - height) * strength * 0.90;
     let denom = (1.0 - valley * 0.68).max(0.16);
     ((eff_load - valley) / denom).clamp(0.0, 1.0)
@@ -585,7 +634,8 @@ impl PreparedBrushTexture {
                             let uy = dy * inv_d;
                             let cos3 = ux * (ux * ux - 3.0 * uy * uy);
                             let sin3 = uy * (3.0 * ux * ux - uy * uy);
-                            let (sin_p, cos_p) = (present * std::f32::consts::TAU).sin_cos();
+                            let lut = splatter_sin_cos_lut();
+                            let (sin_p, cos_p) = lut[((present * 256.0) as usize) & 255];
                             let wob = (1.0 + 0.26 * self.jitter * (sin3 * cos_p + cos3 * sin_p))
                                 .max(0.4);
                             let dist = d / wob;
@@ -1277,7 +1327,7 @@ impl StrokeFootprint {
         if !any {
             return None;
         }
-        Selection::from_mask(w, h, mask).filter(|s| !s.is_empty())
+        Selection::from_mask(w, h, mask)
     }
 }
 
@@ -2084,9 +2134,10 @@ pub fn paint_brush_segments_batched(
         (1.0 - (1.0 - direct_pass_cov).powf(1.0 / n_eff)).clamp(0.0005, 1.0)
     };
 
-    let flow_inv255 = accum_dab_flow * INV_255;
-    let disp_inv255 = display_dab_flow * INV_255;
-    let direct_inv255 = direct_opacity * INV_255;
+    let flow_rcp = ((accum_dab_flow as f64) * 65_535.0 * (4_294_967_296.0 / 65_025.0)).round() as u64;
+    let disp_rcp = ((display_dab_flow as f64) * 65_535.0 * (4_294_967_296.0 / 65_025.0)).round() as u64;
+    let direct_rcp = ((direct_opacity as f64) * 65_535.0 * (4_294_967_296.0 / 65_025.0)).round() as u64;
+    let has_disp = disp_rcp > 0;
     let tex_strength = if has_texture {
         v2.texture_strength.clamp(0.0, 1.0)
     } else {
@@ -2159,10 +2210,12 @@ pub fn paint_brush_segments_batched(
         };
 
         if let Some(acc) = accum_tile.as_deref_mut() {
-            // Accumulator mode: accumulate ALL overlapping dabs in L1 cache first,
-            // then apply texture height-map / pattern ceiling and blend against
-            // `acc.before` ONCE per modified pixel!
+            // Accumulator mode: accumulate ALL overlapping dabs in L1 cache first
+            // using integer fixed-point math, then evaluate texture/wet_edges and
+            // blend against `acc.before` ONCE per modified pixel!
             let mut changed_mask = [0u64; TILE_SIZE];
+            let mut touched_mask = [0u64; TILE_SIZE];
+            let mut disp_tile = has_disp.then(|| Box::new([0u16; TILE_PIXELS]));
             let mut any_changed = false;
 
             for &dab_idx in dab_slice {
@@ -2197,38 +2250,16 @@ pub fn paint_brush_segments_batched(
                         let mask_x_off = (x_start - mask_origin_x) as usize;
                         let mask_slice = &mask.data[mask_row_off + mask_x_off..];
                         let mut changed_word = changed_mask[ly];
-                        let mut fp_word = fp_tile.as_deref().map_or(0u64, |ft| ft[ly]);
+                        let mut touched_word = touched_mask[ly];
 
                         for (i, px) in (x_start..x_end).enumerate() {
-                            let lx = (px as usize) & TILE_MASK;
-                            let tidx = tile_row + lx;
-                            let bit = 1u64 << lx;
-                            let tex_u8 = match tex_tile {
-                                Some(tt) => tt[tidx],
-                                None => 255,
-                            };
-                            let eff_max_op_u16 = if tex_tile.is_none() && !wet_edges {
-                                max_op_u16
-                            } else {
-                                eval_tex_cov_u16(1.0, tex_u8, px, py)
-                            };
-                            if eff_max_op_u16 == 0 {
-                                continue;
-                            }
-                            let saturated = acc.accum[tidx] == u16::MAX
-                                && if has_burnt_edges {
-                                    acc.applied_cov[tidx] == eff_max_op_u16
-                                } else {
-                                    acc.applied_cov[tidx] >= eff_max_op_u16
-                                };
-                            if saturated && (fp_tile.is_none() || (fp_word & bit) != 0) {
-                                continue;
-                            }
-                            if kind == BrushKind::Erase && acc.before[tidx].a == 0 {
-                                continue;
-                            }
                             let tip_u8 = mask_slice[i];
                             if tip_u8 == 0 {
+                                continue;
+                            }
+                            let lx = (px as usize) & TILE_MASK;
+                            let tidx = tile_row + lx;
+                            if kind == BrushKind::Erase && acc.before[tidx].a == 0 {
                                 continue;
                             }
                             let sel_u8 = match sel_row {
@@ -2238,56 +2269,44 @@ pub fn paint_brush_segments_batched(
                             if sel_u8 == 0 {
                                 continue;
                             }
-                            let sel_scale = if sel_u8 == 255 {
-                                1.0
-                            } else {
-                                f32::from(sel_u8) * INV_255
-                            };
-                            let dab_cov = f32::from(tip_u8) * flow_inv255 * sel_scale;
-                            let disp_cov = f32::from(tip_u8) * disp_inv255 * sel_scale;
-                            if dab_cov <= 0.0 && disp_cov <= 0.0 {
-                                continue;
-                            }
-                            if saturated {
-                                if fp_tile.is_some() {
-                                    fp_word |= bit;
-                                }
-                                continue;
-                            }
+                            let bit = 1u64 << lx;
                             let prev_acc = acc.accum[tidx];
-                            let new_acc = if dab_cov > 0.0 {
-                                let inv_prev = 65_535.0_f32 - f32::from(prev_acc);
-                                let mut na = (65_535.0_f32 - inv_prev * (1.0 - dab_cov))
-                                    .clamp(0.0, 65_535.0)
-                                    as u16;
-                                if na == prev_acc && prev_acc < u16::MAX {
-                                    na = prev_acc + 1;
-                                }
-                                acc.accum[tidx] = na;
-                                na
-                            } else {
-                                prev_acc
-                            };
-                            let load = (f32::from(new_acc) * INV_65535).max(disp_cov);
-                            let cand_cov = eval_tex_cov_u16(load, tex_u8, px, py);
-                            if cand_cov > 0 && fp_tile.is_some() {
-                                fp_word |= bit;
+                            if prev_acc == u16::MAX && !has_disp {
+                                touched_word |= bit;
+                                continue;
                             }
-                            let should_update = if has_burnt_edges {
-                                cand_cov != acc.applied_cov[tidx] || new_acc != prev_acc
+                            let ts = u64::from(tip_u8) * u64::from(sel_u8);
+                            let dab_q16 = ((ts * flow_rcp + (1 << 31)) >> 32).min(65_535) as u32;
+                            let disp_q16 = if has_disp {
+                                ((ts * disp_rcp + (1 << 31)) >> 32).min(65_535) as u16
                             } else {
-                                cand_cov > acc.applied_cov[tidx]
+                                0
                             };
-                            if should_update {
-                                acc.applied_cov[tidx] = cand_cov;
+                            if dab_q16 == 0 && disp_q16 == 0 {
+                                continue;
+                            }
+                            touched_word |= bit;
+                            let mut pixel_dirty = false;
+                            if dab_q16 > 0 && prev_acc < u16::MAX {
+                                let na = accum_u16(prev_acc, dab_q16);
+                                if na != prev_acc {
+                                    acc.accum[tidx] = na;
+                                    pixel_dirty = true;
+                                }
+                            }
+                            if let Some(dt) = disp_tile.as_deref_mut()
+                                && disp_q16 > dt[tidx]
+                            {
+                                dt[tidx] = disp_q16;
+                                pixel_dirty = true;
+                            }
+                            if pixel_dirty {
                                 changed_word |= bit;
                                 any_changed = true;
                             }
                         }
                         changed_mask[ly] = changed_word;
-                        if let Some(ft) = fp_tile.as_deref_mut() {
-                            ft[ly] = fp_word;
-                        }
+                        touched_mask[ly] = touched_word;
                     }
                 } else {
                     // Analytical path (Bristle, Spray, or giant radius > 160).
@@ -2312,31 +2331,15 @@ pub fn paint_brush_segments_batched(
                         let tile_row = ly * TILE_SIZE;
                         let sel_row = sel_mask.map(|m| &m[py as usize * surf_w..]);
                         let mut changed_word = changed_mask[ly];
-                        let mut fp_word = fp_tile.as_deref().map_or(0u64, |ft| ft[ly]);
+                        let mut touched_word = touched_mask[ly];
 
                         for px in x_start..x_end {
                             let lx = (px as usize) & TILE_MASK;
                             let tidx = tile_row + lx;
                             let bit = 1u64 << lx;
-                            let tex_u8 = match tex_tile {
-                                Some(tt) => tt[tidx],
-                                None => 255,
-                            };
-                            let eff_max_op_u16 = if tex_tile.is_none() && !wet_edges {
-                                max_op_u16
-                            } else {
-                                eval_tex_cov_u16(1.0, tex_u8, px, py)
-                            };
-                            if eff_max_op_u16 == 0 {
-                                continue;
-                            }
-                            let saturated = acc.accum[tidx] == u16::MAX
-                                && if has_burnt_edges {
-                                    acc.applied_cov[tidx] == eff_max_op_u16
-                                } else {
-                                    acc.applied_cov[tidx] >= eff_max_op_u16
-                                };
-                            if saturated && (fp_tile.is_none() || (fp_word & bit) != 0) {
+                            let prev_acc = acc.accum[tidx];
+                            if prev_acc == u16::MAX && !has_disp {
+                                touched_word |= bit;
                                 continue;
                             }
                             if kind == BrushKind::Erase && acc.before[tidx].a == 0 {
@@ -2368,54 +2371,76 @@ pub fn paint_brush_segments_batched(
                             };
                             let dab_cov = (falloff * accum_dab_flow).min(1.0) * sel_scale;
                             let disp_cov = (falloff * display_dab_flow).min(1.0) * sel_scale;
-                            if dab_cov <= 0.0 && disp_cov <= 0.0 {
+                            let dab_q16 = (dab_cov * 65_535.0 + 0.5).clamp(0.0, 65_535.0) as u32;
+                            let disp_q16 = (disp_cov * 65_535.0 + 0.5).clamp(0.0, 65_535.0) as u16;
+                            if dab_q16 == 0 && disp_q16 == 0 {
                                 continue;
                             }
-                            if saturated {
-                                if fp_tile.is_some() {
-                                    fp_word |= bit;
+                            touched_word |= bit;
+                            let mut pixel_dirty = false;
+                            if dab_q16 > 0 && prev_acc < u16::MAX {
+                                let na = accum_u16(prev_acc, dab_q16);
+                                if na != prev_acc {
+                                    acc.accum[tidx] = na;
+                                    pixel_dirty = true;
                                 }
-                                continue;
                             }
-                            let prev_acc = acc.accum[tidx];
-                            let new_acc = if dab_cov > 0.0 {
-                                let inv_prev = 65_535.0_f32 - f32::from(prev_acc);
-                                let mut na = (65_535.0_f32 - inv_prev * (1.0 - dab_cov))
-                                    .clamp(0.0, 65_535.0)
-                                    as u16;
-                                if na == prev_acc && prev_acc < u16::MAX {
-                                    na = prev_acc + 1;
-                                }
-                                acc.accum[tidx] = na;
-                                na
-                            } else {
-                                prev_acc
-                            };
-                            let load = (f32::from(new_acc) * INV_65535).max(disp_cov);
-                            let cand_cov = eval_tex_cov_u16(load, tex_u8, px, py);
-                            if cand_cov > 0 && fp_tile.is_some() {
-                                fp_word |= bit;
+                            if let Some(dt) = disp_tile.as_deref_mut()
+                                && disp_q16 > dt[tidx]
+                            {
+                                dt[tidx] = disp_q16;
+                                pixel_dirty = true;
                             }
-                            let should_update = if has_burnt_edges {
-                                cand_cov != acc.applied_cov[tidx] || new_acc != prev_acc
-                            } else {
-                                cand_cov > acc.applied_cov[tidx]
-                            };
-                            if should_update {
-                                acc.applied_cov[tidx] = cand_cov;
+                            if pixel_dirty {
                                 changed_word |= bit;
                                 any_changed = true;
                             }
                         }
                         changed_mask[ly] = changed_word;
-                        if let Some(ft) = fp_tile.as_deref_mut() {
-                            ft[ly] = fp_word;
-                        }
+                        touched_mask[ly] = touched_word;
                     }
                 }
             }
 
-            // Single final composite pass for pixels modified in this tile.
+            // Update footprint bits for saturated/touched pixels when needed.
+            if let Some(ft) = fp_tile.as_deref_mut() {
+                let max_ly = (tile_y1 - tile_y0) as usize;
+                for ly in 0..max_ly {
+                    let mut word = touched_mask[ly] & !ft[ly];
+                    if word == 0 {
+                        continue;
+                    }
+                    let py = tile_y0 + ly as i32;
+                    let tile_row = ly * TILE_SIZE;
+                    let mut fp_word = ft[ly];
+                    while word != 0 {
+                        let lx = word.trailing_zeros() as usize;
+                        word &= word - 1;
+                        let px = tile_x0 + lx as i32;
+                        let tidx = tile_row + lx;
+                        let tex_u8 = match tex_tile {
+                            Some(tt) => tt[tidx],
+                            None => 255,
+                        };
+                        let eff_max = if tex_tile.is_none() && !wet_edges {
+                            max_op_u16
+                        } else {
+                            eval_tex_cov_u16(1.0, tex_u8, px, py)
+                        };
+                        if eff_max > 0 {
+                            let disp_q16 = disp_tile.as_deref().map_or(0, |dt| dt[tidx]);
+                            let load = f32::from(acc.accum[tidx].max(disp_q16)) * INV_65535;
+                            let cand = eval_tex_cov_u16(load, tex_u8, px, py);
+                            if cand > 0 {
+                                fp_word |= 1u64 << lx;
+                            }
+                        }
+                    }
+                    ft[ly] = fp_word;
+                }
+            }
+
+            // Single final texture + edge-fx + composite pass for pixels modified in this tile.
             if any_changed {
                 let max_ly = (tile_y1 - tile_y0) as usize;
                 for ly in 0..max_ly {
@@ -2426,16 +2451,40 @@ pub fn paint_brush_segments_batched(
                     let py = tile_y0 + ly as i32;
                     let row_off = py as usize * surf_w;
                     let tile_row = ly * TILE_SIZE;
-                    min_y = min_y.min(py);
-                    max_y = max_y.max(py);
                     while word != 0 {
                         let lx = word.trailing_zeros() as usize;
                         word &= word - 1;
                         let px = tile_x0 + lx as i32;
+                        let tidx = tile_row + lx;
+                        let tex_u8 = match tex_tile {
+                            Some(tt) => tt[tidx],
+                            None => 255,
+                        };
+                        let eff_max_op_u16 = if tex_tile.is_none() && !wet_edges {
+                            max_op_u16
+                        } else {
+                            eval_tex_cov_u16(1.0, tex_u8, px, py)
+                        };
+                        if eff_max_op_u16 == 0 {
+                            continue;
+                        }
+                        let disp_q16 = disp_tile.as_deref().map_or(0, |dt| dt[tidx]);
+                        let load = f32::from(acc.accum[tidx].max(disp_q16)) * INV_65535;
+                        let cand_cov = eval_tex_cov_u16(load, tex_u8, px, py);
+                        let should_update = if has_burnt_edges {
+                            true
+                        } else {
+                            cand_cov > acc.applied_cov[tidx]
+                        };
+                        if !should_update {
+                            continue;
+                        }
+                        acc.applied_cov[tidx] = cand_cov;
+                        min_y = min_y.min(py);
+                        max_y = max_y.max(py);
                         min_x = min_x.min(px);
                         max_x = max_x.max(px);
-                        let tidx = tile_row + lx;
-                        let cov = f32::from(acc.applied_cov[tidx]) * INV_65535;
+                        let cov = f32::from(cand_cov) * INV_65535;
                         let out = match kind {
                             BrushKind::Paint => {
                                 if has_burnt_edges {
@@ -2476,9 +2525,8 @@ pub fn paint_brush_segments_batched(
         } else {
             // Direct mode (airbrush / standalone line API):
             // Accumulate all overlapping dabs in this tile into a lossless 8 KB
-            // stack-local `u16` coverage tile first (exact Porter-Duff SrcOver
-            // identity, zero 8-bit rounding stall at Spacing=0.01 & low Flow),
-            // then blend against `dst_ptr` ONCE per modified pixel!
+            // stack-local `u16` coverage tile first (exact integer fixed-point
+            // Porter-Duff SrcOver identity), then blend against `dst_ptr` ONCE!
             let mut local_cov = [0u16; TILE_PIXELS];
             let mut changed_mask = [0u64; TILE_SIZE];
             let mut any_changed = false;
@@ -2520,7 +2568,8 @@ pub fn paint_brush_segments_batched(
                         for (i, px) in (x_start..x_end).enumerate() {
                             let lx = (px as usize) & TILE_MASK;
                             let tidx = tile_row + lx;
-                            if local_cov[tidx] == u16::MAX {
+                            let prev = local_cov[tidx];
+                            if prev == u16::MAX {
                                 continue;
                             }
                             let tip_u8 = mask_slice[i];
@@ -2534,21 +2583,12 @@ pub fn paint_brush_segments_batched(
                             if sel_u8 == 0 {
                                 continue;
                             }
-                            let mut cov = f32::from(tip_u8) * direct_inv255;
-                            if sel_u8 != 255 {
-                                cov *= f32::from(sel_u8) * INV_255;
-                            }
-                            if cov <= 0.0 {
+                            let ts = u64::from(tip_u8) * u64::from(sel_u8);
+                            let dab_q16 = ((ts * direct_rcp + (1 << 31)) >> 32).min(65_535) as u32;
+                            if dab_q16 == 0 {
                                 continue;
                             }
-                            let prev = local_cov[tidx];
-                            let inv_prev = 65_535.0_f32 - f32::from(prev);
-                            let mut next =
-                                (65_535.0_f32 - inv_prev * (1.0 - cov)).clamp(0.0, 65_535.0) as u16;
-                            if next == prev && prev < u16::MAX {
-                                next = prev + 1;
-                            }
-                            local_cov[tidx] = next;
+                            local_cov[tidx] = accum_u16(prev, dab_q16);
                             changed_word |= 1u64 << lx;
                             any_changed = true;
                         }

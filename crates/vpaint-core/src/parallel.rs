@@ -4,7 +4,7 @@
 
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread;
 
@@ -20,6 +20,9 @@ const SPIN_ITERS: usize = 64;
 
 #[repr(align(64))]
 struct AlignedAtomic(AtomicUsize);
+
+#[repr(align(64))]
+struct AlignedAtomicU64(AtomicU64);
 
 thread_local! {
     /// Prevents nested parallel calls from contending on the global pool lock.
@@ -43,6 +46,8 @@ struct PoolShared {
     state: Mutex<JobSlot>,
     wake_workers: Condvar,
     wake_caller: Condvar,
+    /// Isolated on its own 64-byte cache line for low-latency worker spin-wait.
+    published_gen: AlignedAtomicU64,
     /// Isolated on its own 64-byte cache line so worker `fetch_add` never
     /// invalidates the mutex/condvar line.
     next_task: AlignedAtomic,
@@ -80,6 +85,7 @@ impl ThreadPool {
                 }),
                 wake_workers: Condvar::new(),
                 wake_caller: Condvar::new(),
+                published_gen: AlignedAtomicU64(AtomicU64::new(0)),
                 next_task: AlignedAtomic(AtomicUsize::new(0)),
                 remaining_workers: AlignedAtomic(AtomicUsize::new(0)),
             }));
@@ -140,7 +146,12 @@ impl ThreadPool {
             slot.job_fn = trampoline::<F>;
             slot.job_data = (f as *const F).cast::<()>();
             slot.panic_payload = None;
-            slot.generation = slot.generation.wrapping_add(1);
+            let next_gen = slot.generation.wrapping_add(1);
+            slot.generation = next_gen;
+            self.shared
+                .published_gen
+                .0
+                .store(next_gen, Ordering::Release);
             self.shared.wake_workers.notify_all();
         }
 
@@ -211,6 +222,12 @@ fn worker_loop(shared: &'static PoolShared, worker_idx: usize) {
     IN_POOL_WORKER.with(|flag| flag.set(true));
     let mut last_gen = 0u64;
     loop {
+        for _ in 0..SPIN_ITERS {
+            if shared.published_gen.0.load(Ordering::Acquire) != last_gen {
+                break;
+            }
+            std::hint::spin_loop();
+        }
         let (job_fn, job_data, task_count, generation) = {
             let mut slot = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             while slot.generation == last_gen || worker_idx >= slot.workers_to_wake {
@@ -353,27 +370,37 @@ where
 /// in $O(n)$ time. `f` contains initial squared distances (`0.0` for feature pixels,
 /// `INF` for background). Writes squared distances into `out`.
 fn edt_1d(f: &[f32], out: &mut [f32], v: &mut [usize], z: &mut [f32]) {
+    const INF: f32 = 1e15;
     let n = f.len();
     if n == 0 {
         return;
     }
     let mut k = 0usize;
+    let mut found_first = false;
     v[0] = 0;
     z[0] = f32::NEG_INFINITY;
     z[1] = f32::INFINITY;
 
-    for q in 1..n {
+    for q in 0..n {
         let fq = f[q];
+        if fq >= INF {
+            continue;
+        }
+        if !found_first {
+            v[0] = q;
+            z[0] = f32::NEG_INFINITY;
+            z[1] = f32::INFINITY;
+            k = 0;
+            found_first = true;
+            continue;
+        }
         let mut s;
         loop {
             let vk = v[k];
             let fvk = f[vk];
             s = ((fq + (q * q) as f32) - (fvk + (vk * vk) as f32))
                 / (2.0 * (q as f32 - vk as f32));
-            if s > z[k] {
-                break;
-            }
-            if k == 0 {
+            if s > z[k] || k == 0 {
                 break;
             }
             k -= 1;
@@ -384,14 +411,50 @@ fn edt_1d(f: &[f32], out: &mut [f32], v: &mut [usize], z: &mut [f32]) {
         z[k + 1] = f32::INFINITY;
     }
 
+    if !found_first {
+        out.fill(INF);
+        return;
+    }
+
     let mut k = 0usize;
     for (q, dst) in out.iter_mut().enumerate() {
         let qf = q as f32;
         while z[k + 1] < qf {
             k += 1;
         }
-        let d = qf - v[k] as f32;
-        *dst = d * d + f[v[k]];
+        let vk = v[k];
+        let d = qf - vk as f32;
+        *dst = d * d + f[vk];
+    }
+}
+
+/// Pass 1 binary 1D squared distance transform: simple forward + backward
+/// linear scan with zero scratch allocations and zero divisions.
+#[inline]
+fn edt_binary_row_sq(row_in: &[bool], row_out: &mut [f32]) {
+    const INF: f32 = 1e15;
+    let width = row_in.len();
+    let mut best = INF;
+    for x in 0..width {
+        if row_in[x] {
+            best = 0.0;
+        } else if best < INF {
+            best += 1.0;
+        }
+        row_out[x] = best;
+    }
+    best = INF;
+    for x in (0..width).rev() {
+        if row_in[x] {
+            best = 0.0;
+            row_out[x] = 0.0;
+        } else {
+            if best < INF {
+                best += 1.0;
+            }
+            let d = row_out[x].min(best);
+            row_out[x] = if d < INF { d * d } else { INF };
+        }
     }
 }
 
@@ -405,40 +468,13 @@ pub fn euclidean_distance_sq_2d(mask: &[bool], width: usize, height: usize) -> V
     const INF: f32 = 1e15;
     let mut horiz = vec![INF; n];
 
-    // Pass 1: 1D EDT along each row (parallelized with per-band scratch reuse)
-    let f_bufs = width;
-    let workers1 = worker_count(n, height);
-    if workers1 <= 1 {
-        let mut f = vec![INF; f_bufs];
-        let mut v = vec![0usize; f_bufs];
-        let mut z = vec![0.0_f32; f_bufs + 1];
-        for (y, row_out) in horiz.chunks_exact_mut(width).enumerate() {
-            let row_in = &mask[y * width..(y + 1) * width];
-            for x in 0..width {
-                f[x] = if row_in[x] { 0.0 } else { INF };
-            }
-            edt_1d(&f, row_out, &mut v, &mut z);
-        }
-    } else {
-        let band_count = (workers1 * 4).min(height);
-        let rows_per_band = height.div_ceil(band_count);
-        par_chunks_mut(&mut horiz, rows_per_band * width, |band_idx, band_out| {
-            let y_start = band_idx * rows_per_band;
-            let mut f = vec![INF; width];
-            let mut v = vec![0usize; width];
-            let mut z = vec![0.0_f32; width + 1];
-            for (local_y, row_out) in band_out.chunks_exact_mut(width).enumerate() {
-                let y = y_start + local_y;
-                let row_in = &mask[y * width..(y + 1) * width];
-                for x in 0..width {
-                    f[x] = if row_in[x] { 0.0 } else { INF };
-                }
-                edt_1d(&f, row_out, &mut v, &mut z);
-            }
-        });
-    }
+    // Pass 1: O(W) linear binary scan along each row (zero scratch buffers).
+    par_rows_mut(&mut horiz, width, height, |y, row_out| {
+        let row_in = &mask[y * width..(y + 1) * width];
+        edt_binary_row_sq(row_in, row_out);
+    });
 
-    // Pass 2: 1D EDT along each column (transpose-friendly column bands)
+    // Pass 2: 1D EDT along each column (transpose-friendly column bands).
     let mut out = vec![INF; n];
     let workers = worker_count(n, width);
     if workers <= 1 {
@@ -456,46 +492,63 @@ pub fn euclidean_distance_sq_2d(mask: &[bool], width: usize, height: usize) -> V
             }
         }
     } else {
-        // Transpose horiz -> horiz_t so column workers write contiguous rows!
-        let mut horiz_t = vec![0.0_f32; n];
+        // Parallel tiled transpose: horiz -> horiz_t (reusing `out` allocation).
         const TILE: usize = 32;
-        for y0 in (0..height).step_by(TILE) {
-            let y1 = (y0 + TILE).min(height);
-            for x0 in (0..width).step_by(TILE) {
-                let x1 = (x0 + TILE).min(width);
+        let horiz_ref = &horiz;
+        let mut horiz_t = out;
+        let out_t_ptr = horiz_t.as_mut_ptr() as usize;
+        let col_tiles = width.div_ceil(TILE);
+        par_for_index(col_tiles, |tx| {
+            let x0 = tx * TILE;
+            let x1 = (x0 + TILE).min(width);
+            for y0 in (0..height).step_by(TILE) {
+                let y1 = (y0 + TILE).min(height);
                 for y in y0..y1 {
-                    let row = &horiz[y * width..];
+                    let row = &horiz_ref[y * width..];
                     for x in x0..x1 {
-                        horiz_t[x * height + y] = row[x];
+                        // Safety: each worker owns disjoint columns `x in x0..x1`.
+                        unsafe {
+                            *(out_t_ptr as *mut f32).add(x * height + y) = row[x];
+                        }
                     }
                 }
             }
-        }
-        let mut out_t = vec![0.0_f32; n];
+        });
+        // Run Pass 2 writing directly back into `horiz` (now reused as `out_t` — only 2 buffers total!).
         let band_count = (workers * 4).min(width);
         let cols_per_band = width.div_ceil(band_count);
-        par_chunks_mut(&mut out_t, cols_per_band * height, |band_idx, band_out| {
+        let horiz_t_ref = &horiz_t;
+        par_chunks_mut(&mut horiz, cols_per_band * height, |band_idx, band_out| {
             let x_start = band_idx * cols_per_band;
             let mut v = vec![0usize; height];
             let mut z = vec![0.0_f32; height + 1];
             for (local_x, col_out) in band_out.chunks_exact_mut(height).enumerate() {
                 let x = x_start + local_x;
-                let col_in = &horiz_t[x * height..(x + 1) * height];
+                let col_in = &horiz_t_ref[x * height..(x + 1) * height];
                 edt_1d(col_in, col_out, &mut v, &mut z);
             }
         });
-        for x0 in (0..width).step_by(TILE) {
-            let x1 = (x0 + TILE).min(width);
-            for y0 in (0..height).step_by(TILE) {
-                let y1 = (y0 + TILE).min(height);
+        // Parallel tiled transpose back: horiz (out_t) -> horiz_t (final row-major out)
+        let out_ptr = horiz_t.as_mut_ptr() as usize;
+        let out_t_ref = &horiz;
+        let row_tiles = height.div_ceil(TILE);
+        par_for_index(row_tiles, |ty| {
+            let y0 = ty * TILE;
+            let y1 = (y0 + TILE).min(height);
+            for x0 in (0..width).step_by(TILE) {
+                let x1 = (x0 + TILE).min(width);
                 for x in x0..x1 {
-                    let col = &out_t[x * height..];
+                    let col = &out_t_ref[x * height..];
                     for y in y0..y1 {
-                        out[y * width + x] = col[y];
+                        // Safety: each worker owns disjoint rows `y in y0..y1`.
+                        unsafe {
+                            *(out_ptr as *mut f32).add(y * width + x) = col[y];
+                        }
                     }
                 }
             }
-        }
+        });
+        out = horiz_t;
     }
     out
 }

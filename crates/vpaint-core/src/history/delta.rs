@@ -64,9 +64,7 @@ fn flatten_refs<'a>(layers: &'a [Layer], out: &mut BTreeMap<LayerId, &'a Layer>)
 }
 
 fn shallow(layer: &Layer) -> Layer {
-    let mut layer = layer.clone();
-    layer.children.clear();
-    layer
+    layer.shallow_clone()
 }
 
 fn mask_revision(layer: &Layer) -> Option<crate::LayerMaskRevision> {

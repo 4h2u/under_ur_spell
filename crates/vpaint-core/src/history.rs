@@ -1,11 +1,10 @@
-use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::collections::{HashMap, VecDeque};
+use std::io::Read;
 
 use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
 
 use crate::document::{
     Document, DocumentSnapshot, LAYER_OVERHEAD_BYTES, SNAPSHOT_OVERHEAD_BYTES, decode_snapshot,
-    encode_snapshot,
 };
 use crate::{Layer, Surface};
 
@@ -104,9 +103,8 @@ impl Entry {
 
 /// Deflate level-1 compression of the binary snapshot codec representation.
 fn compress_snapshot(snapshot: &DocumentSnapshot) -> Option<Vec<u8>> {
-    let encoded = encode_snapshot(snapshot);
     let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
-    encoder.write_all(&encoded).ok()?;
+    crate::document::encode_snapshot_to_writer(snapshot, &mut encoder).ok()?;
     encoder.finish().ok()
 }
 
@@ -223,7 +221,7 @@ impl Clone for CachedMemoryUsage {
 
 #[derive(Clone, Debug)]
 pub struct History {
-    undo: Vec<Entry>,
+    undo: VecDeque<Entry>,
     redo: Vec<Entry>,
     limit: usize,
     memory_limit: u64,
@@ -239,7 +237,7 @@ impl Default for History {
 impl History {
     pub fn new(limit: usize) -> Self {
         Self {
-            undo: Vec::new(),
+            undo: VecDeque::new(),
             redo: Vec::new(),
             limit: limit.max(1),
             memory_limit: 0,
@@ -261,8 +259,8 @@ impl History {
         after: DocumentSnapshot,
         label: impl Into<String>,
     ) {
-        self.materialize_pending(before.clone());
-        self.undo.push(Entry::delta(
+        self.materialize_pending(&before);
+        self.undo.push_back(Entry::delta(
             DocumentDelta::between(&before, &after),
             label.into(),
         ));
@@ -273,23 +271,23 @@ impl History {
     /// Start a transition for existing call sites that record before mutation.
     /// The next transition or undo/redo supplies the matching after-state.
     pub fn begin_transition_labeled(&mut self, before: DocumentSnapshot, label: impl Into<String>) {
-        self.materialize_pending(before.clone());
-        self.undo.push(Entry::pending(before, label.into()));
+        self.materialize_pending(&before);
+        self.undo.push_back(Entry::pending(before, label.into()));
         self.redo.clear();
         self.trim_undo();
     }
 
     /// Complete the currently pending transition with an explicit after-state.
     pub fn finish_transition(&mut self, after: DocumentSnapshot) {
-        self.materialize_pending(after);
+        self.materialize_pending(&after);
         self.trim_undo();
     }
 
-    fn materialize_pending(&mut self, after: DocumentSnapshot) {
-        if let Some(entry) = self.undo.last_mut()
+    fn materialize_pending(&mut self, after: &DocumentSnapshot) {
+        if let Some(entry) = self.undo.back_mut()
             && let EntryData::Pending(before) = &entry.data
         {
-            entry.data = EntryData::Delta(DocumentDelta::between(before, &after));
+            entry.data = EntryData::Delta(DocumentDelta::between(before, after));
             self.cached_memory.invalidate();
         }
     }
@@ -297,8 +295,8 @@ impl History {
     /// Record the pre-mutation snapshot with a custom label (for example
     /// `"Brush stroke"` or `"Effect: Glow"`).
     pub fn record_labeled(&mut self, before: DocumentSnapshot, label: impl Into<String>) {
-        self.materialize_pending(before.clone());
-        self.undo.push(Entry::plain(before, label.into()));
+        self.materialize_pending(&before);
+        self.undo.push_back(Entry::plain(before, label.into()));
         self.redo.clear();
         self.trim_undo();
     }
@@ -307,16 +305,17 @@ impl History {
     /// document's current state (with the same label) for redo. Compressed
     /// entries are decompressed transparently; corrupt data yields `None`.
     pub fn undo(&mut self, current: &Document) -> Option<DocumentSnapshot> {
-        self.materialize_pending(current.snapshot());
+        let current_snap = current.snapshot();
+        self.materialize_pending(&current_snap);
         let snapshot = self
             .undo
-            .last()?
-            .apply(current.snapshot(), DeltaDirection::Before)?;
-        let entry = self.undo.pop()?;
+            .back()?
+            .apply(current_snap.clone(), DeltaDirection::Before)?;
+        let entry = self.undo.pop_back()?;
         if matches!(entry.data, EntryData::Delta(_)) {
             self.redo.push(entry);
         } else {
-            let mut plain = Entry::plain(current.snapshot(), entry.label);
+            let mut plain = Entry::plain(current_snap, entry.label);
             plain.tag = entry.tag;
             self.redo.push(plain);
         }
@@ -327,18 +326,19 @@ impl History {
     /// Step forward one state. Returns the snapshot to restore and stores the
     /// document's current state (with the same label) for undo.
     pub fn redo(&mut self, current: &Document) -> Option<DocumentSnapshot> {
-        self.materialize_pending(current.snapshot());
+        let current_snap = current.snapshot();
+        self.materialize_pending(&current_snap);
         let snapshot = self
             .redo
             .last()?
-            .apply(current.snapshot(), DeltaDirection::After)?;
+            .apply(current_snap.clone(), DeltaDirection::After)?;
         let entry = self.redo.pop()?;
         if matches!(entry.data, EntryData::Delta(_)) {
-            self.undo.push(entry);
+            self.undo.push_back(entry);
         } else {
-            let mut plain = Entry::plain(current.snapshot(), entry.label);
+            let mut plain = Entry::plain(current_snap, entry.label);
             plain.tag = entry.tag;
-            self.undo.push(plain);
+            self.undo.push_back(plain);
         }
         self.trim_undo();
         Some(snapshot)
@@ -354,7 +354,7 @@ impl History {
 
     /// Label of the next undo step (the most recent action).
     pub fn undo_label(&self) -> Option<&str> {
-        self.undo.last().map(|entry| entry.label.as_str())
+        self.undo.back().map(|entry| entry.label.as_str())
     }
 
     /// Label of the next redo step.
@@ -366,14 +366,14 @@ impl History {
     /// The tag travels with the entry across undo/redo and vanishes if the
     /// entry is evicted or cleared.
     pub fn set_last_undo_tag(&mut self, tag: u64) {
-        if let Some(entry) = self.undo.last_mut() {
+        if let Some(entry) = self.undo.back_mut() {
             entry.tag = Some(tag);
         }
     }
 
     /// Tag of the next undo step, if one was attached.
     pub fn undo_tag(&self) -> Option<u64> {
-        self.undo.last().and_then(|entry| entry.tag)
+        self.undo.back().and_then(|entry| entry.tag)
     }
 
     /// Tag of the next redo step, if one was attached.
@@ -515,7 +515,7 @@ impl History {
         }
         // 3) Only then evict the oldest undo entries, keeping at least one.
         while self.undo.len() > 1 && self.memory_usage() > self.memory_limit {
-            self.undo.remove(0);
+            self.undo.pop_front();
             self.cached_memory.invalidate();
         }
     }
@@ -1146,7 +1146,7 @@ mod tests {
     fn corrupt_compressed_entries_are_not_discarded_on_failed_decode() {
         let doc = Document::new(1, 1);
         let mut history = History::new(2);
-        history.undo.push(Entry {
+        history.undo.push_back(Entry {
             data: EntryData::Compressed {
                 data: vec![1, 2, 3],
             },
@@ -1314,7 +1314,7 @@ mod tests {
         after_doc.active_layer_mut().surface.fill(Rgba8::RED);
         let corrupt = DocumentDelta::between(&before, &after_doc.snapshot());
         let mut broken = History::new(2);
-        broken.undo.push(Entry::delta(corrupt, "broken"));
+        broken.undo.push_back(Entry::delta(corrupt, "broken"));
         let unrelated = Document::new(1, 1);
         assert!(broken.undo(&unrelated).is_none());
         assert_eq!(broken.undo_len(), 1);

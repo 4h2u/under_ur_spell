@@ -486,17 +486,35 @@ impl Surface {
                     let row0 = &src_px[y0 as usize * src_width..(y0 as usize + 1) * src_width];
                     let row1 = &src_px[y1 as usize * src_width..(y1 as usize + 1) * src_width];
                     for (&(x0, x1, tx), slot) in x_taps.iter().zip(dst_row.iter_mut()) {
-                        let p00 = row0[x0].to_premultiplied();
-                        let p10 = row0[x1].to_premultiplied();
-                        let p01 = row1[x0].to_premultiplied();
-                        let p11 = row1[x1].to_premultiplied();
-                        let mut mixed = [0.0f32; 4];
-                        for (channel, out_c) in mixed.iter_mut().enumerate() {
-                            let top = p00[channel] + (p10[channel] - p00[channel]) * tx;
-                            let bottom = p01[channel] + (p11[channel] - p01[channel]) * tx;
-                            *out_c = top + (bottom - top) * ty;
+                        let c00 = row0[x0];
+                        let c10 = row0[x1];
+                        let c01 = row1[x0];
+                        let c11 = row1[x1];
+                        if c00.a == 255 && c10.a == 255 && c01.a == 255 && c11.a == 255 {
+                            let lerp_ch = |a: u8, b: u8, c: u8, d: u8| -> u8 {
+                                let top = f32::from(a) + (f32::from(b) - f32::from(a)) * tx;
+                                let bot = f32::from(c) + (f32::from(d) - f32::from(c)) * tx;
+                                (top + (bot - top) * ty).round().clamp(0.0, 255.0) as u8
+                            };
+                            *slot = Rgba8::new(
+                                lerp_ch(c00.r, c10.r, c01.r, c11.r),
+                                lerp_ch(c00.g, c10.g, c01.g, c11.g),
+                                lerp_ch(c00.b, c10.b, c01.b, c11.b),
+                                255,
+                            );
+                        } else {
+                            let p00 = c00.to_premultiplied();
+                            let p10 = c10.to_premultiplied();
+                            let p01 = c01.to_premultiplied();
+                            let p11 = c11.to_premultiplied();
+                            let mut mixed = [0.0f32; 4];
+                            for (channel, out_c) in mixed.iter_mut().enumerate() {
+                                let top = p00[channel] + (p10[channel] - p00[channel]) * tx;
+                                let bottom = p01[channel] + (p11[channel] - p01[channel]) * tx;
+                                *out_c = top + (bottom - top) * ty;
+                            }
+                            *slot = Rgba8::from_premultiplied(mixed);
                         }
-                        *slot = Rgba8::from_premultiplied(mixed);
                     }
                 });
             }
@@ -507,30 +525,65 @@ impl Surface {
     /// Rotate 90 degrees clockwise (dimensions swap).
     pub fn rotated_90_cw(&self) -> Surface {
         let mut out = Surface::transparent(self.height, self.width);
+        if self.is_empty() {
+            return out;
+        }
         let src_w = self.width as usize;
         let src_h = self.height as usize;
-        let destination = Arc::make_mut(&mut out.pixels);
-        for nx in 0..src_h {
-            let src_row = &self.pixels[(src_h - 1 - nx) * src_w..(src_h - nx) * src_w];
-            for (ny, &pixel) in src_row.iter().enumerate() {
-                destination[ny * src_h + nx] = pixel;
+        let src = &self.pixels;
+        let dst = Arc::make_mut(&mut out.pixels);
+        let dst_ptr = dst.as_mut_ptr() as usize;
+        const TILE: usize = 32;
+        let ny_tiles = src_w.div_ceil(TILE);
+        crate::parallel::par_for_index(ny_tiles, |ty| {
+            let ny0 = ty * TILE;
+            let ny1 = (ny0 + TILE).min(src_w);
+            for nx0 in (0..src_h).step_by(TILE) {
+                let nx1 = (nx0 + TILE).min(src_h);
+                for nx in nx0..nx1 {
+                    let src_row = &src[(src_h - 1 - nx) * src_w..];
+                    for ny in ny0..ny1 {
+                        // Safety: each worker owns disjoint output rows `ny in ny0..ny1`.
+                        unsafe {
+                            *(dst_ptr as *mut Rgba8).add(ny * src_h + nx) = src_row[ny];
+                        }
+                    }
+                }
             }
-        }
+        });
         out
     }
 
     /// Rotate 90 degrees counter-clockwise (dimensions swap).
     pub fn rotated_90_ccw(&self) -> Surface {
         let mut out = Surface::transparent(self.height, self.width);
+        if self.is_empty() {
+            return out;
+        }
         let src_w = self.width as usize;
         let src_h = self.height as usize;
-        let destination = Arc::make_mut(&mut out.pixels);
-        for nx in 0..src_h {
-            let src_row = &self.pixels[nx * src_w..(nx + 1) * src_w];
-            for (ny, &pixel) in src_row.iter().rev().enumerate() {
-                destination[ny * src_h + nx] = pixel;
+        let src = &self.pixels;
+        let dst = Arc::make_mut(&mut out.pixels);
+        let dst_ptr = dst.as_mut_ptr() as usize;
+        const TILE: usize = 32;
+        let ny_tiles = src_w.div_ceil(TILE);
+        crate::parallel::par_for_index(ny_tiles, |ty| {
+            let ny0 = ty * TILE;
+            let ny1 = (ny0 + TILE).min(src_w);
+            for nx0 in (0..src_h).step_by(TILE) {
+                let nx1 = (nx0 + TILE).min(src_h);
+                for nx in nx0..nx1 {
+                    let src_row = &src[nx * src_w..];
+                    for ny in ny0..ny1 {
+                        // Safety: each worker owns disjoint output rows `ny in ny0..ny1`.
+                        unsafe {
+                            *(dst_ptr as *mut Rgba8).add(ny * src_h + nx) =
+                                src_row[src_w - 1 - ny];
+                        }
+                    }
+                }
             }
-        }
+        });
         out
     }
 

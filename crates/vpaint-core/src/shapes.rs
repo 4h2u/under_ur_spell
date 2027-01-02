@@ -211,8 +211,14 @@ pub fn paint_rect(
     let has_inner = inner_x1 > inner_x0 && inner_y1 > inner_y0;
     let surface_width = surface.width();
     let pixels = surface.pixels_mut();
+    let is_outline_with_hole = matches!(options.style, ShapeStyle::Outline) && has_inner;
+    let hole_x0 = inner_x0.ceil() as i32;
+    let hole_y0 = inner_y0.ceil() as i32;
+    let hole_x1 = inner_x1.floor() as i32;
+    let hole_y1 = inner_y1.floor() as i32;
     for py in clip.y..clip.bottom() {
-        for px in clip.x..clip.right() {
+        let in_hole_y = is_outline_with_hole && py >= hole_y0 && py < hole_y1 && hole_x1 > hole_x0;
+        let visit_pixel = |pixels: &mut [Rgba8], px: i32| {
             let outer = rect_pixel_coverage(px, py, x0, y0, x1, y1);
             let coverage = match options.style {
                 ShapeStyle::Filled | ShapeStyle::FilledAndOutline => outer,
@@ -233,6 +239,20 @@ pub fn paint_rect(
                 color,
                 coverage,
             );
+        };
+        if in_hole_y {
+            let left_end = hole_x0.min(clip.right());
+            let right_start = hole_x1.max(left_end).max(clip.x);
+            for px in clip.x..left_end {
+                visit_pixel(pixels, px);
+            }
+            for px in right_start..clip.right() {
+                visit_pixel(pixels, px);
+            }
+        } else {
+            for px in clip.x..clip.right() {
+                visit_pixel(pixels, px);
+            }
         }
     }
 }
@@ -386,39 +406,122 @@ pub fn paint_ellipse(
             (inner_x > 0.0 && inner_y > 0.0).then_some((inner_x, inner_y))
         }
     };
+    let inv_rx = 1.0 / radius_x;
+    let inv_ry = 1.0 / radius_y;
+    let inner_inv = inner.map(|(ix, iy)| (1.0 / ix, 1.0 / iy));
     const SAMPLES: u32 = 4;
+    const INV_SAMPLES: f32 = 1.0 / SAMPLES as f32;
+    const INV_TOTAL: f32 = 1.0 / (SAMPLES * SAMPLES) as f32;
     let surface_width = surface.width();
     let pixels = surface.pixels_mut();
     for py in clip.y..clip.bottom() {
+        let fy0 = py as f32 - center_y;
+        let fy1 = fy0 + 1.0;
+        let dy0 = fy0 * inv_ry;
+        let dy1 = fy1 * inv_ry;
+        let dy_max = dy0.abs().max(dy1.abs());
+        let dy_min = if fy0 <= 0.0 && fy1 >= 0.0 {
+            0.0
+        } else {
+            dy0.abs().min(dy1.abs())
+        };
+        let dy_min_sq = dy_min * dy_min;
+        let dy_max_sq = dy_max * dy_max;
+        if dy_min_sq > 1.0 {
+            continue;
+        }
         for px in clip.x..clip.right() {
-            let mut hits = 0u32;
-            for sample_y in 0..SAMPLES {
-                for sample_x in 0..SAMPLES {
-                    let fx = px as f32 + (sample_x as f32 + 0.5) / SAMPLES as f32;
-                    let fy = py as f32 + (sample_y as f32 + 0.5) / SAMPLES as f32;
-                    let dx = (fx - center_x) / radius_x;
-                    let dy = (fy - center_y) / radius_y;
-                    if dx * dx + dy * dy > 1.0 {
-                        continue;
-                    }
-                    let covered = if filled {
-                        true
+            let fx0 = px as f32 - center_x;
+            let fx1 = fx0 + 1.0;
+            let dx0 = fx0 * inv_rx;
+            let dx1 = fx1 * inv_rx;
+            let dx_max = dx0.abs().max(dx1.abs());
+            let dx_min = if fx0 <= 0.0 && fx1 >= 0.0 {
+                0.0
+            } else {
+                dx0.abs().min(dx1.abs())
+            };
+            let min_r2 = dx_min * dx_min + dy_min_sq;
+            if min_r2 > 1.0 {
+                continue;
+            }
+            let max_r2 = dx_max * dx_max + dy_max_sq;
+            let coverage = if max_r2 <= 1.0 {
+                if filled {
+                    1.0
+                } else if let Some((iix, iiy)) = inner_inv {
+                    let idx0 = fx0 * iix;
+                    let idx1 = fx1 * iix;
+                    let idy0 = fy0 * iiy;
+                    let idy1 = fy1 * iiy;
+                    let idx_max = idx0.abs().max(idx1.abs());
+                    let idy_max = idy0.abs().max(idy1.abs());
+                    let idx_min = if fx0 <= 0.0 && fx1 >= 0.0 {
+                        0.0
                     } else {
-                        match inner {
-                            None => false,
-                            Some((inner_x, inner_y)) => {
-                                let idx = (fx - center_x) / inner_x;
-                                let idy = (fy - center_y) / inner_y;
-                                idx * idx + idy * idy > 1.0
+                        idx0.abs().min(idx1.abs())
+                    };
+                    let idy_min = if fy0 <= 0.0 && fy1 >= 0.0 {
+                        0.0
+                    } else {
+                        idy0.abs().min(idy1.abs())
+                    };
+                    if idx_max * idx_max + idy_max * idy_max <= 1.0 {
+                        // Completely inside inner hole.
+                        continue;
+                    } else if idx_min * idx_min + idy_min * idy_min > 1.0 {
+                        // Completely inside stroke ring.
+                        1.0
+                    } else {
+                        let mut hits = 0u32;
+                        for sample_y in 0..SAMPLES {
+                            let fy = fy0 + (sample_y as f32 + 0.5) * INV_SAMPLES;
+                            let idy = fy * iiy;
+                            let idy_sq = idy * idy;
+                            for sample_x in 0..SAMPLES {
+                                let fx = fx0 + (sample_x as f32 + 0.5) * INV_SAMPLES;
+                                let idx = fx * iix;
+                                if idx * idx + idy_sq > 1.0 {
+                                    hits += 1;
+                                }
                             }
                         }
-                    };
-                    if covered {
-                        hits += 1;
+                        hits as f32 * INV_TOTAL
+                    }
+                } else {
+                    continue;
+                }
+            } else {
+                let mut hits = 0u32;
+                for sample_y in 0..SAMPLES {
+                    let fy = fy0 + (sample_y as f32 + 0.5) * INV_SAMPLES;
+                    let dy = fy * inv_ry;
+                    let dy_sq = dy * dy;
+                    for sample_x in 0..SAMPLES {
+                        let fx = fx0 + (sample_x as f32 + 0.5) * INV_SAMPLES;
+                        let dx = fx * inv_rx;
+                        if dx * dx + dy_sq > 1.0 {
+                            continue;
+                        }
+                        let covered = if filled {
+                            true
+                        } else if let Some((iix, iiy)) = inner_inv {
+                            let idx = fx * iix;
+                            let idy = fy * iiy;
+                            idx * idx + idy * idy > 1.0
+                        } else {
+                            false
+                        };
+                        if covered {
+                            hits += 1;
+                        }
                     }
                 }
-            }
-            let coverage = hits as f32 / (SAMPLES * SAMPLES) as f32;
+                if hits == 0 {
+                    continue;
+                }
+                hits as f32 * INV_TOTAL
+            };
             paint_pixel_slice(
                 pixels,
                 surface_width,

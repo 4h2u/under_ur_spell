@@ -688,79 +688,9 @@ fn composite_over(
         return;
     }
     let src_px = source.pixels();
-    let full_opacity = opacity >= 1.0;
-    let is_normal = blend_mode == BlendMode::Normal;
-    let opaque_normal = is_normal && full_opacity;
     crate::parallel::par_rows_mut(destination.pixels_mut(), w, h, |y, dst_row| {
         let src_row = &src_px[y * w..(y + 1) * w];
-        match greyout {
-            None if opaque_normal => {
-                for (dst, &src) in dst_row.iter_mut().zip(src_row) {
-                    if src.a == 0 {
-                        continue;
-                    }
-                    if src.a == 255 || dst.a == 0 {
-                        *dst = src;
-                    } else {
-                        *dst = blend_over(*dst, src, BlendMode::Normal, 1.0);
-                    }
-                }
-            }
-            None if is_normal => {
-                for (dst, &src) in dst_row.iter_mut().zip(src_row) {
-                    if src.a == 0 {
-                        continue;
-                    }
-                    if dst.a == 0 {
-                        let out_a = ((f32::from(src.a) * (1.0 / 255.0)) * opacity * 255.0).round() as u8;
-                        *dst = Rgba8::new(src.r, src.g, src.b, out_a);
-                    } else {
-                        *dst = blend_over(*dst, src, BlendMode::Normal, opacity);
-                    }
-                }
-            }
-            None if full_opacity => {
-                for (dst, &src) in dst_row.iter_mut().zip(src_row) {
-                    if src.a == 0 {
-                        continue;
-                    }
-                    if dst.a == 0 {
-                        *dst = src;
-                    } else {
-                        *dst = blend_over(*dst, src, blend_mode, 1.0);
-                    }
-                }
-            }
-            None => {
-                for (dst, &src) in dst_row.iter_mut().zip(src_row) {
-                    if src.a == 0 {
-                        continue;
-                    }
-                    if dst.a == 0 {
-                        let out_a = ((f32::from(src.a) * (1.0 / 255.0)) * opacity * 255.0).round() as u8;
-                        *dst = Rgba8::new(src.r, src.g, src.b, out_a);
-                    } else {
-                        *dst = blend_over(*dst, src, blend_mode, opacity);
-                    }
-                }
-            }
-            Some(color) => {
-                for (dst, &raw_src) in dst_row.iter_mut().zip(src_row) {
-                    if raw_src.a == 0 {
-                        continue;
-                    }
-                    let src = crate::blend::greyout_pixel(raw_src, color);
-                    if (opaque_normal && src.a == 255) || (full_opacity && dst.a == 0) {
-                        *dst = src;
-                    } else if dst.a == 0 {
-                        let out_a = ((f32::from(src.a) * (1.0 / 255.0)) * opacity * 255.0).round() as u8;
-                        *dst = Rgba8::new(src.r, src.g, src.b, out_a);
-                    } else {
-                        *dst = blend_over(*dst, src, blend_mode, opacity);
-                    }
-                }
-            }
-        }
+        crate::blend::blend_row(dst_row, src_row, blend_mode, opacity, greyout);
     });
 }
 
@@ -1081,44 +1011,48 @@ fn push_u64(out: &mut Vec<u8>, value: u64) {
 /// `next_layer_id`, the recursive layer tree (id, name, visible flag, group
 /// flag, opacity, blend mode, surface pixels, children), and the optional
 /// selection mask and bytes. `decode_snapshot` is its strict inverse.
-pub fn encode_snapshot(snapshot: &DocumentSnapshot) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(&SNAPSHOT_CODEC_MAGIC);
-    out.push(SNAPSHOT_CODEC_VERSION);
-    push_u32(&mut out, snapshot.width);
-    push_u32(&mut out, snapshot.height);
-    push_u64(&mut out, snapshot.next_layer_id);
-    out.extend_from_slice(&snapshot.dpi_x.to_bits().to_le_bytes());
-    out.extend_from_slice(&snapshot.dpi_y.to_bits().to_le_bytes());
-    encode_string(&mut out, &snapshot.name);
-    push_u32(&mut out, snapshot.active_path.len() as u32);
+/// Stream a snapshot directly into any [`std::io::Write`] sink without
+/// allocating a full-document intermediate buffer (used by history compression).
+pub fn encode_snapshot_to_writer<W: std::io::Write>(
+    snapshot: &DocumentSnapshot,
+    w: &mut W,
+) -> std::io::Result<()> {
+    w.write_all(&SNAPSHOT_CODEC_MAGIC)?;
+    w.write_all(&[SNAPSHOT_CODEC_VERSION])?;
+    w.write_all(&snapshot.width.to_le_bytes())?;
+    w.write_all(&snapshot.height.to_le_bytes())?;
+    w.write_all(&snapshot.next_layer_id.to_le_bytes())?;
+    w.write_all(&snapshot.dpi_x.to_bits().to_le_bytes())?;
+    w.write_all(&snapshot.dpi_y.to_bits().to_le_bytes())?;
+    encode_string_w(w, &snapshot.name)?;
+    w.write_all(&(snapshot.active_path.len() as u32).to_le_bytes())?;
     for entry in &snapshot.active_path {
-        push_u32(&mut out, *entry as u32);
+        w.write_all(&(*entry as u32).to_le_bytes())?;
     }
-    push_u32(&mut out, snapshot.active_layer as u32);
-    push_u32(&mut out, snapshot.layers.len() as u32);
+    w.write_all(&(snapshot.active_layer as u32).to_le_bytes())?;
+    w.write_all(&(snapshot.layers.len() as u32).to_le_bytes())?;
     for layer in &snapshot.layers {
-        encode_layer(&mut out, layer);
+        encode_layer_w(w, layer)?;
     }
     match &snapshot.selection {
-        None => out.push(0),
+        None => w.write_all(&[0])?,
         Some(selection) => {
-            out.push(1);
-            push_u32(&mut out, selection.width());
-            push_u32(&mut out, selection.height());
-            out.extend_from_slice(selection.mask());
+            w.write_all(&[1])?;
+            w.write_all(&selection.width().to_le_bytes())?;
+            w.write_all(&selection.height().to_le_bytes())?;
+            w.write_all(selection.mask())?;
         }
     }
-    out
+    Ok(())
 }
 
-fn encode_string(out: &mut Vec<u8>, value: &str) {
-    push_u32(out, value.len() as u32);
-    out.extend_from_slice(value.as_bytes());
+fn encode_string_w<W: std::io::Write>(w: &mut W, value: &str) -> std::io::Result<()> {
+    w.write_all(&(value.len() as u32).to_le_bytes())?;
+    w.write_all(value.as_bytes())
 }
 
-fn encode_layer(out: &mut Vec<u8>, layer: &Layer) {
-    push_u64(out, layer.id);
+fn encode_layer_w<W: std::io::Write>(w: &mut W, layer: &Layer) -> std::io::Result<()> {
+    w.write_all(&layer.id.to_le_bytes())?;
     let mut flags = 0u8;
     if layer.visible {
         flags |= 1;
@@ -1126,20 +1060,20 @@ fn encode_layer(out: &mut Vec<u8>, layer: &Layer) {
     if layer.is_group() {
         flags |= 2;
     }
-    out.push(flags);
-    out.extend_from_slice(&layer.opacity.to_bits().to_le_bytes());
-    push_u32(out, layer.blend_mode.shader_id());
-    encode_string(out, &layer.name);
-    push_u32(out, layer.surface.width());
-    push_u32(out, layer.surface.height());
-    out.extend_from_slice(layer.surface.as_bytes());
-    out.push(u8::from(layer.mask.is_some()));
+    w.write_all(&[flags])?;
+    w.write_all(&layer.opacity.to_bits().to_le_bytes())?;
+    w.write_all(&layer.blend_mode.shader_id().to_le_bytes())?;
+    encode_string_w(w, &layer.name)?;
+    w.write_all(&layer.surface.width().to_le_bytes())?;
+    w.write_all(&layer.surface.height().to_le_bytes())?;
+    w.write_all(layer.surface.as_bytes())?;
+    w.write_all(&[u8::from(layer.mask.is_some())])?;
     if let Some(mask) = &layer.mask {
-        push_u32(out, mask.surface.width());
-        push_u32(out, mask.surface.height());
-        out.extend_from_slice(mask.surface.as_bytes());
-        out.extend_from_slice(&mask.density.to_bits().to_le_bytes());
-        out.extend_from_slice(&mask.feather.to_bits().to_le_bytes());
+        w.write_all(&mask.surface.width().to_le_bytes())?;
+        w.write_all(&mask.surface.height().to_le_bytes())?;
+        w.write_all(mask.surface.as_bytes())?;
+        w.write_all(&mask.density.to_bits().to_le_bytes())?;
+        w.write_all(&mask.feather.to_bits().to_le_bytes())?;
         let mut flags = 0u8;
         if mask.invert {
             flags |= 1;
@@ -1147,18 +1081,25 @@ fn encode_layer(out: &mut Vec<u8>, layer: &Layer) {
         if mask.enabled {
             flags |= 2;
         }
-        out.push(flags);
+        w.write_all(&[flags])?;
     }
-    out.push(u8::from(layer.adjustment.is_some()));
+    w.write_all(&[u8::from(layer.adjustment.is_some())])?;
     if let Some(spec) = layer.adjustment {
         let encoded = serde_json::to_string(&spec).expect("effect serialization");
-        encode_string(out, &encoded);
+        encode_string_w(w, &encoded)?;
     }
-    out.push(u8::from(layer.adjustment_enabled));
-    push_u32(out, layer.children.len() as u32);
+    w.write_all(&[u8::from(layer.adjustment_enabled)])?;
+    w.write_all(&(layer.children.len() as u32).to_le_bytes())?;
     for child in &layer.children {
-        encode_layer(out, child);
+        encode_layer_w(w, child)?;
     }
+    Ok(())
+}
+
+pub fn encode_snapshot(snapshot: &DocumentSnapshot) -> Vec<u8> {
+    let mut out = Vec::new();
+    let _ = encode_snapshot_to_writer(snapshot, &mut out);
+    out
 }
 
 /// Decode a snapshot produced by [`encode_snapshot`].
@@ -1273,12 +1214,13 @@ fn decode_layer(reader: &mut SnapshotReader<'_>, depth: u32, version: u8) -> Opt
         return None;
     }
     let raw = reader.take(byte_count as usize)?;
-    let pixels = raw
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|chunk| Rgba8::new(chunk[0], chunk[1], chunk[2], chunk[3]))
-        .collect::<Vec<_>>();
+    let mut pixels = vec![Rgba8::TRANSPARENT; pixel_count as usize];
+    if !raw.is_empty() {
+        // Safety: `Rgba8` is `#[repr(C)]` 4 × `u8` with align 1, and `raw.len() == pixels.len() * 4`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(raw.as_ptr(), pixels.as_mut_ptr().cast::<u8>(), raw.len());
+        }
+    }
     let surface = Surface::from_pixels(surface_width, surface_height, pixels)?;
     let mask = if version >= 2 && reader.take_u8()? != 0 {
         let width = reader.take_u32()?;
@@ -1297,12 +1239,16 @@ fn decode_layer(reader: &mut SnapshotReader<'_>, depth: u32, version: u8) -> Opt
             return None;
         }
         let bytes = reader.take(byte_count as usize)?;
-        let pixels = bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|p| Rgba8::new(p[0], p[1], p[2], p[3]))
-            .collect();
+        let mut pixels = vec![Rgba8::TRANSPARENT; (byte_count / 4) as usize];
+        if !bytes.is_empty() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    pixels.as_mut_ptr().cast::<u8>(),
+                    bytes.len(),
+                );
+            }
+        }
         let surface = Surface::from_pixels(width, height, pixels)?;
         let density = reader.take_f32()?;
         let feather = reader.take_f32()?;
@@ -2140,17 +2086,8 @@ impl Document {
         from: Point,
         to: Point,
     ) -> Option<Rect> {
-        let selection = self.selection.clone();
-        let layer = self.active_layer_mut();
-        crate::brush::paint_line_dirty(
-            &mut layer.surface,
-            selection.as_ref(),
-            color,
-            settings,
-            kind,
-            from,
-            to,
-        )
+        let (surface, selection) = self.active_layer_surface_and_selection_mut();
+        crate::brush::paint_line_dirty(surface, selection, color, settings, kind, from, to)
     }
 
     // -------------------------------------------------------- snapshot/history
@@ -2247,42 +2184,79 @@ impl Document {
         if self.layers[index].visible != self.layers[index - 1].visible {
             return false;
         }
-        let upper = self.layers[index].clone();
         let upper_surface = {
-            let mut rendered = upper.clone();
-            if rendered.is_group() {
-                rendered.surface = composite_layers(&rendered.children, self.width, self.height);
+            let upper = &self.layers[index];
+            let base = if upper.is_group() {
+                composite_layers(&upper.children, self.width, self.height)
+            } else {
+                upper.surface.clone()
+            };
+            match &upper.mask {
+                Some(mask) if mask.enabled => mask.apply(&base),
+                _ => base,
             }
-            rendered.masked_surface()
         };
-        let lower = &self.layers[index - 1];
         let lower_surface = {
-            let mut rendered = lower.clone();
-            if rendered.is_group() {
-                rendered.surface = composite_layers(&rendered.children, self.width, self.height);
+            let lower = &self.layers[index - 1];
+            let base = if lower.is_group() {
+                composite_layers(&lower.children, self.width, self.height)
+            } else {
+                lower.surface.clone()
+            };
+            match &lower.mask {
+                Some(mask) if mask.enabled => mask.apply(&base),
+                _ => base,
             }
-            rendered.masked_surface()
         };
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let lower_greyout = self.layers[index - 1]
+            .greyout
+            .then_some(self.layers[index - 1].greyout_color);
+        let upper_greyout = self.layers[index]
+            .greyout
+            .then_some(self.layers[index].greyout_color);
+        let lower_opacity = self.layers[index - 1].opacity;
+        let upper_opacity = self.layers[index].opacity;
+        let upper_mode = self.layers[index].blend_mode;
         let mut merged = Surface::transparent(self.width, self.height);
-        for (position, slot) in merged.pixels_mut().iter_mut().enumerate() {
-            let Some(lower_raw) = lower_surface.pixels().get(position).copied() else {
-                break;
-            };
-            let Some(upper_raw) = upper_surface.pixels().get(position).copied() else {
-                break;
-            };
-            let lower_pixel = if lower.greyout {
-                crate::blend::greyout_pixel(lower_raw, lower.greyout_color)
-            } else {
-                lower_raw
-            };
-            let upper_pixel = if upper.greyout {
-                crate::blend::greyout_pixel(upper_raw, upper.greyout_color)
-            } else {
-                upper_raw
-            };
-            let base = lower_pixel.scaled_alpha(lower.opacity);
-            *slot = blend_over(base, upper_pixel, upper.blend_mode, upper.opacity);
+        let low_px = lower_surface.pixels();
+        let up_px = upper_surface.pixels();
+        if low_px.len() == w * h && up_px.len() == w * h {
+            crate::parallel::par_rows_mut(merged.pixels_mut(), w, h, |y, dst_row| {
+                let lrow = &low_px[y * w..(y + 1) * w];
+                let urow = &up_px[y * w..(y + 1) * w];
+                for (dst, &lraw) in dst_row.iter_mut().zip(lrow) {
+                    if lraw.a == 0 {
+                        continue;
+                    }
+                    let lpx = match lower_greyout {
+                        Some(color) => crate::blend::greyout_pixel(lraw, color),
+                        None => lraw,
+                    };
+                    *dst = lpx.scaled_alpha(lower_opacity);
+                }
+                crate::blend::blend_row(dst_row, urow, upper_mode, upper_opacity, upper_greyout);
+            });
+        } else {
+            for (position, slot) in merged.pixels_mut().iter_mut().enumerate() {
+                let Some(lower_raw) = low_px.get(position).copied() else {
+                    break;
+                };
+                let Some(upper_raw) = up_px.get(position).copied() else {
+                    break;
+                };
+                let lower_pixel = match lower_greyout {
+                    Some(color) => crate::blend::greyout_pixel(lower_raw, color),
+                    None => lower_raw,
+                };
+                let upper_pixel = match upper_greyout {
+                    Some(color) => crate::blend::greyout_pixel(upper_raw, color),
+                    None => upper_raw,
+                };
+                let base = lower_pixel.scaled_alpha(lower_opacity);
+                *slot = blend_over(base, upper_pixel, upper_mode, upper_opacity);
+            }
         }
         let lower = &mut self.layers[index - 1];
         lower.surface = merged;

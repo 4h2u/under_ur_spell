@@ -518,6 +518,84 @@ pub fn blend_over(base: Rgba8, src: Rgba8, mode: BlendMode, opacity: f32) -> Rgb
     Rgba8::from_f32(blend_over_f32(base.to_f32(), src.to_f32(), mode, opacity))
 }
 
+/// Composite one contiguous row of `src` over `dst`, hoisting `mode`, `opacity`,
+/// and `greyout` checks outside the inner pixel loop.
+pub fn blend_row(
+    dst_row: &mut [Rgba8],
+    src_row: &[Rgba8],
+    mode: BlendMode,
+    opacity: f32,
+    greyout: Option<[u8; 3]>,
+) {
+    if !opacity.is_finite() || opacity <= 0.0 {
+        return;
+    }
+    let opacity = opacity.min(1.0);
+    if mode == BlendMode::Normal && greyout.is_none() {
+        if opacity >= 1.0 {
+            for (dst, &src) in dst_row.iter_mut().zip(src_row) {
+                if src.a == 0 {
+                    continue;
+                }
+                if src.a == 255 || dst.a == 0 {
+                    *dst = src;
+                } else {
+                    *dst = NormalBlendSrc::new(src).blend_over(*dst, 1.0);
+                }
+            }
+        } else {
+            for (dst, &src) in dst_row.iter_mut().zip(src_row) {
+                if src.a == 0 {
+                    continue;
+                }
+                *dst = NormalBlendSrc::new(src).blend_over(*dst, opacity);
+            }
+        }
+        return;
+    }
+    match greyout {
+        None => {
+            for (dst, &src) in dst_row.iter_mut().zip(src_row) {
+                if src.a == 0 {
+                    continue;
+                }
+                if dst.a == 0 {
+                    let a = (f32::from(src.a) * opacity + 0.5).min(255.0) as u8;
+                    *dst = if a == 0 {
+                        Rgba8::TRANSPARENT
+                    } else {
+                        Rgba8::new(src.r, src.g, src.b, a)
+                    };
+                    continue;
+                }
+                *dst = Rgba8::from_f32(blend_over_f32(dst.to_f32(), src.to_f32(), mode, opacity));
+            }
+        }
+        Some(color) => {
+            for (dst, &raw_src) in dst_row.iter_mut().zip(src_row) {
+                if raw_src.a == 0 {
+                    continue;
+                }
+                let src = greyout_pixel(raw_src, color);
+                if dst.a == 0 {
+                    let a = (f32::from(src.a) * opacity + 0.5).min(255.0) as u8;
+                    *dst = if a == 0 {
+                        Rgba8::TRANSPARENT
+                    } else {
+                        Rgba8::new(src.r, src.g, src.b, a)
+                    };
+                    continue;
+                }
+                *dst = if mode == BlendMode::Normal {
+                    NormalBlendSrc::new(src).blend_over(*dst, opacity)
+                } else {
+                    Rgba8::from_f32(blend_over_f32(dst.to_f32(), src.to_f32(), mode, opacity))
+                };
+            }
+        }
+    }
+}
+
 /// Applies non-destructive layer greyout to a single straight-alpha RGBA8 pixel.
 ///
 /// Exact integer Rec.601 luma + 65% `color` / 35% luma blend shared with the

@@ -919,42 +919,73 @@ impl Selection {
         let kernel = gaussian_kernel(radius);
         let width = self.width as usize;
         let height = self.height as usize;
+        let k_len = kernel.len();
+        let k_rad = k_len.saturating_sub(1);
 
-        // Horizontal pass into f32 scratch, no intermediate u8 rounding.
+        // Horizontal pass into f32 scratch in [0, 255] scale (no per-tap / 255.0).
         let mut temp = vec![0.0f32; width * height];
         let src_mask = &self.mask;
         crate::parallel::par_rows_mut(&mut temp, width, height, |y, row_out| {
-            let row = y * width;
-            for (x, slot) in row_out.iter_mut().enumerate() {
-                let mut acc = 0.0f32;
-                for (k, &weight) in kernel.iter().enumerate() {
-                    let x0 = edge_index(x as i64 - k as i64, width);
-                    acc += f32::from(src_mask[row + x0]) / 255.0 * weight;
-                    if k > 0 {
-                        let x1 = edge_index(x as i64 + k as i64, width);
-                        acc += f32::from(src_mask[row + x1]) / 255.0 * weight;
-                    }
+            let srow = &src_mask[y * width..(y + 1) * width];
+            let k0 = kernel[0];
+            let left_end = k_rad.min(width);
+            let right_start = width.saturating_sub(k_rad).max(left_end);
+
+            // Left border
+            for x in 0..left_end {
+                let mut acc = f32::from(srow[x]) * k0;
+                let xi = x as i64;
+                for (k, &w) in kernel.iter().enumerate().skip(1) {
+                    let x0 = edge_index(xi - k as i64, width);
+                    let x1 = edge_index(xi + k as i64, width);
+                    acc += (f32::from(srow[x0]) + f32::from(srow[x1])) * w;
                 }
-                *slot = acc;
+                row_out[x] = acc;
+            }
+            // Branch-free interior
+            for x in left_end..right_start {
+                let mut acc = f32::from(srow[x]) * k0;
+                for (k, &w) in kernel.iter().enumerate().skip(1) {
+                    acc += (f32::from(srow[x - k]) + f32::from(srow[x + k])) * w;
+                }
+                row_out[x] = acc;
+            }
+            // Right border
+            for x in right_start..width {
+                let mut acc = f32::from(srow[x]) * k0;
+                let xi = x as i64;
+                for (k, &w) in kernel.iter().enumerate().skip(1) {
+                    let x0 = edge_index(xi - k as i64, width);
+                    let x1 = edge_index(xi + k as i64, width);
+                    acc += (f32::from(srow[x0]) + f32::from(srow[x1])) * w;
+                }
+                row_out[x] = acc;
             }
         });
 
-        // Vertical pass, then quantize back to 8-bit coverage.
+        // Loop-interchanged vertical pass (outer y, inner k, inner x) for L1 locality + auto-vec.
         let mut out = Selection::empty(self.width, self.height);
         let out_mask = Arc::make_mut(&mut out.mask);
         let temp_ref = &temp;
+        let k0 = kernel[0];
         crate::parallel::par_rows_mut(out_mask, width, height, |y, row_out| {
-            for (x, slot) in row_out.iter_mut().enumerate() {
-                let mut acc = 0.0f32;
-                for (k, &weight) in kernel.iter().enumerate() {
-                    let y0 = edge_index(y as i64 - k as i64, height);
-                    acc += temp_ref[y0 * width + x] * weight;
-                    if k > 0 {
-                        let y1 = edge_index(y as i64 + k as i64, height);
-                        acc += temp_ref[y1 * width + x] * weight;
-                    }
+            let mut acc_row = vec![0.0f32; width];
+            let center = &temp_ref[y * width..(y + 1) * width];
+            for (d, &s) in acc_row.iter_mut().zip(center) {
+                *d = s * k0;
+            }
+            let yi = y as i64;
+            for (k, &w) in kernel.iter().enumerate().skip(1) {
+                let r0 = edge_index(yi - k as i64, height) * width;
+                let r1 = edge_index(yi + k as i64, height) * width;
+                let s0 = &temp_ref[r0..r0 + width];
+                let s1 = &temp_ref[r1..r1 + width];
+                for x in 0..width {
+                    acc_row[x] += (s0[x] + s1[x]) * w;
                 }
-                *slot = (acc.clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+            for (dst, &v) in row_out.iter_mut().zip(&acc_row) {
+                *dst = v.clamp(0.0, 255.0).round() as u8;
             }
         });
         out
@@ -966,7 +997,7 @@ impl Selection {
 
     /// Expand (dilate) the selection outward by `radius` pixels using a circular kernel.
     /// Uses $O(W \cdot H)$ 2-pass Euclidean Distance Transform for binary masks and
-    /// multi-core parallel execution for soft/feathered masks.
+    /// chord-decomposed $O(W \cdot H \cdot R)$ parallel monotonic-deque pass for soft masks.
     pub fn grow(&self, radius: u32) -> Selection {
         let r = radius.min(256) as i32;
         if r == 0 || self.width == 0 || self.height == 0 || self.is_empty() {
@@ -986,33 +1017,14 @@ impl Selection {
                 .collect();
             return Selection::from_mask(self.width, self.height, out).expect("dimensions match");
         }
-        let mut out = vec![0u8; w * h];
-        let offsets = circular_kernel_offsets(r);
-        crate::parallel::par_rows_mut(&mut out, w, h, |y, row_out| {
-            for x in 0..w {
-                let mut best = 0u8;
-                for &(dx, dy) in &offsets {
-                    let nx = x as i32 + dx;
-                    let ny = y as i32 + dy;
-                    if nx >= 0 && ny >= 0 && (nx as usize) < w && (ny as usize) < h {
-                        let v = src[ny as usize * w + nx as usize];
-                        if v > best {
-                            best = v;
-                            if best == 255 {
-                                break;
-                            }
-                        }
-                    }
-                }
-                row_out[x] = best;
-            }
-        });
+        let out = circular_morph_soft(src, w, h, r, true);
         Selection::from_mask(self.width, self.height, out).expect("dimensions match")
     }
 
     /// Contract (erode) the selection inward by `radius` pixels using a circular kernel.
     /// Pixels outside the canvas are treated as unselected (`0`).
-    /// Uses $O(W \cdot H)$ 2-pass EDT for binary masks and multi-core parallel execution for soft masks.
+    /// Uses $O(W \cdot H)$ 2-pass EDT for binary masks and chord-decomposed $O(W \cdot H \cdot R)$
+    /// parallel monotonic-deque pass for soft masks.
     pub fn shrink(&self, radius: u32) -> Selection {
         let r = radius.min(256) as i32;
         if r == 0 || self.width == 0 || self.height == 0 || self.is_empty() {
@@ -1028,47 +1040,28 @@ impl Selection {
             let ph = h + 2;
             let mut bg = vec![true; pw * ph];
             for y in 0..h {
-                for x in 0..w {
-                    if src[y * w + x] == 255 {
-                        bg[(y + 1) * pw + (x + 1)] = false;
+                let srow = &src[y * w..(y + 1) * w];
+                let drow = &mut bg[(y + 1) * pw + 1..(y + 1) * pw + 1 + w];
+                for (d, &s) in drow.iter_mut().zip(srow) {
+                    if s == 255 {
+                        *d = false;
                     }
                 }
             }
             let dist_sq = crate::parallel::euclidean_distance_sq_2d(&bg, pw, ph);
             let r2 = (r as f32) * (r as f32) + 1e-3;
             let mut out = vec![0u8; w * h];
-            for y in 0..h {
-                for x in 0..w {
-                    if dist_sq[(y + 1) * pw + (x + 1)] > r2 {
-                        out[y * w + x] = 255;
+            crate::parallel::par_rows_mut(&mut out, w, h, |y, row_out| {
+                let drow = &dist_sq[(y + 1) * pw + 1..(y + 1) * pw + 1 + w];
+                for (dst, &d2) in row_out.iter_mut().zip(drow) {
+                    if d2 > r2 {
+                        *dst = 255;
                     }
                 }
-            }
+            });
             return Selection::from_mask(self.width, self.height, out).expect("dimensions match");
         }
-        let mut out = vec![0u8; w * h];
-        let offsets = circular_kernel_offsets(r);
-        crate::parallel::par_rows_mut(&mut out, w, h, |y, row_out| {
-            for x in 0..w {
-                let mut least = 255u8;
-                for &(dx, dy) in &offsets {
-                    let nx = x as i32 + dx;
-                    let ny = y as i32 + dy;
-                    let v = if nx >= 0 && ny >= 0 && (nx as usize) < w && (ny as usize) < h {
-                        src[ny as usize * w + nx as usize]
-                    } else {
-                        0
-                    };
-                    if v < least {
-                        least = v;
-                        if least == 0 {
-                            break;
-                        }
-                    }
-                }
-                row_out[x] = least;
-            }
-        });
+        let out = circular_morph_soft(src, w, h, r, false);
         Selection::from_mask(self.width, self.height, out).expect("dimensions match")
     }
 
@@ -1350,41 +1343,183 @@ fn circular_kernel_offsets(r: i32) -> Vec<(i32, i32)> {
     offsets
 }
 
-/// Fast $O(N)$ separable box mean over a `w × h` slice with radius `r` (clamped
-/// window at image borders), using `f64` prefix sums to avoid catastrophic
-/// cancellation on large images.
+/// Chord-decomposed O(W·H·R) circular morphology for soft/feathered masks using a
+/// per-row monotonic deque over each distinct chord half-width. Reuses a single
+/// `W × H` scratch buffer (`2 * W * H` total memory including `out`).
+/// For `dilate == true`, out-of-bounds pixels are ignored; for `dilate == false`,
+/// out-of-bounds pixels are treated as `0`.
+fn circular_morph_soft(src: &[u8], w: usize, h: usize, r: i32, dilate: bool) -> Vec<u8> {
+    let r2 = r * r;
+    // Group dy offsets (in -r..=r) by their chord half-width `hw` (at most 2 dys per hw: -dy, +dy).
+    let mut groups: std::collections::BTreeMap<usize, Vec<i32>> = std::collections::BTreeMap::new();
+    for dy in -r..=r {
+        let hw = ((r2 - dy * dy) as f64).sqrt().floor() as usize;
+        groups.entry(hw).or_default().push(dy);
+    }
+
+    let n = w * h;
+    let init_val = if dilate { 0u8 } else { 255u8 };
+    let mut out = vec![init_val; n];
+    let mut horiz = vec![init_val; n];
+
+    for (hw, dys) in groups {
+        let plane: &[u8] = if hw == 0 {
+            src
+        } else {
+            // Horizontal sliding max/min via monotonic deque into the single reused `horiz` buffer.
+            crate::parallel::par_rows_mut(&mut horiz, w, h, |y, drow| {
+                let srow = &src[y * w..(y + 1) * w];
+                let mut dq: std::collections::VecDeque<(usize, u8)> =
+                    std::collections::VecDeque::with_capacity((2 * hw + 1).min(w));
+                let seed_end = hw.min(w.saturating_sub(1));
+                for x in 0..=seed_end {
+                    let v = srow[x];
+                    if dilate {
+                        while dq.back().is_some_and(|&(_, bv)| bv <= v) {
+                            dq.pop_back();
+                        }
+                    } else {
+                        while dq.back().is_some_and(|&(_, bv)| bv >= v) {
+                            dq.pop_back();
+                        }
+                    }
+                    dq.push_back((x, v));
+                }
+                for x in 0..w {
+                    let right = x + hw;
+                    if right > seed_end && right < w {
+                        let v = srow[right];
+                        if dilate {
+                            while dq.back().is_some_and(|&(_, bv)| bv <= v) {
+                                dq.pop_back();
+                            }
+                        } else {
+                            while dq.back().is_some_and(|&(_, bv)| bv >= v) {
+                                dq.pop_back();
+                            }
+                        }
+                        dq.push_back((right, v));
+                    }
+                    let lo = x.saturating_sub(hw);
+                    while dq.front().is_some_and(|&(fx, _)| fx < lo) {
+                        dq.pop_front();
+                    }
+                    let mut val = dq.front().expect("non-empty window").1;
+                    if !dilate && (x < hw || x + hw >= w) {
+                        val = 0;
+                    }
+                    drow[x] = val;
+                }
+            });
+            &horiz
+        };
+
+        // Fold all `dy` offsets sharing this chord half-width into `out` (row-major).
+        crate::parallel::par_rows_mut(&mut out, w, h, |y, row_out| {
+            for &dy in &dys {
+                let ny = y as i32 + dy;
+                if ny < 0 || ny >= h as i32 {
+                    if !dilate {
+                        row_out.fill(0);
+                        break;
+                    }
+                    continue;
+                }
+                let hrow = &plane[ny as usize * w..][..w];
+                if dilate {
+                    for (d, &v) in row_out.iter_mut().zip(hrow) {
+                        if v > *d {
+                            *d = v;
+                        }
+                    }
+                } else {
+                    for (d, &v) in row_out.iter_mut().zip(hrow) {
+                        if v < *d {
+                            *d = v;
+                        }
+                    }
+                }
+            }
+        });
+    }
+    out
+}
+
+/// Fast $O(N)$ parallel separable box mean over a `w × h` slice with radius `r`
+/// (clamped window at image borders), using row-major sliding windows and `f64`
+/// accumulators to avoid catastrophic cancellation on large images.
 fn box_mean_f32(src: &[f32], dst: &mut [f32], tmp: &mut [f32], w: usize, h: usize, r: usize) {
     if w == 0 || h == 0 {
         return;
     }
-    let mut prefix = vec![0.0f64; w.max(h) + 1];
 
-    // Horizontal pass: src -> tmp
-    for y in 0..h {
-        let row = y * w;
-        prefix[0] = 0.0;
-        for x in 0..w {
-            prefix[x + 1] = prefix[x] + src[row + x] as f64;
+    // Horizontal pass: parallel row-major sliding window (src -> tmp)
+    crate::parallel::par_rows_mut(tmp, w, h, |y, trow| {
+        let srow = &src[y * w..(y + 1) * w];
+        let mut sum = 0.0f64;
+        let init_end = (r + 1).min(w);
+        for &v in &srow[..init_end] {
+            sum += f64::from(v);
         }
-        for x in 0..w {
+        trow[0] = (sum / init_end as f64) as f32;
+        for x in 1..w {
+            let add_i = x + r;
+            if add_i < w {
+                sum += f64::from(srow[add_i]);
+            }
+            if x > r {
+                sum -= f64::from(srow[x - r - 1]);
+            }
             let x0 = x.saturating_sub(r);
             let x1 = (x + r + 1).min(w);
-            tmp[row + x] = ((prefix[x1] - prefix[x0]) / (x1 - x0) as f64) as f32;
+            trow[x] = (sum / (x1 - x0) as f64) as f32;
         }
-    }
+    });
 
-    // Vertical pass: tmp -> dst
-    for x in 0..w {
-        prefix[0] = 0.0;
-        for y in 0..h {
-            prefix[y + 1] = prefix[y] + tmp[y * w + x] as f64;
+    // Vertical pass: parallel row-strip sliding column sum (tmp -> dst), row-major inside each strip!
+    let tmp_ref = &*tmp;
+    let workers = crate::parallel::worker_count(w * h, h);
+    let band_count = (workers * 2).min(h).max(1);
+    let rows_per_band = h.div_ceil(band_count);
+    crate::parallel::par_chunks_mut(dst, rows_per_band * w, |band_idx, band_out| {
+        let y_start = band_idx * rows_per_band;
+        let band_h = band_out.len() / w;
+        let mut col_sum = vec![0.0f64; w];
+        let init_y0 = y_start.saturating_sub(r);
+        let init_y1 = (y_start + r + 1).min(h);
+        for yy in init_y0..init_y1 {
+            let trow = &tmp_ref[yy * w..(yy + 1) * w];
+            for (cs, &v) in col_sum.iter_mut().zip(trow) {
+                *cs += f64::from(v);
+            }
         }
-        for y in 0..h {
+        for ly in 0..band_h {
+            let y = y_start + ly;
+            if ly > 0 {
+                let add_y = y + r;
+                if add_y < h {
+                    let trow = &tmp_ref[add_y * w..(add_y + 1) * w];
+                    for (cs, &v) in col_sum.iter_mut().zip(trow) {
+                        *cs += f64::from(v);
+                    }
+                }
+                if y > r {
+                    let sub_y = y - r - 1;
+                    let trow = &tmp_ref[sub_y * w..(sub_y + 1) * w];
+                    for (cs, &v) in col_sum.iter_mut().zip(trow) {
+                        *cs -= f64::from(v);
+                    }
+                }
+            }
             let y0 = y.saturating_sub(r);
             let y1 = (y + r + 1).min(h);
-            dst[y * w + x] = ((prefix[y1] - prefix[y0]) / (y1 - y0) as f64) as f32;
+            let inv_count = 1.0 / (y1 - y0) as f64;
+            let drow = &mut band_out[ly * w..(ly + 1) * w];
+            for (d, &cs) in drow.iter_mut().zip(&col_sum) {
+                *d = (cs * inv_count) as f32;
+            }
         }
-    }
+    });
 }
 
 /// Select all pixels across `surface` whose maximum per-channel distance
@@ -1395,17 +1530,16 @@ pub fn select_by_color(surface: &Surface, target: Rgba8, tolerance: u8) -> Selec
     if w == 0 || h == 0 {
         return Selection::empty(surface.width(), surface.height());
     }
-    let mask: Vec<u8> = surface
-        .pixels()
-        .iter()
-        .map(|&c| {
+    let src = surface.pixels();
+    let mut mask = vec![0u8; w * h];
+    crate::parallel::par_rows_mut(&mut mask, w, h, |y, mrow| {
+        let srow = &src[y * w..(y + 1) * w];
+        for (dst, &c) in mrow.iter_mut().zip(srow) {
             if channel_distance(c, target) <= tolerance {
-                255
-            } else {
-                0
+                *dst = 255;
             }
-        })
-        .collect();
+        }
+    });
     Selection::from_mask(surface.width(), surface.height(), mask).expect("dimensions match")
 }
 
@@ -1441,8 +1575,8 @@ fn channel_distance(a: Rgba8, b: Rgba8) -> u8 {
 ///
 /// A pixel is selected when the **maximum per-channel distance including
 /// alpha** to the seed color is `<= tolerance` (0 = exact color match).
-/// [`MagicWandOptions::Contiguous`] performs a 4-neighbour flood fill from the
-/// seed; [`MagicWandOptions::Global`] selects every matching pixel. An
+/// [`MagicWandOptions::Contiguous`] performs a 4-neighbour scanline flood fill from the
+/// seed; [`MagicWandOptions::Global`] selects every matching pixel in parallel. An
 /// out-of-bounds seed or an empty surface yields an empty selection.
 pub fn magic_wand(
     surface: &Surface,
@@ -1452,51 +1586,61 @@ pub fn magic_wand(
 ) -> Selection {
     let width = surface.width() as usize;
     let height = surface.height() as usize;
-    let mut mask = vec![0u8; width.saturating_mul(height)];
     if width == 0 || height == 0 {
         return Selection::empty(surface.width(), surface.height());
     }
     let Some(reference) = surface.get(seed) else {
         return Selection::empty(surface.width(), surface.height());
     };
+    let pixels = surface.pixels();
     let matches = |color: Rgba8| channel_distance(color, reference) <= tolerance;
+    let mut mask = vec![0u8; width.saturating_mul(height)];
 
     match options {
         MagicWandOptions::Global => {
-            for (index, color) in surface.pixels().iter().enumerate() {
-                if matches(*color) {
-                    mask[index] = 255;
+            crate::parallel::par_rows_mut(&mut mask, width, height, |y, mrow| {
+                let srow = &pixels[y * width..(y + 1) * width];
+                for (dst, &color) in mrow.iter_mut().zip(srow) {
+                    if matches(color) {
+                        *dst = 255;
+                    }
                 }
-            }
+            });
         }
         MagicWandOptions::Contiguous => {
-            let seed_x = seed.x as usize;
-            let seed_y = seed.y as usize;
-            let mut visited = vec![false; width * height];
-            let mut stack = vec![seed_y * width + seed_x];
-            visited[seed_y * width + seed_x] = true;
-            while let Some(index) = stack.pop() {
-                mask[index] = 255;
-                let x = index % width;
-                let y = index / width;
-                let push = |nx: usize, ny: usize, visited: &mut [bool], stack: &mut Vec<usize>| {
-                    let next = ny * width + nx;
-                    if !visited[next] && matches(surface.pixels()[next]) {
-                        visited[next] = true;
-                        stack.push(next);
+            // Scanline 4-neighbour flood fill: `mask[idx] == 255` doubles as visited flag.
+            let mut stack: Vec<(usize, usize, usize)> = Vec::new();
+            stack.push((seed.x as usize, seed.x as usize, seed.y as usize));
+            while let Some((lx, rx, y)) = stack.pop() {
+                let row = y * width;
+                let srow = &pixels[row..row + width];
+                let mut x = lx;
+                while x <= rx {
+                    if mask[row + x] != 0 || !matches(srow[x]) {
+                        x += 1;
+                        continue;
                     }
-                };
-                if x > 0 {
-                    push(x - 1, y, &mut visited, &mut stack);
-                }
-                if x + 1 < width {
-                    push(x + 1, y, &mut visited, &mut stack);
-                }
-                if y > 0 {
-                    push(x, y - 1, &mut visited, &mut stack);
-                }
-                if y + 1 < height {
-                    push(x, y + 1, &mut visited, &mut stack);
+                    // Expand run left
+                    let mut left = x;
+                    while left > 0 && mask[row + left - 1] == 0 && matches(srow[left - 1]) {
+                        left -= 1;
+                    }
+                    // Expand run right
+                    let mut right = x;
+                    while right + 1 < width
+                        && mask[row + right + 1] == 0
+                        && matches(srow[right + 1])
+                    {
+                        right += 1;
+                    }
+                    mask[row + left..=row + right].fill(255);
+                    if y > 0 {
+                        stack.push((left, right, y - 1));
+                    }
+                    if y + 1 < height {
+                        stack.push((left, right, y + 1));
+                    }
+                    x = right + 1;
                 }
             }
         }

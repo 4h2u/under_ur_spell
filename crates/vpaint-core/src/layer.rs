@@ -32,20 +32,28 @@ impl LayerMask {
         if !self.enabled {
             return result;
         }
-        let mask = if self.feather > 0.0 {
-            crate::effects::gaussian_blur(&self.surface, self.feather)
+        let feathered;
+        let mask_surf = if self.feather > 0.0 {
+            feathered = crate::effects::gaussian_blur(&self.surface, self.feather);
+            &feathered
         } else {
-            self.surface.clone()
+            &self.surface
         };
         let density = if self.density.is_finite() {
             self.density.clamp(0.0, 1.0)
         } else {
             1.0
         };
+        let invert = self.invert;
+        let mut lut = [0u16; 256];
+        for (i, slot) in lut.iter_mut().enumerate() {
+            let cov = i as f32 * (1.0 / 255.0);
+            let cov = if invert { 1.0 - cov } else { cov };
+            *slot = (cov * density * 256.0).round().clamp(0.0, 256.0) as u16;
+        }
         let w = result.width() as usize;
         let h = result.height() as usize;
-        let mask_px = mask.pixels();
-        let invert = self.invert;
+        let mask_px = mask_surf.pixels();
         if w * h == mask_px.len() {
             crate::parallel::par_rows_mut(result.pixels_mut(), w, h, |y, row_out| {
                 let m_row = &mask_px[y * w..(y + 1) * w];
@@ -53,16 +61,14 @@ impl LayerMask {
                     if pixel.a == 0 {
                         continue;
                     }
-                    let coverage = f32::from(m.a) / 255.0;
-                    let coverage = if invert { 1.0 - coverage } else { coverage };
-                    pixel.a = (f32::from(pixel.a) * coverage * density).round() as u8;
+                    let factor = u32::from(lut[m.a as usize]);
+                    pixel.a = ((u32::from(pixel.a) * factor + 128) >> 8).min(255) as u8;
                 }
             });
         } else {
             for (pixel, mask) in result.pixels_mut().iter_mut().zip(mask_px) {
-                let coverage = f32::from(mask.a) / 255.0;
-                let coverage = if invert { 1.0 - coverage } else { coverage };
-                pixel.a = (f32::from(pixel.a) * coverage * density).round() as u8;
+                let factor = u32::from(lut[mask.a as usize]);
+                pixel.a = ((u32::from(pixel.a) * factor + 128) >> 8).min(255) as u8;
             }
         }
         result
@@ -175,6 +181,27 @@ pub struct Layer {
 }
 
 impl Layer {
+    /// Clone this layer's metadata, surface handle, mask, and adjustment
+    /// without cloning its `children` subtree.
+    pub(crate) fn shallow_clone(&self) -> Self {
+        Self {
+            id: self.id,
+            name: self.name.clone(),
+            visible: self.visible,
+            opacity: self.opacity,
+            blend_mode: self.blend_mode,
+            alpha_lock: self.alpha_lock,
+            greyout: self.greyout,
+            greyout_color: self.greyout_color,
+            surface: self.surface.clone(),
+            mask: self.mask.clone(),
+            adjustment: self.adjustment,
+            adjustment_enabled: self.adjustment_enabled,
+            children: Vec::new(),
+            group: self.group,
+        }
+    }
+
     pub fn render_revision(&self) -> LayerRevision {
         if self.is_group() {
             return LayerRevision::Group(
