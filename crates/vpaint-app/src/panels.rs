@@ -3644,19 +3644,10 @@ impl super::app::EditorApp {
             // `ui.set_max_width(stored.width)` here: that forces content to
             // the outer width, making the outer rect grow by the frame margin
             // every frame.
-            let frame_margin = ctx.style().spacing.window_margin.sum();
             let window_frame = egui::Frame::window(&ctx.style());
             let window_chrome = window_frame.total_margin().sum();
             let heading_width_id = egui::Id::new("vpaint_floating_heading_width");
             let tool_scale = self.ui_font_size.clamp(12.0, 30.0) / 18.0;
-            let default_inner = egui::vec2(
-                (stored.width - frame_margin.x).max(if panel == crate::app::PanelKind::Tools {
-                    26.0 * tool_scale
-                } else {
-                    120.0
-                }),
-                (stored.height - frame_margin.y).max(80.0),
-            );
             let compact_tools = panel == crate::app::PanelKind::Tools;
             let manual_tools_size = if compact_tools {
                 self.floating_tools_manual_size
@@ -3721,9 +3712,36 @@ impl super::app::EditorApp {
                     });
             }
             let default_inner = if compact_tools {
-                egui::vec2(compact_inner_width, compact_auto_height)
+                let width = if manual_tools_size[0] {
+                    (stored.width - window_chrome.x).max(compact_inner_width)
+                } else {
+                    compact_inner_width
+                };
+                let height = if manual_tools_size[1] {
+                    (stored.height - title_inner_height - window_chrome.y).max(80.0)
+                } else if manual_tools_size[0] {
+                    let cell = 26.0 * tool_scale;
+                    let gap = 6.0 * tool_scale;
+                    let cols = (((width + gap) / (cell + gap)).floor() as usize)
+                        .max(2)
+                        .min(Tool::COUNT);
+                    let rows = Tool::COUNT.div_ceil(cols) as f32;
+                    let grid = rows * cell + (rows - 1.0) * gap;
+                    let zoom = ctx
+                        .data(|data| data.get_temp::<f32>(egui::Id::new("vpaint_tools_zoom_height")))
+                        .unwrap_or(22.0 * tool_scale);
+                    let item_spacing_y = ctx.style().spacing.item_spacing.y;
+                    let sep_height = 6.0_f32.max(item_spacing_y);
+                    (grid + zoom + sep_height + 2.0 * item_spacing_y).min(compact_viewport_cap)
+                } else {
+                    compact_auto_height
+                };
+                egui::vec2(width, height)
             } else {
-                default_inner
+                egui::vec2(
+                    (stored.width - window_chrome.x).max(120.0),
+                    (stored.height - title_inner_height - window_chrome.y).max(80.0),
+                )
             };
             let auto_scroll_panel = matches!(
                 panel,
@@ -3803,10 +3821,8 @@ impl super::app::EditorApp {
                 } else {
                     egui::vec2(160.0, 120.0)
                 })
-                .current_pos(egui::pos2(stored.x, stored.y));
-            if !compact_tools || !manual_tools_size.iter().any(|manual| *manual) {
-                window = window.default_size(default_inner);
-            }
+                .current_pos(egui::pos2(stored.x, stored.y))
+                .default_size(default_inner);
             if panel == crate::app::PanelKind::Settings || auto_scroll_panel {
                 window = window.scroll([false, false]);
             } else if compact_tools {
@@ -14228,5 +14244,43 @@ mod tests {
         );
         assert_eq!(app.color, target);
         assert_eq!(app.color_hex_input, "#123456");
+    }
+
+    #[test]
+    fn floating_tools_and_settings_preserve_manual_size_across_restart() {
+        // Simulate a user who widened Floating Tools to ~10 columns and shrunk its
+        // height to ~230 px, then closed and reopened the app (fresh egui::Context).
+        let saved_tools = crate::settings::PanelWindowRect::new(40.0, 90.0, 390.0, 230.0);
+        let saved_settings = crate::settings::PanelWindowRect::new(500.0, 90.0, 340.0, 320.0);
+
+        for manual_size in [[true, true], [true, false]] {
+            let ctx = egui::Context::default();
+            let mut app = crate::app::EditorApp::test_new(vpaint_core::Document::new(8, 8));
+            app.window_design = crate::settings::WindowDesign::Floating;
+            app.set_all_panels_visible(false);
+            app.show_tools_panel = true;
+            app.show_side_panel = true;
+            app.floating_tools_manual_size = manual_size;
+            app.set_panel_rect(crate::app::PanelKind::Tools, saved_tools);
+            app.set_panel_rect(crate::app::PanelKind::Settings, saved_settings);
+
+            let _ = floating_tool_passes(&ctx, &mut app, 4);
+
+            let restored_tools = app.panel_rect(crate::app::PanelKind::Tools);
+            assert!(
+                (restored_tools.width - saved_tools.width).abs() <= 20.0,
+                "manual={manual_size:?}: Tools width drifted on restart: saved={saved_tools:?}, restored={restored_tools:?}"
+            );
+            assert!(
+                restored_tools.height <= 270.0,
+                "manual={manual_size:?}: Tools height regrew into huge empty box on restart: saved={saved_tools:?}, restored={restored_tools:?}"
+            );
+
+            let restored_settings = app.panel_rect(crate::app::PanelKind::Settings);
+            assert!(
+                (restored_settings.height - saved_settings.height).abs() <= 16.0,
+                "Settings height grew across restart: saved={saved_settings:?}, restored={restored_settings:?}"
+            );
+        }
     }
 }
