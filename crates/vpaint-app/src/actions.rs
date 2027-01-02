@@ -762,6 +762,7 @@ impl EditorApp {
                 format!("AI job running ({lock_label}) — cancel in the top bar before Undo.");
             return;
         }
+        self.animation_playing = false;
         self.discard_live_effect_preview();
         self.cancel_selection_preview();
         self.cancel_smart_select_session();
@@ -773,6 +774,34 @@ impl EditorApp {
         self.paste_drag = None;
         self.paste_move_pending = false;
         self.pending_crop = None;
+        if !self.history.can_undo() {
+            self.ensure_animation_frame_histories();
+            let owner = self
+                .animation_frame_histories
+                .iter()
+                .enumerate()
+                .filter(|&(idx, _)| idx != self.animation_index)
+                .filter_map(|(idx, hist)| {
+                    hist.undo_tag()
+                        .filter(|tag| self.animation_history.contains_key(tag))
+                        .map(|tag| (idx, tag))
+                })
+                .max_by_key(|&(_, tag)| tag)
+                .map(|(idx, _)| idx);
+            if let Some(owner_idx) = owner {
+                let old = self.animation_index;
+                self.sync_animation_frame();
+                std::mem::swap(&mut self.history, &mut self.animation_frame_histories[old]);
+                std::mem::swap(
+                    &mut self.history,
+                    &mut self.animation_frame_histories[owner_idx],
+                );
+                self.animation_index = owner_idx;
+                if let Some(frame) = self.animation_frames.get(owner_idx) {
+                    self.doc = frame.document.clone();
+                }
+            }
+        }
         let label = self.history.undo_label().map(str::to_owned);
         let anim_tag = self.history.undo_tag();
         let prev_depth = self.history.undo_len();
@@ -819,6 +848,7 @@ impl EditorApp {
                 format!("AI job running ({lock_label}) — cancel in the top bar before Redo.");
             return;
         }
+        self.animation_playing = false;
         self.discard_live_effect_preview();
         self.cancel_selection_preview();
         self.cancel_smart_select_session();
@@ -830,6 +860,34 @@ impl EditorApp {
         self.paste_drag = None;
         self.paste_move_pending = false;
         self.pending_crop = None;
+        if !self.history.can_redo() {
+            self.ensure_animation_frame_histories();
+            let owner = self
+                .animation_frame_histories
+                .iter()
+                .enumerate()
+                .filter(|&(idx, _)| idx != self.animation_index)
+                .filter_map(|(idx, hist)| {
+                    hist.redo_tag()
+                        .filter(|tag| self.animation_history.contains_key(tag))
+                        .map(|tag| (idx, tag))
+                })
+                .max_by_key(|&(_, tag)| tag)
+                .map(|(idx, _)| idx);
+            if let Some(owner_idx) = owner {
+                let old = self.animation_index;
+                self.sync_animation_frame();
+                std::mem::swap(&mut self.history, &mut self.animation_frame_histories[old]);
+                std::mem::swap(
+                    &mut self.history,
+                    &mut self.animation_frame_histories[owner_idx],
+                );
+                self.animation_index = owner_idx;
+                if let Some(frame) = self.animation_frames.get(owner_idx) {
+                    self.doc = frame.document.clone();
+                }
+            }
+        }
         let label = self.history.redo_label().map(str::to_owned);
         let anim_tag = self.history.redo_tag();
         self.clear_partial_upload();

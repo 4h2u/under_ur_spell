@@ -555,8 +555,11 @@ impl EditorApp {
     }
 
     pub(crate) fn prune_animation_history(&mut self) {
-        self.animation_history
-            .retain(|tag, _| self.history.has_tag(*tag));
+        let current = &self.history;
+        let per_frame = &self.animation_frame_histories;
+        self.animation_history.retain(|tag, _| {
+            current.has_tag(*tag) || per_frame.iter().any(|h| h.has_tag(*tag))
+        });
     }
 }
 

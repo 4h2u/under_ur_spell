@@ -506,6 +506,28 @@ mod tests {
 
             app.redo();
             assert_eq!(app.animation_frames.len(), expected_after);
+
+            // Simulate user previewing another frame (or pressing Play), making & undoing
+            // a local edit on that frame (triggering prune_animation_history), then pressing
+            // Ctrl+Z while still on that other frame.
+            app.animation_playing = true;
+            app.switch_animation_frame(3);
+            app.record_before_labeled("Local edit on frame 3");
+            app.doc
+                .active_layer_mut()
+                .surface
+                .fill(Rgba8::opaque(255, 0, 0));
+            app.undo(); // undoes local edit on frame 3 (must NOT prune frame 0's sweep tag!)
+            assert_eq!(app.animation_frames.len(), expected_after);
+            assert!(!app.animation_playing);
+
+            app.undo(); // must reach back to frame 0's timeline transition and remove all sweep frames!
+            assert_eq!(app.animation_frames.len(), 1);
+            assert_eq!(app.animation_index, 0);
+            assert_eq!(
+                app.doc.active_layer().surface.get(Point::new(2, 2)),
+                original_pixel
+            );
         }
     }
 }
