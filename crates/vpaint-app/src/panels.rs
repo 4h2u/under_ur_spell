@@ -322,6 +322,8 @@ fn radial_action_hotkey(action: &crate::radial::RadialAction) -> Option<String> 
         RadialAction::AddLayer => Some("Ctrl+Shift+N".to_owned()),
         RadialAction::DuplicateLayer => Some("Ctrl+Shift+D".to_owned()),
         RadialAction::DeleteLayer => Some("Ctrl+Shift+Del".to_owned()),
+        RadialAction::FlattenLayers => Some("Ctrl+Shift+F".to_owned()),
+        RadialAction::LayerProperties => Some("F4".to_owned()),
         RadialAction::SettingsDialog => Some("Alt+X".to_owned()),
         _ => None,
     }
@@ -3039,9 +3041,11 @@ impl super::app::EditorApp {
                     .unwrap_or(0);
                 self.theme =
                     crate::settings::Theme::ALL[(index + 1) % crate::settings::Theme::ALL.len()];
+                self.settings_dirty = true;
             }
             RadialAction::AccentReset => {
                 self.theme_accent = crate::settings::DEFAULT_THEME_ACCENT;
+                self.settings_dirty = true;
             }
             RadialAction::FontDialog => self.open_dialog(FileDialog::ImportFont),
             RadialAction::SettingsDialog => self.show_settings_dialog = true,
@@ -3156,6 +3160,11 @@ impl super::app::EditorApp {
                 let accent = self.accent_color();
                 let base = crate::theme::toolbar_fill(self.theme);
                 let surface = crate::theme::surface_fill(self.theme);
+                let divider = if self.theme == crate::settings::Theme::EternalBlack {
+                    accent.gamma_multiply(0.35)
+                } else {
+                    surface
+                };
                 let text = ui.visuals().text_color();
                 painter.circle_filled(center, outer, base);
                 painter.circle_filled(center, content_outer, surface);
@@ -3203,7 +3212,7 @@ impl super::app::EditorApp {
                         painter.add(egui::Shape::convex_polygon(
                             points,
                             base,
-                            egui::Stroke::new(1.0_f32, surface),
+                            egui::Stroke::new(1.0_f32, divider),
                         ));
                     }
                     if progress > 0.0 {
@@ -3350,6 +3359,13 @@ impl super::app::EditorApp {
                     }
                 }
                 painter.circle_filled(center, content_wheel.inner_radius - 2.0, surface);
+                if self.theme == crate::settings::Theme::EternalBlack {
+                    painter.circle_stroke(
+                        center,
+                        (content_wheel.inner_radius - 1.5).max(1.0),
+                        egui::Stroke::new(1.0_f32, divider),
+                    );
+                }
                 let hovered_item = hovered.and_then(|(ring, ring_index)| {
                     model
                         .items
@@ -3445,7 +3461,7 @@ impl super::app::EditorApp {
                     (outer - 0.5).max(1.0),
                     egui::Stroke::new(1.0_f32, accent.gamma_multiply(0.75)),
                 );
-                painter.circle_stroke(center, content_outer, egui::Stroke::new(1.0_f32, surface));
+                painter.circle_stroke(center, content_outer, egui::Stroke::new(1.0_f32, divider));
                 let ring_pad = 6.0_f32;
                 let in_wheel = |point: egui::Pos2| (point - center).length() <= outer + ring_pad;
                 let edge_inner = if has_titles {
@@ -3578,43 +3594,59 @@ impl super::app::EditorApp {
                     self.draw_radial_panel(ctx, panel);
                 }
             }
+            let radial_popover_frame = if self.theme == crate::settings::Theme::EternalBlack {
+                Some(
+                    egui::Frame::window(&ctx.style())
+                        .stroke(egui::Stroke::new(1.0_f32, self.accent_color().gamma_multiply(0.45))),
+                )
+            } else {
+                None
+            };
             if self.show_radial_tool_options {
                 let mut open = true;
-                egui::Window::new(format!("Tool Settings — {}", self.tool.label()))
+                let mut win = egui::Window::new(format!("Tool Settings — {}", self.tool.label()))
                     .id(egui::Id::new("vpaint_radial_tool_options"))
                     .collapsible(false)
                     .movable(true)
                     .resizable(true)
-                    .default_width(280.0)
-                    .open(&mut open)
-                    .show(ctx, |ui| {
-                        crate::theme::use_toolbar_fill(ui, self.theme);
-                        crate::theme::enlarge_panel_text(ui);
-                        egui::ScrollArea::vertical()
-                            .id_salt("vpaint_radial_tool_options_scroll")
-                            .max_height(520.0)
-                            .show(ui, |ui| {
-                                self.settings_content(ui);
-                            });
-                    });
+                    .min_size(egui::vec2(240.0, 160.0))
+                    .default_width(340.0)
+                    .open(&mut open);
+                if let Some(frame) = radial_popover_frame {
+                    win = win.frame(frame);
+                }
+                win.show(ctx, |ui| {
+                    crate::theme::use_toolbar_fill(ui, self.theme);
+                    crate::theme::enlarge_panel_text(ui);
+                    egui::ScrollArea::both()
+                        .id_salt("vpaint_radial_tool_options_scroll")
+                        .auto_shrink([false, true])
+                        .max_height((ctx.screen_rect().height() * 0.72).max(240.0))
+                        .show(ui, |ui| {
+                            self.settings_content(ui);
+                        });
+                });
                 if !open {
                     self.show_radial_tool_options = false;
                 }
             }
             if self.show_radial_color_editor {
                 let mut open = true;
-                egui::Window::new("Color Editor")
+                let mut win = egui::Window::new("Color Editor")
                     .id(egui::Id::new("vpaint_radial_color_editor"))
                     .collapsible(false)
                     .movable(true)
                     .resizable(true)
                     .auto_sized()
-                    .open(&mut open)
-                    .show(ctx, |ui| {
-                        crate::theme::use_toolbar_fill(ui, self.theme);
-                        crate::theme::enlarge_panel_text(ui);
-                        self.color_section(ui);
-                    });
+                    .open(&mut open);
+                if let Some(frame) = radial_popover_frame {
+                    win = win.frame(frame);
+                }
+                win.show(ctx, |ui| {
+                    crate::theme::use_toolbar_fill(ui, self.theme);
+                    crate::theme::enlarge_panel_text(ui);
+                    self.color_section(ui);
+                });
                 if !open {
                     self.show_radial_color_editor = false;
                 }
@@ -3820,6 +3852,12 @@ impl super::app::EditorApp {
             // egui size it to its actual content in floating mode.
             if panel == crate::app::PanelKind::Colors {
                 window = window.auto_sized();
+            }
+            if self.theme == crate::settings::Theme::EternalBlack {
+                window = window.frame(
+                    window_frame
+                        .stroke(egui::Stroke::new(1.0_f32, self.accent_color().gamma_multiply(0.45))),
+                );
             }
             let response = window.open(&mut open).show(ctx, |ui| {
                 // Auto-sized egui windows may report a screen-wide
@@ -5573,9 +5611,24 @@ impl super::app::EditorApp {
     }
 
     fn set_target_color(&mut self, target: crate::color_ui::ColorTarget, color: Rgba8) {
-        match target {
-            crate::color_ui::ColorTarget::Primary => self.color = color,
-            crate::color_ui::ColorTarget::Secondary => self.color2 = color,
+        let changed = match target {
+            crate::color_ui::ColorTarget::Primary => {
+                let c = self.color != color;
+                self.color = color;
+                c
+            }
+            crate::color_ui::ColorTarget::Secondary => {
+                let c = self.color2 != color;
+                self.color2 = color;
+                c
+            }
+        };
+        if target == self.color_target {
+            self.color_hex_input = crate::color_ui::format_hex(color);
+            self.color_hex_invalid = false;
+        }
+        if changed {
+            self.sync_live_previews_after_color_change();
         }
     }
 
@@ -5600,7 +5653,10 @@ impl super::app::EditorApp {
             ui.label("Primary:");
             let mut rgb = [self.color.r, self.color.g, self.color.b];
             if ui.color_edit_button_srgb(&mut rgb).changed() {
-                self.color = Rgba8::new(rgb[0], rgb[1], rgb[2], self.color.a);
+                self.set_target_color(
+                    crate::color_ui::ColorTarget::Primary,
+                    Rgba8::new(rgb[0], rgb[1], rgb[2], self.color.a),
+                );
             }
             let mut alpha = u32::from(self.color.a);
             crate::theme::note_slider(ui.ctx());
@@ -5608,14 +5664,20 @@ impl super::app::EditorApp {
                 .add(egui::Slider::new(&mut alpha, 0..=255).text("Alpha"))
                 .changed()
             {
-                self.color = self.color.with_alpha(alpha as u8);
+                self.set_target_color(
+                    crate::color_ui::ColorTarget::Primary,
+                    self.color.with_alpha(alpha as u8),
+                );
             }
         });
         ui.horizontal(|ui| {
             ui.label("Secondary:");
             let mut rgb = [self.color2.r, self.color2.g, self.color2.b];
             if ui.color_edit_button_srgb(&mut rgb).changed() {
-                self.color2 = Rgba8::new(rgb[0], rgb[1], rgb[2], self.color2.a);
+                self.set_target_color(
+                    crate::color_ui::ColorTarget::Secondary,
+                    Rgba8::new(rgb[0], rgb[1], rgb[2], self.color2.a),
+                );
             }
             let mut alpha = u32::from(self.color2.a);
             crate::theme::note_slider(ui.ctx());
@@ -5623,7 +5685,10 @@ impl super::app::EditorApp {
                 .add(egui::Slider::new(&mut alpha, 0..=255).text("Alpha"))
                 .changed()
             {
-                self.color2 = self.color2.with_alpha(alpha as u8);
+                self.set_target_color(
+                    crate::color_ui::ColorTarget::Secondary,
+                    self.color2.with_alpha(alpha as u8),
+                );
             }
         });
 
@@ -5718,9 +5783,15 @@ impl super::app::EditorApp {
                     let modifier =
                         ui.input(|i| i.modifiers.ctrl || i.modifiers.command || i.modifiers.shift);
                     if response.secondary_clicked() || (response.clicked() && modifier) {
-                        self.color2 = color.with_alpha(self.color2.a);
+                        self.set_target_color(
+                            crate::color_ui::ColorTarget::Secondary,
+                            color.with_alpha(self.color2.a),
+                        );
                     } else if response.clicked() {
-                        self.color = color.with_alpha(self.color.a);
+                        self.set_target_color(
+                            crate::color_ui::ColorTarget::Primary,
+                            color.with_alpha(self.color.a),
+                        );
                     }
                 }
             });
@@ -14109,5 +14180,84 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn floating_and_radial_stay_in_sync_with_eternal_black_smart_select_and_live_color() {
+        use crate::settings::{Theme, WindowDesign};
+
+        assert_eq!(
+            radial_action_hotkey(&RadialAction::Tool(Tool::SmartSelect)).as_deref(),
+            Some("Alt+S")
+        );
+        assert_eq!(
+            radial_action_hotkey(&RadialAction::FlattenLayers).as_deref(),
+            Some("Ctrl+Shift+F")
+        );
+        assert_eq!(
+            radial_action_hotkey(&RadialAction::LayerProperties).as_deref(),
+            Some("F4")
+        );
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0));
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+
+        for design in [WindowDesign::Floating, WindowDesign::Radial] {
+            let ctx = egui::Context::default();
+            let mut app = crate::app::EditorApp::test_new(vpaint_core::Document::new(32, 32));
+            app.window_design = design;
+            app.theme = Theme::EternalBlack;
+            app.select_tool(Tool::SmartSelect);
+            if design == WindowDesign::Radial {
+                app.show_radial_tool_options = true;
+                app.show_radial_color_editor = true;
+            }
+            app.apply_theme(&ctx);
+            for _ in 0..2 {
+                let _ = ctx.run(input.clone(), |ctx| {
+                    app.floating_panels(ctx);
+                });
+            }
+            if design == WindowDesign::Radial {
+                let opts_rect = ctx
+                    .memory(|m| m.area_rect(egui::Id::new("vpaint_radial_tool_options")))
+                    .expect("radial tool options rendered");
+                assert!(
+                    opts_rect.width() >= 300.0,
+                    "Radial Tool Settings should be wide enough for Smart Select controls, got {}",
+                    opts_rect.width()
+                );
+            }
+        }
+
+        // Radial color swatch selection must sync hex input and mark settings_dirty on ThemeNext/AccentReset.
+        let mut app = crate::app::EditorApp::test_new(vpaint_core::Document::new(16, 16));
+        app.window_design = WindowDesign::Radial;
+        app.settings_dirty = false;
+        app.apply_radial_action(
+            crate::app::PanelKind::Settings,
+            RadialAction::ThemeNext,
+            false,
+        );
+        assert!(app.settings_dirty);
+        app.settings_dirty = false;
+        app.apply_radial_action(
+            crate::app::PanelKind::Settings,
+            RadialAction::AccentReset,
+            false,
+        );
+        assert!(app.settings_dirty);
+
+        let target = Rgba8::opaque(0x12, 0x34, 0x56);
+        app.apply_radial_action(
+            crate::app::PanelKind::Colors,
+            RadialAction::Primary(target),
+            false,
+        );
+        assert_eq!(app.color, target);
+        assert_eq!(app.color_hex_input, "#123456");
     }
 }
