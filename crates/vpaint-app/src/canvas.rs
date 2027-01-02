@@ -2339,7 +2339,10 @@ impl EditorApp {
                 self.vector_zoom,
                 self.vector_zoom_mode,
             );
-            let enhanced_texture = if plugin_texture.is_none() && filter.is_some() {
+            let enhanced_texture = if plugin_texture.is_none()
+                && filter.is_some()
+                && !self.is_interactive_canvas_drag()
+            {
                 let ghosts_rev = if self.onion_skin {
                     self.active_onion_ghosts_revision()
                 } else {

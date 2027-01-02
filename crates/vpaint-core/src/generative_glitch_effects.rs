@@ -451,6 +451,11 @@ pub fn rutt_etra(
     // `horizon[x]` holds the highest (smallest y) scanline drawn so far at screen column x.
     // For occluded CRT mode, only draw pixels strictly above the horizon, then raise horizon.
     let mut horizon = vec![h as i32 + 100; w];
+    let mut next_horizon = if style == 0 {
+        vec![h as i32 + 100; w]
+    } else {
+        Vec::new()
+    };
     let scale_depth = depth * (h as f32 / 360.0).clamp(0.4, 3.0);
 
     let plot_pixel = |buf: &mut [Rgba8], px: i32, py: i32, col: [f32; 3], cov: f32, additive: bool| {
@@ -523,11 +528,9 @@ pub fn rutt_etra(
         }
 
         // Snapshot horizon update for this scanline so consecutive segments don't self-occlude.
-        let mut next_horizon = if style == 0 {
-            horizon.clone()
-        } else {
-            Vec::new()
-        };
+        if style == 0 {
+            next_horizon.copy_from_slice(&horizon);
+        }
 
         let additive = style != 0;
         for i in 0..proj.len().saturating_sub(1) {
@@ -580,7 +583,7 @@ pub fn rutt_etra(
             }
         }
         if style == 0 {
-            horizon = next_horizon;
+            std::mem::swap(&mut horizon, &mut next_horizon);
         }
     }
 
@@ -610,7 +613,10 @@ fn apply_audio_dsp_1d(samples: &mut [f32], dsp_mode: u8, intensity: f32, delay_s
                 let delayed = buf[idx];
                 let out = (dry + delayed * wet).clamp(-1.0, 1.0);
                 buf[idx] = (dry + delayed * feedback).clamp(-1.0, 1.0);
-                idx = (idx + 1) % delay;
+                idx += 1;
+                if idx == delay {
+                    idx = 0;
+                }
                 *s = out;
             }
         }
@@ -654,13 +660,22 @@ fn apply_audio_dsp_1d(samples: &mut [f32], dsp_mode: u8, intensity: f32, delay_s
                 let y2 = c2[i2];
                 c1[i1] = (dry + y1 * g1).clamp(-1.0, 1.0);
                 c2[i2] = (dry + y2 * g2).clamp(-1.0, 1.0);
-                i1 = (i1 + 1) % d1;
-                i2 = (i2 + 1) % d2;
+                i1 += 1;
+                if i1 == d1 {
+                    i1 = 0;
+                }
+                i2 += 1;
+                if i2 == d2 {
+                    i2 = 0;
+                }
                 let comb_sum = 0.5 * (y1 + y2);
                 let buf_a = ap[ia];
                 let ap_out = -ga * comb_sum + buf_a;
                 ap[ia] = (comb_sum + ga * ap_out).clamp(-1.0, 1.0);
-                ia = (ia + 1) % da;
+                ia += 1;
+                if ia == da {
+                    ia = 0;
+                }
                 *s = (dry * (1.0 - wet * 0.45) + ap_out * wet).clamp(-1.0, 1.0);
             }
         }
@@ -1874,22 +1889,26 @@ fn pick_cell_palette_2(cell: &[[f32; 3]], palette: &[[u8; 3]]) -> [usize; 2] {
         }
         hist[bi] += 1;
     }
-    let mut order: Vec<usize> = (0..palette.len()).collect();
-    order.sort_by(|&a, &b| hist[b].cmp(&hist[a]));
-    let top = order.len().min(6);
-    let mut best_pair = [order[0], order[1.min(order.len() - 1)]];
+    let mut order = [0usize; 16];
+    for (i, slot) in order[..palette.len()].iter_mut().enumerate() {
+        *slot = i;
+    }
+    let ord = &mut order[..palette.len()];
+    ord.sort_by(|&a, &b| hist[b].cmp(&hist[a]));
+    let top = ord.len().min(6);
+    let mut best_pair = [ord[0], ord[1.min(ord.len() - 1)]];
     let mut best_err = f32::INFINITY;
     for i in 0..top {
         for j in (i + 1)..top {
-            let a = palette[order[i]];
-            let b = palette[order[j]];
+            let a = palette[ord[i]];
+            let b = palette[ord[j]];
             let mut err = 0.0_f32;
             for &px in cell {
                 err += color_dist2(px, a).min(color_dist2(px, b));
             }
             if err < best_err {
                 best_err = err;
-                best_pair = [order[i], order[j]];
+                best_pair = [ord[i], ord[j]];
             }
         }
     }
@@ -1913,9 +1932,17 @@ fn pick_cell_palette_4(cell: &[[f32; 3]], palette: &[[u8; 3]], bg_idx: usize) ->
         }
         hist[bi] += 1;
     }
-    let mut order: Vec<usize> = (0..palette.len()).filter(|&i| i != bg_idx).collect();
-    order.sort_by(|&a, &b| hist[b].cmp(&hist[a]));
-    [bg_idx, order[0], order[1], order[2]]
+    let mut order = [0usize; 16];
+    let mut ord_len = 0usize;
+    for i in 0..palette.len() {
+        if i != bg_idx {
+            order[ord_len] = i;
+            ord_len += 1;
+        }
+    }
+    let ord = &mut order[..ord_len];
+    ord.sort_by(|&a, &b| hist[b].cmp(&hist[a]));
+    [bg_idx, ord[0], ord[1], ord[2]]
 }
 
 /// Hardware-authentic 8×8 attribute-cell dithering (C64 Hi-Res, C64 Multicolor, ZX Spectrum).
@@ -1977,28 +2004,31 @@ pub fn c64_dither(input: &Surface, mode: u8, dither: u8, dither_strength: f32) -
         for cx in 0..cells_x {
             let x0 = cx * cell_w;
             let bw = (w - x0).min(cell_w);
-            let mut cell_rgb = Vec::with_capacity(bw * bh);
+            let mut cell_rgb = [[0.0_f32; 3]; 64];
+            let mut cell_len = 0usize;
             for ly in 0..bh {
                 let srow = &src[(y0 + ly) * w..];
                 for lx in 0..bw {
                     let p = srow[x0 + lx];
-                    cell_rgb.push([f32::from(p.r), f32::from(p.g), f32::from(p.b)]);
+                    cell_rgb[cell_len] = [f32::from(p.r), f32::from(p.g), f32::from(p.b)];
+                    cell_len += 1;
                 }
             }
+            let cell_slice = &cell_rgb[..cell_len];
 
             let subset_buf: [usize; 4];
             let subset: &[usize] = if mode == 1 {
-                subset_buf = pick_cell_palette_4(&cell_rgb, palette, global_bg);
+                subset_buf = pick_cell_palette_4(cell_slice, palette, global_bg);
                 &subset_buf[..4]
             } else {
-                let pair = pick_cell_palette_2(&cell_rgb, palette);
+                let pair = pick_cell_palette_2(cell_slice, palette);
                 subset_buf = [pair[0], pair[1], 0, 0];
                 &subset_buf[..2]
             };
 
             if dither == 1 {
                 // Floyd-Steinberg error diffusion restricted cleanly to this cell
-                let mut err_buf = cell_rgb;
+                let err_buf = &mut cell_rgb[..cell_len];
                 let step_x = if mode == 1 { 2usize } else { 1usize };
                 for ly in 0..bh {
                     let mut lx = 0usize;

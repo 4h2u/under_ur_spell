@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Straight-alpha 8-bit sRGB color. The GPU compositor uses the same layout.
-#[repr(C)]
+#[repr(C, align(4))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Rgba8 {
     pub r: u8,
@@ -36,17 +36,20 @@ impl Rgba8 {
 
     /// Normalized straight-alpha `[r, g, b, a]` in `[0, 1]`. The alpha channel is
     /// *not* premultiplied into the color channels.
+    #[inline]
     pub fn to_f32(self) -> [f32; 4] {
+        const INV_255: f32 = 1.0 / 255.0;
         [
-            self.r as f32 / 255.0,
-            self.g as f32 / 255.0,
-            self.b as f32 / 255.0,
-            self.a as f32 / 255.0,
+            self.r as f32 * INV_255,
+            self.g as f32 * INV_255,
+            self.b as f32 * INV_255,
+            self.a as f32 * INV_255,
         ]
     }
 
     /// Build a straight-alpha color from normalized components. NaN components
     /// become `0`, values outside `[0, 1]` are clamped.
+    #[inline]
     pub fn from_f32(v: [f32; 4]) -> Self {
         let c = |x: f32| {
             if x.is_finite() {
@@ -58,12 +61,14 @@ impl Rgba8 {
         Self::new(c(v[0]), c(v[1]), c(v[2]), c(v[3]))
     }
 
+    #[inline]
     pub fn with_alpha(self, a: u8) -> Self {
         Self { a, ..self }
     }
 
     /// Multiply the alpha by `factor` (clamped to `[0, 1]`), keeping the color
     /// channels. Used for brush coverage and selection clipping.
+    #[inline]
     pub fn scaled_alpha(self, factor: f32) -> Self {
         let factor = if factor.is_finite() {
             factor.clamp(0.0, 1.0)
@@ -73,22 +78,26 @@ impl Rgba8 {
         self.with_alpha((self.a as f32 * factor).round() as u8)
     }
 
+    #[inline]
     pub fn is_transparent(self) -> bool {
         self.a == 0
     }
 
+    #[inline]
     pub fn is_opaque(self) -> bool {
         self.a == 255
     }
 
     /// Straight alpha to premultiplied `[r, g, b, a]`, matching the layout the
     /// GPU shader writes before its source-over pass.
+    #[inline]
     pub fn to_premultiplied(self) -> [f32; 4] {
         let [r, g, b, a] = self.to_f32();
         [r * a, g * a, b * a, a]
     }
 
     /// Inverse of [`Self::to_premultiplied`] with clamping.
+    #[inline]
     pub fn from_premultiplied(v: [f32; 4]) -> Self {
         let a = if v[3].is_finite() {
             v[3].clamp(0.0, 1.0)
@@ -98,10 +107,17 @@ impl Rgba8 {
         if a <= 0.0 {
             return Self::TRANSPARENT;
         }
-        Self::new(unorm(v[0] / a), unorm(v[1] / a), unorm(v[2] / a), unorm(a))
+        let inv_a = 1.0 / a;
+        Self::new(
+            unorm(v[0] * inv_a),
+            unorm(v[1] * inv_a),
+            unorm(v[2] * inv_a),
+            unorm(a),
+        )
     }
 
     /// Linear interpolation in straight-alpha space, `t = 0` returns `self`.
+    #[inline]
     pub fn lerp(self, other: Self, t: f32) -> Self {
         let t = if t.is_finite() {
             t.clamp(0.0, 1.0)
@@ -118,6 +134,7 @@ impl Rgba8 {
     }
 }
 
+#[inline]
 fn unorm(x: f32) -> u8 {
     if x.is_finite() {
         (x.clamp(0.0, 1.0) * 255.0).round() as u8

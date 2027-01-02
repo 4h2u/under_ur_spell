@@ -448,8 +448,12 @@ fn vulkan_wgpu_config() -> WgpuConfiguration {
             required_features: wgpu::Features::empty(),
             required_limits: wgpu::Limits {
                 // Documents may be up to 16384 px wide/tall; otherwise eframe
-                // only requests 8192.
+                // only requests 8192 and leaves buffer limits below 8K effect needs.
                 max_texture_dimension_2d: limits.max_texture_dimension_2d.min(16384),
+                max_buffer_size: limits.max_buffer_size.min(1024 * 1024 * 1024),
+                max_storage_buffer_binding_size: limits
+                    .max_storage_buffer_binding_size
+                    .min(512 * 1024 * 1024),
                 ..wgpu::Limits::default()
             },
             memory_hints: wgpu::MemoryHints::Performance,

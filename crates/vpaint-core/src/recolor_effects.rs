@@ -263,41 +263,41 @@ pub fn oklch_tint(
     let threshold = sanitize_oklch_neutral_threshold(neutral_threshold);
     let strength = sanitize_oklch_strength(strength);
     let (hue_sin, hue_cos) = hue.sin_cos();
-    const CACHE_SIZE: usize = 4096;
-    let mut cache_keys = vec![u32::MAX; CACHE_SIZE];
-    let mut cache_values = vec![Rgba8::BLACK; CACHE_SIZE];
     let mut out = input.clone();
     if strength == 0.0 || input.is_empty() {
         return out;
     }
+    const CACHE_SIZE: usize = 4096;
+    let mut cache_keys = vec![u32::MAX; CACHE_SIZE];
+    let mut cache_values = vec![Rgba8::BLACK; CACHE_SIZE];
     for pixel in out.pixels_mut() {
         let original = *pixel;
+        let key = (original.r as u32) << 16 | (original.g as u32) << 8 | original.b as u32;
+        let slot = (key.wrapping_mul(0x9E37_79B1) as usize >> 16) & (CACHE_SIZE - 1);
+        if cache_keys[slot] == key {
+            *pixel = cache_values[slot].with_alpha(original.a);
+            continue;
+        }
         let lab = rgba_to_oklab(original);
         let original_chroma = lab[1].hypot(lab[2]);
         let neutral = original_chroma <= threshold;
-        if neutrals_only && !neutral {
-            continue;
-        }
-        let target_chroma = if neutral {
-            let knee = smoothstep01(lab[0] / 0.04) * smoothstep01((1.0 - lab[0]) / 0.04);
-            chroma * knee
+        let mapped = if neutrals_only && !neutral {
+            original
         } else {
-            original_chroma * (chroma / OKLCH_DEFAULT_CHROMA)
+            let target_chroma = if neutral {
+                let knee = smoothstep01(lab[0] / 0.04) * smoothstep01((1.0 - lab[0]) / 0.04);
+                chroma * knee
+            } else {
+                original_chroma * (chroma / OKLCH_DEFAULT_CHROMA)
+            };
+            let target_a = target_chroma * hue_cos;
+            let target_b = target_chroma * hue_sin;
+            let a = lab[1] + (target_a - lab[1]) * strength;
+            let b = lab[2] + (target_b - lab[2]) * strength;
+            oklab_to_rgba_gamut([lab[0], a, b])
         };
-        let target_a = target_chroma * hue_cos;
-        let target_b = target_chroma * hue_sin;
-        let a = lab[1] + (target_a - lab[1]) * strength;
-        let b = lab[2] + (target_b - lab[2]) * strength;
-        let key = (original.r as u32) << 16 | (original.g as u32) << 8 | original.b as u32;
-        let slot = (key.wrapping_mul(0x9E37_79B1) as usize >> 16) & (CACHE_SIZE - 1);
-        let mapped = if cache_keys[slot] == key {
-            cache_values[slot]
-        } else {
-            let mapped = oklab_to_rgba_gamut([lab[0], a, b]);
-            cache_keys[slot] = key;
-            cache_values[slot] = mapped;
-            mapped
-        };
+        cache_keys[slot] = key;
+        cache_values[slot] = mapped;
         *pixel = mapped.with_alpha(original.a);
     }
     out

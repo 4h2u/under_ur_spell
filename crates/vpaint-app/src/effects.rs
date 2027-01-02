@@ -3199,6 +3199,22 @@ impl EditorApp {
     }
 
     pub(crate) fn apply_effect_to_active_layer(&mut self, spec: EffectSpec) {
+        let spec = spec.sanitized();
+        // Capture any matching live preview result before restoring `base`, so
+        // clicking Apply never recomputes a 4K effect twice.
+        let reused_preview = if !self.doc.active_layer().is_group() {
+            if let Some(preview) = &self.live_effect_preview {
+                if preview.last_spec == spec {
+                    Some(self.doc.active_layer().surface.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         // Drop a running live preview first: restore the base
         // so exactly one history step is created from the real starting state.
         self.discard_live_effect_preview();
@@ -3211,7 +3227,6 @@ impl EditorApp {
                     .to_owned();
             return;
         }
-        let spec = spec.sanitized();
         if effect_is_noop(&spec) {
             self.status = format!(
                 "Effect \"{}\": neutral parameters, no change.",
@@ -3223,26 +3238,31 @@ impl EditorApp {
         let base = self.doc.active_layer().surface.clone();
         let selection = self.doc.selection().cloned();
 
-        let gpu_result = if spec.runs_on_cpu_only() {
-            None
+        let (result, gpu_error) = if let Some(cached) = reused_preview {
+            (cached, None)
         } else {
-            self.gpu.apply_effect(&base, &spec)
-        };
-        let (effected, gpu_error) = match gpu_result {
-            Some(Ok(surface)) => (surface, None),
-            Some(Err(message)) => (
-                vpaint_core::apply_effect_with_selection(&base, &spec, selection.as_ref()),
-                Some(message),
-            ),
-            None => (
-                vpaint_core::apply_effect_with_selection(&base, &spec, selection.as_ref()),
-                None,
-            ),
-        };
-
-        let Some(result) = compose_masked_effect(&base, &effected, selection.as_ref()) else {
-            self.error = Some("Effect aborted: result size differs from the layer.".to_owned());
-            return;
+            let gpu_result = if spec.runs_on_cpu_only() {
+                None
+            } else {
+                self.gpu.apply_effect(&base, &spec)
+            };
+            let (effected, gpu_error) = match gpu_result {
+                Some(Ok(surface)) => (surface, None),
+                Some(Err(message)) => (
+                    vpaint_core::apply_effect_with_selection(&base, &spec, selection.as_ref()),
+                    Some(message),
+                ),
+                None => (
+                    vpaint_core::apply_effect_with_selection(&base, &spec, selection.as_ref()),
+                    None,
+                ),
+            };
+            let Some(result) = compose_masked_effect(&base, &effected, selection.as_ref()) else {
+                self.error =
+                    Some("Effect aborted: result size differs from the layer.".to_owned());
+                return;
+            };
+            (result, gpu_error)
         };
 
         // No pixel change (for example auto-level on an already stretched layer):
@@ -3258,6 +3278,10 @@ impl EditorApp {
         self.record_macro_step(vpaint_core::MacroStep::ApplyEffect(spec));
         self.dirty = true;
         self.gpu_dirty = true;
+        self.thumbnails_dirty = true;
+        if !self.animation_playing {
+            self.animation_thumbnails_dirty = true;
+        }
         match gpu_error {
             Some(message) => {
                 self.error = Some(format!("{message} (used CPU fallback)"));
@@ -3991,8 +4015,11 @@ impl EditorApp {
             return;
         }
         let spec = spec.sanitized();
+        let was_dirty = self.gpu_dirty;
         if let Some(wait) = self.update_live_effect_preview(spec) {
             ui.ctx().request_repaint_after(wait);
+        } else if !was_dirty && self.gpu_dirty {
+            ui.ctx().request_repaint();
         }
         ui.label(
             "Live preview active: the canvas shows the current effect — no history entry until \"Apply\" is pressed.",

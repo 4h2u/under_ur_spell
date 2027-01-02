@@ -340,14 +340,16 @@ pub fn highlight_streak(
     }
     let width = input.width();
     let height = input.height();
+    let w = width as usize;
+    let h = height as usize;
     let src = input.pixels();
-    for y in 0..height {
-        for x in 0..width {
-            let index = y as usize * width as usize + x as usize;
-            let pixel = src[index];
+    crate::parallel::par_rows_mut(out.pixels_mut(), w, h, |y, row_out| {
+        let yi = y as i32;
+        let row_off = y * w;
+        for (x, dst) in row_out.iter_mut().enumerate() {
+            let pixel = src[row_off + x];
             let mut acc = [pixel.r, pixel.g, pixel.b];
             let xi = x as i32;
-            let yi = y as i32;
             if axis == 0 || axis == 2 {
                 acc = walk_streak(
                     src, width, height, xi, yi, 0, 1, length, threshold, decay, acc,
@@ -366,9 +368,9 @@ pub fn highlight_streak(
                     src, width, height, xi, yi, -1, 0, length, threshold, decay, acc,
                 );
             }
-            put_rgb(&mut out.pixels_mut()[index], acc);
+            put_rgb(dst, acc);
         }
-    }
+    });
     out
 }
 
@@ -558,7 +560,8 @@ pub fn tracking_tear(
         let local = y % band;
         let is_bar = bar > 0 && local >= band - u32::from(bar);
         let row = y as usize * width as usize;
-        for x in 0..width {
+        let dst_row = &mut out.pixels_mut()[row..row + width as usize];
+        for (x, dst) in dst_row.iter_mut().enumerate() {
             let shifted = x as i32 + shift;
             let rgb = if is_bar {
                 if invert_bar {
@@ -574,8 +577,7 @@ pub fn tracking_tear(
                 let blue = sample_x(src, width, y, shifted + skew, wrap);
                 [red.r, green.g, blue.b]
             };
-            let index = row + x as usize;
-            put_rgb(&mut out.pixels_mut()[index], rgb);
+            put_rgb(dst, rgb);
         }
     }
     out
@@ -595,18 +597,19 @@ pub fn rgb_split(input: &Surface, rx: i32, ry: i32, gx: i32, gy: i32, bx: i32, b
     }
     let width = input.width();
     let height = input.height();
+    let w = width as usize;
+    let h = height as usize;
     let src = input.pixels();
-    for y in 0..height {
-        for x in 0..width {
+    crate::parallel::par_rows_mut(out.pixels_mut(), w, h, |y, row_out| {
+        let yi = y as i32;
+        for (x, dst) in row_out.iter_mut().enumerate() {
             let xi = x as i32;
-            let yi = y as i32;
             let red = sample(src, width, height, xi + rx, yi + ry);
             let green = sample(src, width, height, xi + gx, yi + gy);
             let blue = sample(src, width, height, xi + bx, yi + by);
-            let index = y as usize * width as usize + x as usize;
-            put_rgb(&mut out.pixels_mut()[index], [red.r, green.g, blue.b]);
+            put_rgb(dst, [red.r, green.g, blue.b]);
         }
-    }
+    });
     out
 }
 
@@ -692,11 +695,14 @@ pub fn echo_trail(input: &Surface, dx: i32, dy: i32, count: u32, decay: u8) -> S
     }
     let width = input.width();
     let height = input.height();
+    let w = width as usize;
+    let h = height as usize;
     let src = input.pixels();
-    for y in 0..height {
-        for x in 0..width {
-            let index = y as usize * width as usize + x as usize;
-            let pixel = src[index];
+    crate::parallel::par_rows_mut(out.pixels_mut(), w, h, |y, row_out| {
+        let row_off = y * w;
+        let yi = y as i32;
+        for (x, dst) in row_out.iter_mut().enumerate() {
+            let pixel = src[row_off + x];
             let mut acc = [pixel.r, pixel.g, pixel.b];
             let mut weight = 255u32;
             for step in 1..=count {
@@ -706,7 +712,7 @@ pub fn echo_trail(input: &Surface, dx: i32, dy: i32, count: u32, decay: u8) -> S
                     width,
                     height,
                     x as i32 + dx * step as i32,
-                    y as i32 + dy * step as i32,
+                    yi + dy * step as i32,
                 );
                 let blend = weight as u8;
                 acc = [
@@ -715,9 +721,9 @@ pub fn echo_trail(input: &Surface, dx: i32, dy: i32, count: u32, decay: u8) -> S
                     blend_byte(acc[2], sample.b, blend),
                 ];
             }
-            put_rgb(&mut out.pixels_mut()[index], acc);
+            put_rgb(dst, acc);
         }
-    }
+    });
     out
 }
 
@@ -762,14 +768,16 @@ pub fn edge_displace(
     }
     let width = input.width();
     let height = input.height();
+    let w = width as usize;
+    let h = height as usize;
     let src = input.pixels();
     let limit = i32::from(threshold) * 4;
     let amount_i = amount as i32;
     let max_i = max_shift as i32;
-    for y in 0..height {
-        for x in 0..width {
-            let (gx, gy) = sobel_luma(src, width, height, x as i32, y as i32);
-            let index = y as usize * width as usize + x as usize;
+    crate::parallel::par_rows_mut(out.pixels_mut(), w, h, |y, row_out| {
+        let yi = y as i32;
+        for (x, dst) in row_out.iter_mut().enumerate() {
+            let (gx, gy) = sobel_luma(src, width, height, x as i32, yi);
             if gx.abs() + gy.abs() < limit {
                 continue;
             }
@@ -780,10 +788,10 @@ pub fn edge_displace(
             } else if axis == 2 {
                 dx = 0;
             }
-            let sample = sample(src, width, height, x as i32 + dx, y as i32 + dy);
-            put_rgb(&mut out.pixels_mut()[index], [sample.r, sample.g, sample.b]);
+            let sample = sample(src, width, height, x as i32 + dx, yi + dy);
+            put_rgb(dst, [sample.r, sample.g, sample.b]);
         }
-    }
+    });
     out
 }
 
@@ -797,12 +805,17 @@ pub fn macroblock_copy(input: &Surface, cell: u32, chance: u8, amount: u32, seed
     }
     let width = input.width();
     let height = input.height();
+    let w = width as usize;
+    let h = height as usize;
     let src = input.pixels();
     let span = amount * 2 + 1;
-    for y in 0..height {
-        for x in 0..width {
-            let hash = noise_hash(x / cell, y / cell, seed);
-            if (hash % 256) as u8 >= chance {
+    crate::parallel::par_rows_mut(out.pixels_mut(), w, h, |y, row_out| {
+        let cell_y = y as u32 / cell;
+        let yi = y as i32;
+        for (x, dst) in row_out.iter_mut().enumerate() {
+            let xu = x as u32;
+            let hash = noise_hash(xu / cell, cell_y, seed);
+            if (hash & 255) as u8 >= chance {
                 continue;
             }
             let dx = (hash % span) as i32 - amount as i32;
@@ -815,12 +828,11 @@ pub fn macroblock_copy(input: &Surface, cell: u32, chance: u8, amount: u32, seed
                 width,
                 height,
                 x as i32 + dx * cell as i32,
-                y as i32 + dy * cell as i32,
+                yi + dy * cell as i32,
             );
-            let index = y as usize * width as usize + x as usize;
-            put_rgb(&mut out.pixels_mut()[index], [sample.r, sample.g, sample.b]);
+            put_rgb(dst, [sample.r, sample.g, sample.b]);
         }
-    }
+    });
     out
 }
 

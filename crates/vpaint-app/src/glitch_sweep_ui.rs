@@ -419,8 +419,14 @@ impl EditorApp {
             let spec = self.glitch_sweep.spec_for_frame(i);
             let mut frame_doc = base_doc.clone();
             if let Some(layer) = frame_doc.layers_mut().get_mut(active_idx) {
-                let effected = apply_effect(&layer.surface, &spec);
-                layer.surface = apply_masked(&layer.surface, &effected, selection.as_ref());
+                if let Some((result, _)) =
+                    self.compute_effect_surface_for(&layer.surface, &spec, selection.as_ref())
+                {
+                    layer.surface = result;
+                } else {
+                    let effected = apply_effect(&layer.surface, &spec);
+                    layer.surface = apply_masked(&layer.surface, &effected, selection.as_ref());
+                }
             }
             generated.push(AnimationFrame::new(frame_doc, delay_ms));
         }

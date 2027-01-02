@@ -181,13 +181,12 @@ impl Surface {
     }
 
     pub fn pixels_mut(&mut self) -> &mut [Rgba8] {
-        self.pixels_for_mutation();
         self.mark_mutated();
-        Arc::make_mut(&mut self.pixels).as_mut_slice()
+        self.pixels_for_mutation().as_mut_slice()
     }
 
     pub fn as_bytes(&self) -> &[u8] {
-        // Rgba8 is repr(C) with four u8 fields, so this is a safe byte view.
+        // Rgba8 is repr(C, align(4)) with four u8 fields, so this is a safe byte view.
         unsafe { std::slice::from_raw_parts(self.pixels.as_ptr().cast(), self.pixels.len() * 4) }
     }
 
@@ -234,13 +233,13 @@ impl Surface {
         let Some(r) = rect.intersect(self.bounds()) else {
             return;
         };
-        self.pixels_for_mutation();
         let width = self.width as usize;
-        let pixels = Arc::make_mut(&mut self.pixels);
+        let x0 = r.x as usize;
+        let x1 = r.right() as usize;
+        let pixels = self.pixels_for_mutation();
         for y in r.y..r.bottom() {
-            for x in r.x..r.right() {
-                pixels[y as usize * width + x as usize] = color;
-            }
+            let row = y as usize * width;
+            pixels[row + x0..row + x1].fill(color);
         }
         self.mark_mutated();
     }
@@ -251,11 +250,17 @@ impl Surface {
         let Some(r) = rect.intersect(self.bounds()) else {
             return;
         };
+        let width = self.width as usize;
+        let x0 = r.x as usize;
+        let x1 = r.right() as usize;
+        let pixels = self.pixels_for_mutation();
         for y in r.y..r.bottom() {
-            for x in r.x..r.right() {
-                let _ = self.blend_pixel(Point::new(x, y), color, mode, opacity);
+            let row = y as usize * width;
+            for dst in &mut pixels[row + x0..row + x1] {
+                *dst = blend_over(*dst, color, mode, opacity);
             }
         }
+        self.mark_mutated();
     }
 
     pub fn blend_pixel(&mut self, p: Point, src: Rgba8, mode: BlendMode, opacity: f32) -> bool {
@@ -273,17 +278,21 @@ impl Surface {
     /// Returns the clipped destination rectangle, or `None` if nothing overlaps.
     pub fn copy_from(&mut self, src: &Surface, at: Point) -> Option<Rect> {
         let clip = Self::clip_destination(src, at, self.bounds())?;
-        self.pixels_for_mutation();
-        let width = self.width as usize;
-        let destination = Arc::make_mut(&mut self.pixels);
-        for y in clip.y..clip.bottom() {
-            for x in clip.x..clip.right() {
-                let src_p = Point::new(x.wrapping_sub(at.x), y.wrapping_sub(at.y));
-                if let Some(si) = src.index(src_p) {
-                    let di = y as usize * width + x as usize;
-                    destination[di] = src.pixels[si];
-                }
-            }
+        let dst_w = self.width as usize;
+        let src_w = src.width as usize;
+        let src_px = src.pixels();
+        let x0 = clip.x as usize;
+        let clip_w = clip.width as usize;
+        let src_x0 = clip.x.wrapping_sub(at.x) as usize;
+        let src_y0 = clip.y.wrapping_sub(at.y) as usize;
+        let y0 = clip.y as usize;
+        let y1 = clip.bottom() as usize;
+        let destination = self.pixels_for_mutation();
+        for (local_y, y) in (y0..y1).enumerate() {
+            let dst_off = y * dst_w + x0;
+            let src_off = (src_y0 + local_y) * src_w + src_x0;
+            destination[dst_off..dst_off + clip_w]
+                .copy_from_slice(&src_px[src_off..src_off + clip_w]);
         }
         self.mark_mutated();
         Some(clip)
@@ -299,11 +308,10 @@ impl Surface {
         opacity: f32,
     ) -> Option<Rect> {
         let clip = Self::clip_destination(src, at, self.bounds())?;
-        self.pixels_for_mutation();
         let dst_w = self.width as usize;
         let src_w = src.width as usize;
         let src_px = src.pixels();
-        let destination = Arc::make_mut(&mut self.pixels);
+        let destination = self.pixels_for_mutation();
         let y0 = clip.y as usize;
         let y1 = clip.bottom() as usize;
         let x0 = clip.x as usize;

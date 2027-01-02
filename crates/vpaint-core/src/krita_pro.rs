@@ -643,6 +643,9 @@ pub fn encode_surface_diff_patch(
     if before.width() != after.width() || before.height() != after.height() {
         return None;
     }
+    if before.shares_pixels_with(after) || before.revision() == after.revision() {
+        return None;
+    }
     let w = before.width();
     let h = before.height();
     let b_px = before.pixels();

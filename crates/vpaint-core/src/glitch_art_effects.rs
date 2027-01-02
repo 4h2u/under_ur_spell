@@ -892,7 +892,12 @@ pub fn databend(
             let mut ri = 0usize;
             let mut step = |dry_u8: u8| -> u8 {
                 let wet = ring[ri];
-                let mixed = (dry_u8 as f32 * dry_gain + wet * feedback).rem_euclid(256.0);
+                let mut mixed = dry_u8 as f32 * dry_gain + wet * feedback;
+                if mixed >= 256.0 {
+                    mixed -= (mixed * (1.0 / 256.0)).floor() * 256.0;
+                } else if mixed < 0.0 {
+                    mixed += ((-mixed) * (1.0 / 256.0)).ceil() * 256.0;
+                }
                 ring[ri] = mixed;
                 ri += 1;
                 if ri == delay {
@@ -2855,12 +2860,12 @@ fn sample_cluster_threshold(x: f32, y: f32, sa: f32, ca: f32, inv_scale: f32, us
     let u = (x * ca - y * sa) * inv_scale;
     let v = (x * sa + y * ca) * inv_scale;
     if use_8x8 {
-        let mx = (u.floor() as i32).rem_euclid(8) as usize;
-        let my = (v.floor() as i32).rem_euclid(8) as usize;
+        let mx = (u.floor() as i32 & 7) as usize;
+        let my = (v.floor() as i32 & 7) as usize;
         (CLUSTER_8X8[my * 8 + mx] + 0.5) * (1.0 / 64.0)
     } else {
-        let mx = (u.floor() as i32).rem_euclid(4) as usize;
-        let my = (v.floor() as i32).rem_euclid(4) as usize;
+        let mx = (u.floor() as i32 & 3) as usize;
+        let my = (v.floor() as i32 & 3) as usize;
         (CLUSTER_4X4[my * 4 + mx] + 0.5) * (1.0 / 16.0)
     }
 }
@@ -2991,12 +2996,14 @@ fn eval_line_mod(
     let ink = match style {
         // 0: Width Lines (engraved variable-thickness lines)
         0 => {
-            let phase = (v * inv_spacing).rem_euclid(1.0) - 0.5;
+            let p = v * inv_spacing;
+            let phase = (p - p.floor()) - 0.5;
             phase.abs() < d * 0.48
         }
         // 1: Wave Frequency (smooth constant-carrier FM wave lines without phase aliasing)
         1 => {
-            let band = (v * inv_spacing).rem_euclid(1.0) - 0.5;
+            let p = v * inv_spacing;
+            let band = (p - p.floor()) - 0.5;
             let wave = (u * wave_freq).sin() * (d * 0.42);
             let dist = (band - wave).abs();
             let thick = 0.05 + d * 0.34;
@@ -3004,8 +3011,10 @@ fn eval_line_mod(
         }
         // 2: Crosshatch (two orthogonal screens activated by darkness thresholds)
         2 => {
-            let p1 = (v * inv_spacing).rem_euclid(1.0) - 0.5;
-            let p2 = (u * inv_spacing).rem_euclid(1.0) - 0.5;
+            let v1 = v * inv_spacing;
+            let v2 = u * inv_spacing;
+            let p1 = (v1 - v1.floor()) - 0.5;
+            let p2 = (v2 - v2.floor()) - 0.5;
             let h1 = d > 0.15 && p1.abs() < (d - 0.1) * 0.42;
             let h2 = d > 0.48 && p2.abs() < (d - 0.4) * 0.42;
             h1 || h2
@@ -3015,7 +3024,8 @@ fn eval_line_mod(
             let dx = xf - cx;
             let dy = yf - cy;
             let r = (dx * dx + dy * dy).sqrt();
-            let ring = (r * inv_spacing).rem_euclid(1.0) - 0.5;
+            let rp = r * inv_spacing;
+            let ring = (rp - rp.floor()) - 0.5;
             ring.abs() < d * 0.48
         }
     };

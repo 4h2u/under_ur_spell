@@ -198,7 +198,9 @@ fn rotate_surface_bilinear(
     let source_center_y = source.height() as f32 / 2.0;
     let target_center_x = out_width as f32 / 2.0;
     let target_center_y = out_height as f32 / 2.0;
+    let dst = out.pixels_mut();
     for y in 0..out_height {
+        let row = y as usize * out_width as usize;
         for x in 0..out_width {
             let u = x as f32 + 0.5 - target_center_x;
             let v = y as f32 + 0.5 - target_center_y;
@@ -207,9 +209,7 @@ fn rotate_surface_bilinear(
             let source_v = -sin * u + cos * v;
             let sample_x = source_u + source_center_x - 0.5;
             let sample_y = source_v + source_center_y - 0.5;
-            let pixel = sample_bilinear_transparent(source, sample_x, sample_y);
-            let position = y as usize * out_width as usize + x as usize;
-            out.pixels_mut()[position] = pixel;
+            dst[row + x as usize] = sample_bilinear_transparent(source, sample_x, sample_y);
         }
     }
     out
@@ -250,7 +250,9 @@ fn transform_surface_bilinear(
     let target_center_x = out_width as f32 / 2.0;
     let target_center_y = out_height as f32 / 2.0;
     let inverse_scale = 1.0 / scale;
+    let dst = out.pixels_mut();
     for y in 0..out_height {
+        let row = y as usize * out_width as usize;
         for x in 0..out_width {
             let u = x as f32 + 0.5 - target_center_x;
             let v = y as f32 + 0.5 - target_center_y;
@@ -259,9 +261,7 @@ fn transform_surface_bilinear(
             let source_v = (-sin * u + cos * v) * inverse_scale;
             let sample_x = source_center_x + source_u - 0.5;
             let sample_y = source_center_y + source_v - 0.5;
-            let pixel = sample_bilinear_transparent(source, sample_x, sample_y);
-            let position = y as usize * out_width as usize + x as usize;
-            out.pixels_mut()[position] = pixel;
+            dst[row + x as usize] = sample_bilinear_transparent(source, sample_x, sample_y);
         }
     }
     out

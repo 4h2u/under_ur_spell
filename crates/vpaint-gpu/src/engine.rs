@@ -42,7 +42,7 @@ const PARAMS_SIZE: u64 = 48;
 /// Maximum number of VRAM frame/ghost textures retained in `onion_cache`.
 const MAX_ONION_CACHE_TEXTURES: usize = 32;
 /// Maximum total VRAM budget (256 MiB) for cached timeline frame/ghost textures.
-const MAX_ONION_CACHE_BYTES: usize = 256 * 1024 * 1024;
+const MAX_ONION_CACHE_BYTES: usize = 512 * 1024 * 1024;
 /// Size of the `EffectParams` uniform struct (`u32`, 4x `f32`, 3x pad).
 const EFFECT_PARAMS_SIZE: u64 = 32;
 /// Number of entries in the per-channel u8 effect LUT (Levels/Posterize).
@@ -1627,6 +1627,12 @@ impl GpuEngine {
         self.layer_cache.clear();
         self.child_layer_cache.clear();
         self.onion_cache.clear();
+        self.effect_source = None;
+        self.effect_output = None;
+        self.blur_ping = None;
+        self.blur32_temp = None;
+        self.outline_mask = None;
+        self.adjustment_scratch = None;
         self.last_composite_layout = None;
     }
 
@@ -4120,7 +4126,7 @@ impl GpuEngine {
         // Always allow at least 8 concurrent textures so active + up to 6 onion
         // ghosts never self-evict within a single command submission.
         let max_entries = (MAX_ONION_CACHE_BYTES / frame_bytes.max(1))
-            .clamp(8, MAX_ONION_CACHE_TEXTURES);
+            .clamp(4, MAX_ONION_CACHE_TEXTURES);
 
         self.last_onion_uploads += 1;
         self.last_upload_bytes += frame_bytes;

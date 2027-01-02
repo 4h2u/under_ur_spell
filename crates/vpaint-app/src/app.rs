@@ -4812,16 +4812,37 @@ impl EditorApp {
     }
 
     pub(crate) fn softproof_composite(&self) -> Result<Surface, String> {
+        let read_icc_cached = |path: &Path, label: &str| -> Result<Vec<u8>, String> {
+            use std::sync::{Mutex, OnceLock};
+            type Cache = std::collections::HashMap<std::path::PathBuf, (Option<std::time::SystemTime>, u64, Vec<u8>)>;
+            static ICC_CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+            let meta = std::fs::metadata(path).map_err(|error| format!("{label}: {error}"))?;
+            let modified = meta.modified().ok();
+            let len = meta.len();
+            let cache = ICC_CACHE.get_or_init(|| Mutex::new(Cache::new()));
+            if let Ok(guard) = cache.lock()
+                && let Some((cm, cl, bytes)) = guard.get(path)
+                && *cm == modified
+                && *cl == len
+            {
+                return Ok(bytes.clone());
+            }
+            let bytes = std::fs::read(path).map_err(|error| format!("{label}: {error}"))?;
+            if let Ok(mut guard) = cache.lock() {
+                if guard.len() > 16 {
+                    guard.clear();
+                }
+                guard.insert(path.to_path_buf(), (modified, len, bytes.clone()));
+            }
+            Ok(bytes)
+        };
         let target_path = self
             .softproof_profile
             .as_ref()
             .ok_or_else(|| "Softproof: choose a target ICC profile".to_owned())?;
-        let target =
-            std::fs::read(target_path).map_err(|error| format!("Softproof target: {error}"))?;
+        let target = read_icc_cached(target_path, "Softproof target")?;
         let display = match &self.display_profile {
-            Some(path) => {
-                std::fs::read(path).map_err(|error| format!("Display profile: {error}"))?
-            }
+            Some(path) => read_icc_cached(path, "Display profile")?,
             None => vpaint_color::srgb_profile_bytes()
                 .ok_or_else(|| "lcms2 is unavailable".to_owned())?,
         };
@@ -5404,7 +5425,7 @@ impl EditorApp {
             &onion_ghosts,
             self.vector_zoom,
         );
-        if dirty {
+        if dirty && self.live_effect_preview.is_none() {
             self.thumbnails_dirty = true;
             if !self.animation_playing {
                 self.animation_thumbnails_dirty = true;

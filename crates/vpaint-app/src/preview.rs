@@ -32,14 +32,18 @@ pub(crate) struct SelectionSignature {
 }
 
 fn sample_checksum(bytes: &[u8]) -> u64 {
-    // FNV-1a over at most ~4096 sampled bytes (O(1) independent of the
+    // FNV-1a over at most ~8192 sampled bytes (genuinely O(1) independent of
     // image size, deterministic).
     let mut checksum = 0xcbf2_9ce4_8422_2325u64;
-    let step = (bytes.len() / 4096).max(1);
-    for (index, &byte) in bytes.iter().enumerate() {
-        // Always include the first 4 KiB (small changes at the top left) and
-        // sample the rest evenly -> O(1) relative to the image size.
-        if index < 4096 || index % step == 0 {
+    let head = bytes.len().min(4096);
+    for &byte in &bytes[..head] {
+        checksum ^= u64::from(byte);
+        checksum = checksum.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    if bytes.len() > 4096 {
+        let tail = &bytes[4096..];
+        let step = (bytes.len() / 4096).max(1);
+        for &byte in tail.iter().step_by(step) {
             checksum ^= u64::from(byte);
             checksum = checksum.wrapping_mul(0x0000_0100_0000_01b3);
         }

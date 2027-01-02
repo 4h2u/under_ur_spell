@@ -8270,9 +8270,19 @@ impl super::app::EditorApp {
             }
         }
         if self.visualizer.enabled {
-            // The strip has to move with the audio. 33 ms is one frame at ~30 fps.
-            // Theme, font and the slider walk stay skipped unless their inputs changed.
-            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+            let active = self.audio.is_running()
+                && self.visualizer_bands.iter().any(|&band| band > 0.002);
+            let interval_ms = if active {
+                // 33 ms (~30 fps) while audio signal is animating the bars.
+                33
+            } else if self.audio.is_running() {
+                // Poll gently during silence so music resume reacts promptly without burning 30 fps idle.
+                120
+            } else {
+                // Slow poll while waiting for audio monitor startup/recovery.
+                500
+            };
+            ctx.request_repaint_after(std::time::Duration::from_millis(interval_ms));
         }
     }
 
