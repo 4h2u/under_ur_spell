@@ -24,14 +24,22 @@ pub(crate) fn tool_row(ui: &mut egui::Ui, selected: bool, tool: Tool) -> egui::R
     paint(ui.painter(), icon, tool, icon_color);
     // Measure the hover shortcut badge first so long tool labels can be clipped
     // cleanly to the left of the badge instead of overlapping it.
-    let hover_badge = if response.hovered()
-        && let Some(key) = tool.shortcut()
-    {
-        let label = if tool.shortcut_group().is_some() {
-            format!("{} ⇄", key.to_ascii_uppercase())
-        } else {
-            key.to_ascii_uppercase().to_string()
-        };
+    let badge_label = if response.hovered() {
+        tool.shortcut_display()
+            .map(str::to_owned)
+            .or_else(|| {
+                tool.shortcut().map(|key| {
+                    if tool.shortcut_group().is_some() {
+                        format!("{} ⇄", key.to_ascii_uppercase())
+                    } else {
+                        key.to_ascii_uppercase().to_string()
+                    }
+                })
+            })
+    } else {
+        None
+    };
+    let hover_badge = if let Some(label) = badge_label {
         let font = egui::FontId::proportional(11.0 * scale);
         let galley = ui
             .painter()
