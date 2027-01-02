@@ -33,6 +33,8 @@ pub struct Workflow {
     pub id: String,
     pub name: String,
     pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
     pub effects: Vec<Value>,
 }
 
@@ -381,6 +383,7 @@ mod tests {
             id: "zebra_look".to_owned(),
             name: "Zebra Look".to_owned(),
             description: "High contrast grayscale".to_owned(),
+            folder: Some("Glitch".to_owned()),
             effects: vec![json!("invert"), json!({"gaussian_blur": {"radius": 1.5}})],
         };
         let wf_a = Workflow {
@@ -388,6 +391,7 @@ mod tests {
             id: "anime_cutout".to_owned(),
             name: "anime cutout".to_owned(),
             description: "AI matte + unsharp".to_owned(),
+            folder: None,
             effects: vec![
                 json!({"ai": {"effect": "matte", "model": "isnet-anime"}}),
                 json!({"sharpen": {"amount": 0.4}}),
@@ -406,6 +410,7 @@ mod tests {
         assert_eq!(listed.len(), 2);
         assert_eq!(listed[0].id, "anime_cutout");
         assert_eq!(listed[1].id, "zebra_look");
+        assert_eq!(listed[1].folder.as_deref(), Some("Glitch"));
 
         // Load by exact id and by case-insensitive name.
         assert_eq!(load_workflow(&dir, "zebra_look").unwrap(), wf_b);
@@ -428,6 +433,7 @@ mod tests {
             id: "bad_step".to_owned(),
             name: "Bad Step".to_owned(),
             description: String::new(),
+            folder: None,
             effects: vec![json!({"not_a_real_effect": {"foo": 1}})],
         };
         assert!(validate_workflow(&bad_step).is_err());
@@ -438,6 +444,7 @@ mod tests {
             id: "empty".to_owned(),
             name: "Empty".to_owned(),
             description: String::new(),
+            folder: None,
             effects: vec![],
         };
         assert!(validate_workflow(&empty_effects).is_err());
@@ -447,6 +454,7 @@ mod tests {
             id: "v99".to_owned(),
             name: "V99".to_owned(),
             description: String::new(),
+            folder: None,
             effects: vec![json!("invert")],
         };
         assert!(validate_workflow(&bad_version).is_err());
@@ -473,6 +481,7 @@ mod tests {
                 id: bad_id.to_owned(),
                 name: "Bad".to_owned(),
                 description: String::new(),
+                folder: None,
                 effects: vec![json!("invert")],
             };
             assert!(save_workflow(&dir, &wf).is_err());

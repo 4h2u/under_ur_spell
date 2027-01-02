@@ -1463,8 +1463,9 @@ impl EditorApp {
         ui.label("Applies to the active layer; a selection masks it.");
     }
 
-    /// Renders the `Effects → Workchains` submenu: saved Workchains (scrollable when >16)
-    /// plus the bottom `"Make new Workchain…"` entry.
+    /// Renders the `Effects → Workchains` submenu: non-empty folders as native subcategories
+    /// (submenus), unfiled Workchains directly below (scrollable when >16), plus the bottom
+    /// `"Make new Workchain…"` entry.
     fn show_workchains_menu_contents(
         &mut self,
         ui: &mut egui::Ui,
@@ -1479,27 +1480,106 @@ impl EditorApp {
                 crate::theme::CornerButton::new("None yet — click \"Make new Workchain…\" below")
                     .no_wrap(),
             );
-        } else if workflows.len() > 16 {
-            egui::ScrollArea::vertical()
-                .max_height(520.0)
-                .auto_shrink([true, true])
-                .show(ui, |ui| {
+        } else {
+            let folders = self.mcp_workchains.all_folders();
+            let mut rendered_any_folder = false;
+            for folder in &folders {
+                let in_folder: Vec<vpaint_headless::Workflow> = workflows
+                    .iter()
+                    .filter(|wf| {
+                        wf.folder
+                            .as_deref()
+                            .map(str::trim)
+                            .is_some_and(|f| f == folder.as_str())
+                    })
+                    .cloned()
+                    .collect();
+                if in_folder.is_empty() {
+                    continue;
+                }
+                rendered_any_folder = true;
+                ui.menu_button(format!("📁 {folder} ({})", in_folder.len()), |ui| {
+                    if in_folder.len() > 16 {
+                        egui::ScrollArea::vertical()
+                            .max_height(520.0)
+                            .auto_shrink([true, true])
+                            .show(ui, |ui| {
+                                self.show_workchain_menu_rows(
+                                    ui,
+                                    &in_folder,
+                                    has_active,
+                                    dialog_open,
+                                    can_open_builder,
+                                );
+                            });
+                    } else {
+                        self.show_workchain_menu_rows(
+                            ui,
+                            &in_folder,
+                            has_active,
+                            dialog_open,
+                            can_open_builder,
+                        );
+                    }
+                    ui.separator();
+                    let new_in_folder_resp = ui
+                        .add_enabled(
+                            can_open_builder,
+                            crate::theme::CornerButton::new(format!(
+                                "Make new in \"{folder}\"…"
+                            ))
+                            .no_wrap(),
+                        )
+                        .on_hover_text(format!(
+                            "Create a new Workchain inside folder \"{folder}\""
+                        ))
+                        .on_disabled_hover_text("Close the active effect dialog first.");
+                    if new_in_folder_resp.clicked() {
+                        self.open_new_workchain_builder_in_folder(Some(folder.clone()));
+                        ui.close_menu();
+                    }
+                });
+            }
+
+            let unfiled: Vec<vpaint_headless::Workflow> = workflows
+                .iter()
+                .filter(|wf| {
+                    wf.folder
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .is_none()
+                })
+                .cloned()
+                .collect();
+
+            if !unfiled.is_empty() {
+                if rendered_any_folder {
+                    ui.separator();
+                }
+                if unfiled.len() > 16 {
+                    egui::ScrollArea::vertical()
+                        .max_height(520.0)
+                        .auto_shrink([true, true])
+                        .show(ui, |ui| {
+                            self.show_workchain_menu_rows(
+                                ui,
+                                &unfiled,
+                                has_active,
+                                dialog_open,
+                                can_open_builder,
+                            );
+                        });
+                } else {
                     self.show_workchain_menu_rows(
                         ui,
-                        &workflows,
+                        &unfiled,
                         has_active,
                         dialog_open,
                         can_open_builder,
                     );
-                });
-        } else {
-            self.show_workchain_menu_rows(
-                ui,
-                &workflows,
-                has_active,
-                dialog_open,
-                can_open_builder,
-            );
+                }
+            }
         }
         ui.separator();
         let make_new_resp = ui
@@ -2886,13 +2966,18 @@ mod tests {
             });
         });
 
-        // 2. Populated workchains (>16 scrollable) render cleanly without panicking.
-        app.mcp_workchains.workflows = (0..20)
+        // 2. Populated workchains (both folder subcategories and >16 unfiled) render cleanly.
+        app.mcp_workchains.workflows = (0..22)
             .map(|i| vpaint_headless::Workflow {
                 version: vpaint_headless::WORKFLOW_VERSION,
                 id: format!("chain-{i}"),
                 name: format!("Chain {i}"),
                 description: format!("Desc {i}"),
+                folder: match i {
+                    0..=2 => Some("Glitch".to_owned()),
+                    3..=4 => Some("Color".to_owned()),
+                    _ => None,
+                },
                 effects: vec![serde_json::json!("invert")],
             })
             .collect();
@@ -2903,18 +2988,26 @@ mod tests {
             });
         });
 
-        // 3. Opening an existing Workchain loads it into the builder.
+        // 3. Opening an existing Workchain loads it (and its folder) into the builder.
         let wf = app.mcp_workchains.workflows[3].clone();
         app.open_workchain_in_builder(&wf);
         assert!(app.show_mcp_workchains_dialog);
         assert_eq!(app.mcp_workchains.selected_id.as_deref(), Some("chain-3"));
         assert_eq!(app.mcp_workchains.name, "Chain 3");
+        assert_eq!(app.mcp_workchains.folder.as_deref(), Some("Color"));
         assert_eq!(app.mcp_workchains.steps.len(), 1);
 
         // 4. "Make new Workchain…" opens a fresh unsaved Workchain in the builder.
         app.open_new_workchain_builder();
         assert!(app.show_mcp_workchains_dialog);
         assert!(app.mcp_workchains.selected_id.is_none());
+        assert!(app.mcp_workchains.folder.is_none());
         assert!(app.mcp_workchains.steps.is_empty());
+
+        // 5. "Make new in <Folder>…" pre-assigns the target folder and filter.
+        app.open_new_workchain_builder_in_folder(Some("Glitch".to_owned()));
+        assert!(app.show_mcp_workchains_dialog);
+        assert!(app.mcp_workchains.selected_id.is_none());
+        assert_eq!(app.mcp_workchains.folder.as_deref(), Some("Glitch"));
     }
 }

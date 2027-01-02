@@ -481,6 +481,7 @@ mod tests {
             id: "anime_cutout".to_owned(),
             name: "Anime Cutout".to_owned(),
             description: "Saved from MCP -> Workchains".to_owned(),
+            folder: None,
             effects: vec![
                 serde_json::json!("invert"),
                 serde_json::json!({"sharpen": {"amount": 0.5}}),

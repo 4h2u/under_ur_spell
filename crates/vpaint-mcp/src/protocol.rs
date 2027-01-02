@@ -1215,6 +1215,7 @@ mod tests {
             id: "warm_invert".to_owned(),
             name: "Warm Invert".to_owned(),
             description: "Invert then slight blur".to_owned(),
+            folder: None,
             effects: vec![json!("invert"), json!({"gaussian_blur": {"radius": 1.0}})],
         };
         vpaint_headless::save_workflow(&wf_dir, &wf).unwrap();
@@ -1309,6 +1310,7 @@ mod tests {
             id: "invert_it".to_owned(),
             name: "Invert It".to_owned(),
             description: "Simple invert".to_owned(),
+            folder: None,
             effects: vec![json!("invert")],
         };
         vpaint_headless::save_workflow(&wf_dir, &wf).unwrap();

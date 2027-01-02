@@ -3806,7 +3806,10 @@ impl EditorApp {
             show_image_info_dialog: false,
             show_mcp_workchains_dialog: false,
             workchain_dialog_generation: 0,
-            mcp_workchains: crate::mcp_ui::McpWorkchainState::default(),
+            mcp_workchains: crate::mcp_ui::McpWorkchainState {
+                folders: settings.workchain_folders.clone(),
+                ..crate::mcp_ui::McpWorkchainState::default()
+            },
             mcp_live: None,
             ai_zone: None,
             ai_zone_lock_layer: false,
@@ -4616,6 +4619,7 @@ impl EditorApp {
             visualizer: self.visualizer.clone(),
             saved_macros: self.saved_macros.clone(),
             macro_folders: self.macro_folders.clone(),
+            workchain_folders: self.mcp_workchains.folders.clone(),
         }
         .sanitized()
     }

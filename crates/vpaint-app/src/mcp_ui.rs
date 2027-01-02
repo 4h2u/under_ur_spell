@@ -34,12 +34,22 @@ pub(crate) const MCP_CLIENT_CONFIG_JSON: &str =
 pub(crate) const MCP_CLIENT_CONFIG_JSON: &str =
     r#"{"mcpServers":{"vpaint":{"command":"vpaint","args":["--mcp"]}}}"#;
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum WorkchainFolderFilter {
+    #[default]
+    All,
+    Unfiled,
+    Folder(String),
+}
+
 /// Persistent UI state for the `MCP Workchains` dialog.
 #[derive(Clone, Debug)]
 pub(crate) struct McpWorkchainState {
     pub(crate) workflows: Vec<Workflow>,
+    pub(crate) folders: Vec<String>,
     pub(crate) selected_id: Option<String>,
     pub(crate) name: String,
+    pub(crate) folder: Option<String>,
     pub(crate) description: String,
     pub(crate) steps: Vec<String>,
     pub(crate) step_expanded: Vec<bool>,
@@ -47,6 +57,11 @@ pub(crate) struct McpWorkchainState {
     pub(crate) filter_category: Option<EffectCategory>,
     pub(crate) filter_search: String,
     pub(crate) selected_ai_models: BTreeMap<String, String>,
+    pub(crate) folder_filter: WorkchainFolderFilter,
+    pub(crate) new_folder_open: bool,
+    pub(crate) new_folder_name: String,
+    pub(crate) rename_folder_target: Option<String>,
+    pub(crate) rename_folder_input: String,
     pub(crate) notice: Option<(bool, String)>,
     pub(crate) dirty: bool,
 }
@@ -55,8 +70,10 @@ impl Default for McpWorkchainState {
     fn default() -> Self {
         Self {
             workflows: Vec::new(),
+            folders: Vec::new(),
             selected_id: None,
             name: "My Workchain".to_owned(),
+            folder: None,
             description: String::new(),
             steps: Vec::new(),
             step_expanded: Vec::new(),
@@ -64,6 +81,11 @@ impl Default for McpWorkchainState {
             filter_category: None,
             filter_search: String::new(),
             selected_ai_models: BTreeMap::new(),
+            folder_filter: WorkchainFolderFilter::All,
+            new_folder_open: false,
+            new_folder_name: String::new(),
+            rename_folder_target: None,
+            rename_folder_input: String::new(),
             notice: None,
             dirty: false,
         }
@@ -94,6 +116,50 @@ impl McpWorkchainState {
         format!("{base} Copy")
     }
 
+    /// Returns all known Workchain folder names (explicit user folders + folders
+    /// referenced by saved Workchains), sorted case-insensitively and deduplicated.
+    pub(crate) fn all_folders(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut push_unique = |raw: &str| {
+            let t = raw.trim();
+            if t.is_empty() {
+                return;
+            }
+            if !out.iter().any(|f| f.eq_ignore_ascii_case(t)) {
+                out.push(t.to_owned());
+            }
+        };
+        for f in &self.folders {
+            push_unique(f);
+        }
+        for wf in &self.workflows {
+            if let Some(f) = wf.folder.as_deref() {
+                push_unique(f);
+            }
+        }
+        out.sort_by_key(|a| a.to_ascii_lowercase());
+        out
+    }
+
+    /// Ensures a folder exists in `self.folders`, returning its canonical name.
+    pub(crate) fn ensure_folder(&mut self, name: &str) -> Option<String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(existing) = self
+            .folders
+            .iter()
+            .find(|f| f.eq_ignore_ascii_case(trimmed))
+        {
+            return Some(existing.clone());
+        }
+        let owned = trimmed.to_owned();
+        self.folders.push(owned.clone());
+        self.folders.sort_by_key(|a| a.to_ascii_lowercase());
+        Some(owned)
+    }
+
     /// Refreshes the cached list of saved Workchains from `dir`.
     pub(crate) fn refresh_from_dir(&mut self, dir: &Path) {
         self.workflows = list_workflows(dir);
@@ -104,10 +170,14 @@ impl McpWorkchainState {
         }
     }
 
-    /// Starts a fresh, unsaved Workchain in the editor.
+    /// Starts a fresh, unsaved Workchain in the editor, inheriting the active folder filter.
     pub(crate) fn new_workchain(&mut self) {
         self.selected_id = None;
         self.name = self.unique_default_name("My Workchain");
+        self.folder = match &self.folder_filter {
+            WorkchainFolderFilter::Folder(f) => Some(f.clone()),
+            WorkchainFolderFilter::All | WorkchainFolderFilter::Unfiled => None,
+        };
         self.description.clear();
         self.steps.clear();
         self.step_expanded.clear();
@@ -120,6 +190,7 @@ impl McpWorkchainState {
     pub(crate) fn load_into_editor(&mut self, wf: &Workflow) {
         self.selected_id = Some(wf.id.clone());
         self.name = wf.name.clone();
+        self.folder = wf.folder.clone();
         self.description = wf.description.clone();
         self.steps = wf.effects.iter().map(Value::to_string).collect();
         let default_open = self.steps.len() <= 2;
@@ -129,7 +200,7 @@ impl McpWorkchainState {
         self.dirty = false;
     }
 
-    /// Duplicates the currently edited Workchain as a new unsaved copy.
+    /// Duplicates the currently edited Workchain as a new unsaved copy in the same folder.
     pub(crate) fn duplicate_current(&mut self) {
         self.selected_id = None;
         let base = self.name.trim();
@@ -263,11 +334,18 @@ impl McpWorkchainState {
                 .map_err(|err| format!("step #{}: invalid JSON: {err}", idx + 1))?;
             effects.push(val);
         }
+        let folder = self
+            .folder
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let wf = Workflow {
             version: WORKFLOW_VERSION,
             id: self.effective_id(),
             name: self.name.trim().to_owned(),
             description: self.description.trim().to_owned(),
+            folder,
             effects,
         };
         let parsed = validate_workflow(&wf)?;
@@ -277,6 +355,9 @@ impl McpWorkchainState {
     /// Validates and atomically saves the current Workchain into `dir`.
     pub(crate) fn save_to_dir(&mut self, dir: &Path) -> Result<PathBuf, String> {
         let (wf, _) = self.build_workflow()?;
+        if let Some(f) = wf.folder.as_deref() {
+            self.ensure_folder(f);
+        }
         let target_id = wf.id.clone();
         let existing = list_workflows(dir);
 
@@ -346,6 +427,111 @@ impl McpWorkchainState {
         }
         self.notice = Some((false, format!("Deleted Workchain `{id}`.")));
         Ok(())
+    }
+
+    /// Renames a Workchain folder and re-saves every Workchain in `dir` belonging to it.
+    pub(crate) fn rename_folder_in_dir(
+        &mut self,
+        dir: Option<&Path>,
+        old: &str,
+        new_raw: &str,
+    ) -> bool {
+        let new_name = new_raw.trim();
+        if new_name.is_empty() || new_name == old {
+            return false;
+        }
+        if self
+            .all_folders()
+            .iter()
+            .any(|f| !f.eq_ignore_ascii_case(old) && f.eq_ignore_ascii_case(new_name))
+        {
+            self.notice = Some((true, format!("Folder '{new_name}' already exists.")));
+            return false;
+        }
+        for f in &mut self.folders {
+            if f.eq_ignore_ascii_case(old) {
+                *f = new_name.to_owned();
+            }
+        }
+        if !self
+            .folders
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case(new_name))
+        {
+            self.folders.push(new_name.to_owned());
+        }
+        self.folders.sort_by_key(|a| a.to_ascii_lowercase());
+        for wf in &mut self.workflows {
+            if wf
+                .folder
+                .as_deref()
+                .is_some_and(|f| f.eq_ignore_ascii_case(old))
+            {
+                wf.folder = Some(new_name.to_owned());
+                if let Some(d) = dir {
+                    let _ = save_workflow(d, wf);
+                }
+            }
+        }
+        if self
+            .folder
+            .as_deref()
+            .is_some_and(|f| f.eq_ignore_ascii_case(old))
+        {
+            self.folder = Some(new_name.to_owned());
+        }
+        if let WorkchainFolderFilter::Folder(f) = &self.folder_filter
+            && f.eq_ignore_ascii_case(old)
+        {
+            self.folder_filter = WorkchainFolderFilter::Folder(new_name.to_owned());
+        }
+        if let Some(d) = dir {
+            self.refresh_from_dir(d);
+        }
+        self.notice = Some((false, format!("Renamed folder '{old}' → '{new_name}'.")));
+        true
+    }
+
+    /// Deletes a Workchain folder and safely moves all its Workchains to Unfiled (never deletes Workchains).
+    pub(crate) fn delete_folder_in_dir(&mut self, dir: Option<&Path>, folder: &str) {
+        self.folders.retain(|f| !f.eq_ignore_ascii_case(folder));
+        let mut moved = 0usize;
+        for wf in &mut self.workflows {
+            if wf
+                .folder
+                .as_deref()
+                .is_some_and(|f| f.eq_ignore_ascii_case(folder))
+            {
+                wf.folder = None;
+                if let Some(d) = dir {
+                    let _ = save_workflow(d, wf);
+                }
+                moved += 1;
+            }
+        }
+        if self
+            .folder
+            .as_deref()
+            .is_some_and(|f| f.eq_ignore_ascii_case(folder))
+        {
+            self.folder = None;
+        }
+        if let WorkchainFolderFilter::Folder(f) = &self.folder_filter
+            && f.eq_ignore_ascii_case(folder)
+        {
+            self.folder_filter = WorkchainFolderFilter::All;
+        }
+        if let Some(d) = dir {
+            self.refresh_from_dir(d);
+        }
+        self.notice = Some((
+            false,
+            if moved > 0 {
+                format!("Deleted folder '{folder}' ({moved} Workchain(s) moved to Unfiled).")
+            } else {
+                format!("Deleted empty folder '{folder}'.")
+            },
+        ));
     }
 }
 
@@ -560,11 +746,23 @@ impl EditorApp {
 
     /// Opens the Workchain builder with a fresh unsaved Workchain ("Make new Workchain…").
     pub(crate) fn open_new_workchain_builder(&mut self) {
+        self.open_new_workchain_builder_in_folder(None);
+    }
+
+    /// Opens the Workchain builder with a fresh unsaved Workchain optionally pre-assigned to `folder`.
+    pub(crate) fn open_new_workchain_builder_in_folder(&mut self, folder: Option<String>) {
         self.discard_workchain_live_preview();
         if let Some(dir) = default_workflows_dir() {
             self.mcp_workchains.refresh_from_dir(&dir);
         }
+        if let Some(ref f) = folder {
+            self.mcp_workchains.ensure_folder(f);
+            self.mcp_workchains.folder_filter = WorkchainFolderFilter::Folder(f.clone());
+        } else {
+            self.mcp_workchains.folder_filter = WorkchainFolderFilter::All;
+        }
         self.mcp_workchains.new_workchain();
+        self.mcp_workchains.folder = folder;
         self.show_mcp_workchains_dialog = true;
         self.workchain_dialog_generation = self.workchain_dialog_generation.wrapping_add(1);
     }
@@ -819,15 +1017,186 @@ impl EditorApp {
                 );
                 ui.add_space(6.0);
 
-                // --- Saved Workchains bar ---
+                // --- Folders bar (+ Folder, filter chips, Rename / Delete Folder) ---
+                let folders = self.mcp_workchains.all_folders();
+                let total_wf = self.mcp_workchains.workflows.len();
+                let unfiled_wf = self
+                    .mcp_workchains
+                    .workflows
+                    .iter()
+                    .filter(|w| w.folder.is_none())
+                    .count();
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong("Folders:");
+                    if ui
+                        .selectable_label(
+                            self.mcp_workchains.folder_filter == WorkchainFolderFilter::All,
+                            format!("All ({total_wf})"),
+                        )
+                        .clicked()
+                    {
+                        self.mcp_workchains.folder_filter = WorkchainFolderFilter::All;
+                        self.mcp_workchains.rename_folder_target = None;
+                    }
+                    if !folders.is_empty()
+                        && ui
+                            .selectable_label(
+                                self.mcp_workchains.folder_filter == WorkchainFolderFilter::Unfiled,
+                                format!("Unfiled ({unfiled_wf})"),
+                            )
+                            .clicked()
+                    {
+                        self.mcp_workchains.folder_filter = WorkchainFolderFilter::Unfiled;
+                        self.mcp_workchains.rename_folder_target = None;
+                    }
+                    for folder in &folders {
+                        let count = self
+                            .mcp_workchains
+                            .workflows
+                            .iter()
+                            .filter(|w| {
+                                w.folder
+                                    .as_deref()
+                                    .is_some_and(|f| f.eq_ignore_ascii_case(folder))
+                            })
+                            .count();
+                        let selected = matches!(
+                            &self.mcp_workchains.folder_filter,
+                            WorkchainFolderFilter::Folder(f) if f.eq_ignore_ascii_case(folder)
+                        );
+                        if ui
+                            .selectable_label(selected, format!("📁 {folder} ({count})"))
+                            .clicked()
+                        {
+                            self.mcp_workchains.folder_filter =
+                                WorkchainFolderFilter::Folder(folder.clone());
+                            self.mcp_workchains.rename_folder_target = None;
+                        }
+                    }
+                    if crate::theme::small_button(ui, "+ Folder")
+                        .on_hover_text("Create a new folder (shows as a subcategory in Effects → Workchains)")
+                        .clicked()
+                    {
+                        self.mcp_workchains.new_folder_open = !self.mcp_workchains.new_folder_open;
+                        self.mcp_workchains.new_folder_name.clear();
+                    }
+                });
+
+                if self.mcp_workchains.new_folder_open {
+                    ui.horizontal(|ui| {
+                        ui.label("New folder:");
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.mcp_workchains.new_folder_name)
+                                .desired_width(180.0)
+                                .hint_text("e.g. Glitch, Portrait, Anime…"),
+                        );
+                        let enter =
+                            resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if (crate::theme::small_button(ui, "Create").clicked() || enter)
+                            && !self.mcp_workchains.new_folder_name.trim().is_empty()
+                        {
+                            let raw = self.mcp_workchains.new_folder_name.trim().to_owned();
+                            if let Some(created) = self.mcp_workchains.ensure_folder(&raw) {
+                                self.mcp_workchains.folder_filter =
+                                    WorkchainFolderFilter::Folder(created.clone());
+                                self.mcp_workchains.notice =
+                                    Some((false, format!("Created folder '{created}'.")));
+                                self.settings_dirty = true;
+                            }
+                            self.mcp_workchains.new_folder_open = false;
+                            self.mcp_workchains.new_folder_name.clear();
+                        }
+                        if crate::theme::small_button(ui, "Cancel").clicked() {
+                            self.mcp_workchains.new_folder_open = false;
+                            self.mcp_workchains.new_folder_name.clear();
+                        }
+                    });
+                }
+
+                if let WorkchainFolderFilter::Folder(active_folder) =
+                    self.mcp_workchains.folder_filter.clone()
+                {
+                    ui.horizontal(|ui| {
+                        let renaming = self
+                            .mcp_workchains
+                            .rename_folder_target
+                            .as_deref()
+                            .is_some_and(|t| t.eq_ignore_ascii_case(&active_folder));
+                        if renaming {
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(
+                                    &mut self.mcp_workchains.rename_folder_input,
+                                )
+                                .desired_width(160.0),
+                            );
+                            let enter =
+                                resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if crate::theme::small_button(ui, "Apply").clicked() || enter {
+                                let new_name = self.mcp_workchains.rename_folder_input.clone();
+                                let dir = default_workflows_dir();
+                                if self.mcp_workchains.rename_folder_in_dir(
+                                    dir.as_deref(),
+                                    &active_folder,
+                                    &new_name,
+                                ) {
+                                    self.settings_dirty = true;
+                                }
+                                self.mcp_workchains.rename_folder_target = None;
+                            }
+                            if crate::theme::small_button(ui, "Cancel").clicked() {
+                                self.mcp_workchains.rename_folder_target = None;
+                            }
+                        } else {
+                            ui.weak(format!("Folder '{active_folder}':"));
+                            if crate::theme::small_button(ui, "Rename").clicked() {
+                                self.mcp_workchains.rename_folder_target =
+                                    Some(active_folder.clone());
+                                self.mcp_workchains.rename_folder_input = active_folder.clone();
+                            }
+                            if crate::theme::small_button(ui, "Delete Folder")
+                                .on_hover_text(
+                                    "Deletes this folder and moves its Workchains safely to Unfiled",
+                                )
+                                .clicked()
+                            {
+                                let dir = default_workflows_dir();
+                                self.mcp_workchains
+                                    .delete_folder_in_dir(dir.as_deref(), &active_folder);
+                                self.settings_dirty = true;
+                            }
+                        }
+                    });
+                }
+
+                // --- Saved Workchains bar (filtered by folder) ---
                 ui.horizontal_wrapped(|ui| {
                     ui.strong("Saved:");
-                    if self.mcp_workchains.workflows.is_empty() {
-                        ui.label(egui::RichText::new("(none yet)").weak());
+                    let visible: Vec<Workflow> = self
+                        .mcp_workchains
+                        .workflows
+                        .iter()
+                        .filter(|wf| match &self.mcp_workchains.folder_filter {
+                            WorkchainFolderFilter::All => true,
+                            WorkchainFolderFilter::Unfiled => wf.folder.is_none(),
+                            WorkchainFolderFilter::Folder(f) => wf
+                                .folder
+                                .as_deref()
+                                .is_some_and(|wff| wff.eq_ignore_ascii_case(f)),
+                        })
+                        .cloned()
+                        .collect();
+                    if visible.is_empty() {
+                        ui.label(egui::RichText::new("(none in this folder)").weak());
                     } else {
-                        let list = self.mcp_workchains.workflows.clone();
-                        for wf in &list {
-                            let label = format!("{} ({})", wf.name, wf.effects.len());
+                        for wf in &visible {
+                            let label = if self.mcp_workchains.folder_filter
+                                == WorkchainFolderFilter::All
+                                && let Some(f) = wf.folder.as_deref()
+                            {
+                                format!("{} ({}) [{f}]", wf.name, wf.effects.len())
+                            } else {
+                                format!("{} ({})", wf.name, wf.effects.len())
+                            };
                             let mut current = self.mcp_workchains.selected_id.clone();
                             let target = Some(wf.id.clone());
                             if crate::theme::selectable_value(ui, &mut current, target, label)
@@ -870,6 +1239,7 @@ impl EditorApp {
                 ui.separator();
 
                 // --- Metadata fields ---
+                let folders = self.mcp_workchains.all_folders();
                 egui::Grid::new("mcp_workchain_meta_grid")
                     .num_columns(2)
                     .spacing([8.0, 6.0])
@@ -879,11 +1249,38 @@ impl EditorApp {
                             if ui
                                 .add(
                                     egui::TextEdit::singleline(&mut self.mcp_workchains.name)
-                                        .desired_width(280.0)
+                                        .desired_width(240.0)
                                         .hint_text("e.g. Anime Upscale & Cutout"),
                                 )
                                 .changed()
                             {
+                                self.mcp_workchains.dirty = true;
+                            }
+                            ui.label("Folder:");
+                            let folder_label = self
+                                .mcp_workchains
+                                .folder
+                                .as_deref()
+                                .unwrap_or("Unfiled");
+                            let prev_folder = self.mcp_workchains.folder.clone();
+                            egui::ComboBox::from_id_salt("mcp_workchain_folder_combo")
+                                .selected_text(folder_label)
+                                .width(120.0)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut self.mcp_workchains.folder,
+                                        None,
+                                        "Unfiled",
+                                    );
+                                    for f in &folders {
+                                        ui.selectable_value(
+                                            &mut self.mcp_workchains.folder,
+                                            Some(f.clone()),
+                                            format!("📁 {f}"),
+                                        );
+                                    }
+                                });
+                            if self.mcp_workchains.folder != prev_folder {
                                 self.mcp_workchains.dirty = true;
                             }
                             let slug = self.mcp_workchains.effective_id();
@@ -1895,5 +2292,65 @@ mod tests {
         app.run_workchain_on_active_layer(&[ChainStep::Classical(EffectSpec::Invert)], "On Group");
         assert!(matches!(app.mcp_workchains.notice, Some((true, _))));
         assert_eq!(app.history.undo_len(), initial_undo_len + 1); // only add_group_layer
+    }
+
+    #[test]
+    fn workchain_folders_crud_rename_and_safe_delete() {
+        let dir = std::env::temp_dir().join(format!(
+            "vpaint_wc_folders_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut state = McpWorkchainState::default();
+        state.ensure_folder("Glitch");
+        state.ensure_folder("Color");
+        assert_eq!(state.all_folders(), vec!["Color", "Glitch"]);
+
+        // Save a Workchain inside "Glitch".
+        state.new_workchain();
+        state.name = "Datamosh Chain".to_owned();
+        state.folder = Some("Glitch".to_owned());
+        state.add_classical_step(EffectSpec::Invert);
+        state.save_to_dir(&dir);
+        assert_eq!(state.workflows.len(), 1);
+        assert_eq!(state.workflows[0].folder.as_deref(), Some("Glitch"));
+
+        // Save an unfiled Workchain.
+        state.new_workchain();
+        state.name = "Quick Sharpen".to_owned();
+        state.folder = None;
+        state.add_classical_step(EffectSpec::Grayscale);
+        state.save_to_dir(&dir);
+        assert_eq!(state.workflows.len(), 2);
+
+        // Rename "Glitch" -> "Cyberpunk" updates both folder list and saved JSON on disk.
+        state.rename_folder_in_dir(Some(&dir), "Glitch", "Cyberpunk");
+        assert!(state.folders.contains(&"Cyberpunk".to_owned()));
+        assert!(!state.folders.contains(&"Glitch".to_owned()));
+        let reloaded = vpaint_headless::list_workflows(&dir);
+        let cyber = reloaded
+            .iter()
+            .find(|wf| wf.name == "Datamosh Chain")
+            .expect("renamed workflow persisted");
+        assert_eq!(cyber.folder.as_deref(), Some("Cyberpunk"));
+        let unfiled = reloaded
+            .iter()
+            .find(|wf| wf.name == "Quick Sharpen")
+            .expect("unfiled workflow untouched");
+        assert_eq!(unfiled.folder, None);
+
+        // Deleting "Cyberpunk" moves its Workchains to Unfiled without deleting them.
+        state.delete_folder_in_dir(Some(&dir), "Cyberpunk");
+        assert!(!state.folders.contains(&"Cyberpunk".to_owned()));
+        let after_delete = vpaint_headless::list_workflows(&dir);
+        assert_eq!(after_delete.len(), 2);
+        assert!(after_delete.iter().all(|wf| wf.folder.is_none()));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -892,6 +892,9 @@ pub(crate) struct PersistedSettings {
     /// User-created folders for organizing saved macros.
     #[serde(default)]
     pub(crate) macro_folders: Vec<String>,
+    /// User-created folders for organizing saved Workchains.
+    #[serde(default)]
+    pub(crate) workchain_folders: Vec<String>,
 }
 
 /// How "Auto-select drawn pixels" combines newly drawn pixels with an existing selection.
@@ -1058,6 +1061,7 @@ impl Default for PersistedSettings {
             visualizer: crate::visualizer::VisualizerSettings::default(),
             saved_macros: Vec::new(),
             macro_folders: Vec::new(),
+            workchain_folders: Vec::new(),
         }
     }
 }

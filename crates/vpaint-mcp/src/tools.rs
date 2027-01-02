@@ -2870,6 +2870,10 @@ fn handle_list_workflows(args: &Value) -> Result<ToolResult, String> {
             wf.id.to_ascii_lowercase().contains(q.as_str())
                 || wf.name.to_ascii_lowercase().contains(q.as_str())
                 || wf.description.to_ascii_lowercase().contains(q.as_str())
+                || wf
+                    .folder
+                    .as_deref()
+                    .is_some_and(|f| f.to_ascii_lowercase().contains(q.as_str()))
         });
     }
 
@@ -2880,6 +2884,7 @@ fn handle_list_workflows(args: &Value) -> Result<ToolResult, String> {
                 "id": wf.id,
                 "name": wf.name,
                 "description": wf.description,
+                "folder": wf.folder,
                 "step_count": wf.effects.len(),
                 "effects": wf.effects,
             })
