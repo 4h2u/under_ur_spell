@@ -150,7 +150,9 @@ jobs:
       - name: Build Windows release binary, plugins, and AI sidecars
         shell: pwsh
         run: |
-          cargo build --release --locked -p vpaint-app -p vpaint-mcp -p vpaint-plugin-sepia -p vpaint-plugin-ascii-wake
+          cargo build --release --locked -p vpaint-app --bin vpaint
+          cargo build --release --locked -p vpaint-mcp --bins
+          cargo build --release --locked -p vpaint-plugin-sepia -p vpaint-plugin-ascii-wake
           ./packaging/ai/build-windows-sidecar.ps1 -Ncnn
           ./packaging/ai/build-windows-sidecar.ps1
 
@@ -161,7 +163,9 @@ jobs:
           $pkg = "4nd3r_4r_sp3ll-$version-x86_64-windows"
           $stage = Join-Path "dist" $pkg
           New-Item -ItemType Directory -Force -Path (Join-Path $stage "plugins") | Out-Null
-          Copy-Item "target/release/vpaint.exe" (Join-Path $stage "totally not a virus just a spell.exe")
+          $mainExe = if (Test-Path "target/release/vpaint.exe") { "target/release/vpaint.exe" } else { "target/release/vspell.exe" }
+          if (!(Test-Path $mainExe)) { throw "Neither target/release/vpaint.exe nor target/release/vspell.exe was built" }
+          Copy-Item $mainExe (Join-Path $stage "totally not a virus just a spell.exe")
           Copy-Item "target/release/vpaint-mcp.exe" $stage
           Copy-Item "target/release/vpaint-mcp-live.exe" $stage
           Copy-Item "target/release/vpaint-ai-sidecar.exe" $stage
