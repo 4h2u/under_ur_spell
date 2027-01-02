@@ -1019,6 +1019,9 @@ pub(crate) struct DocumentSession {
     pub(crate) ai_zone: Option<vpaint_core::Selection>,
     /// When true, Live MCP is restricted to the active layer.
     pub(crate) ai_zone_lock_layer: bool,
+    /// Per-tab chronological action history (keyed by undo depth) for "Add Current History".
+    pub(crate) session_action_history: Vec<(usize, vpaint_core::MacroStep)>,
+    pub(crate) session_action_redo: Vec<(usize, vpaint_core::MacroStep)>,
 }
 
 /// Live effect preview: base document + last applied spec.
@@ -3014,6 +3017,8 @@ pub(crate) struct EditorApp {
     pub(crate) animation_history:
         std::collections::HashMap<u64, crate::ai_sidecar_job::AnimationHistoryTransition>,
     pub(crate) next_animation_history_tag: u64,
+    pub(crate) session_action_history: Vec<(usize, vpaint_core::MacroStep)>,
+    pub(crate) session_action_redo: Vec<(usize, vpaint_core::MacroStep)>,
     pub(crate) animation_fps: u32,
     pub(crate) animation_looped: bool,
     pub(crate) onion_skin: bool,
@@ -3837,6 +3842,8 @@ impl EditorApp {
             animation_index: 0,
             animation_history: std::collections::HashMap::new(),
             next_animation_history_tag: 1,
+            session_action_history: Vec::new(),
+            session_action_redo: Vec::new(),
             animation_fps: 10,
             animation_looped: true,
             onion_skin: false,
@@ -6947,6 +6954,8 @@ impl EditorApp {
             floating_shape: self.floating_shape.clone(),
             ai_zone: self.ai_zone.clone(),
             ai_zone_lock_layer: self.ai_zone_lock_layer,
+            session_action_history: self.session_action_history.clone(),
+            session_action_redo: self.session_action_redo.clone(),
         }
     }
 
@@ -6972,6 +6981,8 @@ impl EditorApp {
         self.active_session_id = session.id;
         self.doc = std::mem::replace(&mut session.doc, Document::new(1, 1));
         self.history = std::mem::replace(&mut session.history, History::new(undo_limit));
+        self.session_action_history = std::mem::take(&mut session.session_action_history);
+        self.session_action_redo = std::mem::take(&mut session.session_action_redo);
         self.animation_history.clear();
         self.path = session.path.clone();
         self.dirty = session.dirty;
@@ -7001,6 +7012,7 @@ impl EditorApp {
         self.ai_zone = ai_zone;
         self.ai_zone_lock_layer = ai_zone_lock_layer;
         self.paste_drag = None;
+        self.refresh_macro_record_snapshot();
         if self.paste_transform.is_some() {
             self.tool = Tool::Move;
         }
@@ -7106,6 +7118,8 @@ impl EditorApp {
             floating_shape: None,
             ai_zone: None,
             ai_zone_lock_layer: false,
+            session_action_history: Vec::new(),
+            session_action_redo: Vec::new(),
         };
         if self.active_session_is_unused_empty() {
             self.sessions[self.active_session] = session;
@@ -7213,6 +7227,8 @@ impl EditorApp {
                     floating_shape: None,
                     ai_zone: None,
                     ai_zone_lock_layer: false,
+                    session_action_history: Vec::new(),
+                    session_action_redo: Vec::new(),
                 });
                 self.active_session = 0;
             } else {

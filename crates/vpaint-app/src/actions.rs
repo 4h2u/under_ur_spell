@@ -744,16 +744,15 @@ impl EditorApp {
         self.pending_crop = None;
         let label = self.history.undo_label().map(str::to_owned);
         let anim_tag = self.history.undo_tag();
+        let prev_depth = self.history.undo_len();
         self.clear_partial_upload();
         let old_size = (self.doc.width(), self.doc.height());
         match self.history.undo(&self.doc) {
             Some(snapshot) => {
                 self.doc.restore(snapshot);
                 self.sync_edit_layer_mask();
-                if self.krita_suite.macro_recording {
-                    self.krita_suite.macro_steps.pop();
-                    self.refresh_macro_record_snapshot();
-                }
+                let new_depth = self.history.undo_len();
+                self.on_history_undo_macro_sync(prev_depth, new_depth);
                 if let Some(tag) = anim_tag
                     && let Some(tr) = self.animation_history.get(&tag).cloned()
                 {
@@ -808,9 +807,8 @@ impl EditorApp {
             Some(snapshot) => {
                 self.doc.restore(snapshot);
                 self.sync_edit_layer_mask();
-                if self.krita_suite.macro_recording {
-                    self.refresh_macro_record_snapshot();
-                }
+                let new_depth = self.history.undo_len();
+                self.on_history_redo_macro_sync(new_depth);
                 if let Some(tag) = anim_tag
                     && let Some(tr) = self.animation_history.get(&tag).cloned()
                 {
@@ -1092,7 +1090,10 @@ impl EditorApp {
             liquify: false,
         });
         self.paint_segment(p, p, false);
-        if self.krita_suite.macro_recording && !self.krita_suite.macro_replaying {
+        if self.krita_suite.macro_recording
+            && !self.krita_suite.macro_replaying
+            && !self.edit_layer_mask
+        {
             self.krita_suite.macro_active_stroke = Some((
                 vec![(p.x, p.y)],
                 color,
@@ -1791,13 +1792,15 @@ impl EditorApp {
             recorded: false,
         });
         self.apply_fill_live(true);
-        self.record_macro_step(vpaint_core::MacroStep::FloodFill {
-            x: p.x,
-            y: p.y,
-            color,
-            tolerance: self.fill_tolerance,
-            contiguous: self.fill_contiguous,
-        });
+        if self.fill_live.as_ref().is_some_and(|f| f.recorded) {
+            self.record_macro_step(vpaint_core::MacroStep::FloodFill {
+                x: p.x,
+                y: p.y,
+                color,
+                tolerance: self.fill_tolerance,
+                contiguous: self.fill_contiguous,
+            });
+        }
     }
 
     /// Recomputes the last flood-fill click from its original layer when
@@ -1805,6 +1808,33 @@ impl EditorApp {
     /// without recording extra undo steps.
     pub(crate) fn refresh_fill_preview(&mut self) {
         self.apply_fill_live(false);
+        if let Some(live) = &self.fill_live
+            && live.recorded
+        {
+            let tol = self.fill_tolerance;
+            let contig = self.fill_contiguous;
+            if let Some((_, vpaint_core::MacroStep::FloodFill {
+                tolerance,
+                contiguous,
+                ..
+            })) = self.session_action_history.last_mut()
+            {
+                *tolerance = tol;
+                *contiguous = contig;
+            }
+            if self.krita_suite.macro_recording {
+                if let Some(vpaint_core::MacroStep::FloodFill {
+                    tolerance,
+                    contiguous,
+                    ..
+                }) = self.krita_suite.macro_steps.last_mut()
+                {
+                    *tolerance = tol;
+                    *contiguous = contig;
+                }
+                self.refresh_macro_record_snapshot();
+            }
+        }
     }
 
     fn apply_fill_live(&mut self, initial: bool) {
@@ -4985,6 +5015,9 @@ impl EditorApp {
         self.clear_collapsed_groups();
         let index = self.doc.add_layer("Layer");
         self.doc.set_active_index(index);
+        self.record_macro_step(vpaint_core::MacroStep::LayerAction(
+            vpaint_core::MacroLayerAction::AddLayer,
+        ));
         self.status = format!("Layer {} added", index + 1);
     }
 
@@ -5301,6 +5334,9 @@ impl EditorApp {
         self.clear_collapsed_groups();
         self.doc.flatten();
         self.sync_edit_layer_mask();
+        self.record_macro_step(vpaint_core::MacroStep::LayerAction(
+            vpaint_core::MacroLayerAction::Flatten,
+        ));
         self.status = "Layers merged".to_owned();
     }
 
@@ -5469,6 +5505,9 @@ impl EditorApp {
         self.record_before_labeled("Layer: merge down");
         self.clear_collapsed_groups();
         if self.doc.merge_down(index) {
+            self.record_macro_step(vpaint_core::MacroStep::LayerAction(
+                vpaint_core::MacroLayerAction::MergeDown,
+            ));
             self.status = format!("Layer {} merged with the one below", index + 1);
         } else {
             self.status = "Merge: rejected by the core (visibility changed?).".to_owned();
@@ -5596,6 +5635,7 @@ impl EditorApp {
         if ok {
             let new_size = (self.doc.width(), self.doc.height());
             self.fit_pending = old_size != new_size;
+            self.record_macro_step(vpaint_core::MacroStep::RotateImage { clockwise });
             self.status = format!(
                 "Um 90° {} gedreht ({}×{})",
                 if clockwise {
@@ -5878,6 +5918,7 @@ impl EditorApp {
         self.measurement = None;
         self.drag = None;
         self.stroke = None;
+        self.krita_suite.macro_active_stroke = None;
         self.draw_select_before = None;
         self.draw_select_footprint = None;
         if let Some(prev_sel) = self.draw_select_prev_selection.take() {
@@ -6470,6 +6511,9 @@ impl EditorApp {
                 self.close_transient_dialogs();
                 self.doc = doc;
                 self.history = self.fresh_history();
+                self.session_action_history.clear();
+                self.session_action_redo.clear();
+                self.refresh_macro_record_snapshot();
                 self.path = Some(path.clone());
                 self.dirty = false;
                 self.gpu_dirty = true;

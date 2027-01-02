@@ -216,8 +216,10 @@ pub(crate) struct KritaSuiteState {
     pub(crate) macro_draft_name: String,
     pub(crate) macro_steps: Vec<vpaint_core::MacroStep>,
     pub(crate) macro_active_stroke: Option<(Vec<(i32, i32)>, Rgba8, f32, f32, f32, bool)>,
-    pub(crate) macro_record_snapshot: Option<(Vec<usize>, Surface)>,
+    pub(crate) macro_record_snapshot: Option<(u64, usize, Vec<usize>, Surface)>,
     pub(crate) macro_record_view_state: Option<(vpaint_core::SymmetryMode, bool, bool, bool)>,
+    pub(crate) macro_recorded_depths: Vec<(usize, usize)>,
+    pub(crate) macro_undone_steps: Vec<(usize, vpaint_core::MacroStep)>,
     pub(crate) macro_hotkey_capture: Option<usize>,
     pub(crate) macro_hotkey_error: Option<String>,
     pub(crate) macro_feedback: Option<(bool, String)>,
@@ -229,6 +231,9 @@ pub(crate) struct KritaSuiteState {
     pub(crate) macro_new_folder_name: String,
     pub(crate) macro_rename_folder_target: Option<String>,
     pub(crate) macro_rename_folder_input: String,
+    pub(crate) macro_effect_search: String,
+    pub(crate) macro_effect_category: Option<crate::effect_menu::EffectCategory>,
+    pub(crate) macro_expanded_step: Option<usize>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -284,6 +289,8 @@ impl Default for KritaSuiteState {
             macro_active_stroke: None,
             macro_record_snapshot: None,
             macro_record_view_state: None,
+            macro_recorded_depths: Vec::new(),
+            macro_undone_steps: Vec::new(),
             macro_hotkey_capture: None,
             macro_hotkey_error: None,
             macro_feedback: None,
@@ -295,6 +302,9 @@ impl Default for KritaSuiteState {
             macro_new_folder_name: String::new(),
             macro_rename_folder_target: None,
             macro_rename_folder_input: String::new(),
+            macro_effect_search: String::new(),
+            macro_effect_category: None,
+            macro_expanded_step: None,
         }
     }
 }
@@ -2655,14 +2665,161 @@ impl EditorApp {
         }
     }
 
-    /// Record a semantic macro step when live recording is active (and not replaying),
-    /// and sync the active-layer snapshot so the universal diff tracker does not double-record.
+    /// Record a semantic macro step into the tab's session history log (always, when not
+    /// replaying) AND into the active macro recording if live recording is on.
+    /// Syncs the active-layer snapshot so the universal diff tracker never double-records.
     pub(crate) fn record_macro_step(&mut self, step: vpaint_core::MacroStep) {
-        if !self.krita_suite.macro_recording || self.krita_suite.macro_replaying {
+        if self.krita_suite.macro_replaying {
             return;
         }
+        let depth = self.history.undo_len();
+        // Keep session_action_history aligned with the undo branch (drop abandoned redo branch).
+        self.session_action_history.retain(|(d, _)| *d <= depth);
+        self.session_action_redo.clear();
+        self.session_action_history.push((depth, step.clone()));
+        // Cap session history log to avoid unbounded growth in very long sessions.
+        if self.session_action_history.len() > 256 {
+            let excess = self.session_action_history.len() - 256;
+            self.session_action_history.drain(0..excess);
+        }
+
+        if !self.krita_suite.macro_recording {
+            return;
+        }
+        let step_idx = self.krita_suite.macro_steps.len();
         self.krita_suite.macro_steps.push(step);
+        self.krita_suite.macro_recorded_depths.push((depth, step_idx));
+        self.krita_suite.macro_undone_steps.clear();
         self.refresh_macro_record_snapshot();
+    }
+
+    /// Keeps `session_action_history` and active macro recording synchronized when `undo()`
+    /// steps back from `prev_depth` to `new_depth`.
+    pub(crate) fn on_history_undo_macro_sync(&mut self, prev_depth: usize, new_depth: usize) {
+        while let Some(&(d, _)) = self.session_action_history.last() {
+            if d > new_depth && d <= prev_depth {
+                if let Some(entry) = self.session_action_history.pop() {
+                    self.session_action_redo.push(entry);
+                }
+            } else {
+                break;
+            }
+        }
+        if self.krita_suite.macro_recording {
+            while let Some(&(d, idx)) = self.krita_suite.macro_recorded_depths.last() {
+                if d > new_depth
+                    && d <= prev_depth
+                    && idx + 1 == self.krita_suite.macro_steps.len()
+                {
+                    self.krita_suite.macro_recorded_depths.pop();
+                    if let Some(step) = self.krita_suite.macro_steps.pop() {
+                        self.krita_suite.macro_undone_steps.push((d, step));
+                    }
+                } else {
+                    break;
+                }
+            }
+            self.refresh_macro_record_snapshot();
+        }
+    }
+
+    /// Keeps `session_action_history` and active macro recording synchronized when `redo()`
+    /// advances to `new_depth`.
+    pub(crate) fn on_history_redo_macro_sync(&mut self, new_depth: usize) {
+        while let Some(&(d, _)) = self.session_action_redo.last() {
+            if d <= new_depth {
+                if let Some(entry) = self.session_action_redo.pop() {
+                    self.session_action_history.push(entry);
+                }
+            } else {
+                break;
+            }
+        }
+        if self.krita_suite.macro_recording {
+            while let Some(&(d, _)) = self.krita_suite.macro_undone_steps.last() {
+                if d <= new_depth {
+                    if let Some((depth, step)) = self.krita_suite.macro_undone_steps.pop() {
+                        let idx = self.krita_suite.macro_steps.len();
+                        self.krita_suite.macro_steps.push(step);
+                        self.krita_suite.macro_recorded_depths.push((depth, idx));
+                    }
+                } else {
+                    break;
+                }
+            }
+            self.refresh_macro_record_snapshot();
+        }
+    }
+
+    /// Appends all actions recorded in the current tab's active undo history to the Macro draft.
+    pub(crate) fn add_current_history_to_macro(&mut self) -> usize {
+        let cur_depth = self.history.undo_len();
+        let steps: Vec<vpaint_core::MacroStep> = self
+            .session_action_history
+            .iter()
+            .filter(|(d, _)| *d <= cur_depth)
+            .map(|(_, s)| s.clone())
+            .collect();
+        let count = steps.len();
+        if count == 0 {
+            let msg = "No recorded history actions in this tab yet.".to_owned();
+            self.status = msg.clone();
+            self.krita_suite.macro_feedback = Some((true, msg));
+            return 0;
+        }
+        self.krita_suite.macro_steps.extend(steps);
+        let msg = format!(
+            "Added {count} step{} from current history to macro draft.",
+            if count == 1 { "" } else { "s" }
+        );
+        self.status = msg.clone();
+        self.krita_suite.macro_feedback = Some((false, msg));
+        count
+    }
+
+    /// Appends all effect steps from the current tab's active undo history to the Workchain editor.
+    pub(crate) fn add_current_history_to_workchain(&mut self) -> (usize, usize) {
+        let cur_depth = self.history.undo_len();
+        let mut added = 0usize;
+        let mut skipped = 0usize;
+        let entries: Vec<vpaint_core::MacroStep> = self
+            .session_action_history
+            .iter()
+            .filter(|(d, _)| *d <= cur_depth)
+            .map(|(_, s)| s.clone())
+            .collect();
+        for step in entries {
+            if let vpaint_core::MacroStep::ApplyEffect(spec) = step {
+                self.mcp_workchains.add_classical_step(spec);
+                added += 1;
+            } else {
+                skipped += 1;
+            }
+        }
+        if added == 0 {
+            let msg = if skipped > 0 {
+                format!(
+                    "No filter/effect steps in current history ({skipped} non-effect edit(s) skipped)."
+                )
+            } else {
+                "No recorded history actions in this tab yet.".to_owned()
+            };
+            self.mcp_workchains.notice = Some((true, msg));
+        } else {
+            let msg = if skipped > 0 {
+                format!(
+                    "Added {added} effect step{} from current history ({skipped} non-effect edit(s) skipped).",
+                    if added == 1 { "" } else { "s" }
+                )
+            } else {
+                format!(
+                    "Added {added} effect step{} from current history.",
+                    if added == 1 { "" } else { "s" }
+                )
+            };
+            self.mcp_workchains.notice = Some((false, msg));
+        }
+        (added, skipped)
     }
 
     pub(crate) fn refresh_macro_record_snapshot(&mut self) {
@@ -2673,8 +2830,12 @@ impl EditorApp {
         }
         if !self.doc.active_layer().is_group() {
             let path = self.active_path();
-            self.krita_suite.macro_record_snapshot =
-                Some((path, self.doc.active_layer().surface.clone()));
+            self.krita_suite.macro_record_snapshot = Some((
+                self.active_session_id,
+                self.animation_index,
+                path,
+                self.doc.active_layer().surface.clone(),
+            ));
         } else {
             self.krita_suite.macro_record_snapshot = None;
         }
@@ -2732,10 +2893,14 @@ impl EditorApp {
         }
         self.krita_suite.macro_record_view_state = Some(cur_view);
 
-        // Wait until any interactive stroke, drag, floating transform, or live preview finishes
-        // before diffing pixels so intermediate drag frames are never recorded.
+        // Wait until any interactive stroke, drag, floating transform, animation playback,
+        // or live preview finishes before diffing pixels so intermediate frames are never recorded.
         if self.stroke.is_some()
             || self.drag.is_some()
+            || self.pencil_last.is_some()
+            || self.clone_stroke.is_some()
+            || self.recolor_stroke.is_some()
+            || self.animation_playing
             || self.floating_shape.is_some()
             || self.paste_transform.is_some()
             || self.live_effect_preview.is_some()
@@ -2753,12 +2918,17 @@ impl EditorApp {
             return;
         }
         let path = self.active_path();
-        let should_diff = self
-            .krita_suite
-            .macro_record_snapshot
-            .as_ref()
-            .is_some_and(|(snap_path, _)| snap_path == &path);
-        if should_diff {
+        let cur_surface = &self.doc.active_layer().surface;
+        let same_context = self.krita_suite.macro_record_snapshot.as_ref().is_some_and(
+            |(snap_sid, snap_frame, snap_path, before)| {
+                *snap_sid == self.active_session_id
+                    && *snap_frame == self.animation_index
+                    && snap_path == &path
+                    && before.width() == cur_surface.width()
+                    && before.height() == cur_surface.height()
+            },
+        );
+        if same_context {
             let label = self
                 .history
                 .undo_labels()
@@ -2769,21 +2939,31 @@ impl EditorApp {
                 .krita_suite
                 .macro_record_snapshot
                 .as_ref()
-                .and_then(|(_, before)| {
-                    vpaint_core::encode_surface_diff_patch(
-                        before,
-                        &self.doc.active_layer().surface,
-                        label,
-                    )
+                .and_then(|(_, _, _, before)| {
+                    vpaint_core::encode_surface_diff_patch(before, cur_surface, label)
                 });
             if let Some(step) = patch {
+                let depth = self.history.undo_len();
+                let step_idx = self.krita_suite.macro_steps.len();
                 self.krita_suite.macro_steps.push(step);
-                self.krita_suite.macro_record_snapshot =
-                    Some((path, self.doc.active_layer().surface.clone()));
+                self.krita_suite.macro_recorded_depths.push((depth, step_idx));
+                self.krita_suite.macro_undone_steps.clear();
+                self.krita_suite.macro_record_snapshot = Some((
+                    self.active_session_id,
+                    self.animation_index,
+                    path,
+                    self.doc.active_layer().surface.clone(),
+                ));
             }
         } else {
-            self.krita_suite.macro_record_snapshot =
-                Some((path, self.doc.active_layer().surface.clone()));
+            // Context or canvas dimensions changed: refresh snapshot so diff tracking never freezes
+            // and cross-tab / cross-frame switches never emit bogus PaintPatches.
+            self.krita_suite.macro_record_snapshot = Some((
+                self.active_session_id,
+                self.animation_index,
+                path,
+                self.doc.active_layer().surface.clone(),
+            ));
         }
     }
 
@@ -2793,8 +2973,11 @@ impl EditorApp {
         self.discard_live_effect_preview();
         self.commit_smart_select_session();
         self.commit_paste_transform();
+        self.commit_shape();
         self.krita_suite.macro_recording = true;
         self.krita_suite.macro_active_stroke = None;
+        self.krita_suite.macro_recorded_depths.clear();
+        self.krita_suite.macro_undone_steps.clear();
         self.refresh_macro_record_snapshot();
         self.status =
             "Macro recording started — effects, drawings, layers, selections & view changes are captured."
@@ -2807,6 +2990,8 @@ impl EditorApp {
         self.krita_suite.macro_active_stroke = None;
         self.krita_suite.macro_record_snapshot = None;
         self.krita_suite.macro_record_view_state = None;
+        self.krita_suite.macro_recorded_depths.clear();
+        self.krita_suite.macro_undone_steps.clear();
         self.status = format!(
             "Macro recording stopped ({} step{})",
             self.krita_suite.macro_steps.len(),
@@ -2849,6 +3034,7 @@ impl EditorApp {
         self.discard_live_effect_preview();
         self.commit_smart_select_session();
         self.commit_paste_transform();
+        self.commit_shape();
 
         let before_doc = self.doc.snapshot();
         let prev_replaying = self.krita_suite.macro_replaying;
@@ -2921,10 +3107,26 @@ impl EditorApp {
                         skipped_bitmap += 1;
                     }
                 }
-                vpaint_core::MacroStep::FlipHorizontal => self.flip_active_layer(true),
-                vpaint_core::MacroStep::FlipVertical => self.flip_active_layer(false),
+                vpaint_core::MacroStep::FlipHorizontal => {
+                    if can_edit_bitmap {
+                        self.flip_active_layer(true);
+                    } else {
+                        skipped_bitmap += 1;
+                    }
+                }
+                vpaint_core::MacroStep::FlipVertical => {
+                    if can_edit_bitmap {
+                        self.flip_active_layer(false);
+                    } else {
+                        skipped_bitmap += 1;
+                    }
+                }
                 vpaint_core::MacroStep::RotateLayer { degrees } => {
-                    self.rotate_active_layer(*degrees);
+                    if can_edit_bitmap {
+                        self.rotate_active_layer(*degrees);
+                    } else {
+                        skipped_bitmap += 1;
+                    }
                 }
                 vpaint_core::MacroStep::RotateImage { clockwise } => {
                     self.rotate_quarter(*clockwise);
@@ -3131,6 +3333,14 @@ impl EditorApp {
         }
         self.sync_edit_layer_mask();
         self.refresh_macro_record_snapshot();
+        let has_doc_mutating_step = steps.iter().any(|s| {
+            !matches!(
+                s,
+                vpaint_core::MacroStep::ViewAction(_)
+                    | vpaint_core::MacroStep::SelectTool(_)
+                    | vpaint_core::MacroStep::SetColor { .. }
+            )
+        });
         let (is_warn, msg) = if skipped_bitmap > 0 {
             (
                 true,
@@ -3139,7 +3349,7 @@ impl EditorApp {
                     steps.len()
                 ),
             )
-        } else if !changed {
+        } else if !changed && has_doc_mutating_step {
             (
                 true,
                 format!(
@@ -3469,6 +3679,7 @@ impl EditorApp {
 
         let mut open = true;
         let mut start_new_draft = false;
+        let mut add_current_history = false;
         let mut deselect_editing = false;
         let mut run_draft = false;
         let mut save_to_library = false;
@@ -3499,13 +3710,13 @@ impl EditorApp {
         egui::Window::new("Action Macro Recorder & Hotkeys")
             .id(egui::Id::new("vpaint_macro_recorder_docker"))
             .open(&mut open)
-            .default_width(420.0)
+            .default_width(440.0)
             .frame(
                 egui::Frame::window(&ctx.style())
                     .stroke(egui::Stroke::new(1.5_f32, accent)),
             )
             .show(ctx, |ui| {
-                // Top bar: Live Recording + New Macro button
+                // Top bar: Live Recording + New Macro + Add Current History
                 ui.horizontal_wrapped(|ui| {
                     if self.krita_suite.macro_recording {
                         let stop_btn = egui::Button::new(
@@ -3532,6 +3743,14 @@ impl EditorApp {
                         .clicked()
                     {
                         start_new_draft = true;
+                    }
+                    if crate::theme::small_button(ui, "+ Add Current History")
+                        .on_hover_text(
+                            "Append all recorded actions from the active tab's current undo history",
+                        )
+                        .clicked()
+                    {
+                        add_current_history = true;
                     }
                 });
                 ui.separator();
@@ -3588,7 +3807,107 @@ impl EditorApp {
                         });
                 });
 
-                ui.collapsing("Quick-Add Steps", |ui| {
+                // Workchain-style Effect Picker (searchable + categorized)
+                egui::CollapsingHeader::new("+ Add Effect (All Filters)")
+                    .id_salt("vpaint_macro_add_effect_picker")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(
+                                    &mut self.krita_suite.macro_effect_search,
+                                )
+                                .desired_width(220.0)
+                                .hint_text("Search effects…"),
+                            );
+                            if !self.krita_suite.macro_effect_search.is_empty()
+                                && ui
+                                    .add(egui::Button::new("×").frame(false))
+                                    .on_hover_text("Clear search")
+                                    .clicked()
+                            {
+                                self.krita_suite.macro_effect_search.clear();
+                            }
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            crate::theme::selectable_value(
+                                ui,
+                                &mut self.krita_suite.macro_effect_category,
+                                None,
+                                "All",
+                            );
+                            for cat in crate::effect_menu::EffectCategory::ALL {
+                                if cat == crate::effect_menu::EffectCategory::Ai {
+                                    continue;
+                                }
+                                crate::theme::selectable_value(
+                                    ui,
+                                    &mut self.krita_suite.macro_effect_category,
+                                    Some(cat),
+                                    cat.label(),
+                                );
+                            }
+                        });
+                        let entries = crate::mcp_ui::filtered_picker_entries(
+                            self.krita_suite.macro_effect_category,
+                            &self.krita_suite.macro_effect_search,
+                        );
+                        let show_headers = self.krita_suite.macro_effect_category.is_none();
+                        egui::ScrollArea::vertical()
+                            .id_salt("vpaint_macro_effect_picker_scroll")
+                            .max_height(155.0)
+                            .show(ui, |ui| {
+                                let mut last_cat: Option<crate::effect_menu::EffectCategory> = None;
+                                let mut any = false;
+                                for entry in &entries {
+                                    if let crate::mcp_ui::PickerEntry::Classical {
+                                        title,
+                                        spec,
+                                        ..
+                                    } = entry
+                                    {
+                                        any = true;
+                                        let cat = entry.category();
+                                        if show_headers && last_cat != Some(cat) {
+                                            ui.label(
+                                                egui::RichText::new(cat.label())
+                                                    .strong()
+                                                    .small()
+                                                    .color(accent),
+                                            );
+                                            last_cat = Some(cat);
+                                        }
+                                        ui.push_id(("macro_eff_pick", *title), |ui| {
+                                            ui.horizontal(|ui| {
+                                                if crate::theme::small_button(ui, "+ Add")
+                                                    .clicked()
+                                                {
+                                                    let initial =
+                                                        crate::mcp_effect_params::initial_workchain_spec(
+                                                            *spec,
+                                                        );
+                                                    let new_idx =
+                                                        self.krita_suite.macro_steps.len();
+                                                    self.krita_suite.macro_steps.push(
+                                                        vpaint_core::MacroStep::ApplyEffect(
+                                                            initial,
+                                                        ),
+                                                    );
+                                                    self.krita_suite.macro_expanded_step =
+                                                        Some(new_idx);
+                                                }
+                                                ui.label(*title);
+                                            });
+                                        });
+                                    }
+                                }
+                                if !any {
+                                    ui.weak("No matching effects.");
+                                }
+                            });
+                    });
+
+                ui.collapsing("Quick-Add Actions", |ui| {
                     ui.horizontal_wrapped(|ui| {
                         if crate::theme::small_button(ui, "+ Flip H").clicked() {
                             self.krita_suite
@@ -3639,17 +3958,61 @@ impl EditorApp {
                 let mut remove_idx = None;
                 let mut swap_pair = None;
                 let len = self.krita_suite.macro_steps.len();
+                if self
+                    .krita_suite
+                    .macro_expanded_step
+                    .is_some_and(|idx| idx >= len)
+                {
+                    self.krita_suite.macro_expanded_step = None;
+                }
                 egui::ScrollArea::vertical()
                     .id_salt("vpaint_macro_steps_scroll")
-                    .max_height(135.0)
+                    .max_height(175.0)
                     .show(ui, |ui| {
                         if len == 0 {
-                            ui.weak("No steps yet. Press ● Record Actions or Quick-Add Steps.");
+                            ui.weak(
+                                "No steps yet. Press ● Record Actions, + Add Effect, or + Add Current History.",
+                            );
                         }
-                        for (i, step) in self.krita_suite.macro_steps.iter().enumerate() {
+                        for i in 0..len {
+                            let is_effect = matches!(
+                                self.krita_suite.macro_steps[i],
+                                vpaint_core::MacroStep::ApplyEffect(_)
+                            );
+                            let expanded = self.krita_suite.macro_expanded_step == Some(i);
                             ui.push_id(("macro_draft_step", i), |ui| {
                                 ui.horizontal(|ui| {
-                                    ui.label(format!("{}. {}", i + 1, step.label()));
+                                    if let vpaint_core::MacroStep::ApplyEffect(spec) =
+                                        &self.krita_suite.macro_steps[i]
+                                    {
+                                        let title =
+                                            crate::mcp_effect_params::effect_display_name(spec);
+                                        let summary =
+                                            crate::mcp_effect_params::effect_spec_summary(spec);
+                                        if summary.is_empty() {
+                                            ui.label(format!("{}. {title}", i + 1));
+                                        } else {
+                                            ui.label(format!("{}. {title}", i + 1));
+                                            ui.weak(format!("({summary})"));
+                                        }
+                                    } else {
+                                        ui.label(format!(
+                                            "{}. {}",
+                                            i + 1,
+                                            self.krita_suite.macro_steps[i].label()
+                                        ));
+                                    }
+                                    if is_effect
+                                        && crate::theme::small_button(
+                                            ui,
+                                            if expanded { "▾" } else { "⚙" },
+                                        )
+                                        .on_hover_text("Edit effect parameters")
+                                        .clicked()
+                                    {
+                                        self.krita_suite.macro_expanded_step =
+                                            if expanded { None } else { Some(i) };
+                                    }
                                     if i > 0 && crate::theme::small_button(ui, "↑").clicked() {
                                         swap_pair = Some((i, i - 1));
                                     }
@@ -3660,14 +4023,32 @@ impl EditorApp {
                                         remove_idx = Some(i);
                                     }
                                 });
+                                if expanded
+                                    && let vpaint_core::MacroStep::ApplyEffect(spec) =
+                                        &mut self.krita_suite.macro_steps[i]
+                                {
+                                    ui.indent(("macro_eff_params", i), |ui| {
+                                        crate::mcp_effect_params::edit_effect_spec_ui(ui, spec);
+                                    });
+                                }
                             });
                         }
                     });
                 if let Some((a, b)) = swap_pair {
                     self.krita_suite.macro_steps.swap(a, b);
+                    if self.krita_suite.macro_expanded_step == Some(a) {
+                        self.krita_suite.macro_expanded_step = Some(b);
+                    } else if self.krita_suite.macro_expanded_step == Some(b) {
+                        self.krita_suite.macro_expanded_step = Some(a);
+                    }
                 }
                 if let Some(i) = remove_idx {
                     self.krita_suite.macro_steps.remove(i);
+                    match self.krita_suite.macro_expanded_step {
+                        Some(exp) if exp == i => self.krita_suite.macro_expanded_step = None,
+                        Some(exp) if exp > i => self.krita_suite.macro_expanded_step = Some(exp - 1),
+                        _ => {}
+                    }
                 }
 
                 // Draft action bar: Run, Save/Update, Save as Copy, Clear, Export, Import
@@ -4085,6 +4466,10 @@ impl EditorApp {
 
         if start_new_draft {
             self.start_new_macro_draft();
+            ctx.request_repaint();
+        }
+        if add_current_history {
+            self.add_current_history_to_macro();
             ctx.request_repaint();
         }
         if deselect_editing {
@@ -4817,5 +5202,104 @@ mod tests {
         assert_eq!(app.krita_suite.macro_editing_idx, Some(0));
         app.delete_saved_macro(0);
         assert_eq!(app.krita_suite.macro_editing_idx, None);
+    }
+
+    #[test]
+    fn macro_recording_audit_fixes_and_add_current_history() {
+        use vpaint_core::{EffectSpec, MacroStep};
+
+        let mut doc = Document::new(8, 8);
+        doc.active_layer_mut().surface.fill(Rgba8::opaque(40, 80, 120));
+        let mut app = EditorApp::test_new(doc);
+
+        // 1. Session history captures actions even when macro_recording is OFF,
+        //    and respects Undo/Redo for both Macros and Workchains.
+        app.apply_effect_to_active_layer(EffectSpec::Invert);
+        app.add_layer();
+        app.apply_effect_to_active_layer(EffectSpec::Grayscale); // no-op on empty layer -> not recorded
+        app.doc.set_active_index(0);
+        app.apply_effect_to_active_layer(EffectSpec::Sepia);
+        // Undo Sepia -> only Invert + AddLayer should remain in active history!
+        app.undo();
+
+        let macro_added = app.add_current_history_to_macro();
+        assert_eq!(macro_added, 2);
+        assert!(matches!(
+            app.krita_suite.macro_steps[0],
+            MacroStep::ApplyEffect(EffectSpec::Invert)
+        ));
+        assert!(matches!(
+            app.krita_suite.macro_steps[1],
+            MacroStep::LayerAction(vpaint_core::MacroLayerAction::AddLayer)
+        ));
+
+        let (wc_added, wc_skipped) = app.add_current_history_to_workchain();
+        assert_eq!(wc_added, 1, "Workchain must import Invert from history");
+        assert_eq!(wc_skipped, 1, "Workchain must skip non-effect AddLayer step");
+
+        // 2. Undo while recording does NOT pop pre-recording draft steps; Redo restores popped recorded steps.
+        app.start_macro_recording();
+        let pre_len = app.krita_suite.macro_steps.len();
+        app.apply_effect_to_active_layer(EffectSpec::Sepia);
+        assert_eq!(app.krita_suite.macro_steps.len(), pre_len + 1);
+        app.undo();
+        assert_eq!(
+            app.krita_suite.macro_steps.len(),
+            pre_len,
+            "Undo of recorded step must pop it"
+        );
+        // Undoing a pre-recording step must NOT pop pre-existing draft steps.
+        app.undo();
+        assert_eq!(
+            app.krita_suite.macro_steps.len(),
+            pre_len,
+            "Undo of pre-recording step must not delete pre-existing draft steps"
+        );
+        // Redo restores the undone recorded step when advancing back to its depth.
+        app.redo();
+        app.redo();
+        assert_eq!(
+            app.krita_suite.macro_steps.len(),
+            pre_len + 1,
+            "Redo must restore the popped recorded step"
+        );
+
+        // 3. Dimension change during recording must refresh snapshot instead of freezing diff tracking.
+        let steps_before_resize = app.krita_suite.macro_steps.len();
+        app.doc.resize_canvas(12, 12, Point::ZERO);
+        app.poll_macro_recording_diff();
+        assert_eq!(
+            app.krita_suite.macro_steps.len(),
+            steps_before_resize,
+            "Dimension change itself must not emit a bogus PaintPatch"
+        );
+        let _ = app
+            .doc
+            .active_layer_mut()
+            .surface
+            .set(Point::new(10, 10), Rgba8::RED);
+        app.poll_macro_recording_diff();
+        assert_eq!(
+            app.krita_suite.macro_steps.len(),
+            steps_before_resize + 1,
+            "Edits after canvas dimension change must still be captured"
+        );
+
+        // 4. Cross-tab / cross-frame switch must NOT emit a bogus PaintPatch.
+        let steps_before_switch = app.krita_suite.macro_steps.len();
+        app.animation_index = 1;
+        app.doc.active_layer_mut().surface.fill(Rgba8::GREEN);
+        app.poll_macro_recording_diff();
+        assert_eq!(
+            app.krita_suite.macro_steps.len(),
+            steps_before_switch,
+            "Animation frame switch must refresh snapshot without emitting a PaintPatch"
+        );
+
+        // 5. cancel_canvas_transients clears leaked macro_active_stroke.
+        app.krita_suite.macro_active_stroke =
+            Some((vec![(0, 0)], Rgba8::RED, 4.0, 1.0, 1.0, false));
+        app.cancel_canvas_transients();
+        assert!(app.krita_suite.macro_active_stroke.is_none());
     }
 }

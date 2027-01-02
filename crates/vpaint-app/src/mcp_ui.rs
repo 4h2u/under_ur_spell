@@ -350,7 +350,7 @@ impl McpWorkchainState {
 }
 
 #[derive(Clone, Debug)]
-enum PickerEntry {
+pub(crate) enum PickerEntry {
     Classical {
         category: EffectCategory,
         title: &'static str,
@@ -364,7 +364,7 @@ enum PickerEntry {
 }
 
 impl PickerEntry {
-    fn category(&self) -> EffectCategory {
+    pub(crate) fn category(&self) -> EffectCategory {
         match self {
             Self::Classical { category, .. } => *category,
             Self::Ai { .. } => EffectCategory::Ai,
@@ -395,7 +395,7 @@ fn category_sort_order(cat: EffectCategory) -> usize {
 
 /// Returns all classical and AI filter picker entries matching `selected_category`
 /// and `search_query`, sorted cleanly by category order and then display title.
-fn filtered_picker_entries(
+pub(crate) fn filtered_picker_entries(
     selected_category: Option<EffectCategory>,
     search_query: &str,
 ) -> Vec<PickerEntry> {
@@ -915,6 +915,7 @@ impl EditorApp {
                 // --- Ordered Steps (with drag-and-drop + inline settings) ---
                 self.mcp_workchains.sync_step_expanded();
                 let step_count = self.mcp_workchains.steps.len();
+                let mut add_current_history = false;
                 ui.horizontal(|ui| {
                     ui.strong(format!("Ordered Steps ({step_count})"));
                     if step_count > 1 {
@@ -924,7 +925,20 @@ impl EditorApp {
                                 .small(),
                         );
                     }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if crate::theme::small_button(ui, "+ Add Current History")
+                            .on_hover_text(
+                                "Import all filter/effect steps from the active tab's current undo history",
+                            )
+                            .clicked()
+                        {
+                            add_current_history = true;
+                        }
+                    });
                 });
+                if add_current_history {
+                    self.add_current_history_to_workchain();
+                }
 
                 let mut move_up: Option<usize> = None;
                 let mut move_down: Option<usize> = None;
